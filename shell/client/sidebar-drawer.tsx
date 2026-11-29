@@ -1,14 +1,14 @@
 import { useSettings, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Modal, Pressable, StyleSheet, View, useWindowDimensions } from "react-native";
+import { Modal, Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { normalizeSidebarSettings, shellSettings } from "../shared/settings";
 import type { RegisteredSidebarItem, SidebarRegistry } from "./sidebar-store";
 
 export const HOVER_OPEN_DELAY_MS = 150;
 export const HOVER_CLOSE_DELAY_MS = 180;
 
-const TRIGGER_HEIGHT_DESKTOP = 20;
+const TRIGGER_HEIGHT_DESKTOP = 22;
 const TRIGGER_HEIGHT_COMPACT = 36;
 const TRIGGER_HORIZONTAL_INSET = 8;
 const DROPDOWN_GAP = 2;
@@ -39,8 +39,20 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
+    gap: 6,
+    paddingHorizontal: 10,
     borderRadius: 6,
     borderWidth: 1,
+  },
+  activeDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    flexShrink: 0,
+  },
+  activeLabel: {
+    fontWeight: "500",
+    flexShrink: 1,
   },
   modalRoot: {
     flex: 1,
@@ -51,10 +63,10 @@ const styles = StyleSheet.create({
     borderRadius: 10,
     paddingVertical: 6,
     overflow: "hidden",
-    elevation: 10,
+    elevation: 12,
     shadowColor: "#000",
-    shadowOpacity: 0.22,
-    shadowRadius: 16,
+    shadowOpacity: 0.28,
+    shadowRadius: 18,
     shadowOffset: { width: 0, height: 8 },
   },
   dropdownList: {
@@ -121,6 +133,17 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
   const [triggerHovered, setTriggerHovered] = useState(false);
   const [open, setOpen] = useState(false);
   const [anchor, setAnchor] = useState<AnchorRect | null>(null);
+
+  const activeScreenId = itemProps.currentScreen?.screenId;
+  const activeFoldedItem = useMemo(() => {
+    if (!activeScreenId) return undefined;
+    const exact = foldedItems.find((item) => item.id === activeScreenId);
+    if (exact) return exact;
+    const ownerFeatureId = registry.getFeatureIdForScreen(activeScreenId);
+    if (!ownerFeatureId) return undefined;
+    return foldedItems.find((item) => item.featureId === ownerFeatureId);
+  }, [activeScreenId, foldedItems, registry]);
+  const hasActiveFolded = activeFoldedItem !== undefined;
 
   const triggerHeight = itemProps.layout.compact ? TRIGGER_HEIGHT_COMPACT : TRIGGER_HEIGHT_DESKTOP;
   const hoverEnabled = sidebarConfig.hoverExpand && !itemProps.layout.compact;
@@ -214,9 +237,18 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
   const colors = itemProps.theme.colors;
   const frame = resolveDropdownFrame(anchor, measuredWidth, triggerHeight, window);
   const foldedCount = foldedItems.length;
-  const triggerLabel = open
-    ? `收起 Zeonest 折叠菜单（${foldedCount} 项）`
-    : `展开 Zeonest 折叠菜单（${foldedCount} 项）`;
+  const triggerLabel = activeFoldedItem
+    ? (open
+      ? `收起 Zeonest 折叠菜单（当前：${activeFoldedItem.title}，共 ${foldedCount} 项）`
+      : `展开 Zeonest 折叠菜单（当前：${activeFoldedItem.title}，共 ${foldedCount} 项）`)
+    : (open
+      ? `收起 Zeonest 折叠菜单（${foldedCount} 项）`
+      : `展开 Zeonest 折叠菜单（${foldedCount} 项）`);
+  const activeLabelStyle = {
+    color: colors.foreground,
+    fontSize: itemProps.layout.compact ? 13 : 11,
+    lineHeight: itemProps.layout.compact ? 18 : 15,
+  };
 
   return (
     <View testID="zeonest-sidebar-root" style={styles.root}>
@@ -241,7 +273,7 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
               testID="zeonest-sidebar-drawer-trigger"
               accessibilityRole="button"
               accessibilityLabel={triggerLabel}
-              accessibilityState={{ expanded: open }}
+              accessibilityState={{ expanded: open, selected: hasActiveFolded }}
               hitSlop={itemProps.layout.compact ? 4 : 2}
               onPress={() => {
                 if (open) closeNow(true);
@@ -260,15 +292,32 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
                 styles.triggerButton,
                 {
                   height: triggerHeight,
-                  backgroundColor: open || pressed || triggerHovered ? colors.surface2 : "transparent",
-                  borderColor: open || triggerHovered ? colors.border : "transparent",
+                  backgroundColor: open || pressed || triggerHovered
+                    ? colors.surface2
+                    : hasActiveFolded ? colors.surface1 : "transparent",
+                  borderColor: open || triggerHovered || hasActiveFolded ? colors.border : "transparent",
                 },
               ]}
             >
+              {activeFoldedItem && (
+                <>
+                  <View
+                    testID="zeonest-sidebar-active-dot"
+                    style={[styles.activeDot, { backgroundColor: colors.accent }]}
+                  />
+                  <Text
+                    testID="zeonest-sidebar-active-label"
+                    numberOfLines={1}
+                    style={[styles.activeLabel, activeLabelStyle]}
+                  >
+                    {activeFoldedItem.title}
+                  </Text>
+                </>
+              )}
               <Icon
                 name={open ? "ChevronUp" : "ChevronDown"}
                 size={14}
-                color={open || triggerHovered ? colors.foreground : colors.foregroundMuted}
+                color={open || triggerHovered || hasActiveFolded ? colors.foreground : colors.foregroundMuted}
               />
             </Pressable>
           </View>
@@ -317,7 +366,7 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
                     testID="zeonest-sidebar-drawer-close-trigger"
                     accessibilityRole="button"
                     accessibilityLabel={triggerLabel}
-                    accessibilityState={{ expanded: true }}
+                    accessibilityState={{ expanded: true, selected: hasActiveFolded }}
                     onPress={() => closeNow(true)}
                     style={({ pressed }) => [
                       styles.triggerButton,
@@ -328,6 +377,14 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
                       },
                     ]}
                   >
+                    {activeFoldedItem && (
+                      <>
+                        <View style={[styles.activeDot, { backgroundColor: colors.accent }]} />
+                        <Text numberOfLines={1} style={[styles.activeLabel, activeLabelStyle]}>
+                          {activeFoldedItem.title}
+                        </Text>
+                      </>
+                    )}
                     <Icon name="ChevronUp" size={14} color={colors.foreground} />
                   </Pressable>
                   <View
@@ -336,7 +393,7 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
                       styles.dropdownCard,
                       {
                         maxHeight: frame.maxMenuHeight,
-                        backgroundColor: colors.surface1,
+                        backgroundColor: colors.surface0,
                         borderColor: colors.border,
                       },
                     ]}

@@ -51,6 +51,12 @@ test("sidebar registry tracks items per installation with idempotent removal and
     { id: "beta-sidebar", featureId: "beta", title: "功能乙" },
   ]);
   assert.deepEqual(second.getSnapshot(), []);
+  const removeScreen = first.registerScreen("alpha", "alpha-screen");
+  assert.equal(first.getFeatureIdForScreen("alpha-screen"), "alpha");
+  assert.equal(second.getFeatureIdForScreen("alpha-screen"), undefined);
+  removeScreen();
+  removeScreen();
+  assert.equal(first.getFeatureIdForScreen("alpha-screen"), undefined);
   removeA();
   removeA();
   assert.equal(updates, 3);

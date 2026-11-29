@@ -17,11 +17,15 @@ const RELOAD_REFRESH_TIMEOUT_MS = 30_000;
 
 function createFeatureClient(
   client: PluginClientContext,
-  addSidebarHeaderItem: PluginClientContext["addSidebarHeaderItem"],
+  overrides: {
+    addSidebarHeaderItem: PluginClientContext["addSidebarHeaderItem"];
+    addScreen: PluginClientContext["addScreen"];
+  },
 ): PluginClientContext {
   return new Proxy(client, {
     get(target, prop, receiver) {
-      if (prop === "addSidebarHeaderItem") return addSidebarHeaderItem;
+      if (prop === "addSidebarHeaderItem") return overrides.addSidebarHeaderItem;
+      if (prop === "addScreen") return overrides.addScreen;
       const value = Reflect.get(target, prop, receiver);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -168,20 +172,30 @@ export function contributeShell(
       const contribute = featureContributions[id];
       if (!contribute) continue;
       const featureName = catalogById.get(id)?.name ?? id;
-      const featureClient = createFeatureClient(client, (contribution) => {
-        const removeItem = sidebarRegistry.register(id, featureName, contribution);
-        try {
-          ensureHostSidebar();
-        } catch (error) {
-          removeItem();
-          throw error;
-        }
-        return () => {
-          removeItem();
-          if (sidebarRegistry.getSnapshot().length === 0) {
-            releaseHostSidebar();
+      const featureClient = createFeatureClient(client, {
+        addSidebarHeaderItem(contribution) {
+          const removeItem = sidebarRegistry.register(id, featureName, contribution);
+          try {
+            ensureHostSidebar();
+          } catch (error) {
+            removeItem();
+            throw error;
           }
-        };
+          return () => {
+            removeItem();
+            if (sidebarRegistry.getSnapshot().length === 0) {
+              releaseHostSidebar();
+            }
+          };
+        },
+        addScreen(contribution) {
+          const removeNative = client.addScreen(contribution);
+          const removeTracked = sidebarRegistry.registerScreen(id, contribution.id);
+          return () => {
+            removeTracked();
+            return removeNative?.();
+          };
+        },
       });
       lifetime.add(contribute(featureClient));
     }

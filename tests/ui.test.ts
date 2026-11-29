@@ -503,7 +503,9 @@ function Item({ openScreen }: PluginSidebarItemProps) {
   return createElement(Pressable, { testID: "feature-row-${id}", onPress: () => openScreen({ screenId: "${id}-screen" }) }, createElement(Text, null, "${label}"));
 }
 export default function contribute(client: PluginClientContext) {
-  return client.addSidebarHeaderItem({ id: "${id}-sidebar", title: "${label}", Component: Item });
+  const removeScreen = client.addScreen({ id: "${id}-screen", title: "${label}", Component: () => null });
+  const removeSidebar = client.addSidebarHeaderItem({ id: "${id}-sidebar", title: "${label}", Component: Item });
+  return () => { removeSidebar?.(); removeScreen?.(); };
 }`,
     );
   }
@@ -557,6 +559,7 @@ test("shell aggregates feature sidebar items into one floating collapsible drawe
   const ready = new Promise((done) => { resolve = done; });
   const client = {
     addSettingsScreen: (screen: { id: string; Component: React.ComponentType<PluginSurfaceProps> }) => { components.set(screen.id, screen.Component); return () => { removed.push(screen.id); }; },
+    addScreen: (screen: { id: string }) => () => { removed.push(screen.id); },
     addCommandCenterItem: (command: { id: string }) => () => { removed.push(command.id); },
     addSidebarHeaderItem: (item: { id: string; title: string; Component: React.ComponentType<any> }) => {
       sidebarItems.push(item);
@@ -624,6 +627,9 @@ test("shell aggregates feature sidebar items into one floating collapsible drawe
     assert.equal(surface.props.style.left, 8);
     assert.equal(surface.props.style.top, 128);
     assert.equal(surface.props.style.width, 303);
+    // Dropdown card uses surface0 (same ground as native sidebar) so active/hover row contrast aligns with external items.
+    const menuCard = sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-menu" });
+    assert.equal(menuCard.props.style[1].backgroundColor, "theme-surface0");
     assert.deepEqual(
       ui.resolveDropdownFrame({ x: 8, y: 200, width: 374, height: 36 }, 374, 36, { width: 390, height: 844 }),
       { left: 8, top: 200, width: 374, capHeight: 36, maxMenuHeight: 594 },
@@ -681,6 +687,19 @@ test("shell aggregates feature sidebar items into one floating collapsible drawe
     assert.deepEqual(openedScreens, [{ screenId: "alpha-screen" }]);
     assert.equal(isModalOpen(), false);
 
+    // When active screen belongs to a folded item, handle highlights with accent dot, label and active surface.
+    assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-active-dot" }).length, 0);
+    await act(async () => {
+      sidebarRoot.update(React.createElement(sidebarItems[0]!.Component, {
+        ...sidebarProps,
+        currentScreen: { screenId: "alpha-screen", params: {} },
+      }));
+    });
+    assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-active-dot" }).length, 1);
+    assert.equal(sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-active-label" }).props.children, "甲面板");
+    assert.equal(trigger().props.accessibilityState.selected, true);
+    assert.equal(trigger().props.style({ pressed: false })[1].backgroundColor, "theme-surface1");
+
     // Settings UI lists sidebar items, lets user pin one and toggle hoverExpand live without pending reload.
     const Settings = components.get("zeonest-features")!;
     let settingsRoot!: ReactTestRenderer;
@@ -696,9 +715,11 @@ test("shell aggregates feature sidebar items into one floating collapsible drawe
         { enabled: { alpha: true, beta: true }, sidebar: { pinned: { removed: true, "alpha-sidebar": true }, hoverExpand: true } },
         "revision-1",
       ]);
-      // Alpha is now pinned outside while beta stays folded; no pending reload banner is triggered.
+      // Alpha is now pinned outside while beta stays folded; active handle indicator clears because active screen is no longer folded.
       assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-pinned-alpha-sidebar" }).length, 1);
       assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-drawer-trigger" }).length, 1);
+      assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-active-dot" }).length, 0);
+      assert.equal(trigger().props.accessibilityState.selected, false);
       assert.match(JSON.stringify(settingsRoot.toJSON()), /运行正常/);
 
       // Disable hoverExpand: hover no longer opens the drawer, click still opens.

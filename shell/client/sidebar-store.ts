@@ -15,6 +15,8 @@ export interface SidebarRegistry {
     featureName: string,
     contribution: PluginSidebarItemContribution<PluginText>,
   ): () => void;
+  registerScreen(featureId: string, screenId: string): () => void;
+  getFeatureIdForScreen(screenId: string): string | undefined;
   getSnapshot(): readonly RegisteredSidebarItem[];
   subscribe(listener: () => void): () => void;
 }
@@ -31,6 +33,7 @@ function resolveSidebarTitle(
 
 export function createSidebarRegistry(): SidebarRegistry {
   let items: readonly RegisteredSidebarItem[] = [];
+  const screenOwners = new Map<string, string>();
   const listeners = new Set<() => void>();
 
   function emit() {
@@ -59,6 +62,20 @@ export function createSidebarRegistry(): SidebarRegistry {
           emit();
         }
       };
+    },
+    registerScreen(featureId, screenId) {
+      screenOwners.set(screenId, featureId);
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        if (screenOwners.get(screenId) === featureId) {
+          screenOwners.delete(screenId);
+        }
+      };
+    },
+    getFeatureIdForScreen(screenId) {
+      return screenOwners.get(screenId);
     },
     getSnapshot: () => items,
     subscribe(listener) {
