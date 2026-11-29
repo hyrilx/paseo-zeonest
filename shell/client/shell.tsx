@@ -1,4 +1,4 @@
-import { useSettings, type PluginClientContext, type PluginClientContribution, type PluginSettingsScreenContribution, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useSettings, type PluginClientContext, type PluginClientContribution, type PluginSettingsScreenContribution, type PluginSidebarItemProps, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -10,8 +10,23 @@ import type { FeatureMetadata } from "../shared/catalog";
 import { FeatureManager, type ReloadState } from "./feature-manager";
 import { createRuntimeStore } from "./runtime-store";
 import { useSettingsViewport } from "./settings-viewport";
+import { SidebarDrawer } from "./sidebar-drawer";
+import { createSidebarRegistry } from "./sidebar-store";
 
 const RELOAD_REFRESH_TIMEOUT_MS = 30_000;
+
+function createFeatureClient(
+  client: PluginClientContext,
+  addSidebarHeaderItem: PluginClientContext["addSidebarHeaderItem"],
+): PluginClientContext {
+  return new Proxy(client, {
+    get(target, prop, receiver) {
+      if (prop === "addSidebarHeaderItem") return addSidebarHeaderItem;
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
 
 export function contributeShell(
   client: PluginClientContext,
@@ -21,11 +36,41 @@ export function contributeShell(
 ) {
   const lifetime = createLifetime();
   const store = createRuntimeStore();
+  const sidebarRegistry = createSidebarRegistry();
+  const catalogById = new Map(featureCatalog.map((feature) => [feature.id, feature]));
+
+  let removeHostSidebar: (() => void) | null = null;
+  function releaseHostSidebar() {
+    const remove = removeHostSidebar;
+    if (!remove) return;
+    removeHostSidebar = null;
+    remove();
+  }
+  function ensureHostSidebar() {
+    if (removeHostSidebar || lifetime.closed) return;
+    const HostSidebar = (props: PluginSidebarItemProps) => (
+      <SidebarDrawer {...props} registry={sidebarRegistry} />
+    );
+    const cleanup = client.addSidebarHeaderItem({
+      id: "zeonest-sidebar",
+      title: "Zeonest",
+      Component: HostSidebar,
+    });
+    removeHostSidebar = () => {
+      void cleanup?.();
+    };
+  }
+  lifetime.add(releaseHostSidebar);
 
   function Settings(props: PluginSurfaceProps) {
     // Keep the saved switches (and any in-flight save) while visiting child settings.
     const settings = useSettings(shellSettings);
     const runtime = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+    const sidebarItems = useSyncExternalStore(
+      sidebarRegistry.subscribe,
+      sidebarRegistry.getSnapshot,
+      sidebarRegistry.getSnapshot,
+    );
     const [reloadState, setReloadState] = useState<ReloadState>({ status: "idle", message: null });
     const [settingsId, setSettingsId] = useState<string | null>(null);
     const [query, setQuery] = useState("");
@@ -99,7 +144,9 @@ export function contributeShell(
         </View>,
       );
     }
-    return viewport.render(<FeatureManager {...props} settings={settings} runtime={runtime} featureCatalog={featureCatalog} featureSettingsScreens={featureSettingsScreens}
+    return viewport.render(<FeatureManager {...props} settings={settings} runtime={runtime}
+      featureCatalog={featureCatalog} featureSettingsScreens={featureSettingsScreens}
+      sidebarItems={sidebarItems}
       reloadState={reloadState} reloadPlugin={() => { void reloadPlugin(); }}
       width={viewport.width} query={query} setQuery={setQuery}
       openSettings={(id) => { viewport.rememberListOffset(); setSettingsId(id); }} />);
@@ -119,7 +166,24 @@ export function contributeShell(
     if (snapshot.error) throw new Error(snapshot.error);
     for (const id of snapshot.enabledIds) {
       const contribute = featureContributions[id];
-      if (contribute) lifetime.add(contribute(client));
+      if (!contribute) continue;
+      const featureName = catalogById.get(id)?.name ?? id;
+      const featureClient = createFeatureClient(client, (contribution) => {
+        const removeItem = sidebarRegistry.register(id, featureName, contribution);
+        try {
+          ensureHostSidebar();
+        } catch (error) {
+          removeItem();
+          throw error;
+        }
+        return () => {
+          removeItem();
+          if (sidebarRegistry.getSnapshot().length === 0) {
+            releaseHostSidebar();
+          }
+        };
+      });
+      lifetime.add(contribute(featureClient));
     }
     store.set({ status: "ready", ...snapshot });
   }).catch((error: unknown) => {

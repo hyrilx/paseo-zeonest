@@ -6,6 +6,7 @@ import { createLifetime } from "../shell/shared/lifetime";
 import { enabledFeatureIds, pendingFeatureIds } from "../shell/shared/selection";
 import { shellSettings } from "../shell/shared/settings";
 import { createRuntimeStore } from "../shell/client/runtime-store";
+import { createSidebarRegistry } from "../shell/client/sidebar-store";
 
 const catalog = [
   { id: "one", name: "One", description: "First", version: "0.1.0", tags: [], author: "test" },
@@ -22,9 +23,42 @@ test("pending changes include both activation and deactivation", () => {
   assert.deepEqual(pendingFeatureIds(catalog, { one: true }, ["one"]), []);
 });
 
-test("settings defaults contain only switches and reject non-boolean values", () => {
-  assert.deepEqual(shellSettings.schema.parse({}), { enabled: {} });
+test("settings defaults cover switches and sidebar preferences, preserve backward compatibility, and reject invalid values", () => {
+  assert.deepEqual(shellSettings.schema.parse({}), {
+    enabled: {},
+    sidebar: { pinned: {}, hoverExpand: true },
+  });
+  assert.deepEqual(shellSettings.schema.parse({ enabled: { one: true } }), {
+    enabled: { one: true },
+    sidebar: { pinned: {}, hoverExpand: true },
+  });
   assert.equal(shellSettings.schema.safeParse({ enabled: { one: "yes" } }).success, false);
+  assert.equal(shellSettings.schema.safeParse({ sidebar: { pinned: { one: "yes" } } }).success, false);
+  assert.equal(shellSettings.schema.safeParse({ sidebar: { hoverExpand: "yes" } }).success, false);
+});
+
+test("sidebar registry tracks items per installation with idempotent removal and title fallback", () => {
+  const first = createSidebarRegistry();
+  const second = createSidebarRegistry();
+  let updates = 0;
+  const stop = first.subscribe(() => { updates++; });
+  const Dummy = () => null;
+  const removeA = first.register("alpha", "功能甲", { id: "alpha-sidebar", title: "甲入口", Component: Dummy });
+  const removeB = first.register("beta", "功能乙", { id: "beta-sidebar", title: "" as string, Component: Dummy });
+  assert.equal(updates, 2);
+  assert.deepEqual(first.getSnapshot().map(({ id, featureId, title }) => ({ id, featureId, title })), [
+    { id: "alpha-sidebar", featureId: "alpha", title: "甲入口" },
+    { id: "beta-sidebar", featureId: "beta", title: "功能乙" },
+  ]);
+  assert.deepEqual(second.getSnapshot(), []);
+  removeA();
+  removeA();
+  assert.equal(updates, 3);
+  assert.deepEqual(first.getSnapshot().map(({ id }) => id), ["beta-sidebar"]);
+  stop();
+  removeB();
+  assert.equal(updates, 3);
+  assert.deepEqual(first.getSnapshot(), []);
 });
 
 test("cleanup runs once in reverse order and continues after an error", async () => {
