@@ -45,10 +45,11 @@ async function uiFixture(t: { after(fn: () => Promise<void>): void }, populated 
       setup(builder) {
         builder.onResolve({ filter: /^(@getpaseo\/plugin\/client(?:\/ui)?|react-native)$/ }, ({ path }) => ({ path, namespace: "test-host" }));
         builder.onLoad({ filter: /.*/, namespace: "test-host" }, ({ path }) => ({
+          resolveDir: root,
           contents: path === "@getpaseo/plugin/client"
             ? "let state; export function setSettingsState(next) { state = next; } export function useSettings() { return state; }"
             : path === "react-native"
-              ? 'export const ActivityIndicator = "ActivityIndicator", View = "View", Text = "Text", Switch = "Switch", Pressable = "Pressable"; export const useWindowDimensions = () => ({ width: 1000, height: 800 });'
+              ? 'export const ActivityIndicator = "ActivityIndicator", Modal = "Modal", View = "View", Text = "Text", Switch = "Switch", Pressable = "Pressable"; export const StyleSheet = { create: (styles) => styles, absoluteFillObject: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 } }; export const useWindowDimensions = () => ({ width: 1000, height: 800 });'
               : ["Icon", "TextInput", "ScrollView", "SettingsAction", "SettingsCard", "SettingsRow", "SettingsSection", "SettingsSwitch"]
                 .map((name) => "export const " + name + " = " + JSON.stringify(name) + ";").join("\n"),
           loader: "js",
@@ -481,4 +482,270 @@ test("self-reload RPC interruption stays in loading state until refresh, falls b
   await act(async () => reject(new Error("late disconnect")));
   t.mock.timers.tick(30_000);
   assert.equal(root.toJSON(), null);
+});
+
+async function sidebarFixture(t: { after(fn: () => Promise<void>): void }) {
+  const root = await mkdtemp(path.join(tmpdir(), "zeonest-sidebar-ui-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await cp(path.join(projectRoot, "shell"), path.join(root, "shell"), { recursive: true });
+  await symlink(path.join(projectRoot, "node_modules"), path.join(root, "node_modules"), "dir");
+  await mkdir(path.join(root, "features"));
+  for (const [id, name, label] of [["alpha", "功能甲", "甲面板"], ["beta", "功能乙", "乙面板"]] as const) {
+    await createFeature(root, {
+      id, name, description: "说明 " + id, version: "1.0.0", tags: ["侧边栏"], author: "测试作者",
+    }, "client", false);
+    await writeFile(
+      path.join(root, "features", id, "client/index.ts"),
+      `import { createElement } from "react";
+import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { Pressable, Text } from "react-native";
+function Item({ openScreen }: PluginSidebarItemProps) {
+  return createElement(Pressable, { testID: "feature-row-${id}", onPress: () => openScreen({ screenId: "${id}-screen" }) }, createElement(Text, null, "${label}"));
+}
+export default function contribute(client: PluginClientContext) {
+  const removeScreen = client.addScreen({ id: "${id}-screen", title: "${label}", Component: () => null });
+  const removeSidebar = client.addSidebarHeaderItem({ id: "${id}-sidebar", title: "${label}", Component: Item });
+  return () => { removeSidebar?.(); removeScreen?.(); };
+}`,
+    );
+  }
+  const outfile = path.join(root, "sidebar-test.mjs");
+  await build({
+    absWorkingDir: root,
+    stdin: {
+      contents: renderEntry(await loadFeatures(root), "client") + '\nexport { setSettingsState } from "@getpaseo/plugin/client";\nexport { HOVER_OPEN_DELAY_MS, HOVER_CLOSE_DELAY_MS, resolveDropdownFrame } from "./shell/client/sidebar-drawer";',
+      resolveDir: root, loader: "ts",
+    },
+    outfile, bundle: true, format: "esm", platform: "node", packages: "external",
+    jsx: "automatic", logLevel: "silent",
+    plugins: [{
+      name: "native-sidebar-test-adapter",
+      setup(builder) {
+        builder.onResolve({ filter: /^(@getpaseo\/plugin\/client(?:\/ui)?|react-native)$/ }, ({ path }) => ({ path, namespace: "test-host" }));
+        builder.onLoad({ filter: /.*/, namespace: "test-host" }, ({ path }) => ({
+          resolveDir: root,
+          contents: path === "@getpaseo/plugin/client"
+            ? 'import { useSyncExternalStore } from "react"; let state; const listeners = new Set(); export function setSettingsState(next) { state = next; for (const l of listeners) l(); } export function useSettings() { return useSyncExternalStore((l) => { listeners.add(l); return () => listeners.delete(l); }, () => state, () => state); }'
+            : path === "react-native"
+              ? 'export const ActivityIndicator = "ActivityIndicator", Modal = "Modal", View = "View", Text = "Text", Switch = "Switch", Pressable = "Pressable"; export const StyleSheet = { create: (styles) => styles, absoluteFillObject: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 } }; export const useWindowDimensions = () => ({ width: 1280, height: 800 });'
+              : ["Icon", "TextInput", "ScrollView", "SettingsAction", "SettingsCard", "SettingsRow", "SettingsSection", "SettingsSwitch"]
+                .map((name) => "export const " + name + " = " + JSON.stringify(name) + ";").join("\n"),
+          loader: "js",
+        }));
+      },
+    }],
+  });
+  return import(pathToFileURL(outfile).href);
+}
+
+test("shell aggregates feature sidebar items into one floating collapsible drawer with hover/click, keeper mount and live pin settings", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ui = await sidebarFixture(t);
+  const saves: unknown[] = [];
+  const baseSettings = () => readySettings({
+    values: { enabled: { alpha: true, beta: true }, sidebar: { pinned: { removed: true }, hoverExpand: true } },
+    save: async (values: unknown, revision: string) => {
+      saves.push([values, revision]);
+      ui.setSettingsState(readySettings({ values, revision: "revision-2", save: baseSettings().save }));
+      return true;
+    },
+  });
+  ui.setSettingsState(baseSettings());
+
+  const sidebarItems: { id: string; title: string; Component: React.ComponentType<any> }[] = [];
+  const removed: string[] = [];
+  const components = new Map<string, React.ComponentType<PluginSurfaceProps>>();
+  let resolve!: (value: { enabledIds: string[]; error: string | null }) => void;
+  const ready = new Promise((done) => { resolve = done; });
+  const client = {
+    addSettingsScreen: (screen: { id: string; Component: React.ComponentType<PluginSurfaceProps> }) => { components.set(screen.id, screen.Component); return () => { removed.push(screen.id); }; },
+    addScreen: (screen: { id: string }) => () => { removed.push(screen.id); },
+    addCommandCenterItem: (command: { id: string }) => () => { removed.push(command.id); },
+    addSidebarHeaderItem: (item: { id: string; title: string; Component: React.ComponentType<any> }) => {
+      sidebarItems.push(item);
+      return () => { removed.push(item.id); };
+    },
+    openSettings: () => {},
+    rpc: () => ready,
+  };
+
+  const cleanup = ui.default(client);
+  assert.equal(sidebarItems.length, 0);
+  resolve({ enabledIds: ["alpha", "beta"], error: null });
+  await new Promise((done) => setImmediate(done));
+
+  // Only one host sidebar item is registered for both features.
+  assert.deepEqual(sidebarItems.map((item) => item.id), ["zeonest-sidebar"]);
+
+  const openedScreens: unknown[] = [];
+  const sidebarProps = {
+    theme: props.theme,
+    host: props.host,
+    layout: { compact: false, platform: "web" },
+    currentScreen: null,
+    openScreen: (input: unknown) => { openedScreens.push(input); },
+    openPopover: () => {},
+  };
+
+  let sidebarRoot!: ReactTestRenderer;
+  await act(async () => {
+    sidebarRoot = create(React.createElement(sidebarItems[0]!.Component, sidebarProps), {
+      createNodeMock: (element) => (element.props as { collapsable?: boolean }).collapsable === false
+        ? { measureInWindow: (cb: (x: number, y: number, w: number, h: number) => void) => cb(8, 128, 303, 20) }
+        : null,
+    });
+  });
+
+  try {
+    const isModalOpen = () => sidebarRoot.root.findAllByType("Modal" as never).length === 1;
+
+    // Initially all items are folded and kept mounted in the hidden keeper (single instance).
+    assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-pinned-alpha-sidebar" }).length, 0);
+    assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-folded-keeper" }).length, 1);
+    assert.equal(sidebarRoot.root.findAllByProps({ testID: "feature-row-alpha" }).length, 1);
+    assert.equal(isModalOpen(), false);
+
+    // Quick hover pass (< delay) does not open.
+    const trigger = () => sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-trigger" });
+    await act(async () => {
+      trigger().props.onHoverIn();
+      t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS - 30);
+      trigger().props.onHoverOut();
+      t.mock.timers.tick(100);
+    });
+    assert.equal(isModalOpen(), false);
+
+    // Sustained hover opens the floating modal positioned directly under the anchor.
+    await act(async () => {
+      trigger().props.onHoverIn();
+      t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS);
+    });
+    assert.equal(isModalOpen(), true);
+    assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-folded-keeper" }).length, 0);
+    assert.equal(sidebarRoot.root.findAllByProps({ testID: "feature-row-alpha" }).length, 1);
+    const surface = sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-surface" });
+    assert.equal(surface.props.style.left, 8);
+    assert.equal(surface.props.style.top, 128);
+    assert.equal(surface.props.style.width, 303);
+    // Dropdown card uses surface0 (same ground as native sidebar) so active/hover row contrast aligns with external items.
+    const menuCard = sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-menu" });
+    assert.equal(menuCard.props.style[1].backgroundColor, "theme-surface0");
+    assert.deepEqual(
+      ui.resolveDropdownFrame({ x: 8, y: 200, width: 374, height: 36 }, 374, 36, { width: 390, height: 844 }),
+      { left: 8, top: 200, width: 374, capHeight: 36, maxMenuHeight: 594 },
+    );
+
+    // Leaving to backdrop schedules close; moving back off backdrop (onto surface) cancels close; leaving again closes.
+    const backdrop = () => sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-backdrop" });
+    await act(async () => {
+      backdrop().props.onHoverIn();
+      t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS - 40);
+      backdrop().props.onHoverOut();
+      t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS);
+    });
+    assert.equal(isModalOpen(), true);
+    await act(async () => {
+      backdrop().props.onHoverIn();
+      t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS);
+    });
+    assert.equal(isModalOpen(), false);
+
+    // Clicking the close trigger suppresses immediate hover-reopen until pointer leaves and re-enters.
+    await act(async () => { trigger().props.onPress(); });
+    assert.equal(isModalOpen(), true);
+    await act(async () => {
+      sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-close-trigger" }).props.onPress();
+    });
+    assert.equal(isModalOpen(), false);
+    await act(async () => {
+      trigger().props.onHoverIn();
+      t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS + 50);
+    });
+    assert.equal(isModalOpen(), false);
+    await act(async () => {
+      trigger().props.onHoverOut();
+      trigger().props.onHoverIn();
+      t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS);
+    });
+    assert.equal(isModalOpen(), true);
+    await act(async () => {
+      sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-backdrop" }).props.onPress();
+    });
+    assert.equal(isModalOpen(), false);
+
+    // Click opens immediately, does not auto-close on hover out, and auto-closes when a folded item opens a screen.
+    await act(async () => { trigger().props.onPress(); });
+    assert.equal(isModalOpen(), true);
+    await act(async () => {
+      sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-backdrop" }).props.onHoverIn();
+      t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS + 100);
+    });
+    assert.equal(isModalOpen(), true);
+    await act(async () => {
+      sidebarRoot.root.findByProps({ testID: "feature-row-alpha" }).props.onPress();
+    });
+    assert.deepEqual(openedScreens, [{ screenId: "alpha-screen" }]);
+    assert.equal(isModalOpen(), false);
+
+    // When active screen belongs to a folded item, handle highlights with accent dot, label and active surface.
+    assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-active-dot" }).length, 0);
+    await act(async () => {
+      sidebarRoot.update(React.createElement(sidebarItems[0]!.Component, {
+        ...sidebarProps,
+        currentScreen: { screenId: "alpha-screen", params: {} },
+      }));
+    });
+    assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-active-dot" }).length, 1);
+    assert.equal(sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-active-label" }).props.children, "甲面板");
+    assert.equal(trigger().props.accessibilityState.selected, true);
+    assert.equal(trigger().props.style({ pressed: false })[1].backgroundColor, "theme-surface1");
+
+    // Settings UI lists sidebar items, lets user pin one and toggle hoverExpand live without pending reload.
+    const Settings = components.get("zeonest-features")!;
+    let settingsRoot!: ReactTestRenderer;
+    await act(async () => {
+      settingsRoot = create(React.createElement(Settings, props as unknown as PluginSurfaceProps));
+    });
+    try {
+      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings" }).length, 1);
+      await act(async () => {
+        settingsRoot.root.findByProps({ testID: "zeonest-sidebar-pin-alpha-sidebar" }).props.onPress();
+      });
+      assert.deepEqual(saves[0], [
+        { enabled: { alpha: true, beta: true }, sidebar: { pinned: { removed: true, "alpha-sidebar": true }, hoverExpand: true } },
+        "revision-1",
+      ]);
+      // Alpha is now pinned outside while beta stays folded; active handle indicator clears because active screen is no longer folded.
+      assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-pinned-alpha-sidebar" }).length, 1);
+      assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-drawer-trigger" }).length, 1);
+      assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-active-dot" }).length, 0);
+      assert.equal(trigger().props.accessibilityState.selected, false);
+      assert.match(JSON.stringify(settingsRoot.toJSON()), /运行正常/);
+
+      // Disable hoverExpand: hover no longer opens the drawer, click still opens.
+      await act(async () => {
+        settingsRoot.root.findByProps({ testID: "zeonest-sidebar-hover-switch" }).props.onValueChange(false);
+      });
+      await act(async () => {
+        trigger().props.onHoverIn();
+        t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS + 100);
+      });
+      assert.equal(isModalOpen(), false);
+      await act(async () => { trigger().props.onPress(); });
+      assert.equal(isModalOpen(), true);
+
+      // Pinning the remaining item hides the drawer trigger completely.
+      await act(async () => {
+        settingsRoot.root.findByProps({ testID: "zeonest-sidebar-pin-beta-sidebar" }).props.onPress();
+      });
+      assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-pinned-beta-sidebar" }).length, 1);
+      assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-drawer-trigger" }).length, 0);
+    } finally {
+      await act(async () => settingsRoot.unmount());
+    }
+  } finally {
+    await act(async () => sidebarRoot.unmount());
+    await cleanup();
+  }
+  assert.ok(removed.includes("zeonest-sidebar"));
 });

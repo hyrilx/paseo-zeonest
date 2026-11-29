@@ -41,10 +41,15 @@ Paseo 0.15.4 的服务端宿主在同步贡献返回后固定 RPC 名称目录�
 壳使用原生 `defineSettings`，文档 ID 为 `zeonest-shell`，版本 1：
 
 ```json
-{ "enabled": { "feature-id": true } }
+{
+  "enabled": { "feature-id": true },
+  "sidebar": { "pinned": { "sidebar-item-id": true }, "hoverExpand": true }
+}
 ```
 
 不存在的开关默认关闭。未知或已移除的功能 ID 不会运行，也不会在保存其他开关时被强制删除；以后恢复同 ID 功能会继承原来的开关，因此不要把旧 ID 用于无关功能。
+
+客户端侧边栏顶部项由壳透明聚合：子功能仍按原生 `client.addSidebarHeaderItem` 注册并返回原生 cleanup，壳仅在有已启用子功能注册侧边栏顶部项时向宿主注册单一 `zeonest-sidebar` 容器。未勾选常驻外部的项目默认收进顶部底端的折叠卷轴区，以浮层展开（不推动下方工作区列表），并在收起时保活已挂载的子项组件（便于侧边栏宿主挂载全局弹窗）。`sidebar.pinned` 与 `sidebar.hoverExpand` 由客户端实时读取，保存后立即生效，无需重载插件。
 
 每次服务端启动只读取一次设置。客户端使用该次服务端启动快照，而不是重新读取最新开关来决定启动内容。这避免在「保存但尚未重载」时新连接的客户端提前运行功能。
 

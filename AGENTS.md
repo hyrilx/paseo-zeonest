@@ -11,9 +11,9 @@
 
 ## 边界
 
-- 壳只负责展示元信息、保存开关、组合原生贡献与路由配置入口。
+- 壳只负责展示元信息、保存开关、组合原生贡献、路由配置入口以及将子功能的侧边栏顶部项透明收口到折叠卷轴区。
 - 不增加子功能基类、容器上下文、统一业务配置 schema、事件总线、权限抽象或生命周期 SDK。
-- 子功能直接接收原生 `PluginClientContext` / `PluginServerContext`，返回 Paseo 原生 cleanup。
+- 子功能直接接收原生 `PluginClientContext` / `PluginServerContext`（客户端侧边栏顶部项由壳对 `addSidebarHeaderItem` 透明聚合），返回 Paseo 原生 cleanup。
 - 服务端业务 RPC 在可选 `server/rpc.ts(x)` 中同步声明，功能内部拒绝未启用或已停止时的业务调用；业务 hooks/监听仍在 `server/index.ts(x)`。0.15.4 的 RPC 名称目录不接受异步开关读取后的迟到注册。
 - 启停通过整个插件重载生效。不实现热注入、依赖解析、远程发现或独立子功能分发。
 - 手写功能全部放在 `features/<id>/`（六项 feature.json、README、client/server/shared、tests/fixtures），壳放在 `shell/client`、`shell/server`、`shell/shared`。无需求的可选目录不强制创建。

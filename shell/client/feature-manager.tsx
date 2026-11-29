@@ -3,8 +3,9 @@ import { Icon, SettingsAction, SettingsCard, SettingsSection, TextInput } from "
 import { ActivityIndicator, Pressable, Switch, Text, View } from "react-native";
 import type { FeatureMetadata } from "../shared/catalog";
 import { pendingFeatureIds } from "../shared/selection";
-import type { shellSettings } from "../shared/settings";
+import { normalizeSidebarSettings, type shellSettings } from "../shared/settings";
 import type { RuntimeState } from "./runtime-store";
+import type { RegisteredSidebarItem } from "./sidebar-store";
 
 export interface ReloadState {
   status: "idle" | "running" | "error";
@@ -25,6 +26,7 @@ interface Props extends PluginSurfaceProps {
   runtime: RuntimeState;
   featureCatalog: readonly FeatureMetadata[];
   featureSettingsScreens: Readonly<Record<string, PluginSettingsScreenContribution>>;
+  sidebarItems?: readonly RegisteredSidebarItem[];
   openSettings(id: string): void;
   width: number;
   query: string;
@@ -36,7 +38,7 @@ const MIN_CARD_WIDTH = 280;
 const inline = { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 } as const;
 
 export function FeatureManager({
-  theme, layout, settings, runtime, openSettings, featureCatalog, featureSettingsScreens, reloadState, reloadPlugin, width, query, setQuery,
+  theme, layout, settings, runtime, openSettings, featureCatalog, featureSettingsScreens, sidebarItems = [], reloadState, reloadPlugin, width, query, setQuery,
 }: Props) {
   const colors = theme.colors;
   const reloading = reloadState.status === "running";
@@ -47,10 +49,16 @@ export function FeatureManager({
     ? pendingFeatureIds(featureCatalog, settings.values.enabled, runtime.enabledIds) : [];
   const pendingIds = new Set(pending);
   const runningIds = new Set(runtime.enabledIds);
+  const sidebarConfig = normalizeSidebarSettings(settings.status === "ready" ? settings.values.sidebar : null);
   const needle = query.trim().toLowerCase();
   const visible = needle ? featureCatalog.filter((feature) =>
     [feature.name, feature.description, feature.author, ...feature.tags].some((value) => value.toLowerCase().includes(needle)),
   ) : featureCatalog;
+  const showSidebarSettings = sidebarItems.length > 0 && (!needle || [
+    "侧边栏", "折叠", "卷轴", "常驻", "悬停", "sidebar", "pin", "hover",
+    ...sidebarItems.flatMap((item) => [item.title, item.featureName, item.id]),
+  ].some((value) => value.toLowerCase().includes(needle)));
+  const pinnedCount = sidebarItems.filter((item) => sidebarConfig.pinned[item.id] === true).length;
   const twoColumns = !layout.compact && width >= MIN_CARD_WIDTH * 2 + CARD_GAP;
   const muted = { color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 };
   const banner = resolveBannerState({ reloading, loadingStatus, reloadState, runtime, pendingCount: pending.length });
@@ -164,6 +172,104 @@ export function FeatureManager({
         <SettingsCard><SettingsAction label={settings.saveError}
           hint="保存未成功。重新读取后再操作，避免覆盖其他客户端的修改。"
           actionLabel="重新读取" onPress={() => { void settings.reload(); }} /></SettingsCard>
+      )}
+
+      {showSidebarSettings && (
+        <SettingsCard testID="zeonest-sidebar-settings">
+          <View style={{ paddingHorizontal: 14, paddingVertical: 12, gap: 10 }}>
+            <View style={layout.compact ? { gap: 8 } : inline}>
+              <View style={{ flexShrink: 1, gap: 2 }}>
+                <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 14, fontWeight: "600", lineHeight: 20 }}>
+                  侧边栏折叠区
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                  {pinnedCount > 0
+                    ? `常驻外部 ${pinnedCount} / ${sidebarItems.length} 项 · 其余收入折叠区 · 立即生效`
+                    : `全部 ${sidebarItems.length} 项收入折叠区 · 勾选可常驻外部 · 立即生效`}
+                </Text>
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: layout.compact ? "space-between" : "flex-end", gap: 8 }}>
+                <Text style={{ color: colors.foreground, fontSize: 13, lineHeight: 18 }}>悬停自动展开</Text>
+                <Switch
+                  testID="zeonest-sidebar-hover-switch"
+                  accessibilityLabel="悬停自动展开侧边栏折叠区"
+                  value={sidebarConfig.hoverExpand}
+                  disabled={toggleDisabled}
+                  trackColor={{ false: colors.border, true: colors.accent }}
+                  ios_backgroundColor={colors.surface2}
+                  hitSlop={6}
+                  onValueChange={(value) => {
+                    if (settings.status !== "ready" || toggleDisabled) return;
+                    void settings.save({
+                      ...settings.values,
+                      sidebar: {
+                        ...sidebarConfig,
+                        hoverExpand: value,
+                      },
+                    }, settings.revision);
+                  }}
+                />
+              </View>
+            </View>
+            <View testID="zeonest-sidebar-pin-list" style={{
+              flexDirection: "row", flexWrap: "wrap", gap: 8,
+              borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 10,
+            }}>
+              {sidebarItems.map((item) => {
+                const pinned = sidebarConfig.pinned[item.id] === true;
+                return (
+                  <Pressable
+                    key={item.id}
+                    testID={`zeonest-sidebar-pin-${item.id}`}
+                    accessibilityRole="checkbox"
+                    accessibilityLabel={`${item.title}：常驻侧边栏外部`}
+                    accessibilityState={{ checked: pinned, disabled: toggleDisabled }}
+                    disabled={toggleDisabled}
+                    hitSlop={4}
+                    onPress={() => {
+                      if (settings.status !== "ready" || toggleDisabled) return;
+                      void settings.save({
+                        ...settings.values,
+                        sidebar: {
+                          ...sidebarConfig,
+                          pinned: { ...sidebarConfig.pinned, [item.id]: !pinned },
+                        },
+                      }, settings.revision);
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      minHeight: layout.compact ? 40 : 34,
+                      paddingHorizontal: 10,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: pinned ? colors.accent : colors.border,
+                      backgroundColor: pinned
+                        ? colors.accent
+                        : pressed ? colors.surface2 : colors.surface0,
+                      opacity: toggleDisabled ? 0.5 : pressed ? 0.85 : 1,
+                    })}
+                  >
+                    <Icon
+                      name="Pin"
+                      size={13}
+                      color={pinned ? colors.accentForeground : colors.foregroundMuted}
+                    />
+                    <Text style={{
+                      color: pinned ? colors.accentForeground : colors.foreground,
+                      fontSize: 13,
+                      fontWeight: pinned ? "600" : "500",
+                      lineHeight: 18,
+                    }}>
+                      {item.title}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        </SettingsCard>
       )}
 
       {visible.length === 0 ? (
