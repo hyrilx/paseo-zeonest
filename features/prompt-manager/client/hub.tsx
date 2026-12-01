@@ -258,14 +258,18 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   templateHeader: {
+    flexDirection: "column",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  templateHeaderTop: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
     flexWrap: "wrap",
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   sectionHeadingRow: {
     flexDirection: "row",
@@ -289,6 +293,7 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     gap: 5,
+    maxWidth: "100%",
   },
   insertBtn: {
     flexDirection: "row",
@@ -622,6 +627,20 @@ function focusAndSelectInput(
   }
 }
 
+function estimateCompactTemplateHeight(template: string): number {
+  if (!template) return 200;
+  const unitsPerLine = 40;
+  let visualLines = 0;
+  for (const rawLine of template.split("\n")) {
+    let units = 0;
+    for (let i = 0; i < rawLine.length; i++) {
+      units += rawLine.charCodeAt(i) > 0x7f ? 2 : 1;
+    }
+    visualLines += Math.max(1, Math.ceil(units / unitsPerLine));
+  }
+  return Math.max(200, (visualLines + 2) * TEMPLATE_LINE_HEIGHT + 24);
+}
+
 function scheduleAfterCommit(fn: () => void): void {
   if (typeof globalThis.requestAnimationFrame === "function") {
     globalThis.requestAnimationFrame(() => fn());
@@ -695,7 +714,6 @@ export function PromptManagerHub({
   const [expandedKeys, setExpandedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [compactTemplateMode, setCompactTemplateMode] = useState<"edit" | "annotate">("edit");
   const [modalPlaceholderKey, setModalPlaceholderKey] = useState<string | null>(null);
-  const [compactInputHeight, setCompactInputHeight] = useState<number>(220);
   const [locateNotice, setLocateNotice] = useState<string | null>(null);
 
   const hostId = `screen:${host.id}`;
@@ -794,7 +812,6 @@ export function PromptManagerHub({
     setCompactTemplateMode("edit");
     setModalPlaceholderKey(null);
     setLocateNotice(null);
-    setCompactInputHeight(220);
     selectionRef.current = null;
     lastCursorHitKeyRef.current = null;
     cardOffsetMapRef.current = {};
@@ -1120,10 +1137,10 @@ export function PromptManagerHub({
       analysis.effectivePlaceholders.every((item) => expandedKeys.has(item.key)),
   );
 
-  const estimatedCompactHeight = useMemo(() => {
-    const byLines = Math.max(10, templateStats.lines + 2) * TEMPLATE_LINE_HEIGHT + 24;
-    return Math.max(220, byLines, compactInputHeight);
-  }, [templateStats.lines, compactInputHeight]);
+  const estimatedCompactHeight = useMemo(
+    () => estimateCompactTemplateHeight(editor?.template ?? ""),
+    [editor?.template],
+  );
 
   const showList = layout.compact ? editor === null : !listCollapsed;
   const showDetail = !layout.compact || editor !== null;
@@ -1279,17 +1296,17 @@ export function PromptManagerHub({
       ]}
     >
       <View style={[styles.templateHeader, { backgroundColor: colors.surface1, borderBottomColor: colors.border }]}>
-        <View style={styles.sectionTitleGroup}>
-          <Icon name="FileText" size={14} color={colors.accent} />
-          <Text style={[styles.sectionHeading, { color: colors.foreground }]}>Prompt 模板正文</Text>
-          <View style={[styles.countPill, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
-            <Text style={[styles.countText, { color: colors.foregroundMuted }]}>
-              {templateStats.lines} 行 · {templateStats.chars} 字
-            </Text>
+        <View style={styles.templateHeaderTop}>
+          <View style={styles.sectionTitleGroup}>
+            <Icon name="FileText" size={14} color={colors.accent} />
+            <Text style={[styles.sectionHeading, { color: colors.foreground }]}>Prompt 模板正文</Text>
+            <View style={[styles.countPill, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
+              <Text style={[styles.countText, { color: colors.foregroundMuted }]}>
+                {templateStats.lines} 行 · {templateStats.chars} 字
+              </Text>
+            </View>
           </View>
-        </View>
 
-        <View style={styles.toolbar}>
           {layout.compact ? (
             <View style={[styles.modeSegmented, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
               <Pressable
@@ -1341,10 +1358,9 @@ export function PromptManagerHub({
                 </Text>
               </Pressable>
             </View>
-          ) : null}
-
-          {(!layout.compact || compactTemplateMode === "edit")
-            ? INSERT_BUTTONS.map((btn) => (
+          ) : (
+            <View style={styles.toolbar}>
+              {INSERT_BUTTONS.map((btn) => (
                 <InsertPlaceholderButton
                   key={btn.type}
                   colors={colors}
@@ -1354,9 +1370,26 @@ export function PromptManagerHub({
                   testID={btn.testID}
                   onPress={() => insertPlaceholderToken(btn.type)}
                 />
-              ))
-            : null}
+              ))}
+            </View>
+          )}
         </View>
+
+        {layout.compact && compactTemplateMode === "edit" ? (
+          <View style={styles.toolbar}>
+            {INSERT_BUTTONS.map((btn) => (
+              <InsertPlaceholderButton
+                key={btn.type}
+                colors={colors}
+                dark={dark}
+                type={btn.type}
+                label={btn.label}
+                testID={btn.testID}
+                onPress={() => insertPlaceholderToken(btn.type)}
+              />
+            ))}
+          </View>
+        ) : null}
       </View>
 
       {activePlaceholderDef && (!layout.compact || compactTemplateMode === "edit") ? (
@@ -1516,14 +1549,6 @@ export function PromptManagerHub({
           onSelectionChange={(event) => {
             handleTemplateSelectionChange(event.nativeEvent.selection);
           }}
-          onContentSizeChange={(event) => {
-            if (layout.compact) {
-              const nextH = Math.ceil(event.nativeEvent.contentSize.height) + 16;
-              if (Number.isFinite(nextH) && nextH > 0) {
-                setCompactInputHeight(nextH);
-              }
-            }
-          }}
           style={[
             layout.compact ? styles.templateInputCompact : styles.templateInputWide,
             layout.compact ? { height: estimatedCompactHeight } : null,
@@ -1541,7 +1566,7 @@ export function PromptManagerHub({
           <Text style={[styles.captionSmall, { color: colors.foregroundMuted, flex: 1 }]}>
             {layout.compact && compactTemplateMode === "annotate"
               ? "点击正文中的彩色占位符胶囊，直接弹窗配置该项参数。"
-              : "语法：{{名称}} 填空/多选/勾选 · {{?名称}} 行首可选行 · \\{{ 字面量 · 光标点击占位符可联动配置"}
+              : "语法：{{名称}} 占位符 · {{?名称}} 行首可选行 · \\{{ 字面量 · 点击占位符联动配置"}
           </Text>
         )}
       </View>
