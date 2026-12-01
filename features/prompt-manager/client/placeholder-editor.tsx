@@ -2,8 +2,22 @@ import { useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import type { PlaceholderDefinition, PlaceholderType, SelectPlaceholder } from "../shared/contracts";
-import { convertPlaceholderType, placeholderDisplayName, type DiscoveredPlaceholder } from "../shared/template";
-import { ActionButton, Chip, PLACEHOLDER_TYPE_META, PlaceholderTypeBadge, SectionCard, ToggleRow, uiStyles, type ThemeColors } from "./ui";
+import {
+  convertPlaceholderType,
+  placeholderDisplayName,
+  summarizePlaceholderConfig,
+  type DiscoveredPlaceholder,
+} from "../shared/template";
+import {
+  ActionButton,
+  Chip,
+  PLACEHOLDER_TYPE_META,
+  PlaceholderTypeBadge,
+  ToggleRow,
+  uiStyles,
+  type PlaceholderSwatch,
+  type ThemeColors,
+} from "./ui";
 
 const PLACEHOLDER_TYPES: readonly PlaceholderType[] = ["text", "select", "checkbox", "optional-line"];
 
@@ -16,17 +30,45 @@ const SEPARATOR_PRESETS: readonly { label: string; value: string }[] = [
 ];
 
 const styles = StyleSheet.create({
-  headerPress: {
+  card: {
+    borderWidth: 1,
+    borderLeftWidth: 3,
+    borderRadius: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  headerRow: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
-    minHeight: 32,
   },
-  headerLeft: {
+  headerPress: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
+    gap: 7,
+    flex: 1,
+    minWidth: 0,
+    minHeight: 30,
+  },
+  headerRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    flexShrink: 0,
+  },
+  colorDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    flexShrink: 0,
+  },
+  titleGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
     flex: 1,
     minWidth: 0,
   },
@@ -36,14 +78,78 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     flexShrink: 1,
   },
+  keyBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 5,
+    borderWidth: 1,
+    flexShrink: 1,
+  },
   keyText: {
     fontSize: 11,
     lineHeight: 15,
     fontFamily: "monospace",
+    fontWeight: "600",
+  },
+  activePill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+  },
+  activePillText: {
+    fontSize: 10,
+    lineHeight: 14,
+    fontWeight: "700",
+  },
+  locateBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 3,
+    minHeight: 28,
+    minWidth: 28,
+    paddingHorizontal: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  locateCount: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: "700",
+    fontFamily: "monospace",
+  },
+  chevronBtn: {
+    alignItems: "center",
+    justifyContent: "center",
+    width: 24,
+    height: 28,
+    borderRadius: 6,
+  },
+  summaryWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 5,
+    paddingLeft: 15,
+  },
+  summaryChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: 1,
+    maxWidth: "100%",
+  },
+  summaryChipText: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: "500",
   },
   body: {
     gap: 10,
-    paddingTop: 6,
+    paddingTop: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   rowWrap: {
@@ -79,6 +185,16 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
 });
+
+function formatLineLocations(lineIndexes: readonly number[] | undefined, occurrenceCount?: number): string | null {
+  if (!lineIndexes || lineIndexes.length === 0) return null;
+  const shown = lineIndexes.slice(0, 3).map((idx) => `L${idx + 1}`).join(",");
+  const more = lineIndexes.length > 3 ? "…" : "";
+  if (occurrenceCount && occurrenceCount > 1) {
+    return `${shown}${more} · ${occurrenceCount}处`;
+  }
+  return `${shown}${more}`;
+}
 
 function SelectConfigEditor({
   colors,
@@ -290,226 +406,405 @@ function SelectConfigEditor({
   );
 }
 
-export function PlaceholderEditorCard({
+export function PlaceholderConfigFields({
   colors,
   compact,
   def,
   discovered,
-  defaultExpanded = false,
   onChange,
 }: {
   colors: ThemeColors;
   compact: boolean;
   def: PlaceholderDefinition;
   discovered?: DiscoveredPlaceholder;
-  defaultExpanded?: boolean;
   onChange(next: PlaceholderDefinition): void;
 }) {
-  const [expanded, setExpanded] = useState(defaultExpanded);
-  const displayName = placeholderDisplayName(def);
-
   return (
-    <SectionCard colors={colors} testID={`placeholder-card-${def.key}`}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`展开或收起占位符 ${displayName}`}
-        accessibilityState={{ expanded }}
-        onPress={() => setExpanded((prev) => !prev)}
-        style={styles.headerPress}
-      >
-        <View style={styles.headerLeft}>
-          <Text numberOfLines={1} style={[styles.title, { color: colors.foreground }]}>
-            {displayName}
-          </Text>
-          <Text style={[styles.keyText, { color: colors.foregroundMuted }]}>
-            {def.type === "optional-line" ? `{{?${def.key}}}` : `{{${def.key}}}`}
-          </Text>
+    <View style={{ gap: 10 }}>
+      <View style={uiStyles.fieldWrap}>
+        <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>占位符类型</Text>
+        <View style={styles.rowWrap}>
+          {PLACEHOLDER_TYPES.map((type) => (
+            <Chip
+              key={type}
+              colors={colors}
+              compact
+              icon={PLACEHOLDER_TYPE_META[type].icon}
+              label={PLACEHOLDER_TYPE_META[type].shortLabel}
+              selected={def.type === type}
+              role="radio"
+              testID={`placeholder-type-${def.key}-${type}`}
+              onPress={() => onChange(convertPlaceholderType(def, type))}
+            />
+          ))}
         </View>
-        <PlaceholderTypeBadge
-          colors={colors}
-          type={def.type}
-          multiple={def.type === "select" ? def.multiple : undefined}
-        />
-        <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={15} color={colors.foregroundMuted} />
-      </Pressable>
+        <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
+          {PLACEHOLDER_TYPE_META[def.type].summary}
+        </Text>
+      </View>
 
-      {expanded ? (
-        <View style={[styles.body, { borderTopColor: colors.border }]}>
+      <View style={compact ? { gap: 8 } : styles.gridTwo}>
+        <View style={[uiStyles.fieldWrap, !compact && styles.flexOne]}>
+          <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>显示名称</Text>
+          <TextInput
+            testID={`editor-label-${def.key}`}
+            accessibilityLabel={`${def.key} 显示名称`}
+            placeholder={`默认显示 ${def.key}`}
+            placeholderTextColor={colors.foregroundMuted}
+            value={def.label}
+            onChangeText={(label) => onChange({ ...def, label })}
+            style={[
+              uiStyles.inputBox,
+              { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+            ]}
+          />
+        </View>
+        <View style={[uiStyles.fieldWrap, !compact && styles.flexOne]}>
+          <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>引导说明（可选）</Text>
+          <TextInput
+            testID={`editor-desc-${def.key}`}
+            accessibilityLabel={`${def.key} 引导说明`}
+            placeholder="填写时的简短提示"
+            placeholderTextColor={colors.foregroundMuted}
+            value={def.description}
+            onChangeText={(description) => onChange({ ...def, description })}
+            style={[
+              uiStyles.inputBox,
+              { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+            ]}
+          />
+        </View>
+      </View>
+
+      {def.type === "text" ? (
+        <View style={{ gap: 8 }}>
           <View style={uiStyles.fieldWrap}>
-            <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>占位符类型</Text>
-            <View style={styles.rowWrap}>
-              {PLACEHOLDER_TYPES.map((type) => (
-                <Chip
-                  key={type}
-                  colors={colors}
-                  compact
-                  icon={PLACEHOLDER_TYPE_META[type].icon}
-                  label={PLACEHOLDER_TYPE_META[type].shortLabel}
-                  selected={def.type === type}
-                  role="radio"
-                  testID={`placeholder-type-${def.key}-${type}`}
-                  onPress={() => onChange(convertPlaceholderType(def, type))}
-                />
-              ))}
-            </View>
-            <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
-              {PLACEHOLDER_TYPE_META[def.type].summary}
-            </Text>
+            <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>默认值（应用时可留空置空）</Text>
+            <TextInput
+              testID={`editor-text-default-${def.key}`}
+              accessibilityLabel={`${def.key} 默认值`}
+              placeholder="留空表示默认空值"
+              placeholderTextColor={colors.foregroundMuted}
+              multiline={def.multiline}
+              value={def.defaultValue}
+              onChangeText={(defaultValue) => onChange({ ...def, defaultValue })}
+              style={[
+                uiStyles.inputBox,
+                def.multiline ? { minHeight: 68, textAlignVertical: "top" } : null,
+                { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+              ]}
+            />
           </View>
-
-          <View style={compact ? { gap: 8 } : styles.gridTwo}>
-            <View style={[uiStyles.fieldWrap, !compact && styles.flexOne]}>
-              <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>显示名称</Text>
-              <TextInput
-                testID={`editor-label-${def.key}`}
-                accessibilityLabel={`${def.key} 显示名称`}
-                placeholder={`默认显示 ${def.key}`}
-                placeholderTextColor={colors.foregroundMuted}
-                value={def.label}
-                onChangeText={(label) => onChange({ ...def, label })}
-                style={[
-                  uiStyles.inputBox,
-                  { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
-                ]}
-              />
-            </View>
-            <View style={[uiStyles.fieldWrap, !compact && styles.flexOne]}>
-              <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>引导说明（可选）</Text>
-              <TextInput
-                testID={`editor-desc-${def.key}`}
-                accessibilityLabel={`${def.key} 引导说明`}
-                placeholder="填写时的简短提示"
-                placeholderTextColor={colors.foregroundMuted}
-                value={def.description}
-                onChangeText={(description) => onChange({ ...def, description })}
-                style={[
-                  uiStyles.inputBox,
-                  { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
-                ]}
-              />
-            </View>
+          <View style={uiStyles.fieldWrap}>
+            <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>输入提示（Placeholder）</Text>
+            <TextInput
+              testID={`editor-text-placeholder-${def.key}`}
+              accessibilityLabel={`${def.key} 输入提示`}
+              placeholder="例如：请输入模块名或文件路径"
+              placeholderTextColor={colors.foregroundMuted}
+              value={def.placeholder}
+              onChangeText={(placeholder) => onChange({ ...def, placeholder })}
+              style={[
+                uiStyles.inputBox,
+                { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+              ]}
+            />
           </View>
-
-          {def.type === "text" ? (
-            <View style={{ gap: 8 }}>
-              <View style={uiStyles.fieldWrap}>
-                <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>默认值（应用时可留空置空）</Text>
-                <TextInput
-                  testID={`editor-text-default-${def.key}`}
-                  accessibilityLabel={`${def.key} 默认值`}
-                  placeholder="留空表示默认空值"
-                  placeholderTextColor={colors.foregroundMuted}
-                  multiline={def.multiline}
-                  value={def.defaultValue}
-                  onChangeText={(defaultValue) => onChange({ ...def, defaultValue })}
-                  style={[
-                    uiStyles.inputBox,
-                    def.multiline ? { minHeight: 68, textAlignVertical: "top" } : null,
-                    { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
-                  ]}
-                />
-              </View>
-              <View style={uiStyles.fieldWrap}>
-                <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>输入提示（Placeholder）</Text>
-                <TextInput
-                  testID={`editor-text-placeholder-${def.key}`}
-                  accessibilityLabel={`${def.key} 输入提示`}
-                  placeholder="例如：请输入模块名或文件路径"
-                  placeholderTextColor={colors.foregroundMuted}
-                  value={def.placeholder}
-                  onChangeText={(placeholder) => onChange({ ...def, placeholder })}
-                  style={[
-                    uiStyles.inputBox,
-                    { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
-                  ]}
-                />
-              </View>
-              <ToggleRow
-                colors={colors}
-                label="多行输入"
-                hint="适合需要粘贴较长文本或代码片段的填空项"
-                value={def.multiline}
-                onValueChange={(multiline) => onChange({ ...def, multiline })}
-              />
-            </View>
-          ) : null}
-
-          {def.type === "select" ? (
-            <SelectConfigEditor colors={colors} def={def} onChange={onChange} />
-          ) : null}
-
-          {def.type === "checkbox" ? (
-            <View style={{ gap: 8 }}>
-              <ToggleRow
-                colors={colors}
-                testID={`editor-checkbox-default-${def.key}`}
-                label="默认勾选"
-                hint="应用该 Prompt 时该开关的初始状态"
-                value={def.defaultChecked}
-                onValueChange={(defaultChecked) => onChange({ ...def, defaultChecked })}
-              />
-              <View style={uiStyles.fieldWrap}>
-                <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>勾选时展开内容</Text>
-                <TextInput
-                  testID={`editor-checkbox-checked-${def.key}`}
-                  accessibilityLabel={`${def.key} 勾选时展开内容`}
-                  placeholder="勾选后替换到 Prompt 中的文本"
-                  placeholderTextColor={colors.foregroundMuted}
-                  multiline
-                  value={def.checkedText}
-                  onChangeText={(checkedText) => onChange({ ...def, checkedText })}
-                  style={[
-                    uiStyles.inputBox,
-                    { minHeight: 64, textAlignVertical: "top", backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
-                  ]}
-                />
-              </View>
-              <View style={uiStyles.fieldWrap}>
-                <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>未勾选时展开内容</Text>
-                <TextInput
-                  testID={`editor-checkbox-unchecked-${def.key}`}
-                  accessibilityLabel={`${def.key} 未勾选时展开内容`}
-                  placeholder="未勾选时替换的文本（可留空）"
-                  placeholderTextColor={colors.foregroundMuted}
-                  multiline
-                  value={def.uncheckedText}
-                  onChangeText={(uncheckedText) => onChange({ ...def, uncheckedText })}
-                  style={[
-                    uiStyles.inputBox,
-                    { minHeight: 64, textAlignVertical: "top", backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
-                  ]}
-                />
-              </View>
-            </View>
-          ) : null}
-
-          {def.type === "optional-line" ? (
-            <View style={{ gap: 8 }}>
-              <ToggleRow
-                colors={colors}
-                testID={`editor-optional-default-${def.key}`}
-                label="默认包含此行"
-                hint="取消勾选时将移除整行并自动跳过仅属于该行的子占位符"
-                value={def.defaultIncluded}
-                onValueChange={(defaultIncluded) => onChange({ ...def, defaultIncluded })}
-              />
-              <View style={[styles.infoBox, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
-                <Text style={[uiStyles.fieldLabel, { color: colors.foregroundMuted }]}>控制行预览</Text>
-                <Text style={[styles.caption, { color: colors.foreground }]}>
-                  {discovered && discovered.controlledLinePreviews.length > 0
-                    ? discovered.controlledLinePreviews.join("\n")
-                    : `在模板行首添加 {{?${def.key}}} 即可控制整行显示或省略`}
-                </Text>
-                {discovered && discovered.nestedKeys.length > 0 ? (
-                  <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
-                    行内嵌套占位符：{discovered.nestedKeys.map((key) => `{{${key}}}`).join("、")}
-                  </Text>
-                ) : null}
-              </View>
-            </View>
-          ) : null}
+          <ToggleRow
+            colors={colors}
+            label="多行输入"
+            hint="适合需要粘贴较长文本或代码片段的填空项"
+            value={def.multiline}
+            onValueChange={(multiline) => onChange({ ...def, multiline })}
+          />
         </View>
       ) : null}
-    </SectionCard>
+
+      {def.type === "select" ? (
+        <SelectConfigEditor colors={colors} def={def} onChange={onChange} />
+      ) : null}
+
+      {def.type === "checkbox" ? (
+        <View style={{ gap: 8 }}>
+          <ToggleRow
+            colors={colors}
+            testID={`editor-checkbox-default-${def.key}`}
+            label="默认勾选"
+            hint="应用该 Prompt 时该开关的初始状态"
+            value={def.defaultChecked}
+            onValueChange={(defaultChecked) => onChange({ ...def, defaultChecked })}
+          />
+          <View style={uiStyles.fieldWrap}>
+            <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>勾选时展开内容</Text>
+            <TextInput
+              testID={`editor-checkbox-checked-${def.key}`}
+              accessibilityLabel={`${def.key} 勾选时展开内容`}
+              placeholder="勾选后替换到 Prompt 中的文本"
+              placeholderTextColor={colors.foregroundMuted}
+              multiline
+              value={def.checkedText}
+              onChangeText={(checkedText) => onChange({ ...def, checkedText })}
+              style={[
+                uiStyles.inputBox,
+                { minHeight: 64, textAlignVertical: "top", backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+              ]}
+            />
+          </View>
+          <View style={uiStyles.fieldWrap}>
+            <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>未勾选时展开内容</Text>
+            <TextInput
+              testID={`editor-checkbox-unchecked-${def.key}`}
+              accessibilityLabel={`${def.key} 未勾选时展开内容`}
+              placeholder="未勾选时替换的文本（可留空）"
+              placeholderTextColor={colors.foregroundMuted}
+              multiline
+              value={def.uncheckedText}
+              onChangeText={(uncheckedText) => onChange({ ...def, uncheckedText })}
+              style={[
+                uiStyles.inputBox,
+                { minHeight: 64, textAlignVertical: "top", backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+              ]}
+            />
+          </View>
+        </View>
+      ) : null}
+
+      {def.type === "optional-line" ? (
+        <View style={{ gap: 8 }}>
+          <ToggleRow
+            colors={colors}
+            testID={`editor-optional-default-${def.key}`}
+            label="默认包含此行"
+            hint="取消勾选时将移除整行并自动跳过仅属于该行的子占位符"
+            value={def.defaultIncluded}
+            onValueChange={(defaultIncluded) => onChange({ ...def, defaultIncluded })}
+          />
+          <View style={[styles.infoBox, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
+            <Text style={[uiStyles.fieldLabel, { color: colors.foregroundMuted }]}>控制行预览</Text>
+            <Text style={[styles.caption, { color: colors.foreground }]}>
+              {discovered && discovered.controlledLinePreviews.length > 0
+                ? discovered.controlledLinePreviews.join("\n")
+                : `在模板行首添加 {{?${def.key}}} 即可控制整行显示或省略`}
+            </Text>
+            {discovered && discovered.nestedKeys.length > 0 ? (
+              <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
+                行内嵌套占位符：{discovered.nestedKeys.map((key) => `{{${key}}}`).join("、")}
+              </Text>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+export function PlaceholderEditorCard({
+  colors,
+  compact,
+  def,
+  discovered,
+  swatch,
+  occurrenceCount,
+  active = false,
+  expanded: controlledExpanded,
+  defaultExpanded = false,
+  onToggleExpanded,
+  onLocate,
+  onChange,
+}: {
+  colors: ThemeColors;
+  compact: boolean;
+  def: PlaceholderDefinition;
+  discovered?: DiscoveredPlaceholder;
+  swatch?: PlaceholderSwatch;
+  occurrenceCount?: number;
+  active?: boolean;
+  expanded?: boolean;
+  defaultExpanded?: boolean;
+  onToggleExpanded?: () => void;
+  onLocate?: () => void;
+  onChange(next: PlaceholderDefinition): void;
+}) {
+  const [uncontrolledExpanded, setUncontrolledExpanded] = useState(defaultExpanded);
+  const expanded = controlledExpanded !== undefined ? controlledExpanded : uncontrolledExpanded;
+  const displayName = placeholderDisplayName(def);
+  const tokenText = def.type === "optional-line" ? `{{?${def.key}}}` : `{{${def.key}}}`;
+  const locationLabel = formatLineLocations(discovered?.lineIndexes, occurrenceCount);
+  const summaryChips = summarizePlaceholderConfig(def, discovered);
+
+  function handleToggle() {
+    if (onToggleExpanded) onToggleExpanded();
+    else setUncontrolledExpanded((prev) => !prev);
+  }
+
+  const leftBorderColor = swatch ? swatch.solid : colors.accent;
+  const borderColor = active ? (swatch ? swatch.solid : colors.accent) : colors.border;
+  const backgroundColor = active ? (swatch ? swatch.lineBg : colors.surface2) : colors.surface1;
+
+  return (
+    <View
+      testID={`placeholder-card-${def.key}`}
+      style={[
+        styles.card,
+        {
+          backgroundColor,
+          borderColor,
+          borderLeftColor: leftBorderColor,
+        },
+      ]}
+    >
+      <View style={styles.headerRow}>
+        <Pressable
+          testID={`placeholder-card-toggle-${def.key}`}
+          accessibilityRole="button"
+          accessibilityLabel={`展开或收起占位符 ${displayName}`}
+          accessibilityState={{ expanded }}
+          onPress={handleToggle}
+          style={styles.headerPress}
+        >
+          <View style={[styles.colorDot, { backgroundColor: leftBorderColor }]} />
+          <View style={styles.titleGroup}>
+            <Text numberOfLines={1} style={[styles.title, { color: colors.foreground }]}>
+              {displayName}
+            </Text>
+            <View
+              style={[
+                styles.keyBadge,
+                swatch
+                  ? { backgroundColor: swatch.bg, borderColor: swatch.border }
+                  : { backgroundColor: colors.surface2, borderColor: colors.border },
+              ]}
+            >
+              <Text numberOfLines={1} style={[styles.keyText, { color: swatch ? swatch.fg : colors.foregroundMuted }]}>
+                {tokenText}
+              </Text>
+            </View>
+            {active ? (
+              <View
+                testID={`placeholder-active-badge-${def.key}`}
+                style={[
+                  styles.activePill,
+                  swatch
+                    ? { backgroundColor: swatch.bg, borderColor: swatch.solid, borderWidth: 1 }
+                    : { backgroundColor: colors.accent },
+                ]}
+              >
+                <Text style={[styles.activePillText, { color: swatch ? swatch.fg : colors.accentForeground }]}>
+                  当前焦点
+                </Text>
+              </View>
+            ) : null}
+          </View>
+        </Pressable>
+
+        <View style={styles.headerRight}>
+          <PlaceholderTypeBadge
+            colors={colors}
+            type={def.type}
+            multiple={def.type === "select" ? def.multiple : undefined}
+          />
+          {onLocate ? (
+            <Pressable
+              testID={`placeholder-locate-${def.key}`}
+              accessibilityRole="button"
+              accessibilityLabel={`定位正文中的 ${displayName}${occurrenceCount && occurrenceCount > 1 ? `（共 ${occurrenceCount} 处）` : ""}`}
+              onPress={onLocate}
+              style={({ pressed }) => [
+                styles.locateBtn,
+                {
+                  backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                  borderColor: active && swatch ? swatch.border : colors.border,
+                },
+              ]}
+            >
+              <Icon name="LocateFixed" size={13} color={swatch ? swatch.fg : colors.foregroundMuted} />
+              {occurrenceCount && occurrenceCount > 1 ? (
+                <Text style={[styles.locateCount, { color: swatch ? swatch.fg : colors.foregroundMuted }]}>
+                  ×{occurrenceCount}
+                </Text>
+              ) : null}
+            </Pressable>
+          ) : null}
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={expanded ? `收起 ${displayName}` : `展开 ${displayName}`}
+            onPress={handleToggle}
+            style={({ pressed }) => [
+              styles.chevronBtn,
+              pressed ? { backgroundColor: colors.surface2 } : null,
+            ]}
+          >
+            <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={15} color={colors.foregroundMuted} />
+          </Pressable>
+        </View>
+      </View>
+
+      {!expanded ? (
+        <Pressable
+          testID={`placeholder-summary-${def.key}`}
+          accessibilityRole="button"
+          accessibilityLabel={`展开配置 ${displayName}`}
+          onPress={handleToggle}
+          style={styles.summaryWrap}
+        >
+          {locationLabel ? (
+            <View
+              style={[
+                styles.summaryChip,
+                { backgroundColor: colors.surface0, borderColor: colors.border },
+              ]}
+            >
+              <Icon name="Hash" size={10} color={colors.foregroundMuted} />
+              <Text style={[styles.summaryChipText, { color: colors.foregroundMuted, fontFamily: "monospace" }]}>
+                {locationLabel}
+              </Text>
+            </View>
+          ) : null}
+          {summaryChips.map((chip, idx) => {
+            const isWarning = chip.tone === "warning";
+            const isAccent = chip.tone === "accent";
+            return (
+              <View
+                key={`${chip.text}-${idx}`}
+                style={[
+                  styles.summaryChip,
+                  isWarning
+                    ? { backgroundColor: colors.surface0, borderColor: colors.statusWarning }
+                    : isAccent && swatch
+                      ? { backgroundColor: swatch.bg, borderColor: swatch.border }
+                      : { backgroundColor: colors.surface0, borderColor: colors.border },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.summaryChipText,
+                    {
+                      color: isWarning
+                        ? colors.statusWarning
+                        : isAccent && swatch
+                          ? swatch.fg
+                          : colors.foregroundMuted,
+                    },
+                  ]}
+                >
+                  {chip.text}
+                </Text>
+              </View>
+            );
+          })}
+        </Pressable>
+      ) : (
+        <View style={[styles.body, { borderTopColor: colors.border }]}>
+          <PlaceholderConfigFields
+            colors={colors}
+            compact={compact}
+            def={def}
+            discovered={discovered}
+            onChange={onChange}
+          />
+        </View>
+      )}
+    </View>
   );
 }

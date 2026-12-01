@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, View, type ScrollView as NativeScrollView, type TextInput as NativeTextInput } from "react-native";
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
@@ -14,11 +14,48 @@ import {
   analyzeTemplate,
   createDefaultPlaceholder,
   createSamplePromptDraft,
+  findPlaceholderOccurrences,
+  findTemplateTokenRanges,
+  findTokenAtOffset,
+  insertTokenAtSelection,
+  parseTemplateAnnotatedLines,
+  placeholderDisplayName,
+  type TemplateSelection,
 } from "../shared/template";
 import { PromptApplyModal } from "./apply-modal";
 import type { PromptLibrary } from "./library";
-import { PlaceholderEditorCard } from "./placeholder-editor";
-import { ActionButton, Chip, SectionCard, uiStyles } from "./ui";
+import { PlaceholderConfigFields, PlaceholderEditorCard } from "./placeholder-editor";
+import {
+  ActionButton,
+  Chip,
+  getPlaceholderSwatch,
+  getPlaceholderTypeTone,
+  isDarkSurface,
+  PLACEHOLDER_TYPE_META,
+  PlaceholderTypeBadge,
+  SectionCard,
+  uiStyles,
+  type PlaceholderSwatch,
+  type ThemeColors,
+} from "./ui";
+
+interface SelectionCapableInput {
+  focus?: () => void;
+  setSelectionRange?: (start: number, end: number) => void;
+  setSelection?: (start: number, end: number) => void;
+  scrollTop?: number;
+  scrollHeight?: number;
+  clientHeight?: number;
+}
+
+const TEMPLATE_LINE_HEIGHT = 21;
+
+const INSERT_BUTTONS: readonly { type: PlaceholderType; label: string; testID: string }[] = [
+  { type: "text", label: "+ 填空", testID: "insert-placeholder-text" },
+  { type: "select", label: "+ 多选", testID: "insert-placeholder-select" },
+  { type: "checkbox", label: "+ 勾选", testID: "insert-placeholder-checkbox" },
+  { type: "optional-line", label: "+ 可选行", testID: "insert-placeholder-optional-line" },
+];
 
 const styles = StyleSheet.create({
   page: {
@@ -30,9 +67,9 @@ const styles = StyleSheet.create({
     flexDirection: "row",
   },
   listPane: {
-    width: 320,
-    minWidth: 260,
-    maxWidth: 380,
+    width: 264,
+    minWidth: 236,
+    maxWidth: 300,
     borderRightWidth: StyleSheet.hairlineWidth,
     minHeight: 0,
   },
@@ -52,7 +89,7 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 8,
     paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingVertical: 10,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   paneTitleRow: {
@@ -68,9 +105,17 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     flexShrink: 1,
   },
+  countPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
   countText: {
-    fontSize: 12,
-    lineHeight: 16,
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: "600",
+    fontFamily: "monospace",
   },
   headerActions: {
     flexDirection: "row",
@@ -79,7 +124,7 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   controls: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 12,
     paddingVertical: 10,
     gap: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,
@@ -91,12 +136,12 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 8,
     paddingHorizontal: 9,
-    minHeight: 36,
+    minHeight: 34,
   },
   searchInput: {
     flex: 1,
     minWidth: 0,
-    paddingVertical: 6,
+    paddingVertical: 5,
     fontSize: 13,
     lineHeight: 18,
   },
@@ -111,15 +156,16 @@ const styles = StyleSheet.create({
   },
   listItem: {
     borderWidth: 1,
+    borderLeftWidth: 3,
     borderRadius: 10,
-    padding: 11,
-    gap: 6,
+    padding: 10,
+    gap: 5,
   },
   listItemTop: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    gap: 6,
   },
   listItemTitle: {
     fontSize: 13,
@@ -130,15 +176,96 @@ const styles = StyleSheet.create({
   },
   listItemDesc: {
     fontSize: 12,
-    lineHeight: 17,
+    lineHeight: 16,
   },
-  editorScroll: {
-    padding: 16,
-    gap: 14,
+  wideWorkspace: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
+    flexDirection: "row",
   },
-  editorScrollCompact: {
-    padding: 12,
+  wideEditorColumn: {
+    flex: 1.28,
+    minWidth: 0,
+    minHeight: 0,
+    padding: 14,
     gap: 12,
+  },
+  wideInspectorColumn: {
+    flex: 0.92,
+    minWidth: 310,
+    maxWidth: 460,
+    minHeight: 0,
+    borderLeftWidth: StyleSheet.hairlineWidth,
+  },
+  inspectorHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  inspectorTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    flex: 1,
+    minWidth: 0,
+  },
+  inspectorScroll: {
+    padding: 12,
+    gap: 10,
+  },
+  metaCard: {
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  metaRowTwo: {
+    flexDirection: "row",
+    gap: 10,
+  },
+  metaColName: {
+    flex: 1.2,
+    minWidth: 0,
+  },
+  metaColTags: {
+    flex: 1,
+    minWidth: 0,
+  },
+  compactInput: {
+    borderWidth: 1,
+    borderRadius: 7,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  templateCardWide: {
+    flex: 1,
+    minHeight: 0,
+    borderWidth: 1,
+    borderRadius: 10,
+    overflow: "hidden",
+  },
+  templateCardCompact: {
+    borderWidth: 1,
+    borderRadius: 10,
+    overflow: "hidden",
+  },
+  templateHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    flexWrap: "wrap",
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   sectionHeadingRow: {
     flexDirection: "row",
@@ -146,6 +273,11 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 8,
     flexWrap: "wrap",
+  },
+  sectionTitleGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
   sectionHeading: {
     fontSize: 13,
@@ -155,22 +287,167 @@ const styles = StyleSheet.create({
   toolbar: {
     flexDirection: "row",
     flexWrap: "wrap",
-    gap: 6,
+    alignItems: "center",
+    gap: 5,
   },
-  templateInput: {
+  insertBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    minHeight: 28,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  insertBtnText: {
+    fontSize: 12,
+    lineHeight: 15,
+    fontWeight: "600",
+  },
+  modeSegmented: {
+    flexDirection: "row",
+    alignItems: "center",
     borderWidth: 1,
     borderRadius: 8,
-    paddingHorizontal: 11,
-    paddingVertical: 10,
-    minHeight: 150,
-    fontSize: 13,
-    lineHeight: 20,
+    padding: 2,
+    gap: 2,
+  },
+  modeTab: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 6,
+    minHeight: 26,
+  },
+  modeTabText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: "600",
+  },
+  cursorContextBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  cursorContextLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  colorDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    flexShrink: 0,
+  },
+  cursorContextText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: "500",
+    flexShrink: 1,
+  },
+  templateInputWide: {
+    flex: 1,
+    minHeight: 220,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    fontSize: 13.5,
+    lineHeight: TEMPLATE_LINE_HEIGHT,
     textAlignVertical: "top",
     fontFamily: "monospace",
+  },
+  templateInputCompact: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 13.5,
+    lineHeight: TEMPLATE_LINE_HEIGHT,
+    textAlignVertical: "top",
+    fontFamily: "monospace",
+  },
+  templateFooter: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    flexWrap: "wrap",
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  annotatedBody: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 6,
+    minHeight: 180,
+  },
+  annotatedLine: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+    paddingVertical: 2,
+    paddingHorizontal: 4,
+    borderRadius: 5,
+  },
+  annotatedOptionalLine: {
+    borderLeftWidth: 3,
+    paddingLeft: 8,
+  },
+  lineNumber: {
+    width: 24,
+    fontSize: 11,
+    lineHeight: 22,
+    fontFamily: "monospace",
+    textAlign: "right",
+    flexShrink: 0,
+  },
+  annotatedLineFlow: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    rowGap: 4,
+  },
+  annotatedText: {
+    fontSize: 13,
+    lineHeight: 22,
+  },
+  annotatedTokenPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    marginHorizontal: 2,
+    borderRadius: 5,
+    borderWidth: 1,
+  },
+  annotatedTokenText: {
+    fontSize: 12,
+    lineHeight: 17,
+    fontFamily: "monospace",
+    fontWeight: "600",
+  },
+  editorScrollCompact: {
+    padding: 12,
+    gap: 12,
   },
   caption: {
     fontSize: 12,
     lineHeight: 17,
+  },
+  captionSmall: {
+    fontSize: 11,
+    lineHeight: 15,
   },
   banner: {
     borderWidth: 1,
@@ -203,6 +480,12 @@ const styles = StyleSheet.create({
     textAlign: "center",
     maxWidth: 360,
   },
+  unusedCard: {
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 11,
+    gap: 8,
+  },
   unusedRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -214,7 +497,29 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     justifyContent: "flex-end",
     gap: 8,
-    paddingTop: 8,
+    paddingTop: 10,
+  },
+  modalHeaderMeta: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    flexWrap: "wrap",
+    paddingBottom: 10,
+    marginBottom: 2,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  keyBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 5,
+    borderWidth: 1,
+  },
+  keyMono: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontFamily: "monospace",
+    fontWeight: "600",
   },
 });
 
@@ -289,6 +594,79 @@ function nextUniqueKey(base: string, existingKeys: ReadonlySet<string>): string 
   return `${base}_${Date.now()}`;
 }
 
+function focusAndSelectInput(
+  inputNode: unknown,
+  selection: TemplateSelection,
+  templateText: string,
+): void {
+  const target = inputNode as SelectionCapableInput | null;
+  if (!target) return;
+  target.focus?.();
+  if (typeof target.setSelectionRange === "function") {
+    target.setSelectionRange(selection.start, selection.end);
+  } else if (typeof target.setSelection === "function") {
+    target.setSelection(selection.start, selection.end);
+  }
+  if (
+    typeof target.scrollTop === "number" &&
+    typeof target.scrollHeight === "number" &&
+    typeof target.clientHeight === "number" &&
+    target.scrollHeight > target.clientHeight
+  ) {
+    const lineIdx = templateText.slice(0, selection.start).split("\n").length - 1;
+    const totalLines = Math.max(1, templateText.split("\n").length);
+    const byLineHeight = lineIdx * TEMPLATE_LINE_HEIGHT;
+    const byRatio = (lineIdx / totalLines) * target.scrollHeight;
+    const estimatedY = Math.max(byLineHeight, byRatio);
+    target.scrollTop = Math.max(0, estimatedY - target.clientHeight * 0.35);
+  }
+}
+
+function scheduleAfterCommit(fn: () => void): void {
+  if (typeof globalThis.requestAnimationFrame === "function") {
+    globalThis.requestAnimationFrame(() => fn());
+  } else {
+    setTimeout(fn, 0);
+  }
+}
+
+function InsertPlaceholderButton({
+  colors,
+  dark,
+  type,
+  label,
+  testID,
+  onPress,
+}: {
+  colors: ThemeColors;
+  dark: boolean;
+  type: PlaceholderType;
+  label: string;
+  testID: string;
+  onPress(): void;
+}) {
+  const tone = getPlaceholderTypeTone(type, dark);
+  const meta = PLACEHOLDER_TYPE_META[type];
+  return (
+    <Pressable
+      testID={testID}
+      accessibilityRole="button"
+      accessibilityLabel={`在光标位置插入${meta.label}占位符`}
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.insertBtn,
+        {
+          backgroundColor: pressed ? tone.bg : colors.surface0,
+          borderColor: pressed ? tone.solid : tone.border,
+        },
+      ]}
+    >
+      <Icon name={meta.icon} size={12} color={tone.fg} />
+      <Text style={[styles.insertBtnText, { color: tone.fg }]}>{label}</Text>
+    </Pressable>
+  );
+}
+
 export function PromptManagerHub({
   library,
   theme,
@@ -297,11 +675,13 @@ export function PromptManagerHub({
   params,
 }: PluginScreenProps & { library: PromptLibrary }) {
   const { colors } = theme;
+  const dark = useMemo(() => isDarkSurface(colors.surface0), [colors.surface0]);
   const toast = useToast();
   const listState = useSyncExternalStore(library.subscribeList, library.getListState, library.getListState);
 
   const [query, setQuery] = useState("");
   const [activeTag, setActiveTag] = useState<string | null>(null);
+  const [listCollapsed, setListCollapsed] = useState(false);
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -309,8 +689,25 @@ export function PromptManagerHub({
   const [conflictRecord, setConflictRecord] = useState<PromptRecord | null | undefined>(undefined);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
 
+  // Editor UX enhancements: cursor sync, card expansion, compact annotate view & modal
+  const [activePlaceholderKey, setActivePlaceholderKey] = useState<string | null>(null);
+  const [cursorTokenLine, setCursorTokenLine] = useState<number | null>(null);
+  const [expandedKeys, setExpandedKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const [compactTemplateMode, setCompactTemplateMode] = useState<"edit" | "annotate">("edit");
+  const [modalPlaceholderKey, setModalPlaceholderKey] = useState<string | null>(null);
+  const [compactInputHeight, setCompactInputHeight] = useState<number>(220);
+  const [locateNotice, setLocateNotice] = useState<string | null>(null);
+
   const hostId = `screen:${host.id}`;
   const appliedParamRef = useRef<string | null>(null);
+  const templateInputRef = useRef<NativeTextInput | null>(null);
+  const placeholderScrollRef = useRef<NativeScrollView | null>(null);
+  const compactScrollRef = useRef<NativeScrollView | null>(null);
+  const selectionRef = useRef<TemplateSelection | null>(null);
+  const lastCursorHitKeyRef = useRef<string | null>(null);
+  const cardOffsetMapRef = useRef<Record<string, number>>({});
+  const locateCycleRef = useRef<{ key: string; index: number }>({ key: "", index: -1 });
+  const templateCardOffsetRef = useRef<number>(0);
 
   useEffect(() => library.registerModalHost(hostId), [library, hostId]);
 
@@ -330,7 +727,7 @@ export function PromptManagerHub({
   // On wide screen, auto-select the first prompt once loaded if nothing is open yet
   useEffect(() => {
     if (!layout.compact && editor === null && listState.status === "ready" && listState.prompts.length > 0) {
-      setEditor(editorFromRecord(listState.prompts[0]!));
+      resetEditorSession(editorFromRecord(listState.prompts[0]!));
     }
   }, [layout.compact, editor, listState.status, listState.prompts]);
 
@@ -357,22 +754,73 @@ export function PromptManagerHub({
     return analyzeTemplate(editor.template, editor.placeholders);
   }, [editor]);
 
-  function openExisting(record: PromptRecord) {
-    setEditor(editorFromRecord(record));
+  const swatchMap = useMemo(() => {
+    const map = new Map<string, PlaceholderSwatch>();
+    if (!analysis) return map;
+    analysis.effectivePlaceholders.forEach((def, index) => {
+      map.set(def.key, getPlaceholderSwatch(index, dark));
+    });
+    return map;
+  }, [analysis, dark]);
+
+  const occurrenceCountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!editor) return map;
+    for (const token of findTemplateTokenRanges(editor.template)) {
+      if (token.kind === "optional-close") continue;
+      map.set(token.key, (map.get(token.key) ?? 0) + 1);
+    }
+    return map;
+  }, [editor?.template]);
+
+  const annotatedLines = useMemo(() => {
+    if (!editor || !layout.compact || compactTemplateMode !== "annotate") return [];
+    return parseTemplateAnnotatedLines(editor.template, editor.placeholders);
+  }, [editor, layout.compact, compactTemplateMode]);
+
+  const templateStats = useMemo(() => {
+    if (!editor) return { lines: 0, chars: 0 };
+    const chars = editor.template.length;
+    const lines = chars === 0 ? 0 : editor.template.split("\n").length;
+    return { lines, chars };
+  }, [editor?.template]);
+
+  function resetEditorSession(nextEditor: EditorState | null) {
+    setEditor(nextEditor);
     setErrorMessage(null);
     setConflictRecord(undefined);
+    setActivePlaceholderKey(null);
+    setCursorTokenLine(null);
+    setCompactTemplateMode("edit");
+    setModalPlaceholderKey(null);
+    setLocateNotice(null);
+    setCompactInputHeight(220);
+    selectionRef.current = null;
+    lastCursorHitKeyRef.current = null;
+    cardOffsetMapRef.current = {};
+    locateCycleRef.current = { key: "", index: -1 };
+    if (nextEditor) {
+      const parsed = analyzeTemplate(nextEditor.template, nextEditor.placeholders);
+      const initialExpanded = new Set<string>();
+      if (!layout.compact && parsed.effectivePlaceholders.length > 0 && parsed.effectivePlaceholders.length <= 3) {
+        initialExpanded.add(parsed.effectivePlaceholders[0]!.key);
+      }
+      setExpandedKeys(initialExpanded);
+    } else {
+      setExpandedKeys(new Set());
+    }
+  }
+
+  function openExisting(record: PromptRecord) {
+    resetEditorSession(editorFromRecord(record));
   }
 
   function startNewPrompt() {
-    setEditor(blankEditor());
-    setErrorMessage(null);
-    setConflictRecord(undefined);
+    resetEditorSession(blankEditor());
   }
 
   function startSamplePrompt() {
-    setEditor(editorFromDraft(createSamplePromptDraft()));
-    setErrorMessage(null);
-    setConflictRecord(undefined);
+    resetEditorSession(editorFromDraft(createSamplePromptDraft()));
   }
 
   function patchEditor(patch: Partial<EditorState>) {
@@ -402,6 +850,46 @@ export function PromptManagerHub({
     });
   }
 
+  function scrollToPlaceholderCard(key: string, shouldExpand = true) {
+    setActivePlaceholderKey(key);
+    if (shouldExpand) {
+      setExpandedKeys((prev) => {
+        if (prev.has(key)) return prev;
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
+    }
+    if (!layout.compact) {
+      scheduleAfterCommit(() => {
+        const y = cardOffsetMapRef.current[key];
+        if (typeof y === "number") {
+          placeholderScrollRef.current?.scrollTo({ y: Math.max(0, y - 10), animated: true });
+        }
+      });
+    }
+  }
+
+  function handleTemplateSelectionChange(selection: TemplateSelection) {
+    selectionRef.current = selection;
+    if (!editor) return;
+    const hit = findTokenAtOffset(editor.template, selection.start);
+    if (hit) {
+      setActivePlaceholderKey(hit.key);
+      setCursorTokenLine(hit.lineIndex);
+      if (lastCursorHitKeyRef.current !== hit.key) {
+        lastCursorHitKeyRef.current = hit.key;
+        if (!layout.compact) {
+          scrollToPlaceholderCard(hit.key, true);
+        }
+      }
+    } else {
+      lastCursorHitKeyRef.current = null;
+      setCursorTokenLine(null);
+      setActivePlaceholderKey(null);
+    }
+  }
+
   function insertPlaceholderToken(type: PlaceholderType) {
     if (!editor) return;
     const existingKeys = new Set<string>([
@@ -411,29 +899,115 @@ export function PromptManagerHub({
     const baseName =
       type === "text" ? "变量" : type === "select" ? "选项" : type === "checkbox" ? "开关" : "可选行";
     const key = nextUniqueKey(baseName, existingKeys);
-    const token =
-      type === "optional-line"
-        ? `${editor.template && !editor.template.endsWith("\n") ? "\n" : ""}{{?${key}}}可选行内容`
-        : `{{${key}}}`;
     const def = createDefaultPlaceholder(key, type);
+    const inserted = insertTokenAtSelection(editor.template, selectionRef.current, key, type);
+
+    selectionRef.current = inserted.selection;
+    if (layout.compact && compactTemplateMode === "annotate") {
+      setCompactTemplateMode("edit");
+    }
+
     setEditor((prev) => {
       if (!prev) return prev;
       return {
         ...prev,
-        template: prev.template + token,
+        template: inserted.template,
         placeholders: [...prev.placeholders.filter((item) => item.key !== key), def],
         dirty: true,
       };
+    });
+
+    setActivePlaceholderKey(key);
+    lastCursorHitKeyRef.current = key;
+    setLocateNotice(`已在光标位置插入 ${type === "optional-line" ? `{{?${key}}}` : `{{${key}}}`}`);
+
+    if (!layout.compact) {
+      scrollToPlaceholderCard(key, true);
+    }
+
+    scheduleAfterCommit(() => {
+      focusAndSelectInput(templateInputRef.current, inserted.selection, inserted.template);
     });
   }
 
   function reinsertUnusedPlaceholder(def: PlaceholderDefinition) {
     if (!editor) return;
-    const token =
-      def.type === "optional-line"
-        ? `${editor.template && !editor.template.endsWith("\n") ? "\n" : ""}{{?${def.key}}}可选行内容`
-        : `{{${def.key}}}`;
-    patchEditor({ template: editor.template + token });
+    const inserted = insertTokenAtSelection(editor.template, selectionRef.current, def.key, def.type);
+    selectionRef.current = inserted.selection;
+    if (layout.compact && compactTemplateMode === "annotate") {
+      setCompactTemplateMode("edit");
+    }
+    patchEditor({ template: inserted.template });
+    setActivePlaceholderKey(def.key);
+    lastCursorHitKeyRef.current = def.key;
+    setLocateNotice(`已在光标位置插入 ${def.type === "optional-line" ? `{{?${def.key}}}` : `{{${def.key}}}`}`);
+
+    if (!layout.compact) {
+      scrollToPlaceholderCard(def.key, true);
+    }
+
+    scheduleAfterCommit(() => {
+      focusAndSelectInput(templateInputRef.current, inserted.selection, inserted.template);
+    });
+  }
+
+  function locatePlaceholderInTemplate(key: string) {
+    if (!editor) return;
+    const occurrences = findPlaceholderOccurrences(editor.template, key);
+    if (occurrences.length === 0) return;
+
+    const prevCycle = locateCycleRef.current;
+    const nextIndex = prevCycle.key === key ? (prevCycle.index + 1) % occurrences.length : 0;
+    locateCycleRef.current = { key, index: nextIndex };
+    const occ = occurrences[nextIndex]!;
+
+    const targetSelection: TemplateSelection = { start: occ.start, end: occ.end };
+    selectionRef.current = targetSelection;
+    lastCursorHitKeyRef.current = key;
+    setActivePlaceholderKey(key);
+    setCursorTokenLine(occ.lineIndex);
+    setLocateNotice(
+      occurrences.length > 1
+        ? `已定位 ${occ.raw} · 第 ${occ.lineIndex + 1} 行（${nextIndex + 1}/${occurrences.length}）`
+        : `已定位 ${occ.raw} · 第 ${occ.lineIndex + 1} 行`,
+    );
+
+    if (layout.compact) {
+      setModalPlaceholderKey(null);
+      setCompactTemplateMode("edit");
+      scheduleAfterCommit(() => {
+        compactScrollRef.current?.scrollTo({ y: Math.max(0, templateCardOffsetRef.current - 8), animated: true });
+        focusAndSelectInput(templateInputRef.current, targetSelection, editor.template);
+      });
+    } else {
+      scheduleAfterCommit(() => {
+        focusAndSelectInput(templateInputRef.current, targetSelection, editor.template);
+      });
+    }
+  }
+
+  function toggleCardExpanded(key: string) {
+    if (layout.compact) {
+      setActivePlaceholderKey(key);
+      setModalPlaceholderKey(key);
+      return;
+    }
+    setExpandedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }
+
+  function toggleExpandAll() {
+    if (!analysis || analysis.effectivePlaceholders.length === 0) return;
+    const allExpanded = analysis.effectivePlaceholders.every((item) => expandedKeys.has(item.key));
+    if (allExpanded) {
+      setExpandedKeys(new Set());
+    } else {
+      setExpandedKeys(new Set(analysis.effectivePlaceholders.map((item) => item.key)));
+    }
   }
 
   function buildDraftFromEditor(state: EditorState): PromptDraft {
@@ -503,7 +1077,7 @@ export function PromptManagerHub({
       if (result.status === "deleted" || result.status === "not-found") {
         toast.show("已删除 Prompt", { variant: "info" });
         const remaining = library.getListState().prompts.filter((item) => item.id !== editor.id);
-        setEditor(!layout.compact && remaining.length > 0 ? editorFromRecord(remaining[0]!) : null);
+        resetEditorSession(!layout.compact && remaining.length > 0 ? editorFromRecord(remaining[0]!) : null);
       } else {
         setConflictRecord(result.current);
         setErrorMessage("该 Prompt 已被其他客户端修改，请先刷新后再决定是否删除。");
@@ -525,8 +1099,533 @@ export function PromptManagerHub({
     library.openApplyModal({ draft });
   }
 
-  const showList = !layout.compact || editor === null;
+  const activePlaceholderDef = useMemo(() => {
+    if (!analysis || !activePlaceholderKey) return null;
+    return analysis.effectivePlaceholders.find((item) => item.key === activePlaceholderKey) ?? null;
+  }, [analysis, activePlaceholderKey]);
+
+  const modalPlaceholderDef = useMemo(() => {
+    if (!analysis || !modalPlaceholderKey) return null;
+    return analysis.effectivePlaceholders.find((item) => item.key === modalPlaceholderKey) ?? null;
+  }, [analysis, modalPlaceholderKey]);
+
+  const modalPlaceholderDiscovered = useMemo(() => {
+    if (!analysis || !modalPlaceholderKey) return undefined;
+    return analysis.discovered.find((item) => item.key === modalPlaceholderKey);
+  }, [analysis, modalPlaceholderKey]);
+
+  const allExpanded = Boolean(
+    analysis &&
+      analysis.effectivePlaceholders.length > 0 &&
+      analysis.effectivePlaceholders.every((item) => expandedKeys.has(item.key)),
+  );
+
+  const estimatedCompactHeight = useMemo(() => {
+    const byLines = Math.max(10, templateStats.lines + 2) * TEMPLATE_LINE_HEIGHT + 24;
+    return Math.max(220, byLines, compactInputHeight);
+  }, [templateStats.lines, compactInputHeight]);
+
+  const showList = layout.compact ? editor === null : !listCollapsed;
   const showDetail = !layout.compact || editor !== null;
+
+  const errorBanner = errorMessage ? (
+    <View style={[styles.banner, { backgroundColor: colors.surface1, borderColor: colors.statusDanger }]}>
+      <Text accessibilityLiveRegion="polite" style={[styles.caption, { color: colors.statusDanger }]}>
+        {errorMessage}
+      </Text>
+      {conflictRecord !== undefined ? (
+        <View style={styles.headerActions}>
+          {conflictRecord ? (
+            <ActionButton
+              colors={colors}
+              small
+              label="采用最新版本"
+              onPress={() => openExisting(conflictRecord)}
+            />
+          ) : null}
+          <ActionButton
+            colors={colors}
+            small
+            variant="primary"
+            label={conflictRecord ? "用当前内容覆盖" : "另存为新 Prompt"}
+            onPress={() => {
+              if (conflictRecord) {
+                void saveCurrent(conflictRecord.revision);
+              } else {
+                setEditor((prev) => (prev ? { ...prev, id: null, revision: null } : prev));
+                void saveCurrent(null);
+              }
+            }}
+          />
+        </View>
+      ) : null}
+    </View>
+  ) : null;
+
+  const metadataCard = editor ? (
+    <View style={[styles.metaCard, { backgroundColor: colors.surface1, borderColor: colors.border }]}>
+      {layout.compact ? (
+        <>
+          <View style={uiStyles.fieldWrap}>
+            <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>Prompt 名称 *</Text>
+            <TextInput
+              testID="prompt-editor-name"
+              accessibilityLabel="Prompt 名称"
+              placeholder="例如：代码审查模板"
+              placeholderTextColor={colors.foregroundMuted}
+              value={editor.name}
+              onChangeText={(name) => patchEditor({ name })}
+              style={[
+                styles.compactInput,
+                { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+              ]}
+            />
+          </View>
+          <View style={uiStyles.fieldWrap}>
+            <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>标签（逗号分隔）</Text>
+            <TextInput
+              testID="prompt-editor-tags"
+              accessibilityLabel="Prompt 标签"
+              placeholder="例如：代码审查, 重构"
+              placeholderTextColor={colors.foregroundMuted}
+              value={editor.tagsText}
+              onChangeText={(tagsText) => patchEditor({ tagsText })}
+              style={[
+                styles.compactInput,
+                { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+              ]}
+            />
+          </View>
+          <View style={uiStyles.fieldWrap}>
+            <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>简介（可选）</Text>
+            <TextInput
+              testID="prompt-editor-description"
+              accessibilityLabel="Prompt 简介"
+              placeholder="说明这个 Prompt 的适用场景"
+              placeholderTextColor={colors.foregroundMuted}
+              value={editor.description}
+              onChangeText={(description) => patchEditor({ description })}
+              style={[
+                styles.compactInput,
+                { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+              ]}
+            />
+          </View>
+        </>
+      ) : (
+        <>
+          <View style={styles.metaRowTwo}>
+            <View style={[uiStyles.fieldWrap, styles.metaColName]}>
+              <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>Prompt 名称 *</Text>
+              <TextInput
+                testID="prompt-editor-name"
+                accessibilityLabel="Prompt 名称"
+                placeholder="例如：代码审查模板"
+                placeholderTextColor={colors.foregroundMuted}
+                value={editor.name}
+                onChangeText={(name) => patchEditor({ name })}
+                style={[
+                  styles.compactInput,
+                  { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+                ]}
+              />
+            </View>
+            <View style={[uiStyles.fieldWrap, styles.metaColTags]}>
+              <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>标签（逗号分隔）</Text>
+              <TextInput
+                testID="prompt-editor-tags"
+                accessibilityLabel="Prompt 标签"
+                placeholder="例如：代码审查, 重构"
+                placeholderTextColor={colors.foregroundMuted}
+                value={editor.tagsText}
+                onChangeText={(tagsText) => patchEditor({ tagsText })}
+                style={[
+                  styles.compactInput,
+                  { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+                ]}
+              />
+            </View>
+          </View>
+          <View style={uiStyles.fieldWrap}>
+            <Text style={[uiStyles.fieldLabel, { color: colors.foregroundMuted }]}>简介（可选）</Text>
+            <TextInput
+              testID="prompt-editor-description"
+              accessibilityLabel="Prompt 简介"
+              placeholder="一句话说明这个 Prompt 的适用场景"
+              placeholderTextColor={colors.foregroundMuted}
+              value={editor.description}
+              onChangeText={(description) => patchEditor({ description })}
+              style={[
+                styles.compactInput,
+                { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
+              ]}
+            />
+          </View>
+        </>
+      )}
+    </View>
+  ) : null;
+
+  const activeSwatch = activePlaceholderDef ? swatchMap.get(activePlaceholderDef.key) : undefined;
+
+  const templateCard = editor ? (
+    <View
+      onLayout={(event) => {
+        templateCardOffsetRef.current = event.nativeEvent.layout.y;
+      }}
+      style={[
+        layout.compact ? styles.templateCardCompact : styles.templateCardWide,
+        { backgroundColor: colors.surface0, borderColor: colors.border },
+      ]}
+    >
+      <View style={[styles.templateHeader, { backgroundColor: colors.surface1, borderBottomColor: colors.border }]}>
+        <View style={styles.sectionTitleGroup}>
+          <Icon name="FileText" size={14} color={colors.accent} />
+          <Text style={[styles.sectionHeading, { color: colors.foreground }]}>Prompt 模板正文</Text>
+          <View style={[styles.countPill, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
+            <Text style={[styles.countText, { color: colors.foregroundMuted }]}>
+              {templateStats.lines} 行 · {templateStats.chars} 字
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.toolbar}>
+          {layout.compact ? (
+            <View style={[styles.modeSegmented, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
+              <Pressable
+                testID="template-mode-edit"
+                accessibilityRole="tab"
+                accessibilityState={{ selected: compactTemplateMode === "edit" }}
+                onPress={() => setCompactTemplateMode("edit")}
+                style={[
+                  styles.modeTab,
+                  compactTemplateMode === "edit" ? { backgroundColor: colors.accent } : null,
+                ]}
+              >
+                <Icon
+                  name="PenLine"
+                  size={12}
+                  color={compactTemplateMode === "edit" ? colors.accentForeground : colors.foregroundMuted}
+                />
+                <Text
+                  style={[
+                    styles.modeTabText,
+                    { color: compactTemplateMode === "edit" ? colors.accentForeground : colors.foregroundMuted },
+                  ]}
+                >
+                  编辑
+                </Text>
+              </Pressable>
+              <Pressable
+                testID="template-mode-annotate"
+                accessibilityRole="tab"
+                accessibilityState={{ selected: compactTemplateMode === "annotate" }}
+                onPress={() => setCompactTemplateMode("annotate")}
+                style={[
+                  styles.modeTab,
+                  compactTemplateMode === "annotate" ? { backgroundColor: colors.accent } : null,
+                ]}
+              >
+                <Icon
+                  name="MousePointerClick"
+                  size={12}
+                  color={compactTemplateMode === "annotate" ? colors.accentForeground : colors.foregroundMuted}
+                />
+                <Text
+                  style={[
+                    styles.modeTabText,
+                    { color: compactTemplateMode === "annotate" ? colors.accentForeground : colors.foregroundMuted },
+                  ]}
+                >
+                  标注点选
+                </Text>
+              </Pressable>
+            </View>
+          ) : null}
+
+          {(!layout.compact || compactTemplateMode === "edit")
+            ? INSERT_BUTTONS.map((btn) => (
+                <InsertPlaceholderButton
+                  key={btn.type}
+                  colors={colors}
+                  dark={dark}
+                  type={btn.type}
+                  label={btn.label}
+                  testID={btn.testID}
+                  onPress={() => insertPlaceholderToken(btn.type)}
+                />
+              ))
+            : null}
+        </View>
+      </View>
+
+      {activePlaceholderDef && (!layout.compact || compactTemplateMode === "edit") ? (
+        <View
+          testID="prompt-editor-cursor-bar"
+          style={[
+            styles.cursorContextBar,
+            {
+              backgroundColor: activeSwatch ? activeSwatch.lineBg : colors.surface1,
+              borderBottomColor: activeSwatch ? activeSwatch.border : colors.border,
+            },
+          ]}
+        >
+          <View style={styles.cursorContextLeft}>
+            <View
+              style={[
+                styles.colorDot,
+                { backgroundColor: activeSwatch ? activeSwatch.solid : colors.accent },
+              ]}
+            />
+            <Text numberOfLines={1} style={[styles.cursorContextText, { color: colors.foreground }]}>
+              光标位于：{placeholderDisplayName(activePlaceholderDef)}
+              {cursorTokenLine !== null ? ` · 第 ${cursorTokenLine + 1} 行` : ""}
+            </Text>
+            <View
+              style={[
+                styles.keyBadge,
+                activeSwatch
+                  ? { backgroundColor: activeSwatch.bg, borderColor: activeSwatch.border }
+                  : { backgroundColor: colors.surface2, borderColor: colors.border },
+              ]}
+            >
+              <Text style={[styles.keyMono, { color: activeSwatch ? activeSwatch.fg : colors.foregroundMuted }]}>
+                {activePlaceholderDef.type === "optional-line"
+                  ? `{{?${activePlaceholderDef.key}}}`
+                  : `{{${activePlaceholderDef.key}}}`}
+              </Text>
+            </View>
+          </View>
+          <ActionButton
+            colors={colors}
+            small
+            variant="secondary"
+            icon={layout.compact ? "SlidersHorizontal" : "ArrowRight"}
+            label={layout.compact ? "配置此项" : "查看右侧配置"}
+            testID="prompt-editor-cursor-action"
+            onPress={() => {
+              if (layout.compact) {
+                setModalPlaceholderKey(activePlaceholderDef.key);
+              } else {
+                scrollToPlaceholderCard(activePlaceholderDef.key, true);
+              }
+            }}
+          />
+        </View>
+      ) : null}
+
+      {layout.compact && compactTemplateMode === "annotate" ? (
+        <View testID="template-annotated-view" style={styles.annotatedBody}>
+          {annotatedLines.length === 0 ? (
+            <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
+              正文为空，切换到「编辑」输入模板或点击上方按钮插入占位符。
+            </Text>
+          ) : (
+            annotatedLines.map((line) => {
+              const optKey = line.controllingOptionalKeys[0];
+              const optSwatch = optKey ? swatchMap.get(optKey) : undefined;
+              return (
+                <View
+                  key={line.lineIndex}
+                  style={[
+                    styles.annotatedLine,
+                    optSwatch
+                      ? [
+                          styles.annotatedOptionalLine,
+                          { borderLeftColor: optSwatch.solid, backgroundColor: optSwatch.lineBg },
+                        ]
+                      : null,
+                  ]}
+                >
+                  <Text style={[styles.lineNumber, { color: colors.foregroundMuted }]}>
+                    {line.lineIndex + 1}
+                  </Text>
+                  <View style={styles.annotatedLineFlow}>
+                    {line.segments.length === 0 ? (
+                      <Text style={[styles.annotatedText, { color: colors.foregroundMuted }]}> </Text>
+                    ) : (
+                      line.segments.map((seg, segIdx) => {
+                        if (!seg.token) {
+                          return (
+                            <Text key={segIdx} style={[styles.annotatedText, { color: colors.foreground }]}>
+                              {seg.text}
+                            </Text>
+                          );
+                        }
+                        const token = seg.token;
+                        const swatch = swatchMap.get(token.key);
+                        const def = analysis?.effectivePlaceholders.find((item) => item.key === token.key);
+                        const displayName = def ? placeholderDisplayName(def) : token.key;
+                        return (
+                          <Pressable
+                            key={segIdx}
+                            testID={`annotated-token-${token.key}-${segIdx}`}
+                            accessibilityRole="button"
+                            accessibilityLabel={`配置占位符 ${displayName}`}
+                            onPress={() => {
+                              setActivePlaceholderKey(token.key);
+                              setModalPlaceholderKey(token.key);
+                            }}
+                            style={({ pressed }) => [
+                              styles.annotatedTokenPill,
+                              {
+                                backgroundColor: swatch ? swatch.bg : colors.surface2,
+                                borderColor: swatch ? (pressed ? swatch.solid : swatch.border) : colors.border,
+                                opacity: pressed ? 0.85 : 1,
+                              },
+                            ]}
+                          >
+                            <View
+                              style={[
+                                styles.colorDot,
+                                { backgroundColor: swatch ? swatch.solid : colors.accent, width: 6, height: 6 },
+                              ]}
+                            />
+                            <Text
+                              style={[
+                                styles.annotatedTokenText,
+                                { color: swatch ? swatch.fg : colors.foreground },
+                              ]}
+                            >
+                              {seg.text}
+                            </Text>
+                          </Pressable>
+                        );
+                      })
+                    )}
+                  </View>
+                </View>
+              );
+            })
+          )}
+        </View>
+      ) : (
+        <TextInput
+          ref={templateInputRef}
+          testID="prompt-editor-template"
+          accessibilityLabel="Prompt 模板正文"
+          placeholder={"输入模板正文，使用 {{变量名}} 插入占位符，行首使用 {{?行标识}} 定义可选行（行内可嵌套其他 {{占位符}}）。"}
+          placeholderTextColor={colors.foregroundMuted}
+          multiline
+          scrollEnabled={!layout.compact}
+          value={editor.template}
+          onChangeText={(template) => {
+            patchEditor({ template });
+            setLocateNotice(null);
+          }}
+          onSelectionChange={(event) => {
+            handleTemplateSelectionChange(event.nativeEvent.selection);
+          }}
+          onContentSizeChange={(event) => {
+            if (layout.compact) {
+              const nextH = Math.ceil(event.nativeEvent.contentSize.height) + 16;
+              if (Number.isFinite(nextH) && nextH > 0) {
+                setCompactInputHeight(nextH);
+              }
+            }
+          }}
+          style={[
+            layout.compact ? styles.templateInputCompact : styles.templateInputWide,
+            layout.compact ? { height: estimatedCompactHeight } : null,
+            { backgroundColor: colors.surface0, color: colors.foreground },
+          ]}
+        />
+      )}
+
+      <View style={[styles.templateFooter, { backgroundColor: colors.surface1, borderTopColor: colors.border }]}>
+        {locateNotice ? (
+          <Text testID="prompt-editor-locate-status" style={[styles.captionSmall, { color: colors.accent, fontWeight: "600" }]}>
+            {locateNotice}
+          </Text>
+        ) : (
+          <Text style={[styles.captionSmall, { color: colors.foregroundMuted, flex: 1 }]}>
+            {layout.compact && compactTemplateMode === "annotate"
+              ? "点击正文中的彩色占位符胶囊，直接弹窗配置该项参数。"
+              : "语法：{{名称}} 填空/多选/勾选 · {{?名称}} 行首可选行 · \\{{ 字面量 · 光标点击占位符可联动配置"}
+          </Text>
+        )}
+      </View>
+    </View>
+  ) : null;
+
+  const placeholdersListContent = (
+    <>
+      {!analysis || analysis.effectivePlaceholders.length === 0 ? (
+        <SectionCard colors={colors}>
+          <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
+            模板中尚未检测到占位符。点击上方「+ 填空 / + 多选 / + 勾选 / + 可选行」或在正文输入 {"{{名称}}"} 即可自动添加。
+          </Text>
+        </SectionCard>
+      ) : (
+        analysis.effectivePlaceholders.map((def) => {
+          const swatch = swatchMap.get(def.key);
+          const count = occurrenceCountMap.get(def.key) ?? 0;
+          const isActive = activePlaceholderKey === def.key;
+          return (
+            <View
+              key={def.key}
+              onLayout={(event) => {
+                cardOffsetMapRef.current[def.key] = event.nativeEvent.layout.y;
+              }}
+            >
+              <PlaceholderEditorCard
+                colors={colors}
+                compact={layout.compact}
+                def={def}
+                discovered={analysis.discovered.find((item) => item.key === def.key)}
+                swatch={swatch}
+                occurrenceCount={count}
+                active={isActive}
+                expanded={layout.compact ? false : expandedKeys.has(def.key)}
+                onToggleExpanded={() => toggleCardExpanded(def.key)}
+                onLocate={count > 0 ? () => locatePlaceholderInTemplate(def.key) : undefined}
+                onChange={upsertPlaceholder}
+              />
+            </View>
+          );
+        })
+      )}
+
+      {analysis && analysis.unusedPlaceholders.length > 0 ? (
+        <View
+          style={[
+            styles.unusedCard,
+            { backgroundColor: colors.surface1, borderColor: colors.statusWarning },
+          ]}
+        >
+          <View style={styles.sectionTitleGroup}>
+            <Icon name="AlertTriangle" size={13} color={colors.statusWarning} />
+            <Text style={[styles.sectionHeading, { color: colors.statusWarning }]}>
+              未在正文中引用的配置（{analysis.unusedPlaceholders.length}）
+            </Text>
+          </View>
+          {analysis.unusedPlaceholders.map((def) => (
+            <View key={def.key} style={styles.unusedRow}>
+              <Text numberOfLines={1} style={[styles.caption, { color: colors.foreground, flex: 1 }]}>
+                {def.label ? `${def.label} (${def.key})` : def.key}
+              </Text>
+              <ActionButton
+                colors={colors}
+                small
+                icon="CornerDownLeft"
+                label="插入光标处"
+                onPress={() => reinsertUnusedPlaceholder(def)}
+              />
+              <ActionButton
+                colors={colors}
+                small
+                variant="ghost"
+                iconOnly
+                icon="Trash2"
+                accessibilityLabel={`移除未使用的占位符 ${def.key}`}
+                onPress={() => removeUnusedPlaceholder(def.key)}
+              />
+            </View>
+          ))}
+        </View>
+      ) : null}
+    </>
+  );
 
   return (
     <View testID="prompt-manager-hub" style={[styles.page, !layout.compact && styles.split, { backgroundColor: colors.surface0 }]}>
@@ -535,7 +1634,7 @@ export function PromptManagerHub({
           testID="prompt-manager-list-pane"
           style={[
             layout.compact ? styles.listPaneCompact : styles.listPane,
-            { borderRightColor: colors.border },
+            { backgroundColor: colors.surface1, borderRightColor: colors.border },
           ]}
         >
           <View style={[styles.paneHeader, { borderBottomColor: colors.border }]}>
@@ -543,9 +1642,11 @@ export function PromptManagerHub({
               <Text accessibilityRole="header" style={[styles.paneTitle, { color: colors.foreground }]}>
                 Prompt 模板
               </Text>
-              <Text style={[styles.countText, { color: colors.foregroundMuted }]}>
-                {listState.prompts.length}
-              </Text>
+              <View style={[styles.countPill, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
+                <Text style={[styles.countText, { color: colors.foregroundMuted }]}>
+                  {listState.prompts.length}
+                </Text>
+              </View>
             </View>
             <View style={styles.headerActions}>
               <ActionButton
@@ -571,7 +1672,7 @@ export function PromptManagerHub({
           </View>
 
           <View style={[styles.controls, { borderBottomColor: colors.border }]}>
-            <View style={[styles.searchBox, { backgroundColor: colors.surface1, borderColor: colors.border }]}>
+            <View style={[styles.searchBox, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
               <Icon name="Search" size={14} color={colors.foregroundMuted} />
               <TextInput
                 testID="prompt-manager-search"
@@ -620,7 +1721,7 @@ export function PromptManagerHub({
             ) : null}
 
             {listState.status === "error" ? (
-              <View style={[styles.banner, { backgroundColor: colors.surface1, borderColor: colors.statusDanger }]}>
+              <View style={[styles.banner, { backgroundColor: colors.surface0, borderColor: colors.statusDanger }]}>
                 <View style={styles.bannerRow}>
                   <Text style={[styles.caption, { color: colors.statusDanger, flex: 1 }]}>
                     {listState.error ?? "读取 Prompt 列表失败"}
@@ -686,8 +1787,9 @@ export function PromptManagerHub({
                     style={({ pressed }) => [
                       styles.listItem,
                       {
-                        backgroundColor: selected ? colors.surface2 : pressed ? colors.surface1 : colors.surface0,
+                        backgroundColor: selected ? colors.surface0 : pressed ? colors.surface2 : colors.surface0,
                         borderColor: selected ? colors.accent : colors.border,
+                        borderLeftColor: selected ? colors.accent : colors.border,
                       },
                     ]}
                   >
@@ -712,8 +1814,23 @@ export function PromptManagerHub({
                       </Text>
                     ) : null}
                     <View style={styles.tagRow}>
-                      <View style={[uiStyles.badge, { backgroundColor: colors.surface1, borderColor: colors.border }]}>
-                        <Text style={[uiStyles.badgeText, { color: colors.foregroundMuted }]}>
+                      <View
+                        style={[
+                          uiStyles.badge,
+                          count > 0
+                            ? {
+                                backgroundColor: getPlaceholderTypeTone("text", dark).bg,
+                                borderColor: getPlaceholderTypeTone("text", dark).border,
+                              }
+                            : { backgroundColor: colors.surface1, borderColor: colors.border },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            uiStyles.badgeText,
+                            { color: count > 0 ? getPlaceholderTypeTone("text", dark).fg : colors.foregroundMuted },
+                          ]}
+                        >
                           {count > 0 ? `${count} 个占位符` : "无占位符"}
                         </Text>
                       </View>
@@ -732,7 +1849,7 @@ export function PromptManagerHub({
       ) : null}
 
       {showDetail ? (
-        <View testID="prompt-manager-detail-pane" style={styles.detailPane}>
+        <View testID="prompt-manager-detail-pane" style={[styles.detailPane, { backgroundColor: colors.surface0 }]}>
           {!editor ? (
             <View style={styles.emptyCenter}>
               <Text style={[styles.emptyTitle, { color: colors.foreground }]}>选择或新建一个 Prompt</Text>
@@ -746,7 +1863,7 @@ export function PromptManagerHub({
             </View>
           ) : (
             <>
-              <View style={[styles.paneHeader, { borderBottomColor: colors.border }]}>
+              <View style={[styles.paneHeader, { backgroundColor: colors.surface0, borderBottomColor: colors.border }]}>
                 <View style={styles.paneTitleRow}>
                   {layout.compact ? (
                     <ActionButton
@@ -756,20 +1873,47 @@ export function PromptManagerHub({
                       icon="ChevronLeft"
                       label="列表"
                       testID="prompt-manager-back-btn"
-                      onPress={() => setEditor(null)}
+                      onPress={() => resetEditorSession(null)}
                     />
-                  ) : null}
+                  ) : (
+                    <ActionButton
+                      colors={colors}
+                      small
+                      variant="ghost"
+                      iconOnly
+                      icon={listCollapsed ? "PanelLeftOpen" : "PanelLeftClose"}
+                      accessibilityLabel={listCollapsed ? "展开左侧模板列表" : "收起左侧模板列表"}
+                      testID="prompt-manager-toggle-list-btn"
+                      onPress={() => setListCollapsed((prev) => !prev)}
+                    />
+                  )}
                   <Text numberOfLines={1} style={[styles.paneTitle, { color: colors.foreground }]}>
                     {editor.name.trim() || (editor.id ? "编辑 Prompt" : "新建 Prompt")}
                   </Text>
                   {editor.dirty ? (
-                    <View style={[uiStyles.badge, { backgroundColor: colors.surface2, borderColor: colors.statusWarning }]}>
+                    <View
+                      style={[
+                        uiStyles.badge,
+                        { backgroundColor: getPlaceholderTypeTone("checkbox", dark).bg, borderColor: colors.statusWarning },
+                      ]}
+                    >
                       <Text style={[uiStyles.badgeText, { color: colors.statusWarning }]}>未保存</Text>
                     </View>
                   ) : null}
                 </View>
 
                 <View style={styles.headerActions}>
+                  {!layout.compact && listCollapsed ? (
+                    <ActionButton
+                      colors={colors}
+                      small
+                      variant="secondary"
+                      icon="Plus"
+                      label="新建"
+                      testID="prompt-manager-new-btn"
+                      onPress={startNewPrompt}
+                    />
+                  ) : null}
                   <ActionButton
                     colors={colors}
                     small
@@ -807,217 +1951,178 @@ export function PromptManagerHub({
                 </View>
               </View>
 
-              <ScrollView
-                keyboardShouldPersistTaps="handled"
-                contentContainerStyle={layout.compact ? styles.editorScrollCompact : styles.editorScroll}
-              >
-                {errorMessage ? (
-                  <View style={[styles.banner, { backgroundColor: colors.surface1, borderColor: colors.statusDanger }]}>
-                    <Text accessibilityLiveRegion="polite" style={[styles.caption, { color: colors.statusDanger }]}>
-                      {errorMessage}
-                    </Text>
-                    {conflictRecord !== undefined ? (
-                      <View style={styles.headerActions}>
-                        {conflictRecord ? (
-                          <ActionButton
-                            colors={colors}
-                            small
-                            label="采用最新版本"
-                            onPress={() => openExisting(conflictRecord)}
-                          />
-                        ) : null}
+              {!layout.compact ? (
+                <View testID="prompt-editor-split" style={styles.wideWorkspace}>
+                  <View style={styles.wideEditorColumn}>
+                    {errorBanner}
+                    {metadataCard}
+                    {templateCard}
+                  </View>
+
+                  <View
+                    testID="prompt-editor-inspector"
+                    style={[
+                      styles.wideInspectorColumn,
+                      { backgroundColor: colors.surface0, borderLeftColor: colors.border },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.inspectorHeader,
+                        { backgroundColor: colors.surface1, borderBottomColor: colors.border },
+                      ]}
+                    >
+                      <View style={styles.inspectorTitleRow}>
+                        <Icon name="SlidersHorizontal" size={14} color={colors.accent} />
+                        <Text style={[styles.sectionHeading, { color: colors.foreground }]}>占位符配置</Text>
+                        <View
+                          style={[
+                            styles.countPill,
+                            { backgroundColor: colors.surface0, borderColor: colors.border },
+                          ]}
+                        >
+                          <Text style={[styles.countText, { color: colors.foreground }]}>
+                            {analysis?.effectivePlaceholders.length ?? 0}
+                          </Text>
+                        </View>
+                      </View>
+                      {analysis && analysis.effectivePlaceholders.length > 0 ? (
                         <ActionButton
                           colors={colors}
                           small
-                          variant="primary"
-                          label={conflictRecord ? "用当前内容覆盖" : "另存为新 Prompt"}
-                          onPress={() => {
-                            if (conflictRecord) {
-                              void saveCurrent(conflictRecord.revision);
-                            } else {
-                              setEditor((prev) => (prev ? { ...prev, id: null, revision: null } : prev));
-                              void saveCurrent(null);
-                            }
-                          }}
+                          variant="ghost"
+                          icon={allExpanded ? "ChevronsDownUp" : "ChevronsUpDown"}
+                          label={allExpanded ? "全部收起" : "全部展开"}
+                          testID="placeholder-toggle-all-btn"
+                          onPress={toggleExpandAll}
                         />
-                      </View>
-                    ) : null}
-                  </View>
-                ) : null}
-
-                <SectionCard colors={colors}>
-                  <View style={uiStyles.fieldWrap}>
-                    <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>Prompt 名称 *</Text>
-                    <TextInput
-                      testID="prompt-editor-name"
-                      accessibilityLabel="Prompt 名称"
-                      placeholder="例如：代码审查模板"
-                      placeholderTextColor={colors.foregroundMuted}
-                      value={editor.name}
-                      onChangeText={(name) => patchEditor({ name })}
-                      style={[
-                        uiStyles.inputBox,
-                        { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
-                      ]}
-                    />
-                  </View>
-
-                  <View style={uiStyles.fieldWrap}>
-                    <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>简介（可选）</Text>
-                    <TextInput
-                      testID="prompt-editor-description"
-                      accessibilityLabel="Prompt 简介"
-                      placeholder="说明这个 Prompt 的适用场景"
-                      placeholderTextColor={colors.foregroundMuted}
-                      value={editor.description}
-                      onChangeText={(description) => patchEditor({ description })}
-                      style={[
-                        uiStyles.inputBox,
-                        { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
-                      ]}
-                    />
-                  </View>
-
-                  <View style={uiStyles.fieldWrap}>
-                    <Text style={[uiStyles.fieldLabel, { color: colors.foreground }]}>标签（用逗号分隔）</Text>
-                    <TextInput
-                      testID="prompt-editor-tags"
-                      accessibilityLabel="Prompt 标签"
-                      placeholder="例如：代码审查, 重构, 测试"
-                      placeholderTextColor={colors.foregroundMuted}
-                      value={editor.tagsText}
-                      onChangeText={(tagsText) => patchEditor({ tagsText })}
-                      style={[
-                        uiStyles.inputBox,
-                        { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
-                      ]}
-                    />
-                  </View>
-                </SectionCard>
-
-                <SectionCard colors={colors}>
-                  <View style={styles.sectionHeadingRow}>
-                    <Text style={[styles.sectionHeading, { color: colors.foreground }]}>Prompt 模板正文</Text>
-                    <View style={styles.toolbar}>
-                      <ActionButton
-                        colors={colors}
-                        small
-                        icon="Type"
-                        label="+ 填空"
-                        testID="insert-placeholder-text"
-                        onPress={() => insertPlaceholderToken("text")}
-                      />
-                      <ActionButton
-                        colors={colors}
-                        small
-                        icon="List"
-                        label="+ 多选"
-                        testID="insert-placeholder-select"
-                        onPress={() => insertPlaceholderToken("select")}
-                      />
-                      <ActionButton
-                        colors={colors}
-                        small
-                        icon="SquareCheck"
-                        label="+ 勾选"
-                        testID="insert-placeholder-checkbox"
-                        onPress={() => insertPlaceholderToken("checkbox")}
-                      />
-                      <ActionButton
-                        colors={colors}
-                        small
-                        icon="ListTodo"
-                        label="+ 可选行"
-                        testID="insert-placeholder-optional-line"
-                        onPress={() => insertPlaceholderToken("optional-line")}
-                      />
+                      ) : null}
                     </View>
+
+                    <ScrollView
+                      ref={placeholderScrollRef}
+                      keyboardShouldPersistTaps="handled"
+                      contentContainerStyle={styles.inspectorScroll}
+                    >
+                      {placeholdersListContent}
+                    </ScrollView>
                   </View>
-
-                  <TextInput
-                    testID="prompt-editor-template"
-                    accessibilityLabel="Prompt 模板正文"
-                    placeholder={"输入模板正文，使用 {{变量名}} 插入占位符，行首使用 {{?行标识}} 定义可选行（行内可嵌套其他 {{占位符}}）。"}
-                    placeholderTextColor={colors.foregroundMuted}
-                    multiline
-                    value={editor.template}
-                    onChangeText={(template) => patchEditor({ template })}
-                    style={[
-                      styles.templateInput,
-                      { backgroundColor: colors.surface0, borderColor: colors.border, color: colors.foreground },
-                    ]}
-                  />
-
-                  <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
-                    语法说明：{"{{名称}}"} 定义填空/多选/勾选占位符；{"{{?名称}}"} 置于行首（或配合 {"{{/?名称}}"}）定义可选行，可选行内可继续使用其他占位符；使用 {"\\{{"} 输出字面量。
-                  </Text>
-                </SectionCard>
-
-                <View style={{ gap: 10 }}>
-                  <View style={styles.sectionHeadingRow}>
-                    <Text style={[styles.sectionHeading, { color: colors.foreground }]}>
-                      占位符配置（{analysis?.effectivePlaceholders.length ?? 0}）
-                    </Text>
-                    <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
-                      自动从正文识别，点击卡片展开配置
-                    </Text>
-                  </View>
-
-                  {!analysis || analysis.effectivePlaceholders.length === 0 ? (
-                    <SectionCard colors={colors}>
-                      <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
-                        模板中尚未检测到占位符。点击上方「+ 填空 / + 多选 / + 勾选 / + 可选行」或在正文输入 {"{{名称}}"} 即可自动添加。
-                      </Text>
-                    </SectionCard>
-                  ) : (
-                    analysis.effectivePlaceholders.map((def, index) => (
-                      <PlaceholderEditorCard
-                        key={def.key}
-                        colors={colors}
-                        compact={layout.compact}
-                        def={def}
-                        discovered={analysis.discovered.find((item) => item.key === def.key)}
-                        defaultExpanded={index === 0 && analysis.effectivePlaceholders.length <= 4}
-                        onChange={upsertPlaceholder}
-                      />
-                    ))
-                  )}
-
-                  {analysis && analysis.unusedPlaceholders.length > 0 ? (
-                    <SectionCard colors={colors}>
-                      <Text style={[styles.sectionHeading, { color: colors.foregroundMuted }]}>
-                        未在正文中引用的配置（{analysis.unusedPlaceholders.length}）
-                      </Text>
-                      {analysis.unusedPlaceholders.map((def) => (
-                        <View key={def.key} style={styles.unusedRow}>
-                          <Text style={[styles.caption, { color: colors.foreground, flex: 1 }]}>
-                            {def.label ? `${def.label} (${def.key})` : def.key}
-                          </Text>
-                          <ActionButton
-                            colors={colors}
-                            small
-                            label="插入正文"
-                            onPress={() => reinsertUnusedPlaceholder(def)}
-                          />
-                          <ActionButton
-                            colors={colors}
-                            small
-                            variant="ghost"
-                            iconOnly
-                            icon="Trash2"
-                            accessibilityLabel={`移除未使用的占位符 ${def.key}`}
-                            onPress={() => removeUnusedPlaceholder(def.key)}
-                          />
-                        </View>
-                      ))}
-                    </SectionCard>
-                  ) : null}
                 </View>
-              </ScrollView>
+              ) : (
+                <ScrollView
+                  ref={compactScrollRef}
+                  keyboardShouldPersistTaps="handled"
+                  contentContainerStyle={styles.editorScrollCompact}
+                >
+                  {errorBanner}
+                  {metadataCard}
+                  {templateCard}
+
+                  <View style={{ gap: 10 }}>
+                    <View style={styles.sectionHeadingRow}>
+                      <View style={styles.sectionTitleGroup}>
+                        <Icon name="SlidersHorizontal" size={14} color={colors.accent} />
+                        <Text style={[styles.sectionHeading, { color: colors.foreground }]}>
+                          占位符配置（{analysis?.effectivePlaceholders.length ?? 0}）
+                        </Text>
+                      </View>
+                      <Text style={[styles.captionSmall, { color: colors.foregroundMuted }]}>
+                        点击卡片弹窗配置 · 图标可定位正文
+                      </Text>
+                    </View>
+                    {placeholdersListContent}
+                  </View>
+                </ScrollView>
+              )}
             </>
           )}
         </View>
       ) : null}
+
+      <Modal
+        open={layout.compact && modalPlaceholderDef !== null}
+        title={modalPlaceholderDef ? `配置占位符：${placeholderDisplayName(modalPlaceholderDef)}` : "配置占位符"}
+        onOpenChange={(next) => {
+          if (!next) setModalPlaceholderKey(null);
+        }}
+      >
+        <Modal.Content style={{ backgroundColor: colors.surface1 }}>
+          {modalPlaceholderDef ? (
+            <View testID="placeholder-config-modal" style={{ gap: 10 }}>
+              <View style={[styles.modalHeaderMeta, { borderBottomColor: colors.border }]}>
+                <View style={styles.sectionTitleGroup}>
+                  <View
+                    style={[
+                      styles.colorDot,
+                      {
+                        backgroundColor:
+                          swatchMap.get(modalPlaceholderDef.key)?.solid ?? colors.accent,
+                      },
+                    ]}
+                  />
+                  <View
+                    style={[
+                      styles.keyBadge,
+                      swatchMap.get(modalPlaceholderDef.key)
+                        ? {
+                            backgroundColor: swatchMap.get(modalPlaceholderDef.key)!.bg,
+                            borderColor: swatchMap.get(modalPlaceholderDef.key)!.border,
+                          }
+                        : { backgroundColor: colors.surface2, borderColor: colors.border },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.keyMono,
+                        { color: swatchMap.get(modalPlaceholderDef.key)?.fg ?? colors.foregroundMuted },
+                      ]}
+                    >
+                      {modalPlaceholderDef.type === "optional-line"
+                        ? `{{?${modalPlaceholderDef.key}}}`
+                        : `{{${modalPlaceholderDef.key}}}`}
+                    </Text>
+                  </View>
+                  <PlaceholderTypeBadge
+                    colors={colors}
+                    type={modalPlaceholderDef.type}
+                    multiple={modalPlaceholderDef.type === "select" ? modalPlaceholderDef.multiple : undefined}
+                  />
+                </View>
+
+                {(occurrenceCountMap.get(modalPlaceholderDef.key) ?? 0) > 0 ? (
+                  <ActionButton
+                    colors={colors}
+                    small
+                    icon="LocateFixed"
+                    label="定位正文"
+                    testID="placeholder-modal-locate-btn"
+                    onPress={() => locatePlaceholderInTemplate(modalPlaceholderDef.key)}
+                  />
+                ) : null}
+              </View>
+
+              <PlaceholderConfigFields
+                colors={colors}
+                compact
+                def={modalPlaceholderDef}
+                discovered={modalPlaceholderDiscovered}
+                onChange={upsertPlaceholder}
+              />
+
+              <View style={styles.modalActions}>
+                <ActionButton
+                  colors={colors}
+                  variant="primary"
+                  icon="Check"
+                  label="完成"
+                  testID="placeholder-modal-done-btn"
+                  onPress={() => setModalPlaceholderKey(null)}
+                />
+              </View>
+            </View>
+          ) : null}
+        </Modal.Content>
+      </Modal>
 
       <Modal
         open={deleteConfirmOpen}

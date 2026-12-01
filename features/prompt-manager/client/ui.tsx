@@ -61,6 +61,31 @@ export function getPlaceholderSwatch(index: number, dark: boolean): PlaceholderS
   return palette[((index % palette.length) + palette.length) % palette.length]!;
 }
 
+export interface TypeTone {
+  solid: string;
+  fg: string;
+  bg: string;
+  border: string;
+}
+
+const DARK_TYPE_TONES: Record<PlaceholderType, TypeTone> = {
+  text: { solid: "#60a5fa", fg: "#93c5fd", bg: "rgba(59,130,246,0.18)", border: "rgba(96,165,250,0.42)" },
+  select: { solid: "#34d399", fg: "#6ee7b7", bg: "rgba(16,185,129,0.18)", border: "rgba(52,211,153,0.42)" },
+  checkbox: { solid: "#fbbf24", fg: "#fde68a", bg: "rgba(245,158,11,0.18)", border: "rgba(251,191,36,0.42)" },
+  "optional-line": { solid: "#fb923c", fg: "#fdba74", bg: "rgba(249,115,22,0.18)", border: "rgba(251,146,60,0.42)" },
+};
+
+const LIGHT_TYPE_TONES: Record<PlaceholderType, TypeTone> = {
+  text: { solid: "#2563eb", fg: "#1d4ed8", bg: "rgba(37,99,235,0.10)", border: "rgba(37,99,235,0.28)" },
+  select: { solid: "#059669", fg: "#047857", bg: "rgba(5,150,105,0.10)", border: "rgba(5,150,105,0.28)" },
+  checkbox: { solid: "#d97706", fg: "#b45309", bg: "rgba(217,119,6,0.11)", border: "rgba(217,119,6,0.30)" },
+  "optional-line": { solid: "#ea580c", fg: "#c2410c", bg: "rgba(234,88,12,0.10)", border: "rgba(234,88,12,0.28)" },
+};
+
+export function getPlaceholderTypeTone(type: PlaceholderType, dark: boolean): TypeTone {
+  return dark ? DARK_TYPE_TONES[type] : LIGHT_TYPE_TONES[type];
+}
+
 export const PLACEHOLDER_TYPE_META: Record<
   PlaceholderType,
   { label: string; shortLabel: string; icon: string; summary: string }
@@ -382,17 +407,28 @@ export function PlaceholderTypeBadge({
   colors,
   type,
   multiple,
+  tinted = true,
 }: {
   colors: ThemeColors;
   type: PlaceholderType;
   multiple?: boolean;
+  tinted?: boolean;
 }) {
   const meta = PLACEHOLDER_TYPE_META[type];
   const label = type === "select" ? (multiple === false ? "单选" : "多选") : meta.shortLabel;
+  const dark = isDarkSurface(colors.surface0);
+  const tone = tinted ? getPlaceholderTypeTone(type, dark) : null;
   return (
-    <View style={[uiStyles.badge, { backgroundColor: colors.surface2, borderColor: colors.border }]}>
-      <Icon name={meta.icon} size={11} color={colors.foregroundMuted} />
-      <Text style={[uiStyles.badgeText, { color: colors.foregroundMuted }]}>{label}</Text>
+    <View
+      style={[
+        uiStyles.badge,
+        tone
+          ? { backgroundColor: tone.bg, borderColor: tone.border }
+          : { backgroundColor: colors.surface2, borderColor: colors.border },
+      ]}
+    >
+      <Icon name={meta.icon} size={11} color={tone ? tone.fg : colors.foregroundMuted} />
+      <Text style={[uiStyles.badgeText, { color: tone ? tone.fg : colors.foregroundMuted }]}>{label}</Text>
     </View>
   );
 }

@@ -42,7 +42,8 @@ const nativeHostPlugin = {
         const make = name => props => React.createElement(name, props, props.children);
         export const Text = make('Text'), View = make('View'), Pressable = make('Pressable');
         export const TextInput = React.forwardRef((props, ref) => React.createElement('TextInput', { ...props, ref }));
-        export const Icon = make('Icon'), ScrollView = make('ScrollView'), SidebarRow = make('SidebarRow');
+        export const ScrollView = React.forwardRef((props, ref) => React.createElement('ScrollView', { ...props, ref }, props.children));
+        export const Icon = make('Icon'), SidebarRow = make('SidebarRow');
         export const Modal = Object.assign(
           ({ open, visible, children, ...props }) => (open ?? visible) ? React.createElement('Modal', props, children) : null,
           { Content: make('ModalContent') },
@@ -373,6 +374,146 @@ test("Sidebar Management Screen supports creating, inserting placeholder tokens,
   });
 
   assert.equal(harness.getPrompts().length, 0);
+
+  await act(async () => { renderer.unmount(); });
+  harness.cleanup();
+});
+
+test("Wide editor supports collapsible list, cursor-position insert, cursor-to-card sync, collapsed summary, and locate", async () => {
+  mockHostState.copied = [];
+  mockHostState.copyFailure = null;
+  mockHostState.toasts = [];
+
+  const harness = createHarness([makeSampleRecord("p-1")]);
+  const screenProps: PluginScreenProps = {
+    theme,
+    host: { id: "local", label: "Local" },
+    layout: { compact: false, platform: "web" },
+    params: {},
+  };
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(createElement(harness.screen.Component, screenProps));
+  });
+
+  // Wide split layout is active: left template editor + right placeholder inspector
+  assert.ok(findByTestId(renderer, "prompt-editor-split"));
+  assert.ok(findByTestId(renderer, "prompt-editor-inspector"));
+  assert.ok(findByTestId(renderer, "prompt-manager-list-pane"));
+
+  // Collapse template list pane on wide screen
+  await act(async () => {
+    findByTestId(renderer, "prompt-manager-toggle-list-btn").props.onPress();
+  });
+  assert.equal(
+    renderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "prompt-manager-list-pane").length,
+    0,
+  );
+
+  // Collapsed placeholder card shows summary chips (default collapsed when > 3 placeholders)
+  assert.ok(findByTestId(renderer, "placeholder-summary-focus"));
+  assert.match(textOf(findByTestId(renderer, "placeholder-summary-focus")), /5 个选项/);
+
+  // Simulate moving cursor onto {{focus}} in template -> shows cursor context bar & auto-expands focus card
+  const templateInput = findByTestId(renderer, "prompt-editor-template");
+  const templateText = String(templateInput.props.value);
+  const focusOffset = templateText.indexOf("{{focus}}") + 3;
+  await act(async () => {
+    templateInput.props.onSelectionChange({ nativeEvent: { selection: { start: focusOffset, end: focusOffset } } });
+  });
+
+  assert.ok(findByTestId(renderer, "prompt-editor-cursor-bar"));
+  assert.match(textOf(findByTestId(renderer, "prompt-editor-cursor-bar")), /关注维度/);
+  assert.ok(findByTestId(renderer, "placeholder-active-badge-focus"));
+  assert.ok(findByTestId(renderer, "editor-select-multiple-focus"));
+
+  // Click "定位到正文" on target card -> sets locate status notice
+  await act(async () => {
+    findByTestId(renderer, "placeholder-locate-target").props.onPress();
+  });
+  assert.match(textOf(findByTestId(renderer, "prompt-editor-locate-status")), /已定位 \{\{target\}\} · 第 1 行/);
+
+  // Move cursor to index 3 and insert a text placeholder -> inserts at cursor position instead of end!
+  await act(async () => {
+    findByTestId(renderer, "prompt-editor-template").props.onSelectionChange({
+      nativeEvent: { selection: { start: 3, end: 3 } },
+    });
+  });
+  await act(async () => {
+    findByTestId(renderer, "insert-placeholder-text").props.onPress();
+  });
+
+  const updatedTemplate = String(findByTestId(renderer, "prompt-editor-template").props.value);
+  assert.ok(updatedTemplate.startsWith("请帮我{{变量}}审查"), `Expected cursor insertion, got: ${updatedTemplate.slice(0, 30)}`);
+
+  await act(async () => { renderer.unmount(); });
+  harness.cleanup();
+});
+
+test("Compact editor provides Edit/Annotate mode toggle and opens focused placeholder config modal on tap", async () => {
+  mockHostState.copied = [];
+  mockHostState.copyFailure = null;
+  mockHostState.toasts = [];
+
+  const harness = createHarness([makeSampleRecord("p-1")]);
+  const screenProps: PluginScreenProps = {
+    theme,
+    host: { id: "local", label: "Local" },
+    layout: { compact: true, platform: "ios" },
+    params: {},
+  };
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(createElement(harness.screen.Component, screenProps));
+  });
+
+  // Open sample prompt from compact list
+  await act(async () => {
+    findByTestId(renderer, "prompt-list-item-p-1").props.onPress();
+  });
+
+  // Compact mode has Edit / Annotate toggle and does NOT render wide split
+  assert.ok(findByTestId(renderer, "template-mode-edit"));
+  assert.ok(findByTestId(renderer, "template-mode-annotate"));
+  assert.equal(
+    renderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "prompt-editor-split").length,
+    0,
+  );
+
+  // Switch to Annotate mode and tap {{target}} inline pill -> opens focused config modal
+  await act(async () => {
+    findByTestId(renderer, "template-mode-annotate").props.onPress();
+  });
+  assert.ok(findByTestId(renderer, "template-annotated-view"));
+
+  const targetPills = renderer.root.findAll(
+    (node) => typeof node.type === "string" && typeof node.props?.testID === "string" && node.props.testID.startsWith("annotated-token-target-"),
+  );
+  assert.ok(targetPills.length >= 1, "Expected clickable annotated token pill for target");
+
+  await act(async () => {
+    targetPills[0]!.props.onPress();
+  });
+
+  assert.ok(findByTestId(renderer, "placeholder-config-modal"));
+  assert.ok(findByTestId(renderer, "editor-label-target"));
+
+  // Update label inside modal and locate back to template -> closes modal and returns to edit mode
+  await act(async () => {
+    findByTestId(renderer, "editor-label-target").props.onChangeText("目标文件");
+  });
+  await act(async () => {
+    findByTestId(renderer, "placeholder-modal-locate-btn").props.onPress();
+  });
+
+  assert.equal(
+    renderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "placeholder-config-modal").length,
+    0,
+  );
+  assert.ok(findByTestId(renderer, "prompt-editor-template"));
+  assert.match(textOf(findByTestId(renderer, "prompt-editor-locate-status")), /已定位 \{\{target\}\}/);
 
   await act(async () => { renderer.unmount(); });
   harness.cleanup();
