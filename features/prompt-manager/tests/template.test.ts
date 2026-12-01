@@ -6,9 +6,15 @@ import {
   convertPlaceholderType,
   createInitialValues,
   createSamplePromptDraft,
+  findPlaceholderOccurrences,
+  findTemplateTokenRanges,
+  findTokenAtOffset,
+  insertTokenAtSelection,
   isPlaceholderActive,
+  parseTemplateAnnotatedLines,
   renderPrompt,
   renderPromptSegments,
+  summarizePlaceholderConfig,
   type PlaceholderValueMap,
 } from "../shared/template";
 
@@ -265,4 +271,120 @@ test("renderPromptSegments attributes expanded spans and optional lines accurate
       [null, "。"],
     ],
   );
+});
+
+test("findTemplateTokenRanges, findTokenAtOffset, and findPlaceholderOccurrences track exact offsets", () => {
+  const template = "第一行 {{a}}{{b}} 字面量 \\{{raw}}\r\n{{?opt}}复用 {{a}} 闭合{{/?opt}}";
+  const ranges = findTemplateTokenRanges(template);
+
+  assert.deepEqual(
+    ranges.map((item) => [item.key, item.kind, item.lineIndex, item.raw]),
+    [
+      ["a", "placeholder", 0, "{{a}}"],
+      ["b", "placeholder", 0, "{{b}}"],
+      ["opt", "optional-open", 1, "{{?opt}}"],
+      ["a", "placeholder", 1, "{{a}}"],
+      ["opt", "optional-close", 1, "{{/?opt}}"],
+    ],
+  );
+
+  // Verify slices match raw tokens accurately even across CRLF
+  for (const item of ranges) {
+    assert.equal(template.slice(item.start, item.end), item.raw);
+  }
+
+  // Strictly inside {{a}} vs touching boundary between {{a}} and {{b}}
+  assert.equal(findTokenAtOffset(template, ranges[0]!.start + 2)?.key, "a");
+  assert.equal(findTokenAtOffset(template, ranges[1]!.start + 1)?.key, "b");
+  assert.equal(findTokenAtOffset(template, 0), null);
+
+  // Occurrences for repeated key and optional-line (excluding optional-close when open exists)
+  const aOccurrences = findPlaceholderOccurrences(template, "a");
+  assert.equal(aOccurrences.length, 2);
+  assert.deepEqual(aOccurrences.map((item) => item.lineIndex), [0, 1]);
+
+  const optOccurrences = findPlaceholderOccurrences(template, "opt");
+  assert.equal(optOccurrences.length, 1);
+  assert.equal(optOccurrences[0]!.kind, "optional-open");
+});
+
+test("insertTokenAtSelection inserts at cursor, replaces selection, and places optional-line cleanly", () => {
+  // Insert inline placeholder at cursor middle
+  const mid = insertTokenAtSelection("请检查 的代码", { start: 3, end: 3 }, "target", "text");
+  assert.equal(mid.template, "请检查{{target}} 的代码");
+  assert.deepEqual(mid.selection, { start: 13, end: 13 });
+
+  // Replace selected text with placeholder
+  const replaced = insertTokenAtSelection("审查 oldTarget 模块", { start: 3, end: 12 }, "target", "select");
+  assert.equal(replaced.template, "审查 {{target}} 模块");
+  assert.deepEqual(replaced.selection, { start: 13, end: 13 });
+
+  // Optional line at start of an existing line converts that line in-place
+  const lineStart = insertTokenAtSelection("第一行\n需要补充测试", { start: 4, end: 4 }, "tests", "optional-line");
+  assert.equal(lineStart.template, "第一行\n{{?tests}}需要补充测试");
+  assert.deepEqual(lineStart.selection, { start: 14, end: 14 });
+
+  // Optional line at end of non-empty line creates a new line and selects placeholder copy
+  const lineEnd = insertTokenAtSelection("第一行", { start: 3, end: 3 }, "extra", "optional-line");
+  assert.equal(lineEnd.template, "第一行\n{{?extra}}可选行内容");
+  assert.equal(
+    lineEnd.template.slice(lineEnd.selection.start, lineEnd.selection.end),
+    "可选行内容",
+  );
+
+  // Fallback when selection is null appends to end
+  const fallback = insertTokenAtSelection("结尾", null, "tail", "checkbox");
+  assert.equal(fallback.template, "结尾{{tail}}");
+});
+
+test("parseTemplateAnnotatedLines and summarizePlaceholderConfig produce accurate segments and summaries", () => {
+  const sample = createSamplePromptDraft();
+  const analysis = analyzeTemplate(sample.template, sample.placeholders);
+  const annotated = parseTemplateAnnotatedLines(sample.template, sample.placeholders);
+
+  assert.equal(annotated.length, 4);
+  assert.deepEqual(
+    annotated[0]!.segments.map((seg) => seg.token?.key ?? null),
+    [null, "target", null, "focus", null],
+  );
+  assert.deepEqual(annotated[2]!.controllingOptionalKeys, ["include_tests"]);
+
+  const textSummary = summarizePlaceholderConfig(
+    analysis.effectivePlaceholders.find((item) => item.key === "target")!,
+  );
+  assert.ok(textSummary.some((chip) => chip.text === "默认留空"));
+  assert.ok(textSummary.some((chip) => chip.text.includes("提示:")));
+
+  const selectSummary = summarizePlaceholderConfig(
+    analysis.effectivePlaceholders.find((item) => item.key === "focus")!,
+  );
+  assert.ok(selectSummary.some((chip) => chip.text === "5 个选项"));
+  assert.ok(selectSummary.some((chip) => chip.text.includes("默认: 逻辑正确性、边界条件")));
+  assert.ok(selectSummary.some((chip) => chip.text === "可自填"));
+
+  const checkboxSummary = summarizePlaceholderConfig(
+    analysis.effectivePlaceholders.find((item) => item.key === "strict_mode")!,
+  );
+  assert.ok(checkboxSummary.some((chip) => chip.text === "默认勾选"));
+  assert.ok(checkboxSummary.some((chip) => chip.text.includes("勾选→")));
+
+  const optDef = analysis.effectivePlaceholders.find((item) => item.key === "include_tests")!;
+  const optDiscovered = analysis.discovered.find((item) => item.key === "include_tests")!;
+  const optSummary = summarizePlaceholderConfig(optDef, optDiscovered);
+  assert.ok(optSummary.some((chip) => chip.text === "默认包含"));
+  assert.ok(optSummary.some((chip) => chip.text.includes("嵌套")));
+
+  // Warning chips when options or checkbox checkedText are empty
+  const emptySelect = summarizePlaceholderConfig({
+    key: "empty",
+    label: "",
+    description: "",
+    type: "select",
+    options: [],
+    multiple: true,
+    separator: "、",
+    allowCustom: false,
+    defaultSelected: [],
+  });
+  assert.ok(emptySelect.some((chip) => chip.text === "未设选项" && chip.tone === "warning"));
 });

@@ -460,6 +460,305 @@ export function renderPrompt(
   return renderPromptSegments(template, placeholders, values).text;
 }
 
+export interface TemplateTokenRange {
+  key: string;
+  kind: "placeholder" | "optional-open" | "optional-close";
+  /** Global UTF-16 start offset in the template string. */
+  start: number;
+  /** Global UTF-16 end offset (exclusive) in the template string. */
+  end: number;
+  /** 0-based line index. */
+  lineIndex: number;
+  /** Raw token text, e.g. "{{target}}" or "{{?include_tests}}". */
+  raw: string;
+}
+
+export interface TemplateAnnotatedSegment {
+  text: string;
+  token: TemplateTokenRange | null;
+}
+
+export interface TemplateAnnotatedLine {
+  lineIndex: number;
+  controllingOptionalKeys: readonly string[];
+  segments: readonly TemplateAnnotatedSegment[];
+}
+
+export interface PlaceholderSummaryChip {
+  text: string;
+  tone?: "default" | "accent" | "warning";
+}
+
+export interface TemplateSelection {
+  start: number;
+  end: number;
+}
+
+export function findTemplateTokenRanges(template: string): TemplateTokenRange[] {
+  if (!template) return [];
+  const ranges: TemplateTokenRange[] = [];
+  let lineIndex = 0;
+  let lineStart = 0;
+
+  while (lineStart <= template.length) {
+    const lf = template.indexOf("\n", lineStart);
+    const hasLf = lf !== -1;
+    const rawLineEnd = hasLf ? lf : template.length;
+    const lineEnd = rawLineEnd > lineStart && template[rawLineEnd - 1] === "\r" ? rawLineEnd - 1 : rawLineEnd;
+    const line = template.slice(lineStart, lineEnd);
+
+    for (const token of scanLineTokens(line)) {
+      const start = lineStart + token.start;
+      const end = lineStart + token.end;
+      ranges.push({
+        key: token.key,
+        kind: token.kind,
+        start,
+        end,
+        lineIndex,
+        raw: template.slice(start, end),
+      });
+    }
+
+    if (!hasLf) break;
+    lineStart = lf + 1;
+    lineIndex++;
+  }
+
+  return ranges;
+}
+
+export function findTokenAtOffset(template: string, offset: number): TemplateTokenRange | null {
+  const ranges = findTemplateTokenRanges(template);
+  // Prefer strictly inside a token when two tokens touch directly (e.g. {{a}}{{b}})
+  for (const token of ranges) {
+    if (offset > token.start && offset < token.end) return token;
+  }
+  for (const token of ranges) {
+    if (offset >= token.start && offset <= token.end) return token;
+  }
+  return null;
+}
+
+export function findPlaceholderOccurrences(template: string, key: string): TemplateTokenRange[] {
+  const all = findTemplateTokenRanges(template).filter((item) => item.key === key);
+  const primary = all.filter((item) => item.kind !== "optional-close");
+  return primary.length > 0 ? primary : all;
+}
+
+export function insertTokenAtSelection(
+  template: string,
+  selection: TemplateSelection | null,
+  tokenKey: string,
+  type: PlaceholderType,
+): { template: string; selection: TemplateSelection } {
+  const rawStart = selection ? Math.max(0, Math.min(selection.start, template.length)) : template.length;
+  const rawEnd = selection ? Math.max(rawStart, Math.min(selection.end, template.length)) : template.length;
+
+  const before = template.slice(0, rawStart);
+  const selected = template.slice(rawStart, rawEnd);
+  const after = template.slice(rawEnd);
+
+  if (type !== "optional-line") {
+    const token = `{{${tokenKey}}}`;
+    const nextTemplate = `${before}${token}${after}`;
+    const caret = rawStart + token.length;
+    return {
+      template: nextTemplate,
+      selection: { start: caret, end: caret },
+    };
+  }
+
+  const lineStart = before.lastIndexOf("\n") + 1;
+  const linePrefix = before.slice(lineStart);
+  const marker = `{{?${tokenKey}}}`;
+
+  if (selected.length > 0) {
+    const needsLeadingNewline = linePrefix.length > 0;
+    const prefix = needsLeadingNewline ? `\n${marker}` : marker;
+    const nextTemplate = `${before}${prefix}${selected}${after}`;
+    const caret = rawStart + prefix.length + selected.length;
+    return {
+      template: nextTemplate,
+      selection: { start: caret, end: caret },
+    };
+  }
+
+  // Cursor at start of a line
+  if (linePrefix.length === 0) {
+    const nextNewline = after.indexOf("\n");
+    const restOfLine = nextNewline === -1 ? after : after.slice(0, nextNewline);
+    if (restOfLine.trim().length > 0) {
+      // Existing content on this line: convert the line into an optional line in-place
+      const nextTemplate = `${before}${marker}${after}`;
+      const caret = rawStart + marker.length;
+      return {
+        template: nextTemplate,
+        selection: { start: caret, end: caret },
+      };
+    }
+    const placeholderCopy = "可选行内容";
+    const nextTemplate = `${before}${marker}${placeholderCopy}${after}`;
+    const textStart = rawStart + marker.length;
+    return {
+      template: nextTemplate,
+      selection: { start: textStart, end: textStart + placeholderCopy.length },
+    };
+  }
+
+  // Cursor in the middle or end of a non-empty line
+  const placeholderCopy = "可选行内容";
+  const atLineEnd = after.length === 0 || after.startsWith("\n") || after.startsWith("\r\n");
+  const inserted = `\n${marker}${placeholderCopy}${atLineEnd ? "" : "\n"}`;
+  const nextTemplate = `${before}${inserted}${after}`;
+  const textStart = rawStart + 1 + marker.length;
+  return {
+    template: nextTemplate,
+    selection: { start: textStart, end: textStart + placeholderCopy.length },
+  };
+}
+
+export function parseTemplateAnnotatedLines(
+  template: string,
+  configured: readonly PlaceholderDefinition[] = [],
+): TemplateAnnotatedLine[] {
+  if (!template) return [];
+  const analysis = analyzeTemplate(template, configured);
+  const ranges = findTemplateTokenRanges(template);
+  const rangesByLine = new Map<number, TemplateTokenRange[]>();
+  for (const range of ranges) {
+    const list = rangesByLine.get(range.lineIndex);
+    if (list) list.push(range);
+    else rangesByLine.set(range.lineIndex, [range]);
+  }
+
+  const result: TemplateAnnotatedLine[] = [];
+  let lineStart = 0;
+
+  for (const line of analysis.lines) {
+    const lf = template.indexOf("\n", lineStart);
+    const rawLineEnd = lf === -1 ? template.length : lf;
+    const lineEnd = rawLineEnd > lineStart && template[rawLineEnd - 1] === "\r" ? rawLineEnd - 1 : rawLineEnd;
+    const lineTokens = rangesByLine.get(line.index) ?? [];
+    const segments: TemplateAnnotatedSegment[] = [];
+    let cursor = lineStart;
+
+    for (const token of lineTokens) {
+      if (token.start > cursor) {
+        segments.push({ text: template.slice(cursor, token.start), token: null });
+      }
+      segments.push({ text: token.raw, token });
+      cursor = token.end;
+    }
+
+    if (cursor < lineEnd) {
+      segments.push({ text: template.slice(cursor, lineEnd), token: null });
+    }
+
+    result.push({
+      lineIndex: line.index,
+      controllingOptionalKeys: line.controllingOptionalKeys,
+      segments,
+    });
+
+    if (lf === -1) break;
+    lineStart = lf + 1;
+  }
+
+  return result;
+}
+
+function truncateText(text: string, maxLen: number): string {
+  const singleLine = text.replace(/\s+/g, " ").trim();
+  if (singleLine.length <= maxLen) return singleLine;
+  return `${singleLine.slice(0, Math.max(1, maxLen - 1))}…`;
+}
+
+function formatSeparatorShort(separator: string): string {
+  if (separator === "\n") return "换行";
+  if (separator === " ") return "空格";
+  if (separator === "") return "无分隔";
+  return `「${separator}」`;
+}
+
+export function summarizePlaceholderConfig(
+  def: PlaceholderDefinition,
+  discovered?: DiscoveredPlaceholder,
+): PlaceholderSummaryChip[] {
+  const chips: PlaceholderSummaryChip[] = [];
+
+  switch (def.type) {
+    case "text": {
+      if (def.defaultValue.trim()) {
+        chips.push({ text: `默认「${truncateText(def.defaultValue, 16)}」`, tone: "accent" });
+      } else {
+        chips.push({ text: "默认留空" });
+      }
+      if (def.multiline) {
+        chips.push({ text: "多行输入" });
+      }
+      if (def.placeholder.trim()) {
+        chips.push({ text: `提示: ${truncateText(def.placeholder, 14)}` });
+      }
+      break;
+    }
+    case "select": {
+      const nonEmptyOptions = def.options.filter((item) => item.trim().length > 0);
+      if (nonEmptyOptions.length === 0) {
+        chips.push({ text: "未设选项", tone: "warning" });
+      } else {
+        chips.push({ text: `${nonEmptyOptions.length} 个选项` });
+      }
+      const validDefaults = def.defaultSelected.filter((item) => nonEmptyOptions.includes(item));
+      if (validDefaults.length > 0) {
+        const preview = validDefaults.slice(0, 2).join("、");
+        const suffix = validDefaults.length > 2 ? ` 等${validDefaults.length}项` : "";
+        chips.push({ text: `默认: ${truncateText(preview, 16)}${suffix}`, tone: "accent" });
+      } else {
+        chips.push({ text: "默认未选" });
+      }
+      if (def.allowCustom) {
+        chips.push({ text: "可自填" });
+      }
+      if (def.multiple) {
+        chips.push({ text: `分隔 ${formatSeparatorShort(def.separator)}` });
+      }
+      break;
+    }
+    case "checkbox": {
+      chips.push({
+        text: def.defaultChecked ? "默认勾选" : "默认未勾选",
+        tone: def.defaultChecked ? "accent" : "default",
+      });
+      if (def.checkedText.trim()) {
+        chips.push({ text: `勾选→「${truncateText(def.checkedText, 16)}」` });
+      } else {
+        chips.push({ text: "未设勾选文案", tone: "warning" });
+      }
+      if (def.uncheckedText.trim()) {
+        chips.push({ text: `未选→「${truncateText(def.uncheckedText, 14)}」` });
+      }
+      break;
+    }
+    case "optional-line": {
+      chips.push({
+        text: def.defaultIncluded ? "默认包含" : "默认省略",
+        tone: def.defaultIncluded ? "accent" : "default",
+      });
+      if (discovered && discovered.nestedKeys.length > 0) {
+        const shown = discovered.nestedKeys.slice(0, 2).map((k) => `{{${k}}}`).join("、");
+        const more = discovered.nestedKeys.length > 2 ? ` 等${discovered.nestedKeys.length}项` : "";
+        chips.push({ text: `嵌套 ${shown}${more}` });
+      } else if (discovered && discovered.controlledLinePreviews.length > 0) {
+        chips.push({ text: `控制「${truncateText(discovered.controlledLinePreviews[0]!, 16)}」` });
+      }
+      break;
+    }
+  }
+
+  return chips;
+}
+
 export function createSamplePromptDraft(): PromptDraft {
   const template = [
     "请帮我审查 {{target}} 的代码改动，重点关注 {{focus}}。",
