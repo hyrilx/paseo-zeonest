@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, StyleSheet, Text, View, type ScrollView as NativeScrollView, type TextInput as NativeTextInput } from "react-native";
-import type { PluginScreenProps } from "@getpaseo/plugin/client";
+import { useSettings, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import {
   MAX_PROMPT_NAME_LENGTH,
@@ -10,6 +10,10 @@ import {
   type PromptDraft,
   type PromptRecord,
 } from "../shared/contracts";
+import {
+  defaultPromptManagerPreferences,
+  promptManagerPreferences,
+} from "../shared/settings";
 import {
   analyzeTemplate,
   createDefaultPlaceholder,
@@ -25,7 +29,11 @@ import {
 import { PromptApplyModal } from "./apply-modal";
 import type { PromptLibrary } from "./library";
 import { PlaceholderConfigFields, PlaceholderEditorCard } from "./placeholder-editor";
-import { focusAndSelectTemplateInput, TemplateEditor } from "./template-editor";
+import {
+  focusAndSelectTemplateInput,
+  TEMPLATE_TYPOGRAPHY_PRESETS,
+  TemplateEditor,
+} from "./template-editor";
 import {
   ActionButton,
   Chip,
@@ -626,6 +634,12 @@ export function PromptManagerHub({
   const { colors } = theme;
   const dark = useMemo(() => isDarkSurface(colors.surface0), [colors.surface0]);
   const toast = useToast();
+  const settingsState = useSettings(promptManagerPreferences);
+  const prefs = settingsState.status === "ready" ? settingsState.values : defaultPromptManagerPreferences;
+  const useWideSplit = !layout.compact && prefs.wideEditorLayout === "split";
+  const useCompactModal = layout.compact && prefs.compactPlaceholderInteraction === "modal";
+  const allowCompactAnnotate = layout.compact && prefs.compactAnnotateMode;
+  const typography = TEMPLATE_TYPOGRAPHY_PRESETS[prefs.editorFontSize];
   const listState = useSyncExternalStore(library.subscribeList, library.getListState, library.getListState);
 
   const [query, setQuery] = useState("");
@@ -722,10 +736,12 @@ export function PromptManagerHub({
     return map;
   }, [editor?.template]);
 
+  const effectiveCompactMode = allowCompactAnnotate ? compactTemplateMode : "edit";
+
   const annotatedLines = useMemo(() => {
-    if (!editor || !layout.compact || compactTemplateMode !== "annotate") return [];
+    if (!editor || effectiveCompactMode !== "annotate") return [];
     return parseTemplateAnnotatedLines(editor.template, editor.placeholders);
-  }, [editor, layout.compact, compactTemplateMode]);
+  }, [editor, effectiveCompactMode]);
 
   const templateStats = useMemo(() => {
     if (!editor) return { lines: 0, chars: 0 };
@@ -798,6 +814,8 @@ export function PromptManagerHub({
     });
   }
 
+  const stackedPlaceholdersOffsetRef = useRef<number>(0);
+
   function scrollToPlaceholderCard(key: string, shouldExpand = true) {
     setActivePlaceholderKey(key);
     if (shouldExpand) {
@@ -808,11 +826,21 @@ export function PromptManagerHub({
         return next;
       });
     }
-    if (!layout.compact) {
+    if (useWideSplit) {
       scheduleAfterCommit(() => {
         const y = cardOffsetMapRef.current[key];
         if (typeof y === "number") {
           placeholderScrollRef.current?.scrollTo({ y: Math.max(0, y - 10), animated: true });
+        }
+      });
+    } else {
+      scheduleAfterCommit(() => {
+        const y = cardOffsetMapRef.current[key];
+        if (typeof y === "number") {
+          compactScrollRef.current?.scrollTo({
+            y: Math.max(0, stackedPlaceholdersOffsetRef.current + y - 10),
+            animated: true,
+          });
         }
       });
     }
@@ -821,13 +849,19 @@ export function PromptManagerHub({
   function handleTemplateSelectionChange(selection: TemplateSelection) {
     selectionRef.current = selection;
     if (!editor) return;
+    if (!prefs.cursorSyncPlaceholder) {
+      lastCursorHitKeyRef.current = null;
+      setCursorTokenLine(null);
+      setActivePlaceholderKey(null);
+      return;
+    }
     const hit = findTokenAtOffset(editor.template, selection.start);
     if (hit) {
       setActivePlaceholderKey(hit.key);
       setCursorTokenLine(hit.lineIndex);
       if (lastCursorHitKeyRef.current !== hit.key) {
         lastCursorHitKeyRef.current = hit.key;
-        if (!layout.compact) {
+        if (useWideSplit) {
           scrollToPlaceholderCard(hit.key, true);
         }
       }
@@ -848,7 +882,12 @@ export function PromptManagerHub({
       type === "text" ? "变量" : type === "select" ? "选项" : type === "checkbox" ? "开关" : "可选行";
     const key = nextUniqueKey(baseName, existingKeys);
     const def = createDefaultPlaceholder(key, type);
-    const inserted = insertTokenAtSelection(editor.template, selectionRef.current, key, type);
+    const inserted = insertTokenAtSelection(
+      editor.template,
+      prefs.insertAtCursor ? selectionRef.current : null,
+      key,
+      type,
+    );
 
     selectionRef.current = inserted.selection;
     if (layout.compact && compactTemplateMode === "annotate") {
@@ -865,41 +904,68 @@ export function PromptManagerHub({
       };
     });
 
-    setActivePlaceholderKey(key);
-    lastCursorHitKeyRef.current = key;
-    setLocateNotice(`已在光标位置插入 ${type === "optional-line" ? `{{?${key}}}` : `{{${key}}}`}`);
+    if (prefs.cursorSyncPlaceholder) {
+      setActivePlaceholderKey(key);
+      lastCursorHitKeyRef.current = key;
+    }
+    const tokenDisplay = type === "optional-line" ? `{{?${key}}}` : `{{${key}}}`;
+    setLocateNotice(
+      prefs.insertAtCursor ? `已在光标位置插入 ${tokenDisplay}` : `已在正文末尾插入 ${tokenDisplay}`,
+    );
 
-    if (!layout.compact) {
+    if (useWideSplit && prefs.cursorSyncPlaceholder) {
       scrollToPlaceholderCard(key, true);
     }
 
     scheduleAfterCommit(() => {
-      focusAndSelectTemplateInput(templateInputRef.current, inserted.selection, inserted.template, (y) => {
-        templateBackdropScrollRef.current?.scrollTo({ y, animated: false });
-      });
+      focusAndSelectTemplateInput(
+        templateInputRef.current,
+        inserted.selection,
+        inserted.template,
+        (y) => {
+          templateBackdropScrollRef.current?.scrollTo({ y, animated: false });
+        },
+        typography.lineHeight,
+      );
     });
   }
 
   function reinsertUnusedPlaceholder(def: PlaceholderDefinition) {
     if (!editor) return;
-    const inserted = insertTokenAtSelection(editor.template, selectionRef.current, def.key, def.type);
+    const inserted = insertTokenAtSelection(
+      editor.template,
+      prefs.insertAtCursor ? selectionRef.current : null,
+      def.key,
+      def.type,
+    );
     selectionRef.current = inserted.selection;
     if (layout.compact && compactTemplateMode === "annotate") {
       setCompactTemplateMode("edit");
     }
     patchEditor({ template: inserted.template });
-    setActivePlaceholderKey(def.key);
-    lastCursorHitKeyRef.current = def.key;
-    setLocateNotice(`已在光标位置插入 ${def.type === "optional-line" ? `{{?${def.key}}}` : `{{${def.key}}}`}`);
+    if (prefs.cursorSyncPlaceholder) {
+      setActivePlaceholderKey(def.key);
+      lastCursorHitKeyRef.current = def.key;
+    }
+    const tokenDisplay = def.type === "optional-line" ? `{{?${def.key}}}` : `{{${def.key}}}`;
+    setLocateNotice(
+      prefs.insertAtCursor ? `已在光标位置插入 ${tokenDisplay}` : `已在正文末尾插入 ${tokenDisplay}`,
+    );
 
-    if (!layout.compact) {
+    if (useWideSplit && prefs.cursorSyncPlaceholder) {
       scrollToPlaceholderCard(def.key, true);
     }
 
     scheduleAfterCommit(() => {
-      focusAndSelectTemplateInput(templateInputRef.current, inserted.selection, inserted.template, (y) => {
-        templateBackdropScrollRef.current?.scrollTo({ y, animated: false });
-      });
+      focusAndSelectTemplateInput(
+        templateInputRef.current,
+        inserted.selection,
+        inserted.template,
+        (y) => {
+          templateBackdropScrollRef.current?.scrollTo({ y, animated: false });
+        },
+        typography.lineHeight,
+      );
     });
   }
 
@@ -916,8 +982,10 @@ export function PromptManagerHub({
     const targetSelection: TemplateSelection = { start: occ.start, end: occ.end };
     selectionRef.current = targetSelection;
     lastCursorHitKeyRef.current = key;
-    setActivePlaceholderKey(key);
-    setCursorTokenLine(occ.lineIndex);
+    if (prefs.cursorSyncPlaceholder) {
+      setActivePlaceholderKey(key);
+      setCursorTokenLine(occ.lineIndex);
+    }
     setLocateNotice(
       occurrences.length > 1
         ? `已定位 ${occ.raw} · 第 ${occ.lineIndex + 1} 行（${nextIndex + 1}/${occurrences.length}）`
@@ -928,22 +996,34 @@ export function PromptManagerHub({
       templateBackdropScrollRef.current?.scrollTo({ y, animated: false });
     };
 
-    if (layout.compact) {
+    if (!useWideSplit) {
       setModalPlaceholderKey(null);
       setCompactTemplateMode("edit");
       scheduleAfterCommit(() => {
         compactScrollRef.current?.scrollTo({ y: Math.max(0, templateCardOffsetRef.current - 8), animated: true });
-        focusAndSelectTemplateInput(templateInputRef.current, targetSelection, editor.template, syncBackdrop);
+        focusAndSelectTemplateInput(
+          templateInputRef.current,
+          targetSelection,
+          editor.template,
+          syncBackdrop,
+          typography.lineHeight,
+        );
       });
     } else {
       scheduleAfterCommit(() => {
-        focusAndSelectTemplateInput(templateInputRef.current, targetSelection, editor.template, syncBackdrop);
+        focusAndSelectTemplateInput(
+          templateInputRef.current,
+          targetSelection,
+          editor.template,
+          syncBackdrop,
+          typography.lineHeight,
+        );
       });
     }
   }
 
   function toggleCardExpanded(key: string) {
-    if (layout.compact) {
+    if (useCompactModal) {
       setActivePlaceholderKey(key);
       setModalPlaceholderKey(key);
       return;
@@ -1225,7 +1305,7 @@ export function PromptManagerHub({
         templateCardOffsetRef.current = event.nativeEvent.layout.y;
       }}
       style={[
-        layout.compact ? styles.templateCardCompact : styles.templateCardWide,
+        useWideSplit ? styles.templateCardWide : styles.templateCardCompact,
         { backgroundColor: colors.surface0, borderColor: colors.border },
       ]}
     >
@@ -1241,27 +1321,27 @@ export function PromptManagerHub({
             </View>
           </View>
 
-          {layout.compact ? (
+          {allowCompactAnnotate ? (
             <View style={[styles.modeSegmented, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
               <Pressable
                 testID="template-mode-edit"
                 accessibilityRole="tab"
-                accessibilityState={{ selected: compactTemplateMode === "edit" }}
+                accessibilityState={{ selected: effectiveCompactMode === "edit" }}
                 onPress={() => setCompactTemplateMode("edit")}
                 style={[
                   styles.modeTab,
-                  compactTemplateMode === "edit" ? { backgroundColor: colors.accent } : null,
+                  effectiveCompactMode === "edit" ? { backgroundColor: colors.accent } : null,
                 ]}
               >
                 <Icon
                   name="PenLine"
                   size={12}
-                  color={compactTemplateMode === "edit" ? colors.accentForeground : colors.foregroundMuted}
+                  color={effectiveCompactMode === "edit" ? colors.accentForeground : colors.foregroundMuted}
                 />
                 <Text
                   style={[
                     styles.modeTabText,
-                    { color: compactTemplateMode === "edit" ? colors.accentForeground : colors.foregroundMuted },
+                    { color: effectiveCompactMode === "edit" ? colors.accentForeground : colors.foregroundMuted },
                   ]}
                 >
                   编辑
@@ -1270,29 +1350,29 @@ export function PromptManagerHub({
               <Pressable
                 testID="template-mode-annotate"
                 accessibilityRole="tab"
-                accessibilityState={{ selected: compactTemplateMode === "annotate" }}
+                accessibilityState={{ selected: effectiveCompactMode === "annotate" }}
                 onPress={() => setCompactTemplateMode("annotate")}
                 style={[
                   styles.modeTab,
-                  compactTemplateMode === "annotate" ? { backgroundColor: colors.accent } : null,
+                  effectiveCompactMode === "annotate" ? { backgroundColor: colors.accent } : null,
                 ]}
               >
                 <Icon
                   name="MousePointerClick"
                   size={12}
-                  color={compactTemplateMode === "annotate" ? colors.accentForeground : colors.foregroundMuted}
+                  color={effectiveCompactMode === "annotate" ? colors.accentForeground : colors.foregroundMuted}
                 />
                 <Text
                   style={[
                     styles.modeTabText,
-                    { color: compactTemplateMode === "annotate" ? colors.accentForeground : colors.foregroundMuted },
+                    { color: effectiveCompactMode === "annotate" ? colors.accentForeground : colors.foregroundMuted },
                   ]}
                 >
                   标注点选
                 </Text>
               </Pressable>
             </View>
-          ) : (
+          ) : !layout.compact ? (
             <View style={styles.toolbar}>
               {INSERT_BUTTONS.map((btn) => (
                 <InsertPlaceholderButton
@@ -1306,10 +1386,10 @@ export function PromptManagerHub({
                 />
               ))}
             </View>
-          )}
+          ) : null}
         </View>
 
-        {layout.compact && compactTemplateMode === "edit" ? (
+        {layout.compact && effectiveCompactMode === "edit" ? (
           <View style={styles.toolbar}>
             {INSERT_BUTTONS.map((btn) => (
               <InsertPlaceholderButton
@@ -1326,7 +1406,7 @@ export function PromptManagerHub({
         ) : null}
       </View>
 
-      {activePlaceholderDef && (!layout.compact || compactTemplateMode === "edit") ? (
+      {prefs.cursorSyncPlaceholder && activePlaceholderDef && effectiveCompactMode === "edit" ? (
         <View
           testID="prompt-editor-cursor-bar"
           style={[
@@ -1367,11 +1447,11 @@ export function PromptManagerHub({
             colors={colors}
             small
             variant="secondary"
-            icon={layout.compact ? "SlidersHorizontal" : "ArrowRight"}
-            label={layout.compact ? "配置此项" : "查看右侧配置"}
+            icon={useCompactModal ? "SlidersHorizontal" : useWideSplit ? "ArrowRight" : "ArrowDown"}
+            label={useCompactModal ? "配置此项" : useWideSplit ? "查看右侧配置" : "定位配置项"}
             testID="prompt-editor-cursor-action"
             onPress={() => {
-              if (layout.compact) {
+              if (useCompactModal) {
                 setModalPlaceholderKey(activePlaceholderDef.key);
               } else {
                 scrollToPlaceholderCard(activePlaceholderDef.key, true);
@@ -1381,7 +1461,7 @@ export function PromptManagerHub({
         </View>
       ) : null}
 
-      {layout.compact && compactTemplateMode === "annotate" ? (
+      {effectiveCompactMode === "annotate" ? (
         <View testID="template-annotated-view" style={styles.annotatedBody}>
           {annotatedLines.length === 0 ? (
             <Text style={[styles.caption, { color: colors.foregroundMuted }]}>
@@ -1404,17 +1484,45 @@ export function PromptManagerHub({
                       : null,
                   ]}
                 >
-                  <Text style={[styles.lineNumber, { color: colors.foregroundMuted }]}>
+                  <Text
+                    style={[
+                      styles.lineNumber,
+                      { color: colors.foregroundMuted, lineHeight: typography.lineHeight },
+                    ]}
+                  >
                     {line.lineIndex + 1}
                   </Text>
                   <View style={styles.annotatedLineFlow}>
                     {line.segments.length === 0 ? (
-                      <Text style={[styles.annotatedText, { color: colors.foregroundMuted }]}> </Text>
+                      <Text
+                        style={[
+                          styles.annotatedText,
+                          {
+                            color: colors.foregroundMuted,
+                            fontSize: typography.fontSize,
+                            lineHeight: typography.lineHeight,
+                            fontWeight: typography.fontWeight,
+                          },
+                        ]}
+                      >
+                        {" "}
+                      </Text>
                     ) : (
                       line.segments.map((seg, segIdx) => {
                         if (!seg.token) {
                           return (
-                            <Text key={segIdx} style={[styles.annotatedText, { color: colors.foreground }]}>
+                            <Text
+                              key={segIdx}
+                              style={[
+                                styles.annotatedText,
+                                {
+                                  color: colors.foreground,
+                                  fontSize: typography.fontSize,
+                                  lineHeight: typography.lineHeight,
+                                  fontWeight: typography.fontWeight,
+                                },
+                              ]}
+                            >
                               {seg.text}
                             </Text>
                           );
@@ -1431,7 +1539,11 @@ export function PromptManagerHub({
                             accessibilityLabel={`配置占位符 ${displayName}`}
                             onPress={() => {
                               setActivePlaceholderKey(token.key);
-                              setModalPlaceholderKey(token.key);
+                              if (useCompactModal) {
+                                setModalPlaceholderKey(token.key);
+                              } else {
+                                scrollToPlaceholderCard(token.key, true);
+                              }
                             }}
                             style={({ pressed }) => [
                               styles.annotatedTokenPill,
@@ -1451,7 +1563,10 @@ export function PromptManagerHub({
                             <Text
                               style={[
                                 styles.annotatedTokenText,
-                                { color: swatch ? swatch.fg : colors.foreground },
+                                {
+                                  color: swatch ? swatch.fg : colors.foreground,
+                                  fontSize: Math.max(12.5, typography.fontSize - 1),
+                                },
                               ]}
                             >
                               {seg.text}
@@ -1472,10 +1587,13 @@ export function PromptManagerHub({
           backdropScrollRef={templateBackdropScrollRef}
           colors={colors}
           compact={layout.compact}
+          autoGrow={!useWideSplit}
           platform={layout.platform}
+          fontSizePreset={prefs.editorFontSize}
+          highlightPlaceholders={prefs.highlightPlaceholdersInEditor}
           value={editor.template}
           swatchMap={swatchMap}
-          activePlaceholderKey={activePlaceholderKey}
+          activePlaceholderKey={prefs.cursorSyncPlaceholder ? activePlaceholderKey : null}
           onChangeText={(template) => {
             patchEditor({ template });
             setLocateNotice(null);
@@ -1491,9 +1609,13 @@ export function PromptManagerHub({
           </Text>
         ) : (
           <Text style={[styles.captionSmall, { color: colors.foregroundMuted, flex: 1 }]}>
-            {layout.compact && compactTemplateMode === "annotate"
-              ? "点击正文中的彩色占位符胶囊，直接弹窗配置该项参数。"
-              : "语法：{{名称}} 占位符 · {{?名称}} 行首可选行 · \\{{ 字面量 · 点击占位符联动配置"}
+            {effectiveCompactMode === "annotate"
+              ? useCompactModal
+                ? "点击正文中的彩色占位符胶囊，直接弹窗配置该项参数。"
+                : "点击正文中的彩色占位符胶囊，自动跳转并展开下方配置。"
+              : prefs.cursorSyncPlaceholder
+                ? "语法：{{名称}} 占位符 · {{?名称}} 行首可选行 · \\{{ 字面量 · 点击占位符联动配置"
+                : "语法：{{名称}} 占位符 · {{?名称}} 行首可选行 · \\{{ 字面量"}
           </Text>
         )}
       </View>
@@ -1527,10 +1649,11 @@ export function PromptManagerHub({
                 discovered={analysis.discovered.find((item) => item.key === def.key)}
                 swatch={swatch}
                 occurrenceCount={count}
-                active={isActive}
-                expanded={layout.compact ? false : expandedKeys.has(def.key)}
+                active={prefs.cursorSyncPlaceholder && isActive}
+                showCollapsedSummary={prefs.showCollapsedSummary}
+                expanded={useCompactModal ? false : expandedKeys.has(def.key)}
                 onToggleExpanded={() => toggleCardExpanded(def.key)}
-                onLocate={count > 0 ? () => locatePlaceholderInTemplate(def.key) : undefined}
+                onLocate={prefs.showLocateButton && count > 0 ? () => locatePlaceholderInTemplate(def.key) : undefined}
                 onChange={upsertPlaceholder}
               />
             </View>
@@ -1560,7 +1683,7 @@ export function PromptManagerHub({
                 colors={colors}
                 small
                 icon="CornerDownLeft"
-                label="插入光标处"
+                label={prefs.insertAtCursor ? "插入光标处" : "追加到正文"}
                 onPress={() => reinsertUnusedPlaceholder(def)}
               />
               <ActionButton
@@ -1903,7 +2026,7 @@ export function PromptManagerHub({
                 </View>
               </View>
 
-              {!layout.compact ? (
+              {useWideSplit ? (
                 <View testID="prompt-editor-split" style={styles.wideWorkspace}>
                   <View style={styles.wideEditorColumn}>
                     {errorBanner}
@@ -1963,14 +2086,20 @@ export function PromptManagerHub({
               ) : (
                 <ScrollView
                   ref={compactScrollRef}
+                  testID="prompt-editor-stacked"
                   keyboardShouldPersistTaps="handled"
-                  contentContainerStyle={styles.editorScrollCompact}
+                  contentContainerStyle={layout.compact ? styles.editorScrollCompact : { padding: 14, gap: 14 }}
                 >
                   {errorBanner}
                   {metadataCard}
                   {templateCard}
 
-                  <View style={{ gap: 10 }}>
+                  <View
+                    onLayout={(event) => {
+                      stackedPlaceholdersOffsetRef.current = event.nativeEvent.layout.y;
+                    }}
+                    style={{ gap: 10 }}
+                  >
                     <View style={styles.sectionHeadingRow}>
                       <View style={styles.sectionTitleGroup}>
                         <Icon name="SlidersHorizontal" size={14} color={colors.accent} />
@@ -1978,9 +2107,27 @@ export function PromptManagerHub({
                           占位符配置（{analysis?.effectivePlaceholders.length ?? 0}）
                         </Text>
                       </View>
-                      <Text style={[styles.captionSmall, { color: colors.foregroundMuted }]}>
-                        点击卡片弹窗配置 · 图标可定位正文
-                      </Text>
+                      <View style={styles.headerActions}>
+                        {!useCompactModal && analysis && analysis.effectivePlaceholders.length > 0 ? (
+                          <ActionButton
+                            colors={colors}
+                            small
+                            variant="ghost"
+                            icon={allExpanded ? "ChevronsDownUp" : "ChevronsUpDown"}
+                            label={allExpanded ? "全部收起" : "全部展开"}
+                            testID="placeholder-toggle-all-btn"
+                            onPress={toggleExpandAll}
+                          />
+                        ) : (
+                          <Text style={[styles.captionSmall, { color: colors.foregroundMuted }]}>
+                            {useCompactModal
+                              ? prefs.showLocateButton
+                                ? "点击卡片弹窗配置 · 图标可定位正文"
+                                : "点击卡片弹窗配置"
+                              : "点击卡片展开配置"}
+                          </Text>
+                        )}
+                      </View>
                     </View>
                     {placeholdersListContent}
                   </View>
@@ -1992,7 +2139,7 @@ export function PromptManagerHub({
       ) : null}
 
       <Modal
-        open={layout.compact && modalPlaceholderDef !== null}
+        open={useCompactModal && modalPlaceholderDef !== null}
         title={modalPlaceholderDef ? `配置占位符：${placeholderDisplayName(modalPlaceholderDef)}` : "配置占位符"}
         onOpenChange={(next) => {
           if (!next) setModalPlaceholderKey(null);
@@ -2041,7 +2188,7 @@ export function PromptManagerHub({
                   />
                 </View>
 
-                {(occurrenceCountMap.get(modalPlaceholderDef.key) ?? 0) > 0 ? (
+                {prefs.showLocateButton && (occurrenceCountMap.get(modalPlaceholderDef.key) ?? 0) > 0 ? (
                   <ActionButton
                     colors={colors}
                     small

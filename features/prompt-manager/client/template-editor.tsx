@@ -7,14 +7,53 @@ import {
   type TextInput as NativeTextInput,
 } from "react-native";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import type { PromptManagerPreferences } from "../shared/settings";
 import {
   findTemplateTokenRanges,
   type TemplateSelection,
 } from "../shared/template";
 import type { PlaceholderSwatch, ThemeColors } from "./ui";
 
-export const TEMPLATE_FONT_SIZE = 15;
-export const TEMPLATE_LINE_HEIGHT = 26;
+export type EditorFontSizePreset = PromptManagerPreferences["editorFontSize"];
+
+export interface TemplateTypographySpec {
+  fontSize: number;
+  lineHeight: number;
+  fontWeight: "400" | "500";
+  tokenShadowWidth: number;
+  compactUnitsPerLine: number;
+  wideUnitsPerLine: number;
+}
+
+export const TEMPLATE_TYPOGRAPHY_PRESETS: Record<EditorFontSizePreset, TemplateTypographySpec> = {
+  compact: {
+    fontSize: 13.5,
+    lineHeight: 22,
+    fontWeight: "400",
+    tokenShadowWidth: 0.6,
+    compactUnitsPerLine: 40,
+    wideUnitsPerLine: 78,
+  },
+  standard: {
+    fontSize: 15,
+    lineHeight: 26,
+    fontWeight: "500",
+    tokenShadowWidth: 0.7,
+    compactUnitsPerLine: 36,
+    wideUnitsPerLine: 70,
+  },
+  large: {
+    fontSize: 16.5,
+    lineHeight: 29,
+    fontWeight: "500",
+    tokenShadowWidth: 0.75,
+    compactUnitsPerLine: 32,
+    wideUnitsPerLine: 62,
+  },
+};
+
+export const TEMPLATE_FONT_SIZE = TEMPLATE_TYPOGRAPHY_PRESETS.standard.fontSize;
+export const TEMPLATE_LINE_HEIGHT = TEMPLATE_TYPOGRAPHY_PRESETS.standard.lineHeight;
 const TEMPLATE_PADDING_H = 14;
 const TEMPLATE_PADDING_V = 12;
 
@@ -42,7 +81,7 @@ const styles = StyleSheet.create({
     flex: 1,
     minHeight: 240,
   },
-  wrapperCompact: {
+  wrapperAutoGrow: {
     position: "relative",
   },
   backdropLayer: {
@@ -58,9 +97,6 @@ const styles = StyleSheet.create({
     paddingVertical: TEMPLATE_PADDING_V,
   },
   sharedText: {
-    fontSize: TEMPLATE_FONT_SIZE,
-    lineHeight: TEMPLATE_LINE_HEIGHT,
-    fontWeight: "500",
     letterSpacing: 0.1,
   },
   inputWide: {
@@ -68,18 +104,12 @@ const styles = StyleSheet.create({
     minHeight: 240,
     paddingHorizontal: TEMPLATE_PADDING_H,
     paddingVertical: TEMPLATE_PADDING_V,
-    fontSize: TEMPLATE_FONT_SIZE,
-    lineHeight: TEMPLATE_LINE_HEIGHT,
-    fontWeight: "500",
     letterSpacing: 0.1,
     textAlignVertical: "top",
   },
-  inputCompact: {
+  inputAutoGrow: {
     paddingHorizontal: TEMPLATE_PADDING_H,
     paddingVertical: TEMPLATE_PADDING_V,
-    fontSize: TEMPLATE_FONT_SIZE,
-    lineHeight: TEMPLATE_LINE_HEIGHT,
-    fontWeight: "500",
     letterSpacing: 0.1,
     textAlignVertical: "top",
   },
@@ -88,10 +118,15 @@ const styles = StyleSheet.create({
   },
 });
 
-export function estimateCompactTemplateHeight(template: string): number {
-  if (!template) return 220;
-  // 15px font inside ~336px compact inner width holds ~36 half-width units per line
-  const unitsPerLine = 36;
+export function estimateAutoGrowTemplateHeight(
+  template: string,
+  fontSizePreset: EditorFontSizePreset = "standard",
+  compact = true,
+): number {
+  const spec = TEMPLATE_TYPOGRAPHY_PRESETS[fontSizePreset];
+  const minHeight = compact ? 220 : 240;
+  if (!template) return minHeight;
+  const unitsPerLine = compact ? spec.compactUnitsPerLine : spec.wideUnitsPerLine;
   let visualLines = 0;
   for (const rawLine of template.split("\n")) {
     let units = 0;
@@ -100,7 +135,7 @@ export function estimateCompactTemplateHeight(template: string): number {
     }
     visualLines += Math.max(1, Math.ceil(units / unitsPerLine));
   }
-  return Math.max(220, (visualLines + 2) * TEMPLATE_LINE_HEIGHT + TEMPLATE_PADDING_V * 2);
+  return Math.max(minHeight, (visualLines + 2) * spec.lineHeight + TEMPLATE_PADDING_V * 2);
 }
 
 export function focusAndSelectTemplateInput(
@@ -108,6 +143,7 @@ export function focusAndSelectTemplateInput(
   selection: TemplateSelection,
   templateText: string,
   onScrollSynced?: (scrollTop: number) => void,
+  lineHeight = TEMPLATE_LINE_HEIGHT,
 ): void {
   const target = inputNode as WebStyleCapableNode | null;
   if (!target) return;
@@ -125,7 +161,7 @@ export function focusAndSelectTemplateInput(
   ) {
     const lineIdx = templateText.slice(0, selection.start).split("\n").length - 1;
     const totalLines = Math.max(1, templateText.split("\n").length);
-    const byLineHeight = lineIdx * TEMPLATE_LINE_HEIGHT;
+    const byLineHeight = lineIdx * lineHeight;
     const byRatio = (lineIdx / totalLines) * target.scrollHeight;
     const estimatedY = Math.max(byLineHeight, byRatio);
     const nextScrollTop = Math.max(0, estimatedY - target.clientHeight * 0.35);
@@ -164,7 +200,10 @@ export function TemplateEditor({
   backdropScrollRef,
   colors,
   compact,
+  autoGrow = compact,
   platform,
+  fontSizePreset = "standard",
+  highlightPlaceholders = true,
   value,
   swatchMap,
   activePlaceholderKey,
@@ -175,33 +214,38 @@ export function TemplateEditor({
   backdropScrollRef: RefObject<NativeScrollView | null>;
   colors: ThemeColors;
   compact: boolean;
+  autoGrow?: boolean;
   platform: "ios" | "android" | "web";
+  fontSizePreset?: EditorFontSizePreset;
+  highlightPlaceholders?: boolean;
   value: string;
   swatchMap: ReadonlyMap<string, PlaceholderSwatch>;
   activePlaceholderKey: string | null;
   onChangeText(next: string): void;
   onSelectionChange(selection: TemplateSelection): void;
 }) {
-  const useBackdropHighlight = platform === "web";
+  const spec = TEMPLATE_TYPOGRAPHY_PRESETS[fontSizePreset];
+  const useBackdropHighlight = platform === "web" && highlightPlaceholders;
   const segments = useMemo(
     () => (useBackdropHighlight ? buildTemplateHighlightSegments(value) : []),
     [useBackdropHighlight, value],
   );
-  const compactHeight = useMemo(
-    () => (compact ? estimateCompactTemplateHeight(value) : undefined),
-    [compact, value],
+  const autoHeight = useMemo(
+    () => (autoGrow ? estimateAutoGrowTemplateHeight(value, fontSizePreset, compact) : undefined),
+    [autoGrow, value, fontSizePreset, compact],
   );
   const [scrollbarExtraPad, setScrollbarExtraPad] = useState(0);
 
   // On web, keep the native caret crisp when textarea text is transparent, and sync scroll/scrollbar width
   useEffect(() => {
-    if (!useBackdropHighlight) return;
     const node = inputRef.current as unknown as WebStyleCapableNode | null;
     if (!node) return;
 
     if (node.style) {
       node.style.caretColor = colors.foreground;
     }
+
+    if (!useBackdropHighlight) return;
 
     const syncScroll = () => {
       if (typeof node.scrollTop === "number") {
@@ -218,13 +262,19 @@ export function TemplateEditor({
     return () => {
       node.removeEventListener?.("scroll", syncScroll);
     };
-  }, [useBackdropHighlight, colors.foreground, inputRef, backdropScrollRef, value, compact]);
+  }, [useBackdropHighlight, colors.foreground, inputRef, backdropScrollRef, value, autoGrow, fontSizePreset]);
+
+  const typographyStyle = {
+    fontSize: spec.fontSize,
+    lineHeight: spec.lineHeight,
+    fontWeight: spec.fontWeight,
+  };
 
   return (
     <View
       testID="prompt-editor-template-stage"
       style={[
-        compact ? styles.wrapperCompact : styles.wrapperWide,
+        autoGrow ? styles.wrapperAutoGrow : styles.wrapperWide,
         { backgroundColor: colors.surface0 },
       ]}
     >
@@ -244,11 +294,11 @@ export function TemplateEditor({
             contentContainerStyle={[
               styles.backdropContent,
               scrollbarExtraPad > 0 ? { paddingRight: TEMPLATE_PADDING_H + scrollbarExtraPad } : null,
-              compact && compactHeight ? { minHeight: compactHeight } : null,
+              autoGrow && autoHeight ? { minHeight: autoHeight } : null,
             ]}
           >
             {value.length > 0 ? (
-              <Text style={[styles.sharedText, { color: colors.foreground }]}>
+              <Text style={[styles.sharedText, typographyStyle, { color: colors.foreground }]}>
                 {segments.map((seg, index) => {
                   if (!seg.key) {
                     return <Text key={index}>{seg.text}</Text>;
@@ -268,7 +318,7 @@ export function TemplateEditor({
                           backgroundColor: bg,
                           // Faux-bold via horizontal textShadow keeps exact 0px advance width parity with the textarea
                           textShadowColor: fg,
-                          textShadowOffset: { width: 0.7, height: 0 },
+                          textShadowOffset: { width: spec.tokenShadowWidth, height: 0 },
                           textShadowRadius: 0,
                           textDecorationLine: isActive ? "underline" : "none",
                         },
@@ -293,7 +343,7 @@ export function TemplateEditor({
         placeholderTextColor={colors.foregroundMuted}
         selectionColor={colors.accent}
         multiline
-        scrollEnabled={!compact}
+        scrollEnabled={!autoGrow}
         value={value}
         onChangeText={onChangeText}
         onSelectionChange={(event) => {
@@ -308,8 +358,9 @@ export function TemplateEditor({
           }
         }}
         style={[
-          compact ? styles.inputCompact : styles.inputWide,
-          compact && compactHeight ? { height: compactHeight } : null,
+          autoGrow ? styles.inputAutoGrow : styles.inputWide,
+          typographyStyle,
+          autoGrow && autoHeight ? { height: autoHeight } : null,
           {
             backgroundColor: "transparent",
             color: useBackdropHighlight ? "transparent" : colors.foreground,

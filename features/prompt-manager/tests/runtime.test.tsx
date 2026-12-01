@@ -14,18 +14,21 @@ import { act, createElement } from "react";
 import { create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
 import type { startPromptManager as StartFn } from "../client/runtime";
 import { deletePrompt, listPrompts, savePrompt, type PromptRecord } from "../shared/contracts";
+import { defaultPromptManagerPreferences, type PromptManagerPreferences } from "../shared/settings";
 import { createSamplePromptDraft } from "../shared/template";
 
 interface MockHostState {
   copied: string[];
   copyFailure: Error | null;
   toasts: Array<{ kind: "show" | "error"; message: string }>;
+  preferences: PromptManagerPreferences;
 }
 
 const mockHostState: MockHostState = {
   copied: [],
   copyFailure: null,
   toasts: [],
+  preferences: { ...defaultPromptManagerPreferences },
 };
 
 const nativeHostPlugin = {
@@ -56,6 +59,16 @@ const nativeHostPlugin = {
         export const useToast = () => ({
           show(message) { globalThis.__promptMockHost.toasts.push({ kind: 'show', message }); },
           error(message) { globalThis.__promptMockHost.toasts.push({ kind: 'error', message }); },
+        });
+        export const useSettings = () => ({
+          status: 'ready',
+          values: globalThis.__promptMockHost.preferences,
+          revision: 'rev-1',
+          saving: false,
+          saveError: null,
+          save: async () => true,
+          reset: async () => true,
+          reload: async () => {},
         });
       `,
     }));
@@ -522,4 +535,115 @@ test("Compact editor provides Edit/Annotate mode toggle and opens focused placeh
 
   await act(async () => { renderer.unmount(); });
   harness.cleanup();
+});
+
+test("Interactive UX features respect live host preferences toggles on both wide and compact layouts", async () => {
+  mockHostState.copied = [];
+  mockHostState.copyFailure = null;
+  mockHostState.toasts = [];
+  mockHostState.preferences = {
+    wideEditorLayout: "stacked",
+    editorFontSize: "large",
+    highlightPlaceholdersInEditor: false,
+    insertAtCursor: false,
+    cursorSyncPlaceholder: false,
+    compactPlaceholderInteraction: "inline",
+    compactAnnotateMode: false,
+    showCollapsedSummary: false,
+    showLocateButton: false,
+  };
+
+  try {
+    const harness = createHarness([makeSampleRecord("p-1")]);
+    const wideProps: PluginScreenProps = {
+      theme,
+      host: { id: "local", label: "Local" },
+      layout: { compact: false, platform: "web" },
+      params: {},
+    };
+
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(createElement(harness.screen.Component, wideProps));
+    });
+
+    // Wide stacked layout instead of split
+    assert.ok(findByTestId(renderer, "prompt-editor-stacked"));
+    assert.equal(
+      renderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "prompt-editor-split").length,
+      0,
+    );
+
+    // Highlight backdrop disabled, collapsed summaries hidden, locate button hidden
+    assert.equal(
+      renderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "prompt-editor-highlight-backdrop").length,
+      0,
+    );
+    assert.equal(
+      renderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "placeholder-summary-focus").length,
+      0,
+    );
+    assert.equal(
+      renderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "placeholder-locate-target").length,
+      0,
+    );
+
+    // Cursor sync disabled: placing cursor on {{focus}} does NOT open cursor bar or auto-expand card
+    const templateInput = findByTestId(renderer, "prompt-editor-template");
+    const templateText = String(templateInput.props.value);
+    const focusOffset = templateText.indexOf("{{focus}}") + 2;
+    await act(async () => {
+      templateInput.props.onSelectionChange({ nativeEvent: { selection: { start: focusOffset, end: focusOffset } } });
+    });
+    assert.equal(
+      renderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "prompt-editor-cursor-bar").length,
+      0,
+    );
+
+    // Insert at cursor disabled: inserting appends to end even with cursor at index 3
+    await act(async () => {
+      findByTestId(renderer, "prompt-editor-template").props.onSelectionChange({
+        nativeEvent: { selection: { start: 3, end: 3 } },
+      });
+    });
+    await act(async () => {
+      findByTestId(renderer, "insert-placeholder-text").props.onPress();
+    });
+    const updatedTemplate = String(findByTestId(renderer, "prompt-editor-template").props.value);
+    assert.ok(updatedTemplate.endsWith("{{变量}}"), `Expected append to end, got: ${updatedTemplate.slice(-20)}`);
+
+    await act(async () => { renderer.unmount(); });
+
+    // Compact mode with annotate disabled and inline expansion enabled
+    let compactRenderer!: ReactTestRenderer;
+    await act(async () => {
+      compactRenderer = create(
+        createElement(harness.screen.Component, {
+          ...wideProps,
+          layout: { compact: true, platform: "web" },
+        }),
+      );
+    });
+    await act(async () => {
+      findByTestId(compactRenderer, "prompt-list-item-p-1").props.onPress();
+    });
+    assert.equal(
+      compactRenderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "template-mode-annotate").length,
+      0,
+    );
+    // Tapping placeholder card expands inline instead of opening modal
+    await act(async () => {
+      findByTestId(compactRenderer, "placeholder-card-toggle-target").props.onPress();
+    });
+    assert.ok(findByTestId(compactRenderer, "editor-label-target"));
+    assert.equal(
+      compactRenderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "placeholder-config-modal").length,
+      0,
+    );
+
+    await act(async () => { compactRenderer.unmount(); });
+    harness.cleanup();
+  } finally {
+    mockHostState.preferences = { ...defaultPromptManagerPreferences };
+  }
 });

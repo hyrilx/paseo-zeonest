@@ -606,6 +606,7 @@ export function PlaceholderEditorCard({
   swatch,
   occurrenceCount,
   active = false,
+  showCollapsedSummary = true,
   expanded: controlledExpanded,
   defaultExpanded = false,
   onToggleExpanded,
@@ -619,6 +620,7 @@ export function PlaceholderEditorCard({
   swatch?: PlaceholderSwatch;
   occurrenceCount?: number;
   active?: boolean;
+  showCollapsedSummary?: boolean;
   expanded?: boolean;
   defaultExpanded?: boolean;
   onToggleExpanded?: () => void;
@@ -740,60 +742,62 @@ export function PlaceholderEditorCard({
       </View>
 
       {!expanded ? (
-        <Pressable
-          testID={`placeholder-summary-${def.key}`}
-          accessibilityRole="button"
-          accessibilityLabel={`展开配置 ${displayName}`}
-          onPress={handleToggle}
-          style={styles.summaryWrap}
-        >
-          {locationLabel ? (
-            <View
-              style={[
-                styles.summaryChip,
-                { backgroundColor: colors.surface0, borderColor: colors.border },
-              ]}
-            >
-              <Icon name="Hash" size={10} color={colors.foregroundMuted} />
-              <Text style={[styles.summaryChipText, { color: colors.foregroundMuted, fontFamily: "monospace" }]}>
-                {locationLabel}
-              </Text>
-            </View>
-          ) : null}
-          {summaryChips.map((chip, idx) => {
-            const isWarning = chip.tone === "warning";
-            const isAccent = chip.tone === "accent";
-            return (
+        showCollapsedSummary ? (
+          <Pressable
+            testID={`placeholder-summary-${def.key}`}
+            accessibilityRole="button"
+            accessibilityLabel={`展开配置 ${displayName}`}
+            onPress={handleToggle}
+            style={styles.summaryWrap}
+          >
+            {locationLabel ? (
               <View
-                key={`${chip.text}-${idx}`}
                 style={[
                   styles.summaryChip,
-                  isWarning
-                    ? { backgroundColor: colors.surface0, borderColor: colors.statusWarning }
-                    : isAccent && swatch
-                      ? { backgroundColor: swatch.bg, borderColor: swatch.border }
-                      : { backgroundColor: colors.surface0, borderColor: colors.border },
+                  { backgroundColor: colors.surface0, borderColor: colors.border },
                 ]}
               >
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.summaryChipText,
-                    {
-                      color: isWarning
-                        ? colors.statusWarning
-                        : isAccent && swatch
-                          ? swatch.fg
-                          : colors.foregroundMuted,
-                    },
-                  ]}
-                >
-                  {chip.text}
+                <Icon name="Hash" size={10} color={colors.foregroundMuted} />
+                <Text style={[styles.summaryChipText, { color: colors.foregroundMuted, fontFamily: "monospace" }]}>
+                  {locationLabel}
                 </Text>
               </View>
-            );
-          })}
-        </Pressable>
+            ) : null}
+            {summaryChips.map((chip, idx) => {
+              const isWarning = chip.tone === "warning";
+              const isAccent = chip.tone === "accent";
+              return (
+                <View
+                  key={`${chip.text}-${idx}`}
+                  style={[
+                    styles.summaryChip,
+                    isWarning
+                      ? { backgroundColor: colors.surface0, borderColor: colors.statusWarning }
+                      : isAccent && swatch
+                        ? { backgroundColor: swatch.bg, borderColor: swatch.border }
+                        : { backgroundColor: colors.surface0, borderColor: colors.border },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      styles.summaryChipText,
+                      {
+                        color: isWarning
+                          ? colors.statusWarning
+                          : isAccent && swatch
+                            ? swatch.fg
+                            : colors.foregroundMuted,
+                      },
+                    ]}
+                  >
+                    {chip.text}
+                  </Text>
+                </View>
+              );
+            })}
+          </Pressable>
+        ) : null
       ) : (
         <View style={[styles.body, { borderTopColor: colors.border }]}>
           <PlaceholderConfigFields
