@@ -25,6 +25,7 @@ import {
 import { PromptApplyModal } from "./apply-modal";
 import type { PromptLibrary } from "./library";
 import { PlaceholderConfigFields, PlaceholderEditorCard } from "./placeholder-editor";
+import { focusAndSelectTemplateInput, TemplateEditor } from "./template-editor";
 import {
   ActionButton,
   Chip,
@@ -38,17 +39,6 @@ import {
   type PlaceholderSwatch,
   type ThemeColors,
 } from "./ui";
-
-interface SelectionCapableInput {
-  focus?: () => void;
-  setSelectionRange?: (start: number, end: number) => void;
-  setSelection?: (start: number, end: number) => void;
-  scrollTop?: number;
-  scrollHeight?: number;
-  clientHeight?: number;
-}
-
-const TEMPLATE_LINE_HEIGHT = 21;
 
 const INSERT_BUTTONS: readonly { type: PlaceholderType; label: string; testID: string }[] = [
   { type: "text", label: "+ 填空", testID: "insert-placeholder-text" },
@@ -360,24 +350,6 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     flexShrink: 1,
   },
-  templateInputWide: {
-    flex: 1,
-    minHeight: 220,
-    paddingHorizontal: 13,
-    paddingVertical: 11,
-    fontSize: 13.5,
-    lineHeight: TEMPLATE_LINE_HEIGHT,
-    textAlignVertical: "top",
-    fontFamily: "monospace",
-  },
-  templateInputCompact: {
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    fontSize: 13.5,
-    lineHeight: TEMPLATE_LINE_HEIGHT,
-    textAlignVertical: "top",
-    fontFamily: "monospace",
-  },
   templateFooter: {
     flexDirection: "row",
     alignItems: "center",
@@ -408,8 +380,8 @@ const styles = StyleSheet.create({
   },
   lineNumber: {
     width: 24,
-    fontSize: 11,
-    lineHeight: 22,
+    fontSize: 12,
+    lineHeight: 26,
     fontFamily: "monospace",
     textAlign: "right",
     flexShrink: 0,
@@ -423,24 +395,24 @@ const styles = StyleSheet.create({
     rowGap: 4,
   },
   annotatedText: {
-    fontSize: 13,
-    lineHeight: 22,
+    fontSize: 15,
+    lineHeight: 26,
+    fontWeight: "500",
   },
   annotatedTokenPill: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
     marginHorizontal: 2,
     borderRadius: 5,
     borderWidth: 1,
   },
   annotatedTokenText: {
-    fontSize: 12,
-    lineHeight: 17,
-    fontFamily: "monospace",
-    fontWeight: "600",
+    fontSize: 14,
+    lineHeight: 20,
+    fontWeight: "700",
   },
   editorScrollCompact: {
     padding: 12,
@@ -599,48 +571,6 @@ function nextUniqueKey(base: string, existingKeys: ReadonlySet<string>): string 
   return `${base}_${Date.now()}`;
 }
 
-function focusAndSelectInput(
-  inputNode: unknown,
-  selection: TemplateSelection,
-  templateText: string,
-): void {
-  const target = inputNode as SelectionCapableInput | null;
-  if (!target) return;
-  target.focus?.();
-  if (typeof target.setSelectionRange === "function") {
-    target.setSelectionRange(selection.start, selection.end);
-  } else if (typeof target.setSelection === "function") {
-    target.setSelection(selection.start, selection.end);
-  }
-  if (
-    typeof target.scrollTop === "number" &&
-    typeof target.scrollHeight === "number" &&
-    typeof target.clientHeight === "number" &&
-    target.scrollHeight > target.clientHeight
-  ) {
-    const lineIdx = templateText.slice(0, selection.start).split("\n").length - 1;
-    const totalLines = Math.max(1, templateText.split("\n").length);
-    const byLineHeight = lineIdx * TEMPLATE_LINE_HEIGHT;
-    const byRatio = (lineIdx / totalLines) * target.scrollHeight;
-    const estimatedY = Math.max(byLineHeight, byRatio);
-    target.scrollTop = Math.max(0, estimatedY - target.clientHeight * 0.35);
-  }
-}
-
-function estimateCompactTemplateHeight(template: string): number {
-  if (!template) return 200;
-  const unitsPerLine = 40;
-  let visualLines = 0;
-  for (const rawLine of template.split("\n")) {
-    let units = 0;
-    for (let i = 0; i < rawLine.length; i++) {
-      units += rawLine.charCodeAt(i) > 0x7f ? 2 : 1;
-    }
-    visualLines += Math.max(1, Math.ceil(units / unitsPerLine));
-  }
-  return Math.max(200, (visualLines + 2) * TEMPLATE_LINE_HEIGHT + 24);
-}
-
 function scheduleAfterCommit(fn: () => void): void {
   if (typeof globalThis.requestAnimationFrame === "function") {
     globalThis.requestAnimationFrame(() => fn());
@@ -719,6 +649,7 @@ export function PromptManagerHub({
   const hostId = `screen:${host.id}`;
   const appliedParamRef = useRef<string | null>(null);
   const templateInputRef = useRef<NativeTextInput | null>(null);
+  const templateBackdropScrollRef = useRef<NativeScrollView | null>(null);
   const placeholderScrollRef = useRef<NativeScrollView | null>(null);
   const compactScrollRef = useRef<NativeScrollView | null>(null);
   const selectionRef = useRef<TemplateSelection | null>(null);
@@ -943,7 +874,9 @@ export function PromptManagerHub({
     }
 
     scheduleAfterCommit(() => {
-      focusAndSelectInput(templateInputRef.current, inserted.selection, inserted.template);
+      focusAndSelectTemplateInput(templateInputRef.current, inserted.selection, inserted.template, (y) => {
+        templateBackdropScrollRef.current?.scrollTo({ y, animated: false });
+      });
     });
   }
 
@@ -964,7 +897,9 @@ export function PromptManagerHub({
     }
 
     scheduleAfterCommit(() => {
-      focusAndSelectInput(templateInputRef.current, inserted.selection, inserted.template);
+      focusAndSelectTemplateInput(templateInputRef.current, inserted.selection, inserted.template, (y) => {
+        templateBackdropScrollRef.current?.scrollTo({ y, animated: false });
+      });
     });
   }
 
@@ -989,16 +924,20 @@ export function PromptManagerHub({
         : `已定位 ${occ.raw} · 第 ${occ.lineIndex + 1} 行`,
     );
 
+    const syncBackdrop = (y: number) => {
+      templateBackdropScrollRef.current?.scrollTo({ y, animated: false });
+    };
+
     if (layout.compact) {
       setModalPlaceholderKey(null);
       setCompactTemplateMode("edit");
       scheduleAfterCommit(() => {
         compactScrollRef.current?.scrollTo({ y: Math.max(0, templateCardOffsetRef.current - 8), animated: true });
-        focusAndSelectInput(templateInputRef.current, targetSelection, editor.template);
+        focusAndSelectTemplateInput(templateInputRef.current, targetSelection, editor.template, syncBackdrop);
       });
     } else {
       scheduleAfterCommit(() => {
-        focusAndSelectInput(templateInputRef.current, targetSelection, editor.template);
+        focusAndSelectTemplateInput(templateInputRef.current, targetSelection, editor.template, syncBackdrop);
       });
     }
   }
@@ -1135,11 +1074,6 @@ export function PromptManagerHub({
     analysis &&
       analysis.effectivePlaceholders.length > 0 &&
       analysis.effectivePlaceholders.every((item) => expandedKeys.has(item.key)),
-  );
-
-  const estimatedCompactHeight = useMemo(
-    () => estimateCompactTemplateHeight(editor?.template ?? ""),
-    [editor?.template],
   );
 
   const showList = layout.compact ? editor === null : !listCollapsed;
@@ -1533,27 +1467,20 @@ export function PromptManagerHub({
           )}
         </View>
       ) : (
-        <TextInput
-          ref={templateInputRef}
-          testID="prompt-editor-template"
-          accessibilityLabel="Prompt 模板正文"
-          placeholder={"输入模板正文，使用 {{变量名}} 插入占位符，行首使用 {{?行标识}} 定义可选行（行内可嵌套其他 {{占位符}}）。"}
-          placeholderTextColor={colors.foregroundMuted}
-          multiline
-          scrollEnabled={!layout.compact}
+        <TemplateEditor
+          inputRef={templateInputRef}
+          backdropScrollRef={templateBackdropScrollRef}
+          colors={colors}
+          compact={layout.compact}
+          platform={layout.platform}
           value={editor.template}
+          swatchMap={swatchMap}
+          activePlaceholderKey={activePlaceholderKey}
           onChangeText={(template) => {
             patchEditor({ template });
             setLocateNotice(null);
           }}
-          onSelectionChange={(event) => {
-            handleTemplateSelectionChange(event.nativeEvent.selection);
-          }}
-          style={[
-            layout.compact ? styles.templateInputCompact : styles.templateInputWide,
-            layout.compact ? { height: estimatedCompactHeight } : null,
-            { backgroundColor: colors.surface0, color: colors.foreground },
-          ]}
+          onSelectionChange={handleTemplateSelectionChange}
         />
       )}
 

@@ -402,6 +402,11 @@ test("Wide editor supports collapsible list, cursor-position insert, cursor-to-c
   assert.ok(findByTestId(renderer, "prompt-editor-inspector"));
   assert.ok(findByTestId(renderer, "prompt-manager-list-pane"));
 
+  // Web template editor renders synchronized bold/colored backdrop for recognized placeholders
+  assert.ok(findByTestId(renderer, "prompt-editor-highlight-backdrop"));
+  assert.equal(textOf(findByTestId(renderer, "editor-highlight-token-target")), "{{target}}");
+  assert.equal(textOf(findByTestId(renderer, "editor-highlight-token-include_tests")), "{{?include_tests}}");
+
   // Collapse template list pane on wide screen
   await act(async () => {
     findByTestId(renderer, "prompt-manager-toggle-list-btn").props.onPress();
