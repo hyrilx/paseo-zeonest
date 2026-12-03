@@ -13,8 +13,12 @@ import type { z } from "zod";
 type Host = { executable: string; agentDir: string; signal: AbortSignal };
 type CatalogRequest = { patterns: string[]; refresh?: string };
 type AuthRequest = { provider: string; action: "login" | "logout" };
-const unsupported = "订阅管理需要 npm 发行版的 Pi 1.5.2（宿主 PATH 中需有 Node.js）。也可以在宿主使用 pi auth login/logout 和 pi update --models。";
-const failures = { catalog: "无法读取订阅目录。请检查宿主 Pi 或稍后重试。", auth: "Pi 未完成订阅登录或登出。请重试，或在宿主使用 pi auth。" };
+type ApiKeySaveRequest = { provider: string; action: "apiKeySave"; apiKey: string; serverUrl?: string };
+type ApiKeyRemoveRequest = { provider: string; action: "apiKeyRemove" };
+type WorkerRequest = CatalogRequest | AuthRequest | ApiKeySaveRequest | ApiKeyRemoveRequest;
+
+const unsupported = "订阅与内置供应商管理需要 npm 发行版的 Pi 1.5.0+（宿主 PATH 中需有 Node.js）。也可以在宿主终端使用 pi auth login/logout 和 pi update --models。";
+const failures = { catalog: "无法读取 Pi 供应商目录。请检查宿主 Pi 或稍后重试。", auth: "Pi 未完成认证操作。请重试，或在宿主使用 pi auth。" };
 
 function boundedFile(path: string, size: number) {
   if (!statSync(path).isFile()) throw new Error(unsupported);
@@ -22,24 +26,56 @@ function boundedFile(path: string, size: number) {
   try { const out = Buffer.alloc(size); return out.toString("utf8", 0, readSync(fd, out, 0, size, 0)); }
   finally { closeSync(fd); }
 }
-export function subscriptionSdk(executable: string, path = process.env.PATH ?? ""): string {
+
+function supportedVersion(version: unknown): version is string {
+  if (typeof version !== "string") return false;
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].+)?$/.exec(version.trim());
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return (major === 1 && minor >= 5) || major === 2;
+}
+
+export function subscriptionSdkInfo(executable: string, path = process.env.PATH ?? ""): { entry: string; version: string } {
   try {
-    const paths = isAbsolute(executable) ? [executable] : executable.includes("/") || executable.includes("\\") ? [] : path.split(delimiter).filter(isAbsolute).map((base) => resolve(base, executable));
+    const paths = isAbsolute(executable)
+      ? [executable]
+      : executable.includes("/") || executable.includes("\\")
+        ? []
+        : path.split(delimiter).filter(isAbsolute).map((base) => resolve(base, executable));
     const found = paths.find((item) => { try { accessSync(item, constants.X_OK); return statSync(item).isFile(); } catch { return false; } });
     if (!found) throw new Error(unsupported);
     const file = realpathSync(found);
     const shim = boundedFile(file, 2048).match(/^#![^\n]*\n# aube-bin-shim v2 target=([^\r\n]+)/);
     const cli = shim?.[1] ? realpathSync(resolve(dirname(file), shim[1])) : file;
-    for (const root of [dirname(dirname(cli)), dirname(dirname(dirname(cli)))]) {
+    const candidates: string[] = [];
+    let current = dirname(cli);
+    for (let depth = 0; depth < 4; depth += 1) {
+      candidates.push(current);
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+    for (const root of candidates) {
       const manifestPath = resolve(root, "package.json");
       if (!existsSync(manifestPath)) continue;
-      const manifest = JSON.parse(boundedFile(manifestPath, 16384));
-      if (manifest.name !== "@earendil-works/pi-coding-agent" || manifest.version !== "1.5.2" || manifest.exports?.["."]?.import !== "./dist/index.js") continue;
-      if (typeof manifest.bin?.pi !== "string" || ![resolve(root, manifest.bin.pi), resolve(root, "dist/cli.js")].includes(cli)) continue;
-      return realpathSync(resolve(root, "dist/index.js"));
+      const manifest = JSON.parse(boundedFile(manifestPath, 32768));
+      if (manifest.name !== "@earendil-works/pi-coding-agent" || !supportedVersion(manifest.version)) continue;
+      if (manifest.exports?.["."]?.import !== "./dist/index.js") continue;
+      const validBins = [
+        typeof manifest.bin?.pi === "string" ? resolve(root, manifest.bin.pi) : "",
+        resolve(root, "dist/cli.js"),
+        resolve(root, "dist/bundle/cli.js"),
+      ].filter(Boolean);
+      if (!validBins.includes(cli)) continue;
+      return { entry: realpathSync(resolve(root, "dist/index.js")), version: manifest.version };
     }
   } catch { /* not a supported Pi installation */ }
   throw new Error(unsupported);
+}
+
+export function subscriptionSdk(executable: string, path = process.env.PATH ?? ""): string {
+  return subscriptionSdkInfo(executable, path).entry;
 }
 
 function terminate(child: ChildProcess) {
@@ -48,10 +84,11 @@ function terminate(child: ChildProcess) {
     else child.kill("SIGKILL");
   } catch { /* already exited */ }
 }
-function invoke<T>(host: Host, request: CatalogRequest | AuthRequest, receive?: (message: Record<string, unknown>, child: ChildProcess) => void): Promise<T> {
-  const entry = subscriptionSdk(host.executable);
+
+function invoke<T>(host: Host, request: WorkerRequest, receive?: (message: Record<string, unknown>, child: ChildProcess) => void): Promise<T> {
+  const { entry, version } = subscriptionSdkInfo(host.executable);
   const auth = "action" in request;
-  if (host.signal.aborted) throw new Error("订阅操作已取消。");
+  if (host.signal.aborted) throw new Error("操作已取消。");
   const cwd = mkdtempSync(resolve(tmpdir(), "zeonest-pi-subscription-"));
   return new Promise<T>((resolveValue, reject) => {
     const env = { ...process.env, PI_CODING_AGENT_DIR: host.agentDir, NODE_OPTIONS: "" };
@@ -62,21 +99,21 @@ function invoke<T>(host: Host, request: CatalogRequest | AuthRequest, receive?: 
       });
     } catch { rmSync(cwd, { recursive: true, force: true }); reject(new Error(unsupported)); return; }
     let settled = false;
-    const failure = auth ? failures.auth : failures.catalog;
+    const defaultFailure = auth ? failures.auth : failures.catalog;
     const abort = () => {
       if (child.connected) child.send({ type: "cancel" }, () => {});
       clearTimeout(timer);
       timer = setTimeout(() => settle(false), 750);
     };
-    let timer = setTimeout(abort, auth && request.action === "login" ? 5 * 60_000 : 24_000);
+    let timer = setTimeout(abort, auth && request.action === "login" ? 5 * 60_000 : 28_000);
     timer.unref();
-    const settle = (ok: boolean, value?: T) => {
+    const settle = (ok: boolean, value?: T, errorMessage?: string) => {
       if (settled) return;
       settled = true; clearTimeout(timer); host.signal.removeEventListener("abort", abort);
       terminate(child);
       rmSync(cwd, { recursive: true, force: true });
       if (ok) resolveValue(value as T);
-      else reject(new Error(failure));
+      else reject(new Error(errorMessage || defaultFailure));
     };
     host.signal.addEventListener("abort", abort, { once: true });
     child.on("error", () => settle(false));
@@ -84,14 +121,24 @@ function invoke<T>(host: Host, request: CatalogRequest | AuthRequest, receive?: 
     child.on("message", (message) => {
       if (settled || !isObject(message)) return;
       if (message.type === "done") settle(true, message.value as T);
-      else if (message.type === "failed") settle(false);
+      else if (message.type === "failed") settle(false, undefined, typeof message.error === "string" ? message.error : undefined);
       else receive?.(message, child);
     });
-    child.send({ type: "start", entry, agentDir: host.agentDir, request }, (error) => { if (error) settle(false); });
+    child.send({ type: "start", entry, version, agentDir: host.agentDir, request }, (error) => { if (error) settle(false); });
   });
 }
 
-export function loadSubscriptions(host: Host, request: CatalogRequest) { return invoke<SubscriptionCatalog>(host, request); }
+export function loadSubscriptions(host: Host, request: CatalogRequest) {
+  return invoke<SubscriptionCatalog>(host, request);
+}
+
+export function saveProviderApiKey(host: Host, provider: string, apiKey: string, serverUrl?: string) {
+  return invoke<{ success: boolean; refreshFailed?: boolean }>(host, { action: "apiKeySave", provider, apiKey, serverUrl });
+}
+
+export function removeProviderApiKey(host: Host, provider: string) {
+  return invoke<{ success: boolean }>(host, { action: "apiKeyRemove", provider });
+}
 
 const bounded = (value: unknown, limit: number) => typeof value === "string" ? value.slice(0, limit).replace(/[\x00-\x1f\x7f]/g, " ") : "";
 function loginUrl(value: unknown) {

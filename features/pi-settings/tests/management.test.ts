@@ -3,9 +3,9 @@ import test from "node:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { completedModel, inspectPackage, installedGitHead, parseCatalog, parseMcpProbe } from "../server/inspect";
-import { validateConfig } from "../shared/config";
-import { canCheckPackage, codemodeToolRules, customModels, mergeMcpImport, npmName, resolveCodemode } from "../shared/management";
+import { completedModel, inspectPackage, installedGitHead, parseCatalog, parseMcpProbe, buildModelsEndpoint, parseDiscoveredModels, searchSkillsSh } from "../server/inspect";
+import { normalizePluginSource, skillInstructionsBody, validateConfig } from "../shared/config";
+import { applyToolPreset, canCheckPackage, codemodeToolRules, customModels, mergeMcpImport, npmName, pruneStalePatterns, resolveBuiltinTools, resolveCodemode, setBuiltinToolEnabled, staleModelPatterns, toggleProviderModels } from "../shared/management";
 
 test("parses a Pi catalog without forwarding warnings or credentials", () => {
   assert.deepEqual(parseCatalog("unrelated\nprovider   model         context  max-out  thinking  images\nlocal      model with space   1.2M     8K       yes       no\nsecret warning\n"), [
@@ -75,4 +75,52 @@ test("compares unpinned package metadata only via fixed public endpoints", async
   assert.deepEqual(await inspectPackage("npm:pi-demo", root, "2.0.0", signal), { state: "current", installed: "2.0.0", remote: "2.0.0" });
   for (const source of ["git:github.com/owner/pi-demo@main", "git:https://elsewhere.test/owner/pi-demo", "npm:pi-demo@latest"]) assert.equal(canCheckPackage(source), false);
   assert.deepEqual(fetch.mock.calls.map((call) => call.arguments[0]), ["https://api.github.com/repos/owner/pi-demo/commits/HEAD", "https://registry.npmjs.org/pi-demo/latest"]);
+});
+
+test("toggles provider models in bulk, detects stale patterns, and resolves built-in tools", () => {
+  const catalog = {
+    providers: [{ id: "openai", name: "OpenAI", connected: true }],
+    models: [
+      { provider: "openai", id: "gpt-4.1", context: "128000", contextWindow: 128000, maxOutput: "16384", reasoning: false, images: true },
+      { provider: "openai", id: "o3", context: "200000", contextWindow: 200000, maxOutput: "100000", reasoning: true, images: true },
+      { provider: "anthropic", id: "claude-sonnet", context: "200000", contextWindow: 200000, maxOutput: "8192", reasoning: true, images: true },
+    ],
+    rules: [
+      { pattern: "openai/*", matches: [{ ref: "openai/gpt-4.1" }, { ref: "openai/o3" }] },
+      { pattern: "gone/model", matches: [] },
+    ],
+    refreshFailed: false,
+  };
+  assert.deepEqual(staleModelPatterns(catalog, ["openai/*", "gone/model"]), ["gone/model"]);
+  assert.deepEqual(pruneStalePatterns(catalog, ["openai/*", "gone/model"]), ["openai/*"]);
+  assert.deepEqual(toggleProviderModels(catalog, [], "openai", false), ["anthropic/claude-sonnet"]);
+  assert.throws(() => toggleProviderModels(catalog, ["anthropic/claude-sonnet"], "anthropic", false), /至少保留一个/);
+
+  assert.deepEqual(resolveBuiltinTools(undefined), ["read", "bash", "edit", "write"]);
+  assert.deepEqual(setBuiltinToolEnabled(undefined, "grep", true), ["read", "grep", "edit", "write", "bash"]);
+  assert.deepEqual(applyToolPreset(["+codemode"], "read-only"), ["read", "grep", "find", "ls", "+codemode"]);
+  assert.equal(normalizePluginSource("$ pi install npm:pi-lens"), "npm:pi-lens");
+  assert.equal(skillInstructionsBody("---\nname: demo\ndescription: x\n---\n# demo\n\nBody text", "demo"), "Body text");
+});
+
+test("builds upstream model discovery endpoints, parses model capabilities, and queries skills.sh", async (t) => {
+  assert.equal(buildModelsEndpoint("https://api.example.com").toString(), "https://api.example.com/v1/models");
+  assert.equal(buildModelsEndpoint("https://api.example.com/v1/").toString(), "https://api.example.com/v1/models");
+  assert.equal(buildModelsEndpoint("https://generativelanguage.googleapis.com", "google-generative-ai").toString(), "https://generativelanguage.googleapis.com/v1beta/models");
+
+  const parsed = parseDiscoveredModels({
+    data: [{ id: "deepseek-r1", name: "DeepSeek R1", context_length: 131072, max_output_tokens: 8192, reasoning: true, input_modalities: ["text", "image"], supported_efforts: ["low", "high"] }],
+  });
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0]!.contextWindow, 131072);
+  assert.equal(parsed[0]!.maxTokens, 8192);
+  assert.equal(parsed[0]!.reasoning, true);
+  assert.deepEqual(parsed[0]!.input, ["text", "image"]);
+  assert.equal(parsed[0]!.thinkingLevelMap?.minimal, null);
+
+  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({
+    skills: [{ id: "owner/repo/demo", name: "demo", source: "owner/repo", installs: 2500 }],
+  })));
+  const skills = await searchSkillsSh("demo", new AbortController().signal);
+  assert.deepEqual(skills, [{ package: "owner/repo@demo", name: "demo", installs: "2.5K 次安装", url: "https://skills.sh/owner/repo/demo" }]);
 });

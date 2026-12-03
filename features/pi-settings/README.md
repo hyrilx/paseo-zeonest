@@ -1,91 +1,29 @@
 # Pi 设置
 
-在 Paseo 侧边栏或 Command Center 打开「Pi 设置」，管理选定宿主上的 Pi 原生配置。Zeonest 的子功能配置入口只管理本插件的偏好，例如 agent 目录、Pi 可执行文件和 diff 确认。子功能默认关闭；关闭时仍可编辑这些偏好。启停侧边栏与 Command Center 入口需要重载 Zeonest。
+在 Paseo 侧边栏或 Command Center 打开「Pi 设置」，管理选定宿主上的 Pi 原生配置。Zeonest 的子功能配置入口使用 Paseo 原生宿主设置（`zeonest-pi-settings`），保存本插件偏好（agent 目录、Pi 可执行文件、写入前 diff 确认），各 Paseo 宿主彼此独立、不污染 Pi 配置目录。子功能默认关闭；关闭时仍可编辑这些偏好。启停侧边栏与 Command Center 入口需要重载 Zeonest。
 
-原生 MCP 配置和托管 npm/git 包面向 **Pi 1.2.0+**。模型请求和 MCP 连接检查使用宿主的 Pi CLI；订阅管理需要能从配置的可执行文件定位到 **Pi 1.5.2 npm 安装目录**。Paseo SDK 保持 **0.15.4**。页面中的目录覆盖不改变 Paseo 启动 Pi 时使用的环境变量。
+原生 MCP 配置和托管 npm/git 包面向 **Pi 1.2.0+**。模型测试和 MCP 连接检查使用宿主的 Pi CLI；内置供应商目录、OAuth 订阅与 API Key 凭据管理支持 **Pi 1.5.0+**（含 Pi 1.7.0 `dist/bundle/cli.js` 布局）。Paseo SDK 保持 **0.15.4**。页面中的目录覆盖不改变 Paseo 启动 Pi 时使用的环境变量。
 
 ## 页面能力
 
-参考 [agegr/pi-web](https://github.com/agegr/pi-web) `1e5357377a5a4f3055a941399530502ecc84232d` 的设置页。宽屏左侧搜索和选条目，右侧编辑详情；compact 下先看列表，进入详情后可返回。底部始终可保存，模型、技能、插件和 MCP 之间切换时保留未保存的配置草稿。界面使用 Paseo、React Native 和宿主主题。
+对标 [agegr/pi-web](https://github.com/agegr/pi-web) 设置面板交互与能力，采用单行紧凑顶栏、分组侧边栏、自动选中首项、底部固定操作栏与 Paseo 原生主题。宽屏为左列表右详情，compact 下为两级导航（带详情返回头）。跨页签切换保留未保存草稿，底部统一审阅 diff 后保存。
 
 | 分区 | 能力 |
 | --- | --- |
-| 配置范围 | 在右上角选择全局或项目。选择器显示工作区名称和实际目录，写入 worktree 时不改主仓库配置 |
-| 模型 | 搜索目录、设置默认模型、编辑启用范围、发送固定测试请求。可刷新订阅目录、登录或退出订阅、逐个切换模型和覆盖上下文窗口。自定义模型可编辑协议、地址、请求头、图片限制、兼容选项和思考等级映射；订阅模型可编辑 Pi 支持的覆盖项 |
-| 技能 | 在列表筛选、批量启停或检查筛选结果所属包的更新；预览、编辑 `SKILL.md` 和设置自动调用。从「添加技能」搜索或安装包、引用本地路径 |
-| 插件 | 查看包版本、资源和加载规则，在当前范围单个或批量检查版本，预检安装、更新、卸载与启停；管理本地扩展和 Pi 内置扩展。从「添加插件」查找、按源安装或引用本地路径 |
-| MCP | 从「添加 MCP 服务器」手动配置或合并导入 JSON；在列表筛选状态，在详情编辑传输、认证和暴露规则，测试已保存并启用的全局服务器。代码模式提供启动策略、工具模式、内联预算和 MCP 按需启用设置，不检测宿主沙箱 |
+| 配置范围 | 顶栏右侧快速切换全局或项目工作区，写入 worktree 时仅修改该目录 `.pi/`，不影响主仓库 |
+| 常规 | 配置默认模型与思考等级、`defaultTools` 内置工具预设与单选开关、`steeringMode` / `followUpMode` 消息队列模式、`compaction` 上下文压缩参数，以及原始 JSON/JSONC 快捷入口 |
+| 模型 | 打开即自动加载 Pi 运行时供应商目录（OAuth 订阅、内置 API Key 供应商及 `models.json` 自定义供应商）。支持 `enabledModels` 顶部状态条与失效规则清理；通过「添加供应商」弹窗统一接入自定义端点、OAuth 订阅与内置 API Key（含 `llama.cpp` 路由 URL）；自定义供应商支持重命名、从上游 `/models` 端点发现并批量导入模型；自定义模型作为侧边栏子节点独立编辑费率、能力与高级选项，支持排序、设为默认与连通测试 |
+| 技能 | 侧边栏按项目/全局/包内分组，带整组启停开关与启用优先排序；选中技能自动渲染 `SKILL.md` Markdown 说明并支持切换原文与编辑源文件；支持配置自动调用（`disable-model-invocation`）、检查更新，以及从 `skills.sh`、npm/Git Pi 包或本地路径添加技能 |
+| 插件 | 侧边栏清晰区分「Pi 内置扩展」、「独立扩展」与「托管包」（包内扩展归属包详情，不再重复刷屏）。包详情展示状态、版本、描述、资源计数（扩展/技能/提示词/主题）、分组资源列表与筛选规则；支持自动剥离 `pi install` 前缀粘贴安装、npm 搜索、检查与更新、启停与卸载 |
+| MCP | 侧边栏置顶「代码模式（Code Mode）」状态入口，下方展示分组服务器与整组开关；「添加 MCP 服务器」默认提供智能粘贴导入（支持 HTTP URL、stdio 命令、`pi/claude/codex/gemini mcp add` 及 Claude/Cursor/VS Code/Zed/Pi JSON 与 Markdown 代码块，自动转义非 Pi 字面量并提示明文凭据），同时保留手动表单与工具探测、单工具暴露规则配置 |
 
-Pi **不支持项目级 `models.json`**。项目范围只编辑模型默认值、思考等级和启用范围，供应商文件仅在全局范围可编辑。项目 MCP 同名完整配置替换全局配置；没有传输字段的项目条目只覆盖 `enabled`、`exposure`、`toolExposure`。
+## 文件与安全边界
 
-资源发现读取 Pi 约定目录、配置路径/glob、包的 `pi` 清单或约定资源目录、`~/.agents/skills` 及工作区到仓库根之间的 `.agents/skills`。不会加载扩展工厂或调用 Pi 的可执行资源加载器。支持资源 `!glob`、`+exact-path`、`-exact-path`，以及包资源筛选；项目同身份包覆盖全局包，`autoload:false` 的项目筛选作为增量。扫描有数量/深度上限，异常会以警告显示，不能当作完整的运行时资源报告。
-
-页面顶部的配置警告默认折叠，显示总数和首条的两行摘要。点击「展开全部」后可滚动查看完整列表，列表最高为宽屏 240、compact 180 个布局单位；点击「收起」恢复摘要。切换配置范围或 agent 目录后恢复折叠。操作失败的错误提示仍单独显示。
-
-## 文件与配置生效
-
-自动发现全局目录：宿主进程 `PI_CODING_AGENT_DIR`，否则 `~/.pi/agent`。可在 Zeonest 的 Pi 设置功能偏好中用绝对路径或 `~/` 覆盖。
-
-- 全局：`<agent-dir>/settings.json`、`models.json`、`mcp.json`。
-- 项目：`<workspace>/.pi/settings.json`、`.pi/mcp.json`。
-- 技能编辑：用户当前选择、重新发现并校验过的源 SKILL.md。**编辑全局/包内技能影响使用该文件的所有项目**；仅希望项目停用时应使用「在当前范围加载此资源」，不要修改自动调用属性。
-- 页面偏好：`<自动发现的默认 agent-dir>/zeonest-pi-settings.json`，不随目录覆盖搬迁。保存 diff 开关、可执行文件和停用包的原始筛选备份，不向 Pi settings.json 添加 UI 字段。
-- 包文件：全局或项目对应的 `npm/`、`git/` 目录，使用 Pi 原生托管布局。本地路径资源只管理引用，不删除它们的源目录。
-
-保存不会重启 daemon、中断 agent、自动信任项目或重新加载正在运行的 Pi 会话。之后在 Pi 中 `/reload` 或启动新会话，具体生效方式仍由 Pi 决定。项目配置只有在 Pi 认为该项目受信任时才加载；打开本页或写入配置不等于授予该信任。
-
-settings/models 使用 JSONC 属性编辑保留无关字段、注释、缩进和换行；显式编辑原始文本按审阅过的字节写入。**mcp.json 必须使用 Pi 支持的标准 JSON**，不接受注释、BOM 或尾随逗号。无效文件显示错误及原文，不静默替换为空对象；不可读、过大或不安全的路径禁止写入。
-
-## diff 与写入流程
-
-正式配置文件编辑经过 `prepare → preview → commit`，包括普通保存、资源开关、技能内容、供应商/MCP 编辑、包声明及功能偏好。订阅登录、退出和目录刷新单独确认，由 Pi SDK 写入认证和目录缓存，不经过配置 diff。
-
-1. 读取文件与内容 revision，解析并校验新内容；准备阶段不改正式配置。
-2. 服务端保存精确的新旧文本，返回文件路径、unified diff、增删行数和一个随机确认 token。弹窗默认收起完整 diff；查看前请确认没有共享屏幕，以免显示密钥。
-3. diff 二次确认默认开启。关闭它本身仍按**旧设置**确认；关闭后自动提交相同预检产生的 token，不绕过路径和并发校验。
-4. 应用前再次检查目录、符号链接、文件 revision 和安装树内容指纹。其他客户端/进程已经修改文件时拒绝覆盖，保留草稿让用户重新读取。
-5. 正式配置采用同目录临时文件与原子 rename；全局配置使用 0600，已有项目文件保留权限。多文件/安装树发生可捕获的中途失败时尝试回滚；回滚不覆盖后来出现的外部改动，不能完整回滚时明确报告需人工恢复的路径。
-
-预览有效期 20 分钟，最多 8 项；取消、过期及正常插件关闭会清理暂存。普通文本上限 1 MiB，完整配置 diff 上限 2 MB。全局和配置根允许显式设置的目录链接，但配置文件链接不能离开授权根；项目 `.pi` 不能链接出工作区。包暂存拒绝指向安装树之外的链接、特殊文件和超过限制的安装目录（10 万项、总计 512 MiB、单文件 64 MiB）。
-
-配置文件与安装目录不是一个跨文件系统事务；系统崩溃或强制终止时不承诺整体原子性。Zeonest 写入者通过临时目录中的 canonical-path 锁互斥，Pi CLI 和外部编辑器不参与这把锁，极窄的外部写入竞态仍然存在。异常退出后可检查目标目录中的 `.zeonest-backup-*` 和 `.zeonest-incoming-*`，确认没有活动操作后再人工恢复/清理；不要盲目删除其他进程的锁。
-
-## 联网安装和安全边界
-
-安装、准备更新和卸载在临时目录运行宿主的 Pi 包命令。它们只把所选包声明及对应托管安装目录放入暂存 agent，使用空项目目录；不会复制 auth.json、mcp-auth.json 或加载全局扩展。
-
-- 使用 argv 数组执行，不经 shell；只接受 `npm:`、`git:` 和 HTTPS Git 源。不会调用 Pi 自更新命令。
-- npm 生命周期脚本通过命令参数及环境变量禁用；不使用用户 settings.json 中的自定义 npm wrapper。
-- Git 安装/更新重新克隆目标仓库，不执行旧安装目录中的 Git hooks 或本地仓库配置。
-- 完成下载后展示 Pi 配置文件及 npm 根 manifest/lockfile 的完整文本 diff；下载的代码、依赖和 Git 元数据以安装目录增/删/改数量汇总，**不是逐个代码文件审计**。
-- 确认后才提升安装目录并写入包声明。取消不会修改正式 Pi 配置或安装目录。固定 npm 版本不会隐式跳到最新版；需要改源版本后重新安装。
-- 进程默认限时 3 分钟；插件关闭时终止操作，POSIX 系统同时终止子进程组。
-
-暂存是写入流程隔离，**不是安全沙箱**。Pi/npm/git 仍具有 daemon 用户的系统权限，可能访问宿主的 registry/Git 凭据和网络。下载的插件/技能在未来由 Pi 加载时也拥有 Pi 的完整权限。需要安装脚本的包可能无法工作，本页面不会自动降级成执行脚本。
-
-「搜索 npm」和「检查版本」只读取公共元数据。npm 返回未固定版本的包的最新版；未固定的公共 GitHub 源比较本地 HEAD 和默认分支提交。检查不下载包、不执行 Git、不使用私有注册表凭据。技能按其所属包检查，同一包只查一次；本地路径、固定版本和其他 Git 源没有远端比较结果。npm 搜索只返回带 `pi-package` 关键词的包。旧式 npm 全局安装目录显示为未托管，本页不会卸载其中的包。
-
-### 运行检查与认证
-
-- 读取目录使用宿主 Pi 的已保存配置和认证，不发送模型请求。Pi 解析凭据时可能执行配置中的 `!command`。测试模型只发送固定提示词，可能产生费用；不会发送工作区上下文或加载扩展。
-- MCP 测试只读取选中的已保存、已启用的全局条目。测试在临时目录运行 Pi，可能执行 stdio 命令或连接 HTTP 地址，只列出工具，不调用工具，也不复用 `mcp-auth.json`。依赖 OAuth 登录状态或工作目录相对路径的服务，请用实际会话中的 Pi CLI 验证。项目 MCP 不在页面内运行。
-- 订阅目录初次读取不发送模型消息；刷新会请求选中的供应商，Pi 可能更新 OAuth 凭据。在全局范围可启动 Pi 原生 OAuth 登录，根据提示打开浏览器、输入设备代码或提交回调；退出只移除所选供应商保存的 OAuth 凭据。Zeonest 不返回 access/refresh token，不覆盖现有 API Key 凭据。当前使用的 Pi 安装不受支持时，可在宿主用 `pi auth` 管理连接。
-- 订阅模型沿用 Pi 的启用范围：空列表或无匹配代表全部可用；页面会阻止停用最后一个模型。停用 glob 命中的单个模型时，该规则会转为仍启用模型的精确项，并保留已解析的思考等级；之后新增的模型不会自动加入该规则。项目可修改模型范围，但订阅连接和上下文覆盖属于全局配置。
-- MCP OAuth 登录仍由 Pi CLI/TUI 管理。页面只编辑 OAuth 客户端参数和凭据引用。
-
-## 代码入口
-
-- `client/index.ts`：可关闭的原生侧边栏、screen、Command Center 注册。
-- `client/settings.tsx`：独立的 Zeonest 子功能偏好入口。
-- `client/page.tsx`、`client/layout.tsx`、`client/components.tsx`：设置页布局、草稿、保存与 diff 弹窗。
-- `client/models.tsx`、`client/entity.tsx`、`client/resources.tsx`：模型、供应商/MCP 与资源编辑界面。
-- `server/settings.ts`：始终可用的配置 RPC，惰性创建服务并清理资源。
-- `server/service.ts`、`server/files.ts`、`server/discovery.ts`：配置预检与提交、文件事务、资源发现与包暂存。
-- `server/inspect.ts`：运行 Pi 检查和读取 npm/GitHub 公共元数据。
-- `client/subscriptions.tsx`、`server/subscriptions.ts`、`server/subscription-worker.ts`：通过宿主 Pi SDK 读取或刷新订阅目录、处理 OAuth。
-- `shared/`：RPC/schema 和纯配置文本处理；不依赖壳或其他子功能。
-
-运行依赖 `diff`、`jsonc-parser`、`minimatch`、`yaml` 随 bundle 打包；React/Paseo/Zod 保持宿主 external。React test renderer 仅用于功能 UI 行为测试，不进入运行包。
+- 全局目录默认自动发现 `PI_CODING_AGENT_DIR` 或 `~/.pi/agent`，可在 Zeonest「Pi 设置插件」偏好中按宿主独立覆盖。
+- 配置文件读写保持 `prepare → preview → commit` 预检、版本 revision 校验、同目录原子写入、符号链接边界校验、多文件回滚与包暂存隔离（禁用 npm 生命周期脚本）。
+- 插件偏好由 Paseo 原生 `defineSettings("zeonest-pi-settings")` 托管；停用包时的筛选规则备份仅在需要时写入当前有效 `<agentDir>/zeonest-pi-settings.json`。
+- OAuth 订阅与内置 API Key 凭据由隔离 worker 通过宿主 Pi SDK `ModelRuntime` 写入 `auth.json`，不向客户端回传敏感 token。
+- 保存配置不会重启 Paseo daemon 或中断当前会话；请在 Pi 会话中执行 `/reload` 或开启新会话生效。
 
 ## 验证
 
@@ -93,13 +31,7 @@ settings/models 使用 JSONC 属性编辑保留无关字段、注释、缩进和
 npm run check
 npm pack --dry-run --ignore-scripts
 
-# 可选的真实 Pi CLI/SDK 契约测试（临时 agent，测试服务均在本地）
-ZEONEST_PI_CLI=/absolute/path/to/pi/dist/cli.js \
+# 可选：真实 Pi CLI / SDK 契约测试（使用隔离临时目录与本地 mock 服务）
+ZEONEST_PI_CLI=/path/to/@earendil-works/pi-coding-agent/dist/bundle/cli.js \
   node --import tsx --test features/pi-settings/tests/{inspect-cli,package-cli,subscriptions}.test.ts
 ```
-
-自动化覆盖配置预检/diff/确认、取消与冲突拒写、作用域隔离、资源规则、包暂存与回滚，以及模型选择、技能批量操作、npm 搜索、MCP 测试和导入的界面交互。
-
-在 macOS / Pi 1.5.2 上，以隔离配置验证了真实 CLI 的模型目录、固定模型请求、stdio MCP 工具发现和包安装、更新、卸载，以及真实 SDK 的订阅目录读取和模型范围解析。登录、刷新和退出使用模拟供应商验证，未连接真实订阅或使用日常 Pi 配置。未设置 `ZEONEST_PI_CLI` 时，常规检查跳过三项真实 CLI/SDK 测试。
-
-已用独立浏览器预览检查宽屏、compact、明暗主题和模拟失败状态。**未安装、启用或重载插件，未在真实 Paseo 宿主验收。**

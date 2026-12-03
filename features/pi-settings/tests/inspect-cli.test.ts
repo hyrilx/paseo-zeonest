@@ -58,6 +58,9 @@ rl.on("line", (line) => {
   assert.equal(sent.length, 1);
   const body = JSON.stringify(sent[0]); assert.match(body, /Reply with OK only\./); assert.doesNotMatch(body, /DO_NOT_SEND_SAVED_/);
   const mcpInput = { ...input, revision: revision("mcp") };
-  assert.deepEqual(await service.testMcp({ ...mcpInput, name: "chosen" }), { state: "connected", tools: ["fixture_status"] });
+  const mcpResult = await service.testMcp({ ...mcpInput, name: "chosen" });
+  assert.equal(mcpResult.state, "connected");
+  assert.deepEqual(mcpResult.tools, ["fixture_status"]);
+  assert.equal(typeof mcpResult.elapsedMs, "number");
   await assert.rejects(service.testMcp({ ...mcpInput, name: "disabled" }), /只可检查已保存并启用/);
 });

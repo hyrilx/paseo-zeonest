@@ -1,70 +1,175 @@
-import { useEffect, useRef, useState } from "react";
-import type { PluginSettingsScreenContribution, PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { useRpc } from "@getpaseo/plugin/client";
-import { ScrollView, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { useEffect, useState } from "react";
+import type { PluginSettingsScreenContribution, PluginSurfaceProps, SettingsState } from "@getpaseo/plugin/client";
+import { useRpc, useSettings } from "@getpaseo/plugin/client";
+import { ScrollView, SettingsAction, SettingsCard, SettingsInput, SettingsSection, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
-import { commitChanges, discardChanges, prepareChanges, readPreferences, type ConfigDocument, type Preview } from "../shared/contracts";
-import { parseObject, setProperty } from "../shared/config";
-import { Button, CodeInput, DiffModal } from "./components";
-import { Caption, Field, Heading, row } from "./layout";
+import { readPreferences } from "../shared/contracts";
+import { piHostPreferences, piHostPreferencesSchema, type PiHostPreferences } from "../shared/settings";
+import { Caption } from "./layout";
 
-export function PiPluginPreferences(props: PluginSurfaceProps) { return <Preferences key={props.host.id} {...props} />; }
-function Preferences({ theme }: PluginSurfaceProps) {
-  const read = useRpc(readPreferences); const prepare = useRpc(prepareChanges); const commit = useRpc(commitChanges); const discard = useRpc(discardChanges);
-  const [doc, setDoc] = useState<ConfigDocument>(); const [defaultDir, setDefaultDir] = useState(""); const [text, setText] = useState("");
-  const [busy, setBusy] = useState(false); const [preview, setPreview] = useState<Preview | null>(null);
-  const [error, setError] = useState<string | null>(null); const [notice, setNotice] = useState(""); const [raw, setRaw] = useState(false);
-  const alive = useRef(false); const pending = useRef<string | null>(null); const running = useRef(false);
-  const message = (e: unknown) => e instanceof Error ? e.message : "操作失败，请重试。";
-  async function load() {
-    try { const result = await read({}); if (alive.current) { setDoc(result.document); setText(result.document.text); setDefaultDir(result.defaultAgentDir); setRaw(!!result.document.error); } }
-    catch (e) { if (alive.current) setError(message(e)); }
+type ReadyState = Extract<SettingsState<typeof piHostPreferencesSchema>, { status: "ready" }>;
+
+function PreferencesForm({
+  state,
+  defaultDir,
+  theme,
+  save,
+  saving,
+}: {
+  state: ReadyState;
+  defaultDir: string;
+  theme: PluginSurfaceProps["theme"];
+  save(values: PiHostPreferences, revision: string): Promise<void>;
+  saving: boolean;
+}) {
+  const [revision] = useState(state.revision);
+  const [agentDir, setAgentDir] = useState(state.values.agentDir);
+  const [piExecutable, setPiExecutable] = useState(state.values.piExecutable);
+  const [confirmDiff, setConfirmDiff] = useState(state.values.confirmDiff);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const dirty = agentDir !== state.values.agentDir || piExecutable !== state.values.piExecutable || confirmDiff !== state.values.confirmDiff;
+
+  async function onSave() {
+    setError(null);
+    setNotice(null);
+    const trimmedDir = agentDir.trim();
+    const trimmedExe = piExecutable.trim() || "pi";
+    if (trimmedDir && !trimmedDir.startsWith("/") && !trimmedDir.startsWith("~/") && !/^[A-Za-z]:[\\/]/.test(trimmedDir)) {
+      setError("Pi agent 目录必须是绝对路径或以 ~/ 开头，留空使用宿主默认目录。");
+      return;
+    }
+    if (/[\r\n\u0000]/.test(trimmedExe)) {
+      setError("Pi 可执行文件路径包含非法字符。");
+      return;
+    }
+    try {
+      await save({ agentDir: trimmedDir, piExecutable: trimmedExe, confirmDiff }, revision);
+      setNotice("偏好已保存并立即生效。各 Paseo 宿主的偏好彼此独立。");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "保存偏好失败，请刷新后重试。");
+    }
   }
-  useEffect(() => {
-    alive.current = true; void load();
-    return () => { alive.current = false; if (pending.current) void discard({ token: pending.current }).catch(() => {}); };
-  }, [read, discard]);
-  let data;
-  try { data = parseObject(text); } catch { data = {}; }
-  const locked = !doc || doc.revision === "unreadable" || busy || !!preview;
-  function field(key: string, value: unknown) { setText((current) => setProperty(current, [key], value)); setNotice(""); }
-  async function apply(plan: Preview, confirmed: boolean) {
-    const result = await commit({ token: plan.token, confirmed });
-    pending.current = null;
-    if (alive.current) { setPreview(null); setNotice(result.message); await load(); }
-  }
-  async function run(action: () => Promise<void>) {
-    if (running.current) return;
-    running.current = true; setBusy(true); setError(null);
-    try { await action(); } catch (e) { if (alive.current) setError(message(e)); }
-    finally { running.current = false; if (alive.current) setBusy(false); }
-  }
-  return <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, gap: 10 }}>
-    <Heading title="Pi 设置插件" theme={theme} detail="只影响 Zeonest 如何读取和修改 Pi 配置。" />
-    {doc && <>
-      {doc.error && <Caption theme={theme}>{doc.error}</Caption>}
-      {raw ? <CodeInput label="插件偏好 JSON" theme={theme} text={text} onChangeText={setText} readOnly={locked} /> : <>
-        <Field label="Pi agent 目录" theme={theme} value={typeof data.agentDir === "string" ? data.agentDir : ""} placeholder={defaultDir} disabled={locked} onChangeText={(value) => field("agentDir", value)} />
-        <Field label="Pi 可执行文件" theme={theme} value={typeof data.piExecutable === "string" ? data.piExecutable : "pi"} disabled={locked} onChangeText={(value) => field("piExecutable", value)} />
-        <SettingsSwitch label="写入前审阅 diff" hint="关闭后，预检通过的改动直接应用；版本冲突仍会阻止写入。" value={data.confirmDiff !== false} disabled={locked} onValueChange={(value) => field("confirmDiff", value)} />
-      </>}
-      <View style={row}>
-        {!doc.error && <Button label={raw ? "使用表单" : "编辑原始偏好"} theme={theme} disabled={locked} onPress={() => {
-          if (raw) { try { parseObject(text); } catch (e) { setError(message(e)); return; } } setRaw(!raw);
-        }} />}
-        <Button label="保存偏好" theme={theme} disabled={locked || text === doc.text} primary onPress={() => { void run(async () => {
-          const plan = await prepare({ edits: [{ kind: "preferences", revision: doc.revision, text }] });
-          if (!alive.current) { await discard({ token: plan.token }); return; }
-          pending.current = plan.token; setPreview(plan);
-          if (plan.changes.length === 0) { await discard({ token: plan.token }); pending.current = null; setPreview(null); setNotice("没有需要写入的改动。"); }
-          else if (!plan.confirmationRequired) await apply(plan, false);
-        }); }} />
-      </View>
-    </>}
-    {error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{error}</Text>}
-    {!doc && !error && <Caption theme={theme}>正在读取插件偏好…</Caption>}
-    {notice && <Caption theme={theme}>{notice}</Caption>}
-    <DiffModal preview={preview} theme={theme} busy={busy} error={error} onCancel={() => { if (preview) void run(async () => { await discard({ token: preview.token }); pending.current = null; setPreview(null); }); }} onCommit={() => { if (preview) void run(() => apply(preview, true)); }} />
-  </ScrollView>;
+
+  return (
+    <View style={{ gap: 16 }}>
+      <SettingsSection title="Pi 环境与目录">
+        <SettingsCard>
+          <SettingsInput
+            label="Pi agent 目录"
+            hint={`留空自动发现（当前默认：${defaultDir || "~/.pi/agent"}）。修改后仅影响本宿主的 Pi 设置读写，不污染日常配置。`}
+            initialValue={agentDir}
+            placeholder={defaultDir || "~/.pi/agent"}
+            disabled={saving}
+            onChangeText={(value) => { setAgentDir(value); setNotice(null); }}
+          />
+          <SettingsInput
+            label="Pi 可执行文件"
+            hint="用于读取内置供应商目录、测试模型、探测 MCP 和托管包命令（默认 pi）。"
+            initialValue={piExecutable}
+            placeholder="pi"
+            disabled={saving}
+            onChangeText={(value) => { setPiExecutable(value); setNotice(null); }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+      <SettingsSection title="写入保护">
+        <SettingsCard>
+          <SettingsSwitch
+            label="写入前审阅 diff"
+            hint="开启后，每次修改配置文件前弹窗展示 unified diff 并确认；关闭后预检通过直接应用，版本冲突仍会拦截。"
+            value={confirmDiff}
+            disabled={saving}
+            onValueChange={(value) => { setConfirmDiff(value); setNotice(null); }}
+          />
+        </SettingsCard>
+      </SettingsSection>
+      {state.revision !== revision && (
+        <Text accessibilityRole="alert" style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
+          偏好已在其他客户端更新，当前草稿仍保留；请重新进入页面以同步最新版本。
+        </Text>
+      )}
+      {error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{error}</Text>}
+      {notice && <Caption theme={theme} tone="success">{notice}</Caption>}
+      <SettingsCard>
+        <SettingsAction
+          label="保存 Pi 设置偏好"
+          hint="保存到当前 Paseo 宿主配置，不向 Pi 目录写入额外文件。"
+          actionLabel={saving ? "保存中…" : "保存偏好"}
+          disabled={saving || !dirty}
+          onPress={() => { void onSave(); }}
+        />
+      </SettingsCard>
+    </View>
+  );
 }
-export default { id: "pi-settings-settings", title: "Pi 设置插件", icon: "Settings2", Component: PiPluginPreferences } satisfies PluginSettingsScreenContribution;
+
+export function PiPluginPreferences(props: PluginSurfaceProps) {
+  return <Preferences key={props.host.id} {...props} />;
+}
+
+function Preferences({ theme }: PluginSurfaceProps) {
+  const settings = useSettings(piHostPreferences);
+  const readPrefs = useRpc(readPreferences);
+  const [defaultDir, setDefaultDir] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void readPrefs({}).then((result) => {
+      if (active) setDefaultDir(result.defaultAgentDir);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [readPrefs]);
+
+  return (
+    <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 16, gap: 12 }}>
+      {settings.status === "loading" && <Caption theme={theme}>正在读取 Pi 设置偏好…</Caption>}
+      {settings.status === "error" && (
+        <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 13 }}>
+          无法读取偏好：{settings.error}
+        </Text>
+      )}
+      {settings.status === "invalid" && (
+        <View style={{ gap: 10 }}>
+          <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger, fontSize: 13 }}>
+            偏好数据无效：{settings.error}
+          </Text>
+          <SettingsCard>
+            <SettingsAction
+              label="重置为默认偏好"
+              actionLabel={saving ? "重置中…" : "重置"}
+              disabled={saving}
+              onPress={() => {
+                setSaving(true);
+                void settings.save(piHostPreferencesSchema.parse({}), settings.revision).finally(() => setSaving(false));
+              }}
+            />
+          </SettingsCard>
+        </View>
+      )}
+      {settings.status === "ready" && (
+        <PreferencesForm
+          key={settings.revision}
+          state={settings}
+          defaultDir={defaultDir}
+          theme={theme}
+          saving={saving}
+          save={async (values, revision) => {
+            setSaving(true);
+            try { await settings.save(values, revision); }
+            finally { setSaving(false); }
+          }}
+        />
+      )}
+    </ScrollView>
+  );
+}
+
+export default {
+  id: "pi-settings-settings",
+  title: "Pi 设置插件",
+  icon: "Settings2",
+  Component: PiPluginPreferences,
+} satisfies PluginSettingsScreenContribution;
