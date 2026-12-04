@@ -18,7 +18,7 @@ const compiled = await build({
     builder.onLoad({ filter: /.*/, namespace: "test-host" }, (args) => ({ loader: "js", contents: args.path.endsWith("/client")
       ? `export const useRpc = contract => input => globalThis.__billionHost.rpc[contract.name](input); export const useSettings = () => globalThis.__billionHost.settings; export const openExternalUrl = url => globalThis.__billionHost.external(url);`
       : `import React from 'react'; const component = name => props => React.createElement(name, props, props.children);
-        export const Text = component('Text'), View = component('View'), ScrollView = component('ScrollView'), ExternalLink = component('ExternalLink'), SidebarRow = component('SidebarRow');
+        export const Text = component('Text'), View = component('View'), Pressable = component('Pressable'), ScrollView = component('ScrollView'), Icon = component('Icon'), ExternalLink = component('ExternalLink'), SidebarRow = component('SidebarRow');
         export const SettingsAction = component('SettingsAction'), SettingsCard = component('SettingsCard'), SettingsInput = component('SettingsInput'), SettingsRow = component('SettingsRow'), SettingsSection = component('SettingsSection'), SettingsSelect = component('SettingsSelect');` }));
   } }],
 });
@@ -312,27 +312,41 @@ function settingsHost() {
     [serviceControl.name]: async (input) => { controls.push(input); return { ...service, revision: "r2" }; },
   }, external: async () => {} }; return { state, saves, service, controls };
 }
-test("launcher settings preserve draft/revision when another client saves", async (t) => {
+function findByTestId(root: ReactTestRenderer, testID: string) {
+  return root.root.findAll((node) => typeof node.type === "string" && node.props.testID === testID)[0];
+}
+test("launcher settings preserve draft/revision on save failure and remote updates, without duplicate top heading", async (t) => {
   const { state, saves } = settingsHost(); const root = await mount(t, <DashboardSettings {...props} />);
+  assert.equal(find(root, "SettingsSection", "Billion Context"), undefined);
+  assert.equal(findByTestId(root, "zeonest-kit-save")!.props.disabled, true);
   await act(async () => find(root, "SettingsInput", "Bili 可执行文件")!.props.onChangeText(""));
-  await act(async () => find(root, "SettingsAction", "保存启动器配置")!.props.onPress()); assert.equal(saves.length, 0);
+  await act(async () => findByTestId(root, "zeonest-kit-save")!.props.onPress()); assert.equal(saves.length, 0);
+  assert.ok(findByTestId(root, "zeonest-kit-settings-validation-error"));
   await act(async () => find(root, "SettingsInput", "Bili 可执行文件")!.props.onChangeText("/my/bin/bili"));
-  state.revision = "v2"; state.values = preferencesSchema.parse({ biliCommand: "/other/bili" });
-  await act(async () => root.update(<DashboardSettings {...props} />));
-  await act(async () => find(root, "SettingsAction", "保存启动器配置")!.props.onPress());
+  await act(async () => findByTestId(root, "zeonest-kit-save")!.props.onPress());
   assert.deepEqual(saves, [{ values: { serverOrigin: "", biliCommand: "/my/bin/bili", browserOrigin: "" }, revision: "v1" }]);
   await act(async () => root.update(<DashboardSettings {...props} />));
-  assert.match(JSON.stringify(root.toJSON()), /revision conflict/); assert.equal(find(root, "SettingsInput", "Bili 可执行文件")!.props.initialValue, "/my/bin/bili");
+  assert.match(JSON.stringify(root.toJSON()), /revision conflict/);
+  assert.equal(find(root, "SettingsInput", "Bili 可执行文件")!.props.initialValue, "/my/bin/bili");
+  // Remote revision advances while dirty: draft stays protected and save is blocked until discard/reload
+  state.revision = "v2"; state.values = preferencesSchema.parse({ biliCommand: "/other/bili" });
+  await act(async () => root.update(<DashboardSettings {...props} />));
+  assert.equal(findByTestId(root, "zeonest-kit-save")!.props.disabled, true);
+  assert.equal(find(root, "SettingsInput", "Bili 可执行文件")!.props.initialValue, "/my/bin/bili");
+  await act(async () => findByTestId(root, "zeonest-kit-discard")!.props.onPress());
+  assert.equal(find(root, "SettingsInput", "Bili 可执行文件")!.props.initialValue, "/other/bili");
+  await act(async () => findByTestId(root, "zeonest-kit-defaults")!.props.onPress());
+  assert.equal(find(root, "SettingsInput", "Bili 可执行文件")!.props.initialValue, "bili");
 });
 test("managed settings remove legacy server address and retain client port template validation", async (t) => {
   const { saves } = settingsHost(); const root = await mount(t, <DashboardSettings {...props} />);
   assert.equal(find(root, "SettingsInput", "宿主侧实例地址"), undefined);
   assert.match(find(root, "SettingsRow", "总览与会话详情入口")!.props.hint, /Command Center/);
   await act(async () => find(root, "SettingsInput", "客户端访问地址（可选）")!.props.onChangeText(" https://my-host:{port}/// "));
-  await act(async () => find(root, "SettingsAction", "保存启动器配置")!.props.onPress());
+  await act(async () => findByTestId(root, "zeonest-kit-save")!.props.onPress());
   assert.deepEqual(saves, [{ values: { serverOrigin: "", biliCommand: "bili", browserOrigin: "https://my-host:{port}" }, revision: "v1" }]);
   await act(async () => find(root, "SettingsInput", "客户端访问地址（可选）")!.props.onChangeText("http://{port}.test"));
-  await act(async () => find(root, "SettingsAction", "保存启动器配置")!.props.onPress());
+  await act(async () => findByTestId(root, "zeonest-kit-save")!.props.onPress());
   assert.equal(saves.length, 1); assert.match(JSON.stringify(root.toJSON()), /端口可用/);
 });
 test("configuration shows live process identity, service controls and lifecycle policy", async (t) => {
@@ -386,5 +400,5 @@ test("old host service responses cannot overwrite the newly selected host", asyn
 test("invalid settings have explicit reset and reload even with business disabled", async (t) => {
   const { state } = settingsHost(); state.status = "invalid"; state.error = "invalid origin";
   const root = await mount(t, <DashboardSettings {...props} />);
-  assert.ok(find(root, "SettingsAction", "恢复启动器默认配置")); assert.ok(find(root, "SettingsAction", "丢弃草稿并重新读取"));
+  assert.ok(findByTestId(root, "zeonest-kit-settings-invalid-reset")); assert.ok(findByTestId(root, "zeonest-kit-settings-error-reload"));
 });

@@ -27,7 +27,7 @@ const compiled = await build({
       const component = name => props => React.createElement(name, props, props.children);
       export const Text = component('Text'), View = component('View'), Pressable = component('Pressable');
       export const Icon = component('Icon'), Markdown = component('Markdown');
-      export const SettingsAction = component('SettingsAction'), SettingsInput = component('SettingsInput'),
+      export const SettingsAction = component('SettingsAction'), SettingsInput = component('SettingsInput'), SettingsRow = component('SettingsRow'),
         SettingsSwitch = component('SettingsSwitch'), SettingsSection = component('SettingsSection'), SettingsCard = component('SettingsCard');` }));
   } }],
 });
@@ -309,52 +309,60 @@ test("loading and broken settings fall back to readable history; late defaults d
 });
 
 const setting = (root: ReactTestRenderer, type: string, label: string) => find(root, type, (node) => node.props.label === label)[0]!;
-const settingAction = async (root: ReactTestRenderer, label: string) => { await act(async () => setting(root, "SettingsAction", label).props.onPress()); };
+const byTestId = (root: ReactTestRenderer, testID: string) => find(root, "Pressable", (node) => node.props.testID === testID)[0] ?? root.root.findAll((node) => typeof node.type === "string" && node.props.testID === testID)[0]!;
+const pressKit = async (root: ReactTestRenderer, testID: string) => { await act(async () => byTestId(root, testID).props.onPress()); };
 const editSetting = async (root: ReactTestRenderer, label: string, value: string) => { await act(async () => setting(root, "SettingsInput", label).props.onChangeText(value)); };
 
-test("settings validate numeric drafts and save the original revision, preserving drafts on conflict", async (t) => {
+test("settings omit duplicate title, validate numeric drafts, save original revision and protect stale drafts", async (t) => {
   const saved: unknown[] = [];
   let state = { ...readySettings(), save: async (values: unknown, revision: string) => { saved.push({ values, revision }); return false; } };
   setSettings(state);
   const root = await mountComponent(t, <ChatHistorySettings {...props()} />);
+  assert.equal(find(root, "Text", (node) => node.props.children === "历史对话展开").length, 0);
   for (const value of ["", "-1", "1.5", "1e2", "20001", "no"]) {
     await editSetting(root, "单条预览长度", value);
-    await settingAction(root, "保存历史显示配置");
+    await pressKit(root, "zeonest-kit-save");
     assert.equal(saved.length, 0);
     assert.match(JSON.stringify(root.toJSON()), /需为 0–20000 的整数/);
   }
   await editSetting(root, "单条预览长度", "0");
   await editSetting(root, "每次显示条数", "9");
-  await settingAction(root, "保存历史显示配置");
+  await pressKit(root, "zeonest-kit-save");
   assert.equal(saved.length, 0);
   await editSetting(root, "每次显示条数", "25");
   await act(async () => setting(root, "SettingsSwitch", "默认展开历史").props.onValueChange(true));
-  state = { ...state, revision: "r2", values: { ...defaultPreferences, previewLength: 500 } };
-  setSettings(state);
-  await act(async () => root.update(<ChatHistorySettings {...props()} />));
-  assert.match(JSON.stringify(root.toJSON()), /配置已在其他客户端更新/);
-  await settingAction(root, "保存历史显示配置");
+  await pressKit(root, "zeonest-kit-save");
   assert.deepEqual(saved, [{ values: { defaultExpanded: true, previewLength: 0, pageSize: 25 }, revision: "r1" }]);
   assert.match(JSON.stringify(root.toJSON()), /草稿已保留/);
   assert.equal(setting(root, "SettingsInput", "单条预览长度").props.initialValue, "0");
   assert.equal(setting(root, "SettingsInput", "每次显示条数").props.initialValue, "25");
+  // Remote revision advances while dirty -> stale warning, save disabled, draft preserved until discard
+  state = { ...state, revision: "r2", values: { ...defaultPreferences, previewLength: 500 } };
+  setSettings(state);
+  await act(async () => root.update(<ChatHistorySettings {...props()} />));
+  assert.match(JSON.stringify(root.toJSON()), /其他客户端已更新配置/);
+  assert.equal(byTestId(root, "zeonest-kit-save").props.disabled, true);
+  assert.equal(setting(root, "SettingsInput", "单条预览长度").props.initialValue, "0");
+  await pressKit(root, "zeonest-kit-discard");
+  assert.equal(setting(root, "SettingsInput", "单条预览长度").props.initialValue, "500");
 });
 
-test("settings save/reload refresh the editor revision and serialize pending operations", async (t) => {
+test("settings save, non-destructive applyDefaults, reload refresh revision and serialize pending operations", async (t) => {
   const writes: string[] = [];
   let release!: (success: boolean) => void;
   const pending = new Promise<boolean>((resolve) => { release = resolve; });
   let reloads = 0;
+  let resets = 0;
   const state = { ...readySettings(), save: async (_values: unknown, revision: string) => { writes.push(revision); return pending; }, reload: async () => {
     reloads++; setSettings({ ...state, revision: "r3", values: { ...defaultPreferences, previewLength: 600 } });
-  } };
+  }, reset: async () => { resets++; return true; } };
   setSettings(state);
   const root = await mountComponent(t, <ChatHistorySettings {...props()} />);
   await editSetting(root, "单条预览长度", "400");
-  await settingAction(root, "保存历史显示配置");
+  await pressKit(root, "zeonest-kit-save");
   assert.equal(setting(root, "SettingsInput", "单条预览长度").props.disabled, true);
-  await settingAction(root, "保存历史显示配置");
-  await settingAction(root, "丢弃草稿并重新读取配置");
+  await pressKit(root, "zeonest-kit-save");
+  await pressKit(root, "zeonest-kit-reload");
   assert.equal(writes.length, 1);
   assert.equal(reloads, 0);
   await act(async () => {
@@ -363,14 +371,15 @@ test("settings save/reload refresh the editor revision and serialize pending ope
   });
   assert.equal(setting(root, "SettingsInput", "单条预览长度").props.disabled, false);
   assert.equal(setting(root, "SettingsInput", "单条预览长度").props.initialValue, "400");
-  await settingAction(root, "保存历史显示配置");
-  assert.deepEqual(writes, ["r1", "r2"]);
-  await editSetting(root, "单条预览长度", "250");
-  await settingAction(root, "丢弃草稿并重新读取配置");
+  assert.match(JSON.stringify(root.toJSON()), /已保存/);
+  // Normal-state applyDefaults fills draft without calling reset() or save()
+  await pressKit(root, "zeonest-kit-defaults");
+  assert.equal(resets, 0);
+  assert.equal(writes.length, 1);
+  assert.equal(setting(root, "SettingsInput", "单条预览长度").props.initialValue, "1800");
+  await pressKit(root, "zeonest-kit-reload");
   assert.equal(reloads, 1);
   assert.equal(setting(root, "SettingsInput", "单条预览长度").props.initialValue, "600");
-  await settingAction(root, "保存历史显示配置");
-  assert.deepEqual(writes, ["r1", "r2", "r3"]);
 });
 
 test("settings loading/error/invalid states expose explicit recovery and reset failures", async (t) => {
@@ -382,15 +391,14 @@ test("settings loading/error/invalid states expose explicit recovery and reset f
   setSettings({ ...state, status: "error", error: "host offline" });
   await act(async () => root.update(<ChatHistorySettings {...props()} />));
   assert.match(JSON.stringify(root.toJSON()), /host offline/);
-  assert.equal(find(root, "SettingsAction", (node) => node.props.actionLabel === "恢复默认").length, 0);
+  assert.equal(root.root.findAll((node) => node.props?.testID === "zeonest-kit-settings-invalid-reset").length, 0);
   setSettings({ ...state, status: "invalid", error: "broken JSON", revision: "bad", saveError: "storage unavailable" });
   await act(async () => root.update(<ChatHistorySettings {...props()} />));
   assert.match(JSON.stringify(root.toJSON()), /broken JSON/);
-  await settingAction(root, "恢复默认历史显示配置");
-  assert.match(JSON.stringify(root.toJSON()), /草稿已保留/);
+  await pressKit(root, "zeonest-kit-settings-invalid-reset");
   assert.match(JSON.stringify(root.toJSON()), /storage unavailable/);
   setSettings({ ...state, status: "invalid", error: "broken JSON", revision: "bad", reset: async () => { setSettings(readySettings()); return true; } });
   await act(async () => root.update(<ChatHistorySettings {...props()} />));
-  await settingAction(root, "恢复默认历史显示配置");
+  await pressKit(root, "zeonest-kit-settings-invalid-reset");
   assert.equal(setting(root, "SettingsInput", "单条预览长度").props.initialValue, "1800");
 });

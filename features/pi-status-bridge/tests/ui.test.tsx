@@ -19,7 +19,7 @@ const compiled = await build({
     builder.onLoad({ filter: /.*/, namespace: "test-host" }, (args) => ({ loader: "js", contents: args.path.endsWith("/client")
       ? `export const useRpc = contract => globalThis.__statusHost.rpc[contract.name]; export const useSettings = () => globalThis.__statusHost.settings;`
       : `import React from 'react'; const component = name => props => React.createElement(name, props, props.children);
-        export const Text = component('Text'), View = component('View'), Pressable = component('Pressable'), ScrollView = component('ScrollView');
+        export const Text = component('Text'), View = component('View'), Pressable = component('Pressable'), ScrollView = component('ScrollView'), Icon = component('Icon');
         export const SettingsAction = component('SettingsAction'), SettingsCard = component('SettingsCard'), SettingsInput = component('SettingsInput'), SettingsRow = component('SettingsRow'), SettingsSection = component('SettingsSection');
         export const copyText = text => globalThis.__statusHost.copy(text);` }));
   } }],
@@ -203,27 +203,27 @@ function settingsHost() {
   globals.__statusHost = { settings: state, copy: async (text) => { calls.push({ name: "copy", input: text }); }, rpc: {} };
   return { calls, state };
 }
-test("configuration explains automatic injection without setup RPCs or a length control", async (t) => {
+const byTestId = (root: ReactTestRenderer, testID: string) => root.root.findAll((node) => typeof node.type === "string" && node.props.testID === testID)[0];
+test("configuration omits duplicate title and explains automatic injection without setup RPCs or a length control", async (t) => {
   const { calls } = settingsHost(); const root = await mount(t, <StatusBridgeSettings {...props} />);
   assert.deepEqual(calls, []);
+  assert.equal(root.root.findAll((node) => node.type === "Text" as any && node.props.children === "Pi 状态桥接").length, 0);
   assert.equal(host(root, "SettingsInput", "胶囊文字长度"), undefined);
   assert.ok(host(root, "SettingsInput", "单独常驻的状态 key"));
   assert.equal(host(root, "SettingsAction", "生成当前版本包装器文件"), undefined);
   assert.match(JSON.stringify(root.toJSON()), /会话 hook 注入预加载观察器/);
 });
-test("configuration validates mappings and preserves draft/revision on concurrent updates and save failure", async (t) => {
+test("configuration validates mappings, supports defaults/reload, and preserves draft/revision on save failure and concurrent updates", async (t) => {
   const { calls, state } = settingsHost(); const root = await mount(t, <StatusBridgeSettings {...props} />);
   await act(async () => host(root, "SettingsAction", "新增展开映射").props.onPress());
   await act(async () => host(root, "SettingsInput", "状态 key 1").props.onChangeText("lens"));
   await act(async () => host(root, "SettingsInput", "展开命令 1").props.onChangeText("bad"));
-  await act(async () => host(root, "SettingsAction", "保存状态桥接配置").props.onPress());
+  await act(async () => byTestId(root, "zeonest-kit-save")!.props.onPress());
   assert.equal(calls.filter((call) => call.name === "save").length, 0);
   assert.match(JSON.stringify(root.toJSON()), /填写单行/);
   await act(async () => host(root, "SettingsInput", "展开命令 1").props.onChangeText("/lens detail"));
   await act(async () => host(root, "SettingsInput", "单独常驻的状态 key").props.onChangeText("lens， queue\nmonitor"));
-  state.revision = "v2"; state.values = preferencesSchema.parse({ hiddenKeys: ["remote"] });
-  await act(async () => root.update(<StatusBridgeSettings {...props} />));
-  await act(async () => host(root, "SettingsAction", "保存状态桥接配置").props.onPress());
+  await act(async () => byTestId(root, "zeonest-kit-save")!.props.onPress());
   const save = calls.find((call) => call.name === "save")!;
   assert.equal(save.input.revision, "v1"); assert.equal("labelLength" in save.input.values, false);
   assert.deepEqual(save.input.values.hiddenKeys, []);
@@ -233,4 +233,15 @@ test("configuration validates mappings and preserves draft/revision on concurren
   await act(async () => root.update(<StatusBridgeSettings {...props} />));
   assert.match(JSON.stringify(root.toJSON()), /revision conflict/);
   assert.equal(host(root, "SettingsInput", "展开命令 1").props.initialValue, "/lens detail");
+  // Remote revision advances while dirty: draft protected, save blocked until discard
+  state.revision = "v2"; state.values = preferencesSchema.parse({ hiddenKeys: ["remote"] });
+  await act(async () => root.update(<StatusBridgeSettings {...props} />));
+  assert.equal(byTestId(root, "zeonest-kit-save")!.props.disabled, true);
+  assert.equal(host(root, "SettingsInput", "展开命令 1").props.initialValue, "/lens detail");
+  await act(async () => byTestId(root, "zeonest-kit-discard")!.props.onPress());
+  assert.equal(host(root, "SettingsInput", "隐藏的状态 key").props.initialValue, "remote");
+  // Normal-state defaults fills empty values into draft without saving
+  await act(async () => byTestId(root, "zeonest-kit-defaults")!.props.onPress());
+  assert.equal(host(root, "SettingsInput", "隐藏的状态 key").props.initialValue, "");
+  assert.equal(calls.filter((call) => call.name === "save").length, 1);
 });

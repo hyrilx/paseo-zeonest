@@ -144,7 +144,8 @@ test("useDraftSettings and SettingsActionBar manage draft, validation, save erro
     assert.equal(root.root.findAllByProps({ testID: "zeonest-kit-settings-loading" }).length, 1);
     assert.equal(root.root.findAllByProps({ testID: "zeonest-kit-settings-actions" }).length, 0);
 
-    // 2. Invalid state offers explicit reload and reset
+    // 2. Invalid state offers explicit reload and reset, surfacing failed reset errors
+    let resetResult = false;
     await act(async () => {
       kit.setSettingsState({
         status: "invalid",
@@ -156,8 +157,8 @@ test("useDraftSettings and SettingsActionBar manage draft, validation, save erro
         reload: async () => { reloadCalls++; },
         reset: async () => {
           resetCalls++;
-          kit.setSettingsState(makeReady());
-          return true;
+          if (resetResult) kit.setSettingsState(makeReady());
+          return resetResult;
         },
       });
     });
@@ -166,6 +167,12 @@ test("useDraftSettings and SettingsActionBar manage draft, validation, save erro
       root.root.findByProps({ testID: "zeonest-kit-settings-invalid-reset" }).props.onPress();
     });
     assert.equal(resetCalls, 1);
+    assert.match(root.root.findByProps({ label: "无法读取配置" }).props.error, /重置配置未成功/);
+    resetResult = true;
+    await act(async () => {
+      root.root.findByProps({ testID: "zeonest-kit-settings-invalid-reset" }).props.onPress();
+    });
+    assert.equal(resetCalls, 2);
     assert.equal(latestController.status, "ready");
     assert.equal(latestController.dirty, false);
     assert.equal(latestController.isDefault, true);

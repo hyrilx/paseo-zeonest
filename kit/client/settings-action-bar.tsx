@@ -33,7 +33,11 @@ export function SettingsStatusView<Schema extends ZodType, Draft>({
   }
   return (
     <SettingsCard testID="zeonest-kit-settings-error">
-      <SettingsRow label={errorLabel} hint={settings.error} />
+      <SettingsRow
+        label={errorLabel}
+        hint={settings.error}
+        error={controller.saveError}
+      />
       <SettingsAction
         testID="zeonest-kit-settings-error-reload"
         label="重新读取宿主配置"
@@ -90,7 +94,7 @@ export function SettingsActionBar<Schema extends ZodType, Draft>({
   const { dirty, stale, busy, isDefault, validationError, saveError, notice } = controller;
   const minHeight = layout.compact ? 44 : 36;
   const saveDisabled = busy || stale || !dirty;
-  const discardDisabled = busy || !dirty;
+  const discardDisabled = busy || (!dirty && !stale);
   const defaultsDisabled = busy || stale || isDefault;
   const reloadDisabled = busy;
 
@@ -158,7 +162,7 @@ export function SettingsActionBar<Schema extends ZodType, Draft>({
               colors={colors}
               onPress={() => { void controller.save(); }}
             />
-            {dirty && (
+            {(dirty || stale) && (
               <ActionButton
                 buttonTestID="zeonest-kit-discard"
                 label={discardLabel}

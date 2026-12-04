@@ -60,7 +60,7 @@ const nativeSettingsHostPlugin = {
       contents: `
         import React from 'react';
         const make = name => props => React.createElement(name, props, props.children);
-        export const Text = make('Text'), View = make('View');
+        export const Text = make('Text'), View = make('View'), Pressable = make('Pressable'), Icon = make('Icon');
         export const SettingsSection = make('SettingsSection'), SettingsCard = make('SettingsCard');
         export const SettingsRow = make('SettingsRow'), SettingsSwitch = make('SettingsSwitch');
         export const SettingsSelect = make('SettingsSelect'), SettingsAction = make('SettingsAction');
@@ -171,7 +171,8 @@ test("PromptManagerSettings saves modified interactive toggles and handles inval
     renderer = create(createElement(settingsDescriptor.Component, surfaceProps));
   });
 
-  assert.equal(findByTestId(renderer, "pm-setting-save").props.disabled, true);
+  assert.equal(findByTestId(renderer, "zeonest-kit-save").props.disabled, true);
+  assert.equal(findByTestId(renderer, "zeonest-kit-defaults").props.disabled, true);
 
   await act(async () => {
     findByTestId(renderer, "pm-setting-wide-layout").props.onValueChange("stacked");
@@ -179,10 +180,11 @@ test("PromptManagerSettings saves modified interactive toggles and handles inval
     findByTestId(renderer, "pm-setting-cursor-sync").props.onValueChange(false);
   });
 
-  assert.equal(findByTestId(renderer, "pm-setting-save").props.disabled, false);
+  assert.equal(findByTestId(renderer, "zeonest-kit-save").props.disabled, false);
+  assert.equal(findByTestId(renderer, "zeonest-kit-defaults").props.disabled, false);
 
   await act(async () => {
-    findByTestId(renderer, "pm-setting-save").props.onPress();
+    findByTestId(renderer, "zeonest-kit-save").props.onPress();
   });
 
   assert.equal(mockSettingsHost.saved.length, 1);
@@ -190,6 +192,12 @@ test("PromptManagerSettings saves modified interactive toggles and handles inval
   assert.equal(mockSettingsHost.saved[0]!.values.wideEditorLayout, "stacked");
   assert.equal(mockSettingsHost.saved[0]!.values.highlightPlaceholdersInEditor, false);
   assert.equal(mockSettingsHost.saved[0]!.values.cursorSyncPlaceholder, false);
+  assert.match(findByTestId(renderer, "zeonest-kit-settings-notice").props.children, /配置已保存/);
+
+  await act(async () => {
+    findByTestId(renderer, "zeonest-kit-reload").props.onPress();
+  });
+  assert.equal(mockSettingsHost.reloads, 1);
 
   await act(async () => { renderer.unmount(); });
 
@@ -216,7 +224,7 @@ test("PromptManagerSettings saves modified interactive toggles and handles inval
   });
 
   await act(async () => {
-    findByTestId(invalidRenderer, "pm-setting-reset").props.onPress();
+    findByTestId(invalidRenderer, "zeonest-kit-settings-invalid-reset").props.onPress();
   });
   assert.equal(mockSettingsHost.resets, 1);
 
