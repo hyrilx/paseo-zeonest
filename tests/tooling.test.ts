@@ -22,7 +22,7 @@ const metadata = (id = "alpha") => ({
 async function fixture(t: { after(fn: () => Promise<void>): void }) {
   const root = await mkdtemp(path.join(tmpdir(), "zeonest-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const item of ["shell", "index.client.tsx", "index.server.ts", "tsconfig.json"]) {
+  for (const item of ["shell", "kit", "index.client.tsx", "index.server.ts", "tsconfig.json"]) {
     await cp(path.join(projectRoot, item), path.join(root, item), { recursive: true });
   }
   await symlink(path.join(projectRoot, "node_modules"), path.join(root, "node_modules"), "dir");
@@ -91,7 +91,20 @@ test("no-settings scaffold stays minimal and refuses overwrites", async (t) => {
   const original = await readFile(path.join(root, "features/alpha/client/index.ts"), "utf8");
   await assert.rejects(createFeature(root, metadata(), "client", false), /already exists/);
   assert.equal(await readFile(path.join(root, "features/alpha/client/index.ts"), "utf8"), original);
-  assert.deepEqual((await readdir(path.join(root, "features/alpha"))).sort(), ["README.md", "client", "feature.json"]);
+  assert.deepEqual((await readdir(path.join(root, "features/alpha"))).sort(), ["README.md", "client", "feature.json", "tests"]);
+});
+
+test("scaffold supports --rpc with synchronous RPC declarations, disabled guard and starter test", async (t) => {
+  const root = await fixture(t);
+  await assert.rejects(createFeature(root, metadata("bad"), "client", false, { rpc: true }), /--rpc requires/);
+  const files = await createFeature(root, metadata(), "server", true, { rpc: true });
+  assert.ok(files.includes("features/alpha/server/rpc.ts"));
+  assert.ok(files.includes("features/alpha/server/activation.ts"));
+  assert.ok(files.includes("features/alpha/shared/contracts.ts"));
+  assert.ok(files.includes("features/alpha/tests/feature.test.ts"));
+  await typecheck(root, false);
+  await buildPlugin(root);
+  await checkBundles(root);
 });
 
 test("scaffold prefers the trimmed root .author with or without an author argument", async (t) => {
@@ -142,8 +155,54 @@ test("entry ambiguity, absent business entry, invalid metadata and orphan direct
   await put(root, "features/alpha/feature.json", "{invalid");
   await assert.rejects(loadFeatures(root), /feature.json/);
   await put(root, "features/alpha/feature.json", JSON.stringify(metadata()));
+  await rm(path.join(root, "features/alpha/README.md"));
+  await assert.rejects(loadFeatures(root), /Missing features\/alpha\/README\.md/);
+  await put(root, "features/alpha/README.md", "# Alpha\n");
   await mkdir(path.join(root, "features/orphan"));
   await assert.rejects(loadFeatures(root), /Missing features\/orphan/);
+});
+
+test("build rejects duplicate or shell-reserved client settings screen IDs", async (t) => {
+  const root = await fixture(t);
+  await createFeature(root, metadata("alpha"), "client", true);
+  await createFeature(root, metadata("beta"), "client", true);
+  await put(root, "features/beta/client/settings.tsx", `import type { PluginSettingsScreenContribution } from "@getpaseo/plugin/client"; export default { id: "alpha-settings", title: "Beta", icon: "Settings", Component: () => null } satisfies PluginSettingsScreenContribution;`);
+  await assert.rejects(buildPlugin(root), /Duplicate settings screen ID "alpha-settings"/);
+  await put(root, "features/beta/client/settings.tsx", `import type { PluginSettingsScreenContribution } from "@getpaseo/plugin/client"; export default { id: "zeonest-features", title: "Beta", icon: "Settings", Component: () => null } satisfies PluginSettingsScreenContribution;`);
+  await assert.rejects(buildPlugin(root), /reserved by the shell/);
+});
+
+test("kit/client is allowed from feature client code, rejected from server/shared, and cannot depend on shell or Node", async (t) => {
+  const root = await fixture(t);
+  await createFeature(root, metadata("alpha"), "both", true);
+  await typecheck(root, false);
+  await buildPlugin(root);
+
+  await put(root, "features/alpha/server/index.ts", 'import "../../../kit/client"; export default () => () => {};');
+  await assert.rejects(buildPlugin(root), /Cross-runtime/);
+  await put(root, "features/alpha/server/index.ts", "export default () => () => {};");
+
+  await put(root, "features/alpha/shared/bad.ts", 'import "../../../kit/client"; export const x = 1;');
+  await assert.rejects(buildPlugin(root), /Cross-runtime/);
+  await rm(path.join(root, "features/alpha/shared/bad.ts"));
+
+  await put(root, "kit/client/leak.ts", 'import "../../shell/shared/lifetime"; export const x = 1;');
+  await assert.rejects(buildPlugin(root), /Cross-feature/);
+});
+
+test("per-runtime typecheck blocks Node globals in client/shared and React globals in server", async (t) => {
+  const root = await fixture(t);
+  await createFeature(root, metadata("alpha"), "both", false);
+  await put(root, "features/alpha/client/index.ts", "export default () => { void process.env; return () => {}; };");
+  await assert.rejects(typecheck(root, false), /typecheck:client/);
+  await put(root, "features/alpha/client/index.ts", "export default () => () => {};");
+
+  await put(root, "features/alpha/shared/bad.ts", "export const x = Buffer.from('a');");
+  await assert.rejects(typecheck(root, false), /typecheck:shared/);
+  await rm(path.join(root, "features/alpha/shared/bad.ts"));
+
+  await put(root, "features/alpha/server/index.ts", "export type Bad = React.ReactNode; export default () => () => {};");
+  await assert.rejects(typecheck(root, false), /typecheck:server/);
 });
 
 test("ephemeral native contribution tables are typechecked, not just transpiled", async (t) => {
@@ -385,13 +444,18 @@ test("third-party runtime and declaration transitives are checked; server librar
 
 test("test discovery recurses through feature tests but excludes fixtures and runtime lookalikes", async (t) => {
   const root = await fixture(t);
-  await createFeature(root, metadata(), "client", false);
+  await createFeature(root, metadata(), "client", false, { tests: false });
   const valid = ["tests/root.test.ts", "features/alpha/tests/nested/behavior.test.tsx"];
   for (const file of valid) await put(root, file, 'import test from "node:test"; test("discovered", () => {});');
+  await put(root, "tests/package.test.ts", 'import test from "node:test"; test("pkg", () => {});');
   await put(root, "features/alpha/tests/fixtures/bad.test.ts", 'throw new Error("fixture executed");');
   await put(root, "features/alpha/client/not-a-test.test.ts", 'throw new Error("runtime executed");');
-  const files = await discoverTests(root);
+  const files = await discoverTests(root, { includePackage: false });
   assert.deepEqual(files, valid.map((file) => path.join(root, file)).sort());
+  const allFiles = await discoverTests(root, { includePackage: true });
+  assert.equal(allFiles.length, 3);
+  const filtered = await discoverTests(root, { includePackage: false, filters: ["alpha"] });
+  assert.deepEqual(filtered, [path.join(root, "features/alpha/tests/nested/behavior.test.tsx")]);
   const output = execFileSync(process.execPath, ["--import", "tsx", "--test", ...files], { cwd: root, encoding: "utf8", env: { ...process.env, NODE_TEST_CONTEXT: undefined } });
   assert.match(output, /pass 2/);
 });
@@ -461,7 +525,7 @@ test("static integration starts enabled behavior only, keeps disabled settings a
   }
   const enabled = { alpha: true, beta: false };
   const server = await integratedServer(root, enabled);
-  assert.deepEqual(server.snapshot, { enabledIds: ["alpha"], error: null });
+  assert.deepEqual(server.snapshot, { enabledIds: ["alpha"], error: null, featureErrors: {} });
   assert.ok(server.published.has("alpha.ping"));
   assert.ok(server.published.has("beta.ping"));
   assert.deepEqual(new Set(server.handlers.keys()), server.published);
@@ -475,7 +539,7 @@ test("static integration starts enabled behavior only, keeps disabled settings a
   assert.throws(() => server.invoke("alpha.ping"), /disabled/);
 });
 
-test("startup failure is reported and cleans already started native contributions", async (t) => {
+test("per-feature startup failure is attributed to the failing feature without taking down healthy features", async (t) => {
   const root = await fixture(t);
   for (const id of ["alpha", "beta"]) await createFeature(root, metadata(id), "server", false);
   await put(root, "features/alpha/server/index.ts", serverEntry());
@@ -486,10 +550,12 @@ test("startup failure is reported and cleans already started native contribution
   console.error = () => {};
   try {
     const server = await integratedServer(root, { alpha: true, beta: true });
-    assert.deepEqual(server.snapshot, { enabledIds: [], error: "startup failed" });
-    assert.equal(server.cleanups(), 1);
+    assert.deepEqual(server.snapshot, { enabledIds: ["alpha"], error: null, featureErrors: { beta: "startup failed" } });
+    assert.equal(server.cleanups(), 0);
     assert.ok(server.published.has("alpha.ping"));
+    assert.deepEqual(server.invoke("alpha.ping"), {});
+    await server.cleanup();
+    assert.equal(server.cleanups(), 1);
     assert.throws(() => server.invoke("alpha.ping"), /disabled/);
-    await server.cleanup(); assert.equal(server.cleanups(), 1);
   } finally { console.error = original; }
 });

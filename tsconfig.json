@@ -24,6 +24,8 @@
     "index.server.ts",
     "shell/**/*.ts",
     "shell/**/*.tsx",
+    "kit/**/*.ts",
+    "kit/**/*.tsx",
     "features/**/*.ts",
     "features/**/*.tsx"
   ],

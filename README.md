@@ -2,7 +2,7 @@
 
 Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：借沸石的多孔结构，形容一个壳容纳多种功能。
 
-这是个人维护的 Paseo 扩展合集，插件 ID 为 `zeonest`。子功能统一分发、按需开启，壳管理功能目录、开关和配置入口。
+这是个人维护的 Paseo 扩展合集，插件 ID 为 `zeonest`。子功能统一分发、按需开启，壳管理功能目录、开关、侧边栏折叠区和配置入口。
 
 ## 子功能
 
@@ -40,18 +40,18 @@ paseo plugin ls zeonest
 
 ### 管理功能
 
-点击 Zeonest 配置按钮，或在 Command Center 搜索「Zeonest：管理功能集」。页面顶部常驻展示插件运行与加载状态：默认显示正常运行状态；保存开关产生待生效变更后转为警告状态，点击「重新加载」切换为加载中，重载完成后页面自动刷新并恢复正常状态。该操作由服务端调用 Paseo CLI，要求 daemon 的 PATH 中可执行 `paseo`；执行前会核对目标 daemon 的进程 ID，避免重载其他宿主。
+点击 Zeonest 配置按钮，或在 Command Center 搜索「Zeonest：管理功能集」。页面顶部常驻展示插件运行与加载状态：默认显示正常运行状态；保存开关产生待生效变更后转为警告状态，可一键「撤销」恢复当前运行态或点击「重新加载」使变更生效；单个子功能启动异常时会精准标注到对应卡片，不影响其他健康功能运行；遇到短暂连接故障时可点击「重试」重新同步运行态。
 
-若 CLI 执行失败或超时，横幅会展示错误并允许重试。也可继续使用宿主插件菜单的「重新加载」，或运行：
+「重新加载」由服务端调用目标宿主的 Paseo CLI（执行前会核对目标 daemon 的 `workerPid`，并兼容常见安装路径探测）；若失败或超时，横幅会展示明确错误并允许重试。也可使用宿主插件菜单的「重新加载」，或运行：
 
 ```bash
 paseo plugin reload zeonest
 paseo plugin logs zeonest
 ```
 
-插件菜单只提供一个「功能集」配置入口。可按名称、说明、标签或作者搜索。点击卡片中的「配置」从配置页顶开始；返回功能集时会恢复搜索和列表滚动位置。功能关闭后仍可配置。各宿主设置独立，同一宿主的客户端共享设置。
+插件菜单只提供一个「功能集」配置入口。支持按名称、ID、说明、标签或作者搜索（带一键清除）、按运行状态筛选（全部 / 运行中 / 未启用 / 待生效 / 异常）以及点击卡片标签快速筛选。点击卡片中的「配置」从配置页顶开始并展示该功能的当前运行状态与版本；返回功能集时恢复搜索、筛选与列表滚动位置。功能关闭后仍可配置。各宿主设置独立，同一宿主的客户端共享设置。
 
-所有已启用子功能通过 `addSidebarHeaderItem` 注册的侧边栏顶部入口，默认由壳统一收进侧边栏顶部底端的折叠卷轴区，鼠标悬停或点击即可在不推动工作区列表的前提下以浮层展开；在「功能集」页的「侧边栏折叠区」中，可随时勾选需要常驻外部的项目以及是否开启悬停自动展开，改动立即生效，无需重载插件。
+所有已启用子功能通过 `addSidebarHeaderItem` 注册的侧边栏顶部入口，默认由壳统一收进侧边栏顶部底端的折叠卷轴区（显示「更多入口 · N」或当前激活项），鼠标悬停或点击即可在不推动工作区列表的前提下以浮层展开，支持 `Escape` 关闭与窗口尺寸自适应；在「功能集」页的「侧边栏折叠区」管理面板中，可随时调整展示顺序、勾选常驻外部项目以及切换悬停自动展开，改动立即生效，无需重载插件。
 
 修改源码后先运行 `npm run build`，再重载插件。
 
@@ -75,24 +75,26 @@ npm run feature:new -- prompt-tools \
   --name "提示词工具" \
   --description "管理个人常用提示词" \
   --author "你的名字" \
-  --runtime both --settings --tag productivity
+  --runtime both --settings --rpc --tag productivity
 ```
 
 在仓库根目录的 `.author` 中写一行作者名，即可省略 `--author`。脚手架优先使用 `.author` 去掉首尾空白后的内容；文件不存在或为空时才使用 `--author`。`.author` 不提交到 Git。
 
-脚手架在 `features/prompt-tools/` 创建贡献入口、README 和可选配置页，功能元数据在 `feature.json` 中维护。单端功能用 `--runtime client` 或 `--runtime server`，无配置页则省略 `--settings`。实现业务与测试后运行 `npm run check`。
+脚手架在 `features/prompt-tools/` 创建贡献入口、README、基础测试和可选配置页 / 同步 RPC 模板，功能元数据在 `feature.json` 中维护。单端功能用 `--runtime client` 或 `--runtime server`，无配置页省略 `--settings`，无业务 RPC 省略 `--rpc`。实现业务与测试后运行 `npm run check`。
 
-子功能使用 Paseo 原生 context 和 cleanup，代码与测试集中在 `features/<id>/`。构建自动扫描并完成静态组合，接入规则见[子功能规范](docs/features.md)。
+子功能使用 Paseo 原生 context 和 cleanup，代码与测试集中在 `features/<id>/`。配置页可选复用 `kit/client` 提供的无状态草稿与动作条积木以统一保存/放弃/恢复默认/重新读取交互。构建自动扫描并完成静态组合，接入规则见[子功能规范](docs/features.md)。
 
 ### 常用命令
 
 ```bash
-npm run docs:features            # 更新 README 功能目录，随功能提交
+npm run docs:features             # 更新 README 功能目录，随功能提交
 npm run docs:features -- --check  # 仅检查目录是否同步
-npm run build                    # 完整校验、双端构建、产物检查及目录更新
-npm run typecheck                # 源码、内存静态接线及测试类型检查
-npm test                         # 递归运行根 tests 与各功能 tests
-npm run bundle:check             # 检查已构建产物的原生入口图和 external
+npm run build                     # 运行端类型/源码边界校验、双端构建与产物检查（不修改 README）
+npm run typecheck                 # 分端（shared/client/server）、内存静态接线与测试类型检查
+npm test                          # 递归运行单元测试（不含耗时打包测试），支持过滤：npm test -- ui
+npm run test:package              # 单独运行源码准备与预构建包集成测试
+npm run bundle:check              # 检查已构建产物的原生入口图和 external
+npm run check                     # 全量校验：typecheck + README 同步 + 全量测试 + 打包测试 + 构建
 ```
 
 ## 源码导航
@@ -100,11 +102,12 @@ npm run bundle:check             # 检查已构建产物的原生入口图和 ex
 | 路径 | 用途 |
 | --- | --- |
 | `features/<id>/` | 单个功能的源码、元信息、README、测试与 fixtures |
-| `shell/{client,server,shared}/` | 壳的实现与内部 helper |
+| `shell/{client,server,shared}/` | 壳的实现与内部 helper（子功能不得依赖） |
+| `kit/client/` | 可选的纯客户端无状态配置页积木（`useDraftSettings` / `SettingsActionBar`） |
 | `index.client.tsx`、`index.server.ts` | 双端原生入口 |
 | `client/bundle.js`、`server/bundle.js` | 构建生成的双端 bundle |
 | `tools/` | 扫描、脚手架、构建与验证工具 |
-| `tests/` | 壳、工具与集成测试 |
-| `.agents/skills/` | 壳与子功能的维护指南 |
+| `tests/` | 壳、积木、工具与打包集成测试 |
+| `.agents/skills/` | 壳、子功能与 Git 协作维护指南 |
 
 进一步阅读：[架构](docs/architecture.md)、[子功能接入](docs/features.md)、[开发与验证](docs/development.md)、[代理开发约定](AGENTS.md)。

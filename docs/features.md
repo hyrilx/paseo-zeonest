@@ -15,9 +15,9 @@
 }
 ```
 
-ID 使用小写 kebab-case，和目录名一致，不能使用保留的 `zeonest`。版本使用 SemVer，表示子功能版本，与插件整体版本无关；它是展示信息，不参与装载或依赖解析。名称、描述、作者非空，标签可以为空数组。
+ID 使用小写 kebab-case，和目录名一致，不能使用保留的 `zeonest`。版本使用 SemVer，表示子功能版本，与插件整体版本无关；它是展示信息，不参与装载或依赖解析。名称、描述、作者非空，标签可以为空数组。同时每个功能必须包含 `features/<id>/README.md`（构建期强制校验）。
 
-功能集的卡片以 `name` 作为标题，`description` 放在标题下方。宽屏并排展示两张卡片，窄屏为单列；只有提供配置页的功能才显示「配置」。
+功能集的卡片以 `name` 作为标题，`description` 放在标题下方，标签以可点击筛选胶囊展示。宽屏并排展示两张卡片，窄屏为单列；只有提供配置页的功能才显示「配置」。
 
 ## 接入文件
 
@@ -38,18 +38,19 @@ ID 使用小写 kebab-case，和目录名一致，不能使用保留的 `zeonest
 ```text
 features/prompt-tools/
   feature.json           # 唯一六项展示元信息源
-  README.md              # 行为、配置、数据访问与验收
+  README.md              # 行为、配置、数据访问与验收（必填）
   client/index.ts        # 可关闭的客户端业务贡献
   client/settings.tsx    # 可选，始终可用的原生配置页
   server/index.ts        # 可关闭的服务端业务贡献
   server/settings.ts     # 可选，始终运行的配置注册
   server/rpc.ts          # 可选，启动时同步声明业务 RPC；关闭时拒绝执行业务
   shared/                # 可选，两端可用的普通值、schema、契约和类型
+  docs/                  # 可选，功能自身设计稿或原型，不进入运行 bundle/包
   tests/                 # 功能自有测试，递归发现 *.test.ts(x)/js 等
     fixtures/            # 测试数据，不进入运行 bundle/包
 ```
 
-子目录中的业务代码、数据结构和实现方式自主，不需要独立 package.json、构建或安装树。用普通相对路径，例如 `client/index.ts` 导入 `../shared/contracts`。本端可以导入本端/shared；shared 不能反向引入某一端。构建检查类型依赖和传递依赖，拒绝跨功能实现依赖、功能依赖壳内部 helper、运行代码依赖测试/fixtures 或仓库根 `tools/`。本端的业务子目录可以叫 `tools/`，例如 `server/tools/helper.ts`，其内容仍遵守同样的源码归属规则；不是按这个目录名保留给仓库开发工具。根 `client/` 和 `server/` 是可删除的构建输出，不在其中编写功能或壳代码。
+子目录中的业务代码、数据结构和实现方式自主，不需要独立 package.json、构建或安装树。用普通相对路径，例如 `client/index.ts` 导入 `../shared/contracts`。本端可以导入本端/shared；shared 不能反向引入某一端。构建与分端类型检查拒绝跨功能实现依赖、功能依赖壳内部 helper、运行代码依赖测试/fixtures 或仓库根 `tools/`，并阻止 `client/` 与 `shared/` 访问 Node 全局类型或 `server/` 访问 React 全局类型。本端的业务子目录可以叫 `tools/`，例如 `server/tools/helper.ts`，其内容仍遵守同样的源码归属规则。根 `client/` 和 `server/` 是可删除的构建输出，不在其中编写功能或壳代码。
 
 同功能、本端或 shared 内的静态 `.svg` 可以通过普通相对路径导入，构建时作为文本内联，无需把 SVG 文件额外加入运行包白名单。为 TypeScript 提供声明，例如在该功能内的 `assets.d.ts` 写入：
 
@@ -60,7 +61,7 @@ declare module "*.svg" {
 }
 ```
 
-SVG 必须是真实存在的文件，类型声明不代表可以导入缺失资源。资源导入与代码一样检查词法路径和真实路径，不能跨端、跨功能、依赖壳内部或测试/仓库工具；也不通过软链接绕过。这里只支持已有的 SVG 文本加载方式，不放行任意未解析的扩展名。
+SVG 必须是真实存在的文件，类型声明不代表可以导入缺失资源。资源导入与代码一样检查词法路径和真实路径，不能跨端、跨功能、依赖壳内部或测试/仓库工具；也不通过软链接绕过。
 
 客户端入口示例：
 
@@ -73,8 +74,9 @@ export default function contribute(client: PluginClientContext) {
     title: "提示词工具",
     icon: "Text",
     context: "global",
-    onSelect() {
-      client.openSettings("zeonest-features");
+    onSelect({ openSettings }) {
+      // 传入自身配置页 ID 时，壳会透明打开功能集并直达本功能配置页
+      openSettings("prompt-tools-settings");
     },
   });
   return remove;
@@ -87,11 +89,11 @@ export default function contribute(client: PluginClientContext) {
 
 Paseo 0.15.4 在插件同步贡献返回后发布 RPC 名称快照，后续 `server.handle` 不会更新宿主目录。壳读取开关是异步的，因此业务 RPC 必须放在可选的 `server/rpc.ts(x)`，不能等到 `server/index.ts(x)` 启动后再声明。
 
-`rpc` 入口直接接收原生 `PluginServerContext`，同步调用 `server.handle` 并返回原生 cleanup。它只声明处理函数，不读取业务设置、启动监听、注册业务 hooks 或执行请求。功能在自己的 `server/` 内保存启用状态：`index` 启动后才允许 RPC 执行业务；未启用、启动失败、关闭及 cleanup 后均先拒绝调用，任何异步操作也须检查该次运行是否仍有效。关闭功能时 RPC 名称仍存在，业务不执行。
+`rpc` 入口直接接收原生 `PluginServerContext`，同步调用 `server.handle` 并返回原生 cleanup。它只声明处理函数，不读取业务设置、启动监听、注册业务 hooks 或执行请求。功能在自己的 `server/` 内保存启用状态：`index` 启动后才允许 RPC 执行业务；未启用、启动失败、关闭及 cleanup 后均先拒绝调用，任何异步操作也须检查该次运行是否仍有效。脚手架 `npm run feature:new -- ... --rpc` 可直接生成该守卫模板。
 
-构建自动发现并组合该入口，无需根清单，也不提供额外运行时接口或包装原生 context。配置 RPC 仍属于 `server/settings.ts(x)`，不受业务开关影响。
+配置 RPC 仍属于 `server/settings.ts(x)`，不受业务开关影响。
 
-## 配置页面
+## 配置页面与可选配置积木
 
 客户端 `settings.tsx` 导出原生描述符：
 
@@ -107,31 +109,51 @@ export default {
 } satisfies PluginSettingsScreenContribution;
 ```
 
-宿主只注册一个「功能集」设置入口（`zeonest-features`）。壳在该页内部切换到描述符的 `Component`，原样传入宿主的 `PluginSurfaceProps`，并提供「返回功能集」操作。描述符的 `id` 用于内部页面选择，不是独立的宿主设置路由；调用 `openSettings` 时应打开 `zeonest-features`，再在功能集中选择子功能。
+- 宿主只注册一个「功能集」设置入口（`zeonest-features`）。壳在该页内部按 `feature.id` 切换到描述符的 `Component`，原样传入宿主的 `PluginSurfaceProps`，并在顶部统一提供「返回功能集」、功能运行状态/版本徽标和页面标题。
+- 描述符的 `id` 必须在所有子功能间唯一且不能为 `zeonest-features`（构建期校验）。子功能或命令回调中调用 `openSettings("<own-settings-id>")` 时，壳会透明导航到 `zeonest-features` 并直接进入该子功能配置页。
+- 壳不读取、解释、合并或重置子功能配置；页面可自由使用 `useSettings`、`useRpc`、文件或任何原生能力。
 
-页面自己使用 `useSettings`、`useRpc` 或其他原生能力。壳不传入额外的配置对象或方法，也不读取子功能配置。
+### 配置页交互规范与 `kit/client`
 
-若使用原生 `defineSettings`，将定义放在 `features/<id>/shared/`，在 `features/<id>/server/settings.ts` 调用 `server.registerSettings`。这样业务关闭时仍可配置。支撑配置的 RPC 也可以在该原生服务端贡献中注册。
+为避免各子功能配置页出现“漏重置 / 漏重新读取 / 误判 `save()` 返回值 / 重复大标题 / 重复嵌套 `ScrollView`”等问题，配置页应遵守以下统一体验约定：
 
-原生设置文档必须能从 `{}` 解析出默认值；使用版本化 schema，并由该功能负责迁移、加载、错误和并发写入状态。壳不参与这些工作。
+1. **不重复大标题与外层滚动容器**：壳已渲染页面标题、返回按钮与滚动视口，子功能配置页直接从 `SettingsSection` / `SettingsCard` 开始即可。
+2. **统一通用动作语义**：
+   - **保存**：仅在存在未保存修改（dirty）且未发生远端 revision 冲突时可点击；必须检查 `settings.save()` 返回的 `boolean`（SDK 约定不抛错），返回 `false` 时保留草稿并显示明确错误，严禁误报“已保存”。
+   - **放弃修改**：存在未保存修改时显示，一键丢弃本地草稿并恢复当前已同步值。
+   - **恢复默认**：正常态下采用非破坏性语义——将默认值填回本地草稿并由用户确认保存；仅在 `status === "invalid"` 恢复损坏数据时显式调用 `settings.reset()`。
+   - **重新读取**：始终可用，随时从宿主重新同步最新配置并清理本地草稿。
+   - **远端冲突保护**：本地无修改时自动同步新 revision；存在未保存修改且远端 revision 变更时绝不静默覆盖用户输入，显示警告提示放弃修改或重新读取。
+3. **可选复用 `kit/client`（推荐）**：
+   对于基于 Paseo 原生 `defineSettings` + `useSettings` 的配置页，可直接从 `../../../kit/client` 按需导入无状态积木，无需手写百行状态机：
+   - `useDraftSettings(definition, options?)`：封装草稿、revision 锁定、dirty/default 判断、自定义 `toDraft`/`parseDraft` 校验、防重入、保存/放弃/恢复默认/重新读取/重置与 `epoch`（作为 `SettingsInput` 的 `key`）。
+   - `SettingsStateGate` / `SettingsStatusView`：统一呈现 `loading`、`error` 与 `invalid` 恢复卡片。
+   - `SettingsActionBar`：统一呈现紧凑操作条与校验/保存/冲突/成功反馈。
+   `kit/client` 完全可选、零壳耦合，不依赖任何壳内部状态；不使用原生 `useSettings` 的配置页可完全不用。
+
+若使用原生 `defineSettings`，将定义放在 `features/<id>/shared/`，在 `features/<id>/server/settings.ts` 调用 `server.registerSettings`。原生设置文档必须能从 `{}` 解析出默认值，并使用版本化 schema。
 
 ## 新增与更新
 
-1. 运行 `npm run feature:new -- --help`，按实际需求选择单端/双端与配置页面。
-2. 在生成的空贡献中实现完整功能；脚手架不是业务功能。
+1. 运行 `npm run feature:new -- --help`，按实际需求选择 `--runtime`、`--settings`、`--rpc`。
+2. 在生成的空贡献中实现完整功能与 `features/<id>/tests/` 行为测试；脚手架已自带基础测试文件。
 3. 在 `features/<id>/README.md` 说明行为、配置生效方式、数据访问和验证方法。
-4. 在 `features/<id>/tests/` 增加功能自身测试与 fixtures，不仅依赖壳测试。统一命令递归发现测试，无需维护清单。
-5. 运行 `npm run check`、`npm pack --dry-run --ignore-scripts`。
-6. 按[开发与验证](development.md#真实-paseo-验收)在已授权的独立预览宿主执行 `--ref` 更新并在浏览器完成端到端与视觉验收，保持新增功能默认关闭；日常宿主仍需另行授权。
+4. 运行 `npm run docs:features` 更新根 README 目录，运行 `npm run check` 与 `npm pack --dry-run --ignore-scripts`。
+5. 按[开发与验证](development.md#真实-paseo-验收)在已授权的独立预览宿主执行 `--ref` 更新并在浏览器完成端到端与视觉验收，保持新增功能默认关闭；日常宿主仍需另行授权。
 
-修改展示信息、增加/删除入口或删除整个功能后，统一构建会自动重新扫描。除新增第三方依赖等合理例外，正常新增功能的手写代码只修改 `features/<id>/`，不修改壳、原生入口、根测试或构建清单。根 README 的功能目录从 `feature.json` 自动生成，随功能一起提交；每次克隆后运行 `npm run hooks:install` 启用 pre-commit hook，由它根据暂存区元数据更新并暂存生成区，也可手动运行 `npm run docs:features`。不提交 bundle 或临时接线。删除功能只需移除该功能目录后重新验证，README 目录会同步移除该项。
+修改展示信息、增加/删除入口或删除整个功能后，统一构建会自动重新扫描。除新增第三方依赖等合理例外，正常新增功能的手写代码只修改 `features/<id>/`，不修改壳、原生入口、根测试或构建清单。
 
 ## Paseo 原生注意事项
 
 - 同一插件内注册 ID、RPC 名称、设置 ID 应唯一。建议加功能 ID 前缀；这只是避免原生冲突，不是壳的命名空间 API。
-- 壳保留配置页 `zeonest-features`、命令 `zeonest-settings`、设置 `zeonest-shell`、RPC `zeonest.shell.runtime`。
-- 每个功能内不跨 `client/` 和 `server/` 导入，`shared/` 不引入 Node、React 或端专用 API/类型。也不通过 type-only、软链接或第三方模块转一道来绕过边界。
-- 第三方库需要显式维护根依赖与 lockfile；可打包的库随本端 bundle 分发。宿主库只使用 0.15.4 支持的模块路径，不导入 `zod/v4` 等未提供的宿主子路径，也不打入第二份宿主运行库。
+- 壳保留以下原生 ID，子功能不得占用：
+  - 设置页：`zeonest-features`
+  - 命令中心：`zeonest-settings`
+  - 设置文档：`zeonest-shell`
+  - 侧边栏容器：`zeonest-sidebar`
+  - 服务端 RPC：`zeonest.shell.runtime`、`zeonest.shell.reload`
+- 每个功能内不跨 `client/` 和 `server/` 导入，`shared/` 不引入 Node、React 或端专用 API/类型。客户端可按需导入 `kit/client`，不得依赖壳内部 helper 或其他功能。
+- 新增可静态打包的第三方库置于根 `devDependencies` 并同步 lockfile，构建时随本端 bundle 内联分发。宿主库只使用 0.15.4 支持的模块路径，不导入 `zod/v4` 等未提供的宿主子路径。
 - 不在模块顶层产生业务副作用。所有子功能会静态导入，关闭时不执行 `index` 业务贡献；`rpc` 仅声明拒绝关闭状态的处理函数。
 - 关闭后不应继续注册 hooks、观察 agent、启动进程或发送业务请求；把这些行为放在业务入口，而非始终运行的配置入口。
 - 释放自己的计时器、watcher、订阅、句柄、进程和原生注册。不要假设另一个子功能一定启用。

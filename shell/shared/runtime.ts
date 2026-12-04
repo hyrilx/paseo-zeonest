@@ -8,5 +8,6 @@ export const runtimeRpc = defineRpc({
   output: z.object({
     enabledIds: z.array(z.string()),
     error: z.string().nullable(),
+    featureErrors: z.record(z.string(), z.string()).default({}),
   }),
 });

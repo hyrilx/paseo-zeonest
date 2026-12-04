@@ -28,6 +28,9 @@ export function sourceLocation(root, file) {
   if (relative[0] === "shell" && ["client", "server", "shared"].includes(relative[1])) {
     return { scope: "shell", runtime: relative[1] };
   }
+  if (relative[0] === "kit" && relative[1] === "client") {
+    return { scope: "kit", runtime: "client" };
+  }
   if (relative[0] === "features" && relative[1] && ["client", "server", "shared"].includes(relative[2])) {
     return { scope: "features/" + relative[1], runtime: relative[2] };
   }
@@ -39,7 +42,12 @@ function checkLocation(root, file, importer, runtime) {
   if (!target) return;
   if (target.runtime !== "shared" && target.runtime !== runtime) throw new Error("Cross-runtime source dependency: " + importer + " -> " + file);
   const owner = sourceLocation(root, importer);
-  if (!owner || target.scope !== owner.scope) throw new Error("Cross-feature/shell implementation dependency: " + importer + " -> " + file);
+  if (!owner) throw new Error("Cross-feature/shell implementation dependency: " + importer + " -> " + file);
+  if (target.scope === "kit") {
+    if (owner.runtime !== "client") throw new Error("Cross-runtime source dependency: " + importer + " -> " + file);
+    return;
+  }
+  if (target.scope !== owner.scope) throw new Error("Cross-feature/shell implementation dependency: " + importer + " -> " + file);
 }
 
 /** All hand-written runtime files, including currently unreferenced helpers. No symlink escapes. */
@@ -64,6 +72,11 @@ export async function runtimeSources(root, features) {
   for (const base of ["shell", ...features.map(({ metadata }) => "features/" + metadata.id)]) {
     if ((await lstat(path.join(root, base))).isSymbolicLink()) throw new Error("Runtime source symlinks are not allowed: " + base);
     for (const runtime of ["client", "server", "shared"]) await walk(path.join(root, base, runtime));
+  }
+  const kitDir = path.join(root, "kit");
+  if (existsSync(kitDir)) {
+    if ((await lstat(kitDir)).isSymbolicLink()) throw new Error("Runtime source symlinks are not allowed: kit");
+    await walk(path.join(kitDir, "client"));
   }
   return files;
 }
@@ -121,6 +134,49 @@ export function createSourceChecker(root) {
     visit(source);
   }
   return check;
+}
+
+/** Verify client settings screen IDs are unique across features and do not collide with shell IDs. */
+export function checkSettingsScreenIds(root, features) {
+  const seen = new Map();
+  const reserved = new Set(["zeonest-features"]);
+  const unwrap = (expr) => {
+    let current = expr;
+    while (
+      current &&
+      (ts.isAsExpression(current) || ts.isSatisfiesExpression(current) || ts.isParenthesizedExpression(current))
+    ) {
+      current = current.expression;
+    }
+    return current;
+  };
+  for (const feature of features) {
+    if (!feature.clientSettings) continue;
+    const file = path.join(root, feature.clientSettings);
+    const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+    let screenId;
+    for (const statement of source.statements) {
+      if (!ts.isExportAssignment(statement) || statement.isExportEquals) continue;
+      const expr = unwrap(statement.expression);
+      if (!expr || !ts.isObjectLiteralExpression(expr)) continue;
+      for (const prop of expr.properties) {
+        if (!ts.isPropertyAssignment(prop)) continue;
+        const name = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null;
+        if (name === "id" && ts.isStringLiteralLike(prop.initializer)) {
+          screenId = prop.initializer.text;
+        }
+      }
+    }
+    if (!screenId) continue;
+    if (reserved.has(screenId)) {
+      throw new Error(`Settings screen ID "${screenId}" in ${feature.clientSettings} is reserved by the shell`);
+    }
+    const existing = seen.get(screenId);
+    if (existing) {
+      throw new Error(`Duplicate settings screen ID "${screenId}" in ${existing} and ${feature.clientSettings}`);
+    }
+    seen.set(screenId, feature.clientSettings);
+  }
 }
 
 /** esbuild sees the real runtime dependency graph, including third-party implementation files. */
