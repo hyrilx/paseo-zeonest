@@ -14,6 +14,7 @@ const defaults = () => preferencesSchema.parse({});
 const ready = (patch: Partial<State> = {}): State => ({ status: "ready", values: defaults(), revision: "r1", saving: false, saveError: null,
   save: async () => true, reset: async () => true, reload: async () => {}, ...patch } as State);
 const control = (root: ReactTestRenderer, type: string, label: string) => root.root.findAll((node) => String(node.type) === type && node.props.label === label)[0]!;
+const kit = (root: ReactTestRenderer, testID: string) => root.root.findAll((node) => typeof node.type === "string" && node.props.testID === testID)[0]!;
 const strings = (root: ReactTestRenderer) => JSON.stringify(root.toJSON());
 async function render(state: State) {
   setSettingsState(state);
@@ -36,9 +37,10 @@ test("native preferences have validated defaults and register independently of t
   cleanup();
 });
 
-test("settings expose display controls and keep calculation notes outside the popup", async (t) => {
+test("settings omit duplicate top section, expose display controls and keep calculation notes outside the popup", async (t) => {
   const root = await render(ready());
   t.after(async () => { await act(async () => root.unmount()); });
+  assert.equal(root.root.findAll((node) => String(node.type) === "SettingsSection" && node.props.title === "会话统计").length, 0);
   assert.equal(root.root.findAll((node) => String(node.type) === "SettingsSwitch").length, 6);
   assert.equal(root.root.findAll((node) => String(node.type) === "SettingsSelect").length, 2);
   assert.equal(control(root, "SettingsSelect", "没有样本的指标").props.value, "hide");
@@ -59,15 +61,15 @@ test("saves the entire draft against its original revision and blocks double-sub
     control(root, "SettingsSelect", "采样窗口").props.onValueChange("5");
   });
   await act(async () => {
-    const press = control(root, "SettingsAction", "保存会话统计配置").props.onPress;
+    const press = kit(root, "zeonest-kit-save").props.onPress;
     press(); press();
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.revision, "r1");
   assert.deepEqual(calls[0]!.values, { showCounts: false, visibleMetrics: ["modelMs", "toolMs", "ttftMs", "averageTps"], missingValues: "label", instantWindowSeconds: 5 });
-  assert.equal(control(root, "SettingsAction", "保存会话统计配置").props.disabled, true);
+  assert.equal(kit(root, "zeonest-kit-save").props.disabled, true);
   await act(async () => { pending.resolve(false); });
-  assert.equal(control(root, "SettingsAction", "保存会话统计配置").props.disabled, false);
+  assert.equal(kit(root, "zeonest-kit-save").props.disabled, false);
 });
 
 test("remote changes and save conflicts preserve the draft and never rebase its revision", async (t) => {
@@ -76,13 +78,14 @@ test("remote changes and save conflicts preserve the draft and never rebase its 
   const root = await render(state);
   t.after(async () => { await act(async () => root.unmount()); });
   await act(async () => control(root, "SettingsSwitch", "模型用时").props.onValueChange(false));
+  await act(async () => kit(root, "zeonest-kit-save").props.onPress());
+  assert.equal(revision, "r1");
+  assert.match(strings(root), /草稿已保留/);
   const remote = ready({ revision: "r2", values: { ...defaults(), instantWindowSeconds: 1 }, save: state.save, saveError: "revision conflict" });
   await update(root, remote);
   assert.equal(control(root, "SettingsSwitch", "模型用时").props.value, false);
   assert.equal(control(root, "SettingsSelect", "采样窗口").props.value, "3");
-  assert.match(strings(root), /当前草稿已保留/);
-  await act(async () => control(root, "SettingsAction", "保存会话统计配置").props.onPress());
-  assert.equal(revision, "r1");
+  assert.equal(kit(root, "zeonest-kit-save").props.disabled, true);
   assert.match(strings(root), /revision conflict/);
   assert.equal(control(root, "SettingsSwitch", "模型用时").props.value, false);
 });
@@ -93,14 +96,15 @@ test("reload discards a draft, defaults only alter the draft, and successful sav
   const root = await render(state);
   t.after(async () => { await act(async () => root.unmount()); });
   await act(async () => control(root, "SettingsSwitch", "模型用时").props.onValueChange(false));
-  await act(async () => control(root, "SettingsAction", "恢复默认显示与采样窗口（保存后生效）").props.onPress());
+  await act(async () => kit(root, "zeonest-kit-defaults").props.onPress());
   assert.equal(control(root, "SettingsSwitch", "模型用时").props.value, true);
   assert.equal(saves, 0);
   await act(async () => control(root, "SettingsSwitch", "模型用时").props.onValueChange(false));
-  await act(async () => control(root, "SettingsAction", "丢弃草稿并重新读取").props.onPress());
+  await act(async () => kit(root, "zeonest-kit-reload").props.onPress());
   assert.equal(reloads, 1);
   assert.equal(control(root, "SettingsSwitch", "模型用时").props.value, true);
-  await act(async () => control(root, "SettingsAction", "保存会话统计配置").props.onPress());
+  await act(async () => control(root, "SettingsSwitch", "模型用时").props.onValueChange(false));
+  await act(async () => kit(root, "zeonest-kit-save").props.onPress());
   assert.equal(saves, 1);
   assert.match(strings(root), /已保存/);
 });
@@ -109,14 +113,14 @@ test("loading, invalid documents, failed reads and failed saves have recovery co
   const base = ready();
   const root = await render({ ...base, status: "loading" });
   t.after(async () => { await act(async () => root.unmount()); });
-  assert.match(strings(root), /正在读取配置/);
+  assert.match(strings(root), /正在读取会话统计配置/);
   let resets = 0;
   await update(root, { ...base, status: "invalid", revision: "bad", error: "配置损坏", reset: async () => { resets++; return false; }, saveError: "revision conflict" });
-  await act(async () => control(root, "SettingsAction", "恢复默认显示与采样窗口").props.onPress());
+  await act(async () => kit(root, "zeonest-kit-settings-invalid-reset").props.onPress());
   assert.equal(resets, 1);
-  assert.match(strings(root), /保存失败/);
+  assert.match(strings(root), /revision conflict/);
   assert.ok(!strings(root).includes("已恢复默认配置"));
   await update(root, { ...base, status: "error", error: "离线" });
   assert.match(strings(root), /离线/);
-  assert.ok(control(root, "SettingsAction", "丢弃草稿并重新读取"));
+  assert.ok(kit(root, "zeonest-kit-settings-error-reload"));
 });

@@ -140,11 +140,28 @@ async function mount(
     warnings: [],
   };
   const savedSettingsCalls: { values: any; revision: string }[] = [];
+  let savePrefResult = true;
+  let prefReloads = 0;
   globals.__piTestSettings = {
     status: "ready",
     revision: "pref-rev-1",
     values: { agentDir: "", piExecutable: "pi", confirmDiff: options.confirmDiff ?? true },
-    save: async (values: any, revision: string) => { savedSettingsCalls.push({ values, revision }); },
+    saving: false,
+    saveError: null,
+    save: async (values: any, revision: string) => {
+      savedSettingsCalls.push({ values, revision });
+      if (savePrefResult) {
+        globals.__piTestSettings = {
+          ...globals.__piTestSettings,
+          values,
+          revision: `pref-rev-${savedSettingsCalls.length + 1}`,
+          saveError: null,
+        };
+      }
+      return savePrefResult;
+    },
+    reload: async () => { prefReloads++; },
+    reset: async () => true,
   };
   const handlers: Record<string, (input: any) => Promise<any>> = {
     read: async (scope) => ({ ...state, scope }),
@@ -179,7 +196,14 @@ async function mount(
     assert.ok(found, `Expected ${type} with label "${label}"`);
     return found;
   };
-  return { root, calls, savedSettingsCalls, host };
+  return {
+    root,
+    calls,
+    savedSettingsCalls,
+    host,
+    setSavePrefResult(value: boolean) { savePrefResult = value; },
+    getPrefReloads() { return prefReloads; },
+  };
 }
 
 test("auto-loads runtime catalog, shows connected OAuth/API Key providers, AddProviderPicker, and custom provider discovery", async (t) => {
@@ -309,11 +333,36 @@ test("warnings banner stays collapsed by default and expands in bounded scroll v
   assert.equal(list.props.style.maxHeight, 160);
 });
 
-test("preferences screen uses native Paseo settings and saves host-isolated preferences", async (t) => {
-  const { host, savedSettingsCalls } = await mount(t, { preferences: true });
+test("preferences screen uses kit/client without nested ScrollView, validates paths, checks save boolean, and supports defaults/reload", async (t) => {
+  const { root, host, savedSettingsCalls, setSavePrefResult, getPrefReloads } = await mount(t, { preferences: true });
+  const byTestId = (testID: string) => root.root.findAll((node) => typeof node.type === "string" && node.props.testID === testID)[0];
+  // No redundant inner ScrollView (shell provides scroll viewport)
+  assert.equal(root.root.findAll((node) => String(node.type) === "ScrollView").length, 0);
+  // Path validation rejects relative paths
+  await act(async () => host("SettingsInput", "Pi agent 目录").props.onChangeText("relative/path"));
+  await act(async () => byTestId("zeonest-kit-save")!.props.onPress());
+  assert.equal(savedSettingsCalls.length, 0);
+  assert.match(JSON.stringify(root.toJSON()), /必须是绝对路径/);
+  // Failed save returning false preserves draft and never falsely reports success
+  setSavePrefResult(false);
   await act(async () => host("SettingsInput", "Pi agent 目录").props.onChangeText("~/custom-pi-agent"));
   await act(async () => host("SettingsSwitch", "写入前审阅 diff").props.onValueChange(false));
-  await act(async () => host("SettingsAction", "保存 Pi 设置偏好").props.onPress());
+  await act(async () => byTestId("zeonest-kit-save")!.props.onPress());
   assert.equal(savedSettingsCalls.length, 1);
-  assert.deepEqual(savedSettingsCalls[0]!.values, { agentDir: "~/custom-pi-agent", piExecutable: "pi", confirmDiff: false });
+  assert.equal(byTestId("zeonest-kit-settings-notice"), undefined);
+  assert.ok(byTestId("zeonest-kit-settings-save-error"));
+  assert.equal(host("SettingsInput", "Pi agent 目录").props.initialValue, "~/custom-pi-agent");
+  // Successful save returning true shows notice
+  setSavePrefResult(true);
+  await act(async () => byTestId("zeonest-kit-save")!.props.onPress());
+  assert.equal(savedSettingsCalls.length, 2);
+  assert.deepEqual(savedSettingsCalls[1]!.values, { agentDir: "~/custom-pi-agent", piExecutable: "pi", confirmDiff: false });
+  assert.ok(byTestId("zeonest-kit-settings-notice"));
+  // Normal-state defaults fills draft non-destructively, reload refreshes
+  await act(async () => byTestId("zeonest-kit-defaults")!.props.onPress());
+  assert.equal(savedSettingsCalls.length, 2);
+  assert.equal(host("SettingsInput", "Pi agent 目录").props.initialValue, "");
+  assert.equal(host("SettingsSwitch", "写入前审阅 diff").props.value, true);
+  await act(async () => byTestId("zeonest-kit-reload")!.props.onPress());
+  assert.equal(getPrefReloads(), 1);
 });

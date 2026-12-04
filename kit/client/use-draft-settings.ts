@@ -39,7 +39,7 @@ export interface DraftSettingsController<Schema extends ZodType, Draft = ZodOutp
   readonly saveError: string | null;
   readonly notice: string | null;
   setDraft(next: Draft | ((current: Draft) => Draft)): void;
-  patchDraft(patch: Draft extends Record<string, unknown> ? Partial<Draft> : never): void;
+  patchDraft(patch: Draft extends readonly unknown[] ? never : Draft extends object ? Partial<Draft> : never): void;
   save(): Promise<boolean>;
   discard(): void;
   applyDefaults(): void;
@@ -168,7 +168,7 @@ export function useDraftSettings<Schema extends ZodType, Draft = ZodOutput<Schem
   );
 
   const patchDraft = useCallback(
-    (patch: Draft extends Record<string, unknown> ? Partial<Draft> : never) => {
+    (patch: Draft extends readonly unknown[] ? never : Draft extends object ? Partial<Draft> : never) => {
       setDraft((current) => ({ ...(current as Record<string, unknown>), ...(patch as Record<string, unknown>) } as Draft));
     },
     [setDraft],

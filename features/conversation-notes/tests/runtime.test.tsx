@@ -17,7 +17,7 @@ const nativeHost = { name: "native-host", setup(builder: import("esbuild").Plugi
     builder.onLoad({ filter: /.*/, namespace: "test-host" }, () => ({ loader: "js", contents: `
       import React from 'react'; const make = name => props => React.createElement(name, props, props.children);
       export function useSettings(definition) { return getSettings(definition); }
-      export const SettingsCard = make('SettingsCard'), SettingsRow = make('SettingsRow'), SettingsSelect = make('SettingsSelect'),
+      export const SettingsCard = make('SettingsCard'), SettingsRow = make('SettingsRow'), SettingsSection = make('SettingsSection'), SettingsSelect = make('SettingsSelect'),
         SettingsSwitch = make('SettingsSwitch'), SettingsAction = make('SettingsAction');
       export const Text = make('Text'), View = make('View'), Pressable = make('Pressable');
       export const TextInput = React.forwardRef((props, ref) => React.createElement('TextInput', { ...props, ref }));
@@ -338,9 +338,10 @@ test("sidebar opens the host notes hub and shares session drafts with the compos
   assert.equal(removed, 2);
 });
 
-test("native settings save the displayed revision, retain a failed draft, and never overwrite newer preferences", async () => {
+test("native settings save the displayed revision, support defaults/reload/notice, retain failed drafts, and protect stale revisions", async () => {
   type State = SettingsState<typeof preferencesSchema>;
   const saves: [Preferences, string][] = [];
+  let reloads = 0;
   const state: Extract<State, { status: "ready" }> = {
     status: "ready", values: defaultPreferences, revision: "first", saving: false, saveError: null,
     async save(values, revision) {
@@ -350,7 +351,7 @@ test("native settings save the displayed revision, retain a failed draft, and ne
       return true;
     },
     async reset() { return true; },
-    async reload() { state.saveError = null; },
+    async reload() { reloads++; state.saveError = null; },
   };
   const { default: { Component } } = await load<{ default: PluginSettingsScreenContribution }>("../client/settings.tsx", (definition) => {
     assert.equal(definition.id, preferences.id); return state;
@@ -360,25 +361,34 @@ test("native settings save the displayed revision, retain a failed draft, and ne
   await act(async () => { root = create(createElement(Component, page)); });
   try {
     const field = (label: string) => root.root.find((node) => ["SettingsSelect", "SettingsSwitch"].includes(String(node.type)) && node.props.label === label);
-    const action = (label: string) => root.root.find((node) => node.type === ("SettingsAction" as never) && node.props.actionLabel === label);
-    assert.equal(action("保存").props.disabled, true);
+    const kit = (testID: string) => root.root.find((node) => typeof node.type === "string" && node.props.testID === testID);
+    assert.equal(kit("zeonest-kit-save").props.disabled, true);
+    assert.equal(kit("zeonest-kit-defaults").props.disabled, true);
+    assert.equal(kit("zeonest-kit-reload").props.disabled, false);
     await act(async () => { field("打开时的视图").props.onValueChange("preview"); });
     await act(async () => { field("编辑字号").props.onValueChange("large"); });
     await act(async () => { field("显示 Markdown 工具栏").props.onValueChange(false); });
-    await act(async () => { action("保存").props.onPress(); });
+    await act(async () => { kit("zeonest-kit-save").props.onPress(); });
     assert.deepEqual(saves, [[{ defaultView: "preview", editorSize: "large", showToolbar: false }, "first"]]);
     assert.equal(field("编辑字号").props.value, "large");
-    assert.equal(action("保存").props.disabled, false, "failure leaves the draft available to retry");
+    assert.equal(kit("zeonest-kit-save").props.disabled, false, "failure leaves the draft available to retry");
     state.revision = "second";
     state.values = { ...defaultPreferences, editorSize: "small" };
     await act(async () => { root.update(createElement(Component, { ...page })); });
-    assert.equal(action("保存").props.disabled, true);
+    assert.equal(kit("zeonest-kit-save").props.disabled, true);
     assert.equal(field("打开时的视图").props.value, "preview", "a newer host revision does not replace the draft");
-    await act(async () => { action("放弃").props.onPress(); });
+    await act(async () => { kit("zeonest-kit-discard").props.onPress(); });
+    assert.equal(field("编辑字号").props.value, "small");
+    await act(async () => { kit("zeonest-kit-defaults").props.onPress(); });
+    assert.equal(field("编辑字号").props.value, "standard");
+    assert.equal(saves.length, 1, "defaults only fills local draft");
+    await act(async () => { kit("zeonest-kit-reload").props.onPress(); });
+    assert.equal(reloads, 1);
     assert.equal(field("编辑字号").props.value, "small");
     await act(async () => { field("打开时的视图").props.onValueChange("preview"); });
-    await act(async () => { action("保存").props.onPress(); });
+    await act(async () => { kit("zeonest-kit-save").props.onPress(); });
     assert.deepEqual(saves[1], [{ defaultView: "preview", editorSize: "small", showToolbar: true }, "second"]);
-    assert.equal(action("保存").props.disabled, true);
+    assert.equal(kit("zeonest-kit-save").props.disabled, true);
+    assert.match(JSON.stringify(root.toJSON()), /已保存/);
   } finally { await act(async () => { root.unmount(); }); }
 });

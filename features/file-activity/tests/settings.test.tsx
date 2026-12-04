@@ -16,6 +16,7 @@ type Ready = Extract<State, { status: "ready" }>;
 const ready = (patch: Partial<Ready> = {}): Ready => ({ status: "ready", values: defaults(), revision: "r1", saving: false, saveError: null,
   save: async () => true, reset: async () => true, reload: async () => {}, ...patch });
 const control = (root: ReactTestRenderer, type: string, label: string) => root.root.findAll((node) => String(node.type) === type && node.props.label === label)[0]!;
+const kit = (root: ReactTestRenderer, testID: string) => root.root.findAll((node) => typeof node.type === "string" && node.props.testID === testID)[0]!;
 const strings = (root: ReactTestRenderer) => JSON.stringify(root.toJSON());
 async function render(state: State) {
   setSettingsState(state); let root!: ReactTestRenderer;
@@ -41,40 +42,59 @@ test("settings controls save one draft against its original revision and reject 
   await act(async () => control(root, "SettingsSelect", "历史记录上限").props.onValueChange("1000"));
   await act(async () => control(root, "SettingsSelect", "每次展开的正文行数").props.onValueChange("100"));
   await act(async () => control(root, "SettingsSwitch", "降序").props.onValueChange(true));
-  await act(async () => { const press = control(root, "SettingsAction", "保存文件活动配置").props.onPress; press(); press(); });
+  await act(async () => { const press = kit(root, "zeonest-kit-save").props.onPress; press(); press(); });
   assert.equal(calls.length, 1); assert.equal(calls[0]!.revision, "r1");
   assert.deepEqual(calls[0]!.values, { ...defaults(), defaultMode: "all", defaultSort: "path", maxEntries: 1000, previewLines: 100, descending: true });
-  assert.equal(control(root, "SettingsAction", "保存文件活动配置").props.disabled, true);
+  assert.equal(kit(root, "zeonest-kit-save").props.disabled, true);
   await act(async () => { pending.resolve(false); });
-  assert.equal(control(root, "SettingsAction", "保存文件活动配置").props.disabled, false);
+  assert.equal(kit(root, "zeonest-kit-save").props.disabled, false);
 });
 test("remote revision and failed save retain the draft; reload and reset defaults are explicit", async (t) => {
-  let revision = ""; let reloads = 0;
-  const state = ready({ save: async (_, value) => { revision = value; return false; }, reload: async () => { reloads++; } });
+  let revision = ""; let reloads = 0; let saveResult = false;
+  const state = ready({
+    save: async (_, value) => { revision = value; return saveResult; },
+    reload: async () => { reloads++; },
+  });
   const root = await render(state); t.after(async () => { await act(async () => root.unmount()); });
   await act(async () => control(root, "SettingsSwitch", "降序").props.onValueChange(true));
+  await act(async () => kit(root, "zeonest-kit-save").props.onPress());
+  assert.equal(revision, "r1"); assert.match(strings(root), /草稿已保留/);
   await update(root, ready({ ...state, revision: "r2", saveError: "revision conflict" }));
-  assert.equal(control(root, "SettingsSwitch", "降序").props.value, true); assert.match(strings(root), /草稿已保留/);
-  await act(async () => control(root, "SettingsAction", "保存文件活动配置").props.onPress());
-  assert.equal(revision, "r1"); assert.match(strings(root), /revision conflict/);
-  await act(async () => control(root, "SettingsAction", "恢复默认值（保存后生效）").props.onPress());
+  assert.equal(control(root, "SettingsSwitch", "降序").props.value, true);
+  assert.equal(kit(root, "zeonest-kit-save").props.disabled, true);
+  assert.match(strings(root), /revision conflict/);
+  await act(async () => kit(root, "zeonest-kit-discard").props.onPress());
   assert.equal(control(root, "SettingsSwitch", "降序").props.value, false);
   await act(async () => control(root, "SettingsSwitch", "降序").props.onValueChange(true));
-  await act(async () => control(root, "SettingsAction", "丢弃草稿并重新读取").props.onPress());
+  await act(async () => kit(root, "zeonest-kit-defaults").props.onPress());
+  assert.equal(control(root, "SettingsSwitch", "降序").props.value, false);
+  await act(async () => control(root, "SettingsSwitch", "降序").props.onValueChange(true));
+  await act(async () => kit(root, "zeonest-kit-reload").props.onPress());
   assert.equal(reloads, 1); assert.equal(control(root, "SettingsSwitch", "降序").props.value, false);
-  await update(root, ready());
-  await act(async () => control(root, "SettingsAction", "保存文件活动配置").props.onPress());
+  saveResult = true;
+  await update(root, ready({ save: state.save, reload: state.reload }));
+  await act(async () => control(root, "SettingsSwitch", "降序").props.onValueChange(true));
+  await act(async () => kit(root, "zeonest-kit-save").props.onPress());
   assert.match(strings(root), /已保存/);
 });
 test("loading, invalid and failed reads offer recovery, with data and scroll limits stated", async (t) => {
   const root = await render({ ...ready(), status: "loading" }); t.after(async () => { await act(async () => root.unmount()); });
-  assert.match(strings(root), /正在读取配置/); let resets = 0;
+  assert.match(strings(root), /正在读取文件活动配置/); let resets = 0;
   await update(root, { ...ready(), status: "invalid", revision: "bad", error: "损坏", reset: async () => { resets++; return false; } });
-  await act(async () => control(root, "SettingsAction", "恢复默认配置").props.onPress());
+  await act(async () => kit(root, "zeonest-kit-settings-invalid-reset").props.onPress());
   assert.equal(resets, 1); assert.match(strings(root), /损坏/);
   await update(root, { ...ready(), status: "error", error: "offline" });
   assert.match(strings(root), /offline/);
   assert.ok(!strings(root).includes("SDK 0.15.4"));
   await act(async () => control(root, "SettingsAction", "打开方式与记录范围").props.onPress());
   for (const text of ["SDK 0.15.4", "未提供随对话滚动联动", "不读取磁盘", "已有面板保留各会话", "工作区侧边栏", "查看当前会话文件活动"]) assert.ok(strings(root).includes(text), text);
+});
+test("compact layout stacks columns without flex:1 overlap", async (t) => {
+  setSettingsState(ready());
+  let root!: ReactTestRenderer;
+  await act(async () => { root = create(<FileActivitySettings {...panelProps()} layout={{ compact: true, platform: "web" }} />); });
+  t.after(async () => { await act(async () => root.unmount()); });
+  const sectionParents = root.root.findAll((node) => String(node.type) === "SettingsSection").map((node) => node.parent!);
+  assert.equal(sectionParents.length, 2);
+  for (const parent of sectionParents) assert.equal(parent.props.style?.flex, undefined);
 });
