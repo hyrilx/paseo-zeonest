@@ -2,11 +2,12 @@ export interface RuntimeState {
   status: "loading" | "ready" | "error";
   enabledIds: readonly string[];
   error: string | null;
+  featureErrors: Readonly<Record<string, string>>;
 }
 
 /** One store per installation, never a module-global cross-host singleton. */
 export function createRuntimeStore() {
-  let state: RuntimeState = { status: "loading", enabledIds: [], error: null };
+  let state: RuntimeState = { status: "loading", enabledIds: [], error: null, featureErrors: {} };
   const listeners = new Set<() => void>();
   return {
     getSnapshot: () => state,

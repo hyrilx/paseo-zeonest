@@ -56,6 +56,8 @@ export async function loadFeatures(root = projectRoot) {
     const id = directory.name;
     const metadataFile = path.join(root, "features", id, "feature.json");
     if (!await exists(metadataFile)) throw new Error("Missing features/" + id + "/feature.json");
+    const readmeFile = path.join(root, "features", id, "README.md");
+    if (!await exists(readmeFile)) throw new Error("Missing features/" + id + "/README.md");
     let metadata;
     try { metadata = validateMetadata(JSON.parse(await readFile(metadataFile, "utf8")), id); }
     catch (error) { throw new Error(metadataFile + ": " + error.message, { cause: error }); }
@@ -90,11 +92,11 @@ export function renderEntry(features, runtime) {
     }
     if (feature[runtime + "Settings"]) {
       imports.push(`import settings${index} from ${JSON.stringify("./" + feature[runtime + "Settings"])};`);
-      settings.push(runtime === "client" ? `${id}: settings${index}` : `settings${index}`);
+      settings.push(`${id}: settings${index}`);
     }
     if (runtime === "server" && feature.serverRpc) {
       imports.push(`import rpc${index} from ${JSON.stringify("./" + feature.serverRpc)};`);
-      rpcs.push(`rpc${index}`);
+      rpcs.push(`${id}: rpc${index}`);
     }
   });
   return imports.join("\n") + "\n"
@@ -102,8 +104,8 @@ export function renderEntry(features, runtime) {
     + `export const featureContributions: Readonly<Record<string, ${type}Contribution>> = {${contributions.join(",")}};\n`
     + (runtime === "client"
       ? `export const featureSettingsScreens: Readonly<Record<string, PluginSettingsScreenContribution>> = {${settings.join(",")}};\n`
-      : `export const featureSettingsContributions: readonly PluginServerContribution[] = [${settings.join(",")}];\n`
-        + `export const featureRpcContributions: readonly PluginServerContribution[] = [${rpcs.join(",")}];\n`)
+      : `export const featureSettingsContributions: Readonly<Record<string, PluginServerContribution>> = {${settings.join(",")}};\n`
+        + `export const featureRpcContributions: Readonly<Record<string, PluginServerContribution>> = {${rpcs.join(",")}};\n`)
     + `export default function contribute(context: ${type}Context) {\n`
     + `  return contributeShell(context, featureCatalog, featureContributions, ${runtime === "client" ? "featureSettingsScreens" : "featureSettingsContributions, featureRpcContributions"});\n}\n`;
 }

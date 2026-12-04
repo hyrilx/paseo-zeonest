@@ -23,18 +23,23 @@ test("pending changes include both activation and deactivation", () => {
   assert.deepEqual(pendingFeatureIds(catalog, { one: true }, ["one"]), []);
 });
 
-test("settings defaults cover switches and sidebar preferences, preserve backward compatibility, and reject invalid values", () => {
+test("settings defaults cover switches and sidebar preferences (including order), preserve backward compatibility, and reject invalid values", () => {
   assert.deepEqual(shellSettings.schema.parse({}), {
     enabled: {},
-    sidebar: { pinned: {}, hoverExpand: true },
+    sidebar: { pinned: {}, hoverExpand: true, order: [] },
   });
   assert.deepEqual(shellSettings.schema.parse({ enabled: { one: true } }), {
     enabled: { one: true },
-    sidebar: { pinned: {}, hoverExpand: true },
+    sidebar: { pinned: {}, hoverExpand: true, order: [] },
+  });
+  assert.deepEqual(shellSettings.schema.parse({ sidebar: { pinned: { a: true }, hoverExpand: false } }), {
+    enabled: {},
+    sidebar: { pinned: { a: true }, hoverExpand: false, order: [] },
   });
   assert.equal(shellSettings.schema.safeParse({ enabled: { one: "yes" } }).success, false);
   assert.equal(shellSettings.schema.safeParse({ sidebar: { pinned: { one: "yes" } } }).success, false);
   assert.equal(shellSettings.schema.safeParse({ sidebar: { hoverExpand: "yes" } }).success, false);
+  assert.equal(shellSettings.schema.safeParse({ sidebar: { order: [123] } }).success, false);
 });
 
 test("sidebar registry tracks items per installation with idempotent removal and title fallback", () => {
@@ -86,11 +91,11 @@ test("client runtime stores are installation-local and subscriptions are removab
   const second = createRuntimeStore();
   let updates = 0;
   const stop = first.subscribe(() => { updates++; });
-  first.set({ status: "ready", enabledIds: ["one"], error: null });
+  first.set({ status: "ready", enabledIds: ["one"], error: null, featureErrors: {} });
   assert.equal(updates, 1);
   assert.equal(second.getSnapshot().status, "loading");
   stop();
-  first.set({ status: "error", enabledIds: [], error: "offline" });
+  first.set({ status: "error", enabledIds: [], error: "offline", featureErrors: {} });
   assert.equal(updates, 1);
 });
 
@@ -102,20 +107,55 @@ test("business RPC declarations precede pending settings and stay guarded until 
     registerSettings: () => ({ read: () => new Promise((resolve) => { release = resolve; }) }),
     handle: (contract: { name: string }, callback: Function) => handlers.set(contract.name, callback),
   } as unknown as PluginServerContext;
-  const cleanup = contributeShell(server, catalog, { one: () => { active = true; return () => { active = false; }; } }, [], [
-    (native) => { assert.equal(native, server); native.handle({ name: "test.business" } as never, () => {
+  const cleanup = contributeShell(server, catalog, { one: () => { active = true; return () => { active = false; }; } }, {}, {
+    one: (native) => { assert.equal(native, server); native.handle({ name: "test.business" } as never, () => {
       if (!active || closed) throw new Error("disabled"); return {};
     }); return () => { closed = true; }; },
-  ]);
+  });
   const published = new Set(handlers.keys());
   assert.ok(published.has("test.business"));
   assert.throws(() => handlers.get("test.business")!(), /disabled/);
   release({ status: "ready", values: { enabled: { one: true } } });
-  assert.deepEqual(await handlers.get("zeonest.shell.runtime")!(), { enabledIds: ["one"], error: null });
+  assert.deepEqual(await handlers.get("zeonest.shell.runtime")!(), { enabledIds: ["one"], error: null, featureErrors: {} });
   assert.deepEqual(new Set(handlers.keys()), published);
   assert.deepEqual(handlers.get("test.business")!(), {});
   await cleanup(); await cleanup();
   assert.throws(() => handlers.get("test.business")!(), /disabled/);
+});
+
+test("server isolates per-feature registration and startup failures so healthy features continue running", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const handlers = new Map<string, Function>();
+  let oneActive = false;
+  let twoStarted = false;
+  const server = {
+    registerSettings: () => ({
+      read: async () => ({ status: "ready", revision: "1", values: { enabled: { one: true, two: true } } }),
+    }),
+    handle: (contract: { name: string }, callback: Function) => handlers.set(contract.name, callback),
+  } as unknown as PluginServerContext;
+  const cleanup = contributeShell(
+    server,
+    catalog,
+    {
+      one: () => { oneActive = true; return () => { oneActive = false; }; },
+      two: () => { twoStarted = true; return () => {}; },
+    },
+    {
+      two: () => { throw new Error("broken settings registration"); },
+    },
+    {},
+  );
+  const snapshot = await handlers.get("zeonest.shell.runtime")!();
+  assert.deepEqual(snapshot, {
+    enabledIds: ["one"],
+    error: null,
+    featureErrors: { two: "broken settings registration" },
+  });
+  assert.equal(oneActive, true);
+  assert.equal(twoStarted, false);
+  await cleanup();
+  assert.equal(oneActive, false);
 });
 
 function fakeServer(read: () => Promise<unknown>) {
@@ -124,7 +164,7 @@ function fakeServer(read: () => Promise<unknown>) {
     registerSettings: () => ({ read, subscribe: () => () => {} }),
     handle: (contract: { name: string }, callback: () => Promise<unknown>) => { if (contract.name === "zeonest.shell.runtime") handler = callback; },
   } as unknown as PluginServerContext;
-  const cleanup = contributeShell(server, [], {}, []);
+  const cleanup = contributeShell(server, [], {}, {});
   return { cleanup, snapshot: () => handler!() };
 }
 
@@ -134,7 +174,7 @@ test("server exposes a stable startup snapshot, not current desired switches", a
     reads++;
     return { status: "ready", revision: "1", values: { enabled: { unknown: true } } };
   });
-  assert.deepEqual(await server.snapshot(), { enabledIds: [], error: null });
+  assert.deepEqual(await server.snapshot(), { enabledIds: [], error: null, featureErrors: {} });
   await server.snapshot();
   assert.equal(reads, 1);
   await server.cleanup();
@@ -145,7 +185,7 @@ test("invalid settings remain invalid and the management RPC reports startup fai
   console.error = () => {};
   try {
     const server = fakeServer(async () => ({ status: "invalid", revision: "1", error: "bad settings" }));
-    assert.deepEqual(await server.snapshot(), { enabledIds: [], error: "bad settings" });
+    assert.deepEqual(await server.snapshot(), { enabledIds: [], error: "bad settings", featureErrors: {} });
     await server.cleanup();
   } finally { console.error = original; }
 });
@@ -156,5 +196,5 @@ test("teardown during a pending read prevents delayed startup", async () => {
   const cleanup = server.cleanup();
   resolve({ status: "ready", revision: "1", values: { enabled: {} } });
   await cleanup;
-  assert.deepEqual(await server.snapshot(), { enabledIds: [], error: null });
+  assert.deepEqual(await server.snapshot(), { enabledIds: [], error: null, featureErrors: {} });
 });

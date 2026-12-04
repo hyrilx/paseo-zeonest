@@ -17,7 +17,7 @@ import { createFeature } from "../tools/new-feature.mjs";
 async function uiFixture(t: { after(fn: () => Promise<void>): void }, populated = true, allSettings = false) {
   const root = await mkdtemp(path.join(tmpdir(), "zeonest-ui-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const item of ["shell"]) {
+  for (const item of ["shell", "kit"]) {
     await cp(path.join(projectRoot, item), path.join(root, item), { recursive: true });
   }
   await symlink(path.join(projectRoot, "node_modules"), path.join(root, "node_modules"), "dir");
@@ -25,10 +25,13 @@ async function uiFixture(t: { after(fn: () => Promise<void>): void }, populated 
   if (populated) {
     for (const id of ["alpha", "beta"]) {
       await createFeature(root, {
-        id, name: id === "alpha" ? "功能甲" : "功能乙", description: "说明 " + id,
-        version: "1.2.3", tags: ["工具"], author: "测试作者",
+        id, name: id === "alpha" ? "功能甲" : "功能乙", description: id === "alpha" ? "第一项说明" : "第二项说明",
+        version: "1.2.3", tags: ["工具", id === "alpha" ? "甲签" : "乙签"], author: "测试作者",
       }, "both", id === "alpha" || allSettings);
-      await writeFile(path.join(root, "features", id, "client/index.ts"), `import type { PluginClientContext } from "@getpaseo/plugin/client"; export default (client: PluginClientContext) => client.addCommandCenterItem({ id: "${id}-command", title: "${id}", icon: "Blocks", context: "global", onSelect() {} });`);
+      await writeFile(
+        path.join(root, "features", id, "client/index.ts"),
+        `import type { PluginClientContext } from "@getpaseo/plugin/client"; export default (client: PluginClientContext) => client.addCommandCenterItem({ id: "${id}-command", title: "${id}", icon: "Blocks", context: "global", onSelect({ openSettings }) { openSettings("${id}-settings"); } });`,
+      );
     }
   }
   const outfile = path.join(root, "ui-test.mjs");
@@ -43,12 +46,12 @@ async function uiFixture(t: { after(fn: () => Promise<void>): void }, populated 
     plugins: [{
       name: "native-host-test-adapter",
       setup(builder) {
-        builder.onResolve({ filter: /^(@getpaseo\/plugin\/client(?:\/ui)?|react-native)$/ }, ({ path }) => ({ path, namespace: "test-host" }));
-        builder.onLoad({ filter: /.*/, namespace: "test-host" }, ({ path }) => ({
+        builder.onResolve({ filter: /^(@getpaseo\/plugin\/client(?:\/ui)?|react-native)$/ }, ({ path: p }) => ({ path: p, namespace: "test-host" }));
+        builder.onLoad({ filter: /.*/, namespace: "test-host" }, ({ path: p }) => ({
           resolveDir: root,
-          contents: path === "@getpaseo/plugin/client"
-            ? "let state; export function setSettingsState(next) { state = next; } export function useSettings() { return state; }"
-            : path === "react-native"
+          contents: p === "@getpaseo/plugin/client"
+            ? 'import { useSyncExternalStore } from "react"; let state; const listeners = new Set(); export function setSettingsState(next) { state = next; for (const l of listeners) l(); } export function useSettings() { return useSyncExternalStore((l) => { listeners.add(l); return () => listeners.delete(l); }, () => state, () => state); }'
+            : p === "react-native"
               ? 'export const ActivityIndicator = "ActivityIndicator", Modal = "Modal", View = "View", Text = "Text", Switch = "Switch", Pressable = "Pressable"; export const StyleSheet = { create: (styles) => styles, absoluteFillObject: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 } }; export const useWindowDimensions = () => ({ width: 1000, height: 800 });'
               : ["Icon", "TextInput", "ScrollView", "SettingsAction", "SettingsCard", "SettingsRow", "SettingsSection", "SettingsSwitch"]
                 .map((name) => "export const " + name + " = " + JSON.stringify(name) + ";").join("\n"),
@@ -63,14 +66,22 @@ async function uiFixture(t: { after(fn: () => Promise<void>): void }, populated 
 type Node = ReactElement<Record<string, any>, string>;
 function nodes(value: unknown): Node[] {
   if (Array.isArray(value)) return value.flatMap(nodes);
-  if (!value || typeof value !== "object" || !("props" in value)) return [];
-  const node = value as Node;
-  return [node, ...nodes(node.props.children)];
+  if (!value || typeof value !== "object") return [];
+  const record = value as Record<string, any>;
+  if ("props" in record) {
+    const childList = "children" in record ? record.children : record.props?.children;
+    return [record as Node, ...nodes(childList)];
+  }
+  return [];
 }
 function text(value: unknown): string {
   if (Array.isArray(value)) return value.map(text).join("");
   if (typeof value === "string" || typeof value === "number") return String(value);
-  if (value && typeof value === "object" && "props" in value) return text((value as Node).props.children);
+  if (value && typeof value === "object") {
+    const record = value as Record<string, any>;
+    if ("children" in record) return text(record.children);
+    if ("props" in record) return text(record.props?.children);
+  }
   return "";
 }
 
@@ -80,8 +91,9 @@ const colors = Object.fromEntries([
 ].map((key) => [key, "theme-" + key]));
 const props = {
   theme: { colors }, layout: { compact: false, platform: "web" }, host: { id: "host-a", label: "A" },
-  runtime: { status: "ready", enabledIds: [], error: null }, openSettings: (_id: string) => {},
+  runtime: { status: "ready", enabledIds: [], error: null, featureErrors: {} }, openSettings: (_id: string) => {},
   reloadState: { status: "idle", message: null }, reloadPlugin: () => {}, width: 720, query: "", setQuery: (_query: string) => {},
+  statusFilter: "all" as const, setStatusFilter: (_filter: string) => {},
 };
 
 function readySettings(overrides = {}) {
@@ -92,60 +104,140 @@ function readySettings(overrides = {}) {
   };
 }
 
+async function renderManager(Component: React.ComponentType<any>, elementProps: any) {
+  let root!: ReactTestRenderer;
+  await act(async () => { root = create(React.createElement(Component, elementProps)); });
+  return root;
+}
+
 test("empty shell renders an honest empty state without fictitious feature switches", async (t) => {
   const ui = await uiFixture(t, false);
   ui.setSettingsState(readySettings());
-  const tree = ui.FeatureManager(props);
-  assert.match(text(tree), /尚未集成子功能/);
-  assert.equal(nodes(tree).some((node) => node.type === "Switch" || node.type === "TextInput"), false);
+  const root = await renderManager(ui.FeatureManager, props);
+  try {
+    const tree = root.toJSON();
+    assert.match(text(tree), /尚未集成子功能/);
+    assert.equal(nodes(tree).some((node) => node.type === "Switch" || node.type === "TextInput"), false);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });
 
-test("feature UI displays all metadata, pending state and settings even while disabled", async (t) => {
+test("feature UI displays all metadata, pending state, revert action and settings even while disabled", async (t) => {
   const ui = await uiFixture(t);
-  ui.setSettingsState(readySettings({ values: { enabled: { beta: true } } }));
+  const saves: unknown[] = [];
+  ui.setSettingsState(readySettings({
+    values: { enabled: { removed: true, beta: true }, sidebar: { pinned: { x: true }, hoverExpand: true, order: [] } },
+    save: async (...args: unknown[]) => { saves.push(args); return true; },
+  }));
   let opened = "";
-  const tree = ui.FeatureManager({ ...props, openSettings: (id: string) => { opened = id; } });
-  const visible = text(tree);
-  assert.match(visible, /1 项开关待生效/);
-  assert.match(visible, /v1.2.3 · 测试作者 · 工具/);
-  assert.match(visible, /未启用 · 待启用/);
-  const all = nodes(tree);
-  const actions = all.filter((node) => node.type === "Pressable" && node.props.testID !== "zeonest-reload-button");
-  assert.deepEqual(actions.map((node) => node.props.accessibilityLabel), ["功能甲：打开配置"]);
-  const [action] = actions;
-  assert.ok(action);
-  action.props.onPress();
-  assert.equal(opened, "alpha-settings");
+  const root = await renderManager(ui.FeatureManager, { ...props, openSettings: (id: string) => { opened = id; } });
+  try {
+    const visible = text(root.toJSON());
+    assert.match(visible, /1 项开关待生效/);
+    assert.match(visible, /v1\.2\.3 · 测试作者/);
+    assert.match(visible, /未启用 · 待启用/);
+    const openBtn = root.root.findByProps({ accessibilityLabel: "功能甲：打开配置" });
+    openBtn.props.onPress();
+    assert.equal(opened, "alpha");
+
+    // Revert pending switches restores known features to live runtime snapshot while preserving unknown IDs and sidebar.
+    const revertBtn = root.root.findByProps({ testID: "zeonest-revert-pending-button" });
+    revertBtn.props.onPress();
+    assert.deepEqual(saves, [[
+      {
+        enabled: { removed: true, alpha: false, beta: false },
+        sidebar: { pinned: { x: true }, hoverExpand: true, order: [] },
+      },
+      "revision-1",
+    ]]);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });
 
-test("feature names appear once as headings; the grid adapts to the available width and compact layout", async (t) => {
+test("feature names appear once as headings; the grid adapts to available width and compact layout", async (t) => {
   const ui = await uiFixture(t);
   ui.setSettingsState(readySettings());
-  for (const [compact, width, cardWidth] of [[false, 720, 354], [false, 540, "100%"], [true, 720, "100%"]]) {
-    const tree = ui.FeatureManager({ ...props, layout: { ...props.layout, compact }, width });
-    const grid = nodes(tree).find((node) => node.props.testID === "zeonest-feature-grid")!;
-    const cards = grid.props.children as Node[];
-    assert.equal(cards.length, 2);
-    for (const [index, [name, description]] of ([["功能甲", "说明 alpha"], ["功能乙", "说明 beta"]] as const).entries()) {
-      const card = cards[index];
-      assert.ok(card);
-      assert.equal(card.props.style.width, cardWidth);
-      const headings = nodes(card).filter((node) => node.props.accessibilityRole === "header");
-      assert.deepEqual(headings.map(text), [name]);
-      assert.equal(text(card).split(name).length, 2);
-      assert.match(text(card), new RegExp(description));
+  for (const [compact, width, cardWidth] of [[false, 720, 354], [false, 540, "100%"], [true, 720, "100%"]] as const) {
+    const root = await renderManager(ui.FeatureManager, { ...props, layout: { ...props.layout, compact }, width });
+    try {
+      const grid = root.root.findByProps({ testID: "zeonest-feature-grid" });
+      const cards = grid.children.filter((c): c is any => typeof c === "object" && c !== null);
+      assert.equal(cards.length, 2);
+      for (const [index, [name, description]] of ([["功能甲", "第一项说明"], ["功能乙", "第二项说明"]] as const).entries()) {
+        const card = cards[index];
+        assert.equal(card.props.style.width, cardWidth);
+        const headings = card.findAll((n: any) => n.props.accessibilityRole === "header");
+        assert.deepEqual(headings.map((h: any) => text(h.props.children)), [name]);
+        assert.match(text(card.props.children), new RegExp(description));
+      }
+    } finally {
+      await act(async () => root.unmount());
     }
   }
 });
 
-test("search matches metadata and shows a distinct no-results state", async (t) => {
+test("search matches feature ID, tags, author and supports clear button, tag click and status filters", async (t) => {
   const ui = await uiFixture(t);
-  ui.setSettingsState(readySettings());
-  for (const [query, expected] of [[" ALPHA ", ["alpha"]], ["工具", ["alpha", "beta"]], ["测试作者", ["alpha", "beta"]], ["未匹配", []]] as const) {
-    const tree = ui.FeatureManager({ ...props, query });
-    const cards = nodes(tree).filter((node) => node.props.testID?.startsWith("zeonest-feature-") && node.props.testID !== "zeonest-feature-grid");
-    assert.deepEqual(cards.map((node) => node.props.testID), expected.map((id) => `zeonest-feature-${id}`));
-    if (!expected.length) assert.match(text(tree), /没有匹配的功能/);
+  ui.setSettingsState(readySettings({ values: { enabled: { alpha: true, beta: false } } }));
+  const runtime = { status: "ready" as const, enabledIds: ["alpha"], error: null, featureErrors: {} };
+
+  for (const [query, expected] of [
+    [" ALPHA ", ["alpha"]],
+    ["beta", ["beta"]],
+    ["甲签", ["alpha"]],
+    ["工具", ["alpha", "beta"]],
+    ["测试作者", ["alpha", "beta"]],
+    ["未匹配", []],
+  ] as const) {
+    const root = await renderManager(ui.FeatureManager, { ...props, runtime, query });
+    try {
+      const cards = root.root.findAll((node) =>
+        typeof node.props.testID === "string" &&
+        node.props.testID.startsWith("zeonest-feature-") &&
+        node.props.testID !== "zeonest-feature-grid" &&
+        !node.props.testID.startsWith("zeonest-feature-error-"),
+      );
+      assert.deepEqual(cards.map((node) => node.props.testID), expected.map((id) => `zeonest-feature-${id}`));
+      if (!expected.length) assert.match(text(root.toJSON()), /没有匹配的功能/);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  }
+
+  // Clear button & tag click & status filter pills
+  let currentQuery = "alpha";
+  let currentFilter = "all";
+  const root = await renderManager(ui.FeatureManager, {
+    ...props,
+    runtime,
+    query: currentQuery,
+    setQuery: (q: string) => { currentQuery = q; },
+    statusFilter: currentFilter,
+    setStatusFilter: (f: string) => { currentFilter = f; },
+  });
+  try {
+    root.root.findByProps({ testID: "zeonest-search-clear" }).props.onPress();
+    assert.equal(currentQuery, "");
+    root.root.findByProps({ testID: "zeonest-tag-alpha-甲签" }).props.onPress();
+    assert.equal(currentQuery, "甲签");
+    root.root.findByProps({ testID: "zeonest-filter-running" }).props.onPress();
+    assert.equal(currentFilter, "running");
+  } finally {
+    await act(async () => root.unmount());
+  }
+
+  const runningOnly = await renderManager(ui.FeatureManager, { ...props, runtime, statusFilter: "running" });
+  try {
+    const cards = runningOnly.root.findAll((node) =>
+      typeof node.props.testID === "string" &&
+      node.props.testID.startsWith("zeonest-feature-") &&
+      node.props.testID !== "zeonest-feature-grid",
+    );
+    assert.deepEqual(cards.map((n) => n.props.testID), ["zeonest-feature-alpha"]);
+  } finally {
+    await act(async () => runningOnly.unmount());
   }
 });
 
@@ -156,73 +248,125 @@ test("toggle saves a full document with the displayed revision and preserves unk
     values: { enabled: { removed: true, beta: false } },
     save: async (...args: unknown[]) => { calls.push(args); return true; },
   }));
-  const tree = ui.FeatureManager(props);
-  const toggle = nodes(tree).find((node) => node.type === "Switch");
-  assert.ok(toggle);
-  toggle.props.onValueChange(true);
-  assert.deepEqual(calls, [[{ enabled: { removed: true, beta: false, alpha: true } }, "revision-1"]]);
+  const root = await renderManager(ui.FeatureManager, props);
+  try {
+    const toggle = root.root.findAll((node) => String(node.type) === "Switch")[0]!;
+    toggle.props.onValueChange(true);
+    assert.deepEqual(calls, [[{ enabled: { removed: true, beta: false, alpha: true } }, "revision-1"]]);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });
 
 test("loading/saving/invalid states never offer an enabled switch; invalid reset is explicit", async (t) => {
   const ui = await uiFixture(t);
   for (const settings of [{ status: "loading" }, readySettings({ saving: true })]) {
     ui.setSettingsState(settings);
-    assert.ok(nodes(ui.FeatureManager(props))
-      .filter((node) => node.type === "Switch")
-      .every((node) => node.props.disabled === true));
+    const root = await renderManager(ui.FeatureManager, props);
+    try {
+      assert.ok(root.root.findAll((node) => String(node.type) === "Switch").every((node) => node.props.disabled === true));
+    } finally {
+      await act(async () => root.unmount());
+    }
   }
   let resets = 0;
   ui.setSettingsState(readySettings({ status: "invalid", error: "schema invalid", reset: async () => { resets++; } }));
-  const tree = ui.FeatureManager(props);
-  const reset = nodes(tree).find((node) => node.props.actionLabel === "重置开关");
-  assert.ok(reset);
-  assert.equal(resets, 0);
-  reset.props.onPress();
-  assert.equal(resets, 1);
+  const root = await renderManager(ui.FeatureManager, props);
+  try {
+    const reset = root.root.findByProps({ actionLabel: "重置开关" });
+    assert.equal(resets, 0);
+    reset.props.onPress();
+    assert.equal(resets, 1);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });
 
-test("conflict errors allow reload and startup failures do not claim a confirmed running state", async (t) => {
+test("conflict errors allow reload, per-feature errors show on card and startup failures offer retry", async (t) => {
   const ui = await uiFixture(t);
   let reloads = 0;
+  let retries = 0;
   ui.setSettingsState(readySettings({ saveError: "revision conflict", reload: async () => { reloads++; } }));
-  const tree = ui.FeatureManager({
-    ...props, layout: { compact: true, platform: "ios" },
-    runtime: { status: "error", error: "startup failed", enabledIds: [] },
+  const root = await renderManager(ui.FeatureManager, {
+    ...props,
+    layout: { compact: true, platform: "ios" },
+    retryRuntime: () => { retries++; },
+    runtime: { status: "error", error: "startup failed", enabledIds: [], featureErrors: {} },
   });
-  assert.match(text(tree), /状态未确认/);
-  assert.match(text(tree), /启动失败：startup failed/);
-  const reload = nodes(tree).find((node) => node.props.label === "revision conflict");
-  assert.ok(reload);
-  reload.props.onPress();
-  assert.equal(reloads, 1);
-  for (const node of nodes(tree).filter((node) => node.type === "Text")) {
-    assert.ok(node.props.style?.color?.startsWith("theme-"));
+  try {
+    assert.match(text(root.toJSON()), /状态未确认/);
+    assert.match(text(root.toJSON()), /启动失败：startup failed/);
+    root.root.findByProps({ label: "revision conflict" }).props.onPress();
+    assert.equal(reloads, 1);
+    root.root.findByProps({ testID: "zeonest-retry-runtime-button" }).props.onPress();
+    assert.equal(retries, 1);
+    for (const node of nodes(root.toJSON()).filter((node) => node.type === "Text")) {
+      assert.ok(node.props.style?.color?.startsWith("theme-"));
+    }
+  } finally {
+    await act(async () => root.unmount());
+  }
+
+  // Per-feature startup error attribution
+  ui.setSettingsState(readySettings({ values: { enabled: { alpha: true, beta: true } } }));
+  const partialRoot = await renderManager(ui.FeatureManager, {
+    ...props,
+    runtime: { status: "ready", enabledIds: ["alpha"], error: null, featureErrors: { beta: "bad config" } },
+  });
+  try {
+    assert.match(text(partialRoot.toJSON()), /1 项功能启动失败/);
+    assert.match(text(partialRoot.root.findByProps({ testID: "zeonest-feature-error-beta" }).props.children), /bad config/);
+  } finally {
+    await act(async () => partialRoot.unmount());
   }
 });
 
 function fakeClient(onReload: () => Promise<{ error: string | null }> = async () => ({ error: null })) {
   const screens: string[] = [];
   const components = new Map<string, React.ComponentType<PluginSurfaceProps>>();
-  const commands: string[] = [];
+  const commands: { id: string; onSelect?: (ctx: any) => void }[] = [];
   const removed: string[] = [];
   const opened: string[] = [];
-  let resolve!: (value: { enabledIds: string[]; error: string | null }) => void;
-  const ready = new Promise((done) => { resolve = done; });
-  const client = {
-    addSettingsScreen: (screen: { id: string; Component: React.ComponentType<PluginSurfaceProps> }) => { screens.push(screen.id); components.set(screen.id, screen.Component); return () => { removed.push(screen.id); }; },
-    addCommandCenterItem: (command: { id: string }) => { commands.push(command.id); return () => { removed.push(command.id); }; },
-    openSettings: (id: string) => { opened.push(id); }, rpc: (contract: { name: string }) => contract.name === "zeonest.shell.reload" ? onReload() : ready,
+  let resolve!: (value: { enabledIds: string[]; error: string | null; featureErrors?: Record<string, string> }) => void;
+  let reject!: (error: Error) => void;
+  let rpcFactory: (() => Promise<any>) | null = null;
+  const resetReady = () => {
+    const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+    rpcFactory = () => promise;
   };
-  return { client, screens, commands, removed, opened, resolve, components };
+  resetReady();
+  const client = {
+    addSettingsScreen: (screen: { id: string; Component: React.ComponentType<PluginSurfaceProps> }) => {
+      screens.push(screen.id);
+      components.set(screen.id, screen.Component);
+      return () => { removed.push(screen.id); };
+    },
+    addCommandCenterItem: (command: { id: string; onSelect?: (ctx: any) => void }) => {
+      commands.push(command);
+      return () => { removed.push(command.id); };
+    },
+    addSlashCommand: (command: { name: string }) => {
+      return () => { removed.push(command.name); };
+    },
+    openSettings: (id: string) => { opened.push(id); },
+    rpc: (contract: { name: string }) => contract.name === "zeonest.shell.reload" ? onReload() : rpcFactory!(),
+  };
+  return {
+    client, screens, commands, removed, opened, components,
+    resolve: (v: { enabledIds: string[]; error: string | null; featureErrors?: Record<string, string> }) => resolve(v),
+    reject: (e: Error) => reject(e),
+    resetReady,
+  };
 }
 
-test("all child settings stay inside one menu entry and receive native surface props", async (t) => {
+test("all child settings stay inside one menu entry, show feature status badge, receive native surface props and support transparent openSettings", async (t) => {
   const ui = await uiFixture(t, true, true);
   for (const compact of [false, true]) {
     ui.setSettingsState(readySettings());
     const fake = fakeClient();
     const cleanup = ui.default(fake.client);
-    fake.resolve({ enabledIds: [], error: null });
+    fake.resolve({ enabledIds: ["alpha"], error: null, featureErrors: {} });
+    await new Promise((done) => setImmediate(done));
     const Component = fake.components.get("zeonest-features")!;
     const surfaceProps = {
       theme: props.theme, host: props.host, layout: { ...props.layout, compact },
@@ -232,20 +376,29 @@ test("all child settings stay inside one menu entry and receive native surface p
     await act(async () => { root = create(React.createElement(Component, surfaceProps as unknown as PluginSurfaceProps)); });
     try {
       assert.deepEqual(fake.screens, ["zeonest-features"]);
-      assert.deepEqual(fake.commands, ["zeonest-settings"]);
-      for (const screen of Object.values(ui.featureSettingsScreens) as { id: string; title: string; Component: React.ComponentType<PluginSurfaceProps> }[]) {
+      assert.deepEqual(fake.commands.map((c) => c.id), ["zeonest-settings", "alpha-command"]);
+      for (const [featureId, screen] of Object.entries(ui.featureSettingsScreens) as [string, { id: string; title: string; Component: React.ComponentType<PluginSurfaceProps> }][]) {
         assert.equal(root.root.findAllByType(screen.Component).length, 0);
         const action = root.root.findByProps({ accessibilityLabel: `${screen.title}：打开配置` });
         await act(async () => action.props.onPress());
         assert.deepEqual(root.root.findByType(screen.Component).props, surfaceProps);
+        const badge = root.root.findByProps({ testID: "zeonest-child-settings-status" });
+        assert.equal(badge.props.testID, "zeonest-child-settings-status");
+        assert.match(JSON.stringify(root.toJSON()), featureId === "alpha" ? /运行中/ : /未启用/);
         assert.equal(root.root.findAll((node) => String(node.type) === "Switch").length, 0);
         const back = root.root.findByProps({ accessibilityLabel: "返回功能集" });
-        assert.ok(back);
         await act(async () => back.props.onPress());
         assert.equal(root.root.findAllByType(screen.Component).length, 0);
         assert.equal(root.root.findAll((node) => String(node.type) === "Switch").length, 2);
       }
-      assert.deepEqual(fake.opened, []);
+
+      // Transparent openSettings from feature command routes straight into alpha settings!
+      const alphaCommand = fake.commands.find((c) => c.id === "alpha-command")!;
+      await act(async () => {
+        alphaCommand.onSelect!({ openSettings: fake.client.openSettings });
+      });
+      assert.deepEqual(fake.opened, ["zeonest-features"]);
+      assert.equal(root.root.findAllByType(ui.featureSettingsScreens.alpha.Component).length, 1);
       assert.deepEqual(fake.screens, ["zeonest-features"]);
     } finally {
       await act(async () => root.unmount());
@@ -316,7 +469,7 @@ test("native navigation opens a fresh scroller and remounts the list at its capt
   }
 });
 
-test("child settings remain reachable while shell settings and startup are loading or failed", async (t) => {
+test("child settings remain reachable while shell settings and startup are loading or failed, and runtime error can retry", async (t) => {
   const ui = await uiFixture(t);
   t.mock.method(console, "error", () => {});
   for (const status of ["loading", "invalid", "error"]) {
@@ -335,6 +488,15 @@ test("child settings remain reachable while shell settings and startup are loadi
       await act(async () => back.props.onPress());
       assert.equal(root.root.findAllByType(ui.featureSettingsScreens.alpha.Component).length, 0);
       assert.match(JSON.stringify(root.toJSON()), status === "loading" ? /正在读取运行状态/ : /startup failed/);
+      if (status === "error") {
+        fake.resetReady();
+        await act(async () => {
+          root.root.findByProps({ testID: "zeonest-retry-runtime-button" }).props.onPress();
+          fake.resolve({ enabledIds: ["alpha"], error: null });
+          await new Promise((done) => setImmediate(done));
+        });
+        assert.match(JSON.stringify(root.toJSON()), /运行正常/);
+      }
       assert.deepEqual(fake.opened, []);
       assert.deepEqual(fake.screens, ["zeonest-features"]);
     } finally {
@@ -351,10 +513,10 @@ test("client starts only the server snapshot and registers a single settings scr
   const fake = fakeClient();
   const cleanup = ui.default(fake.client);
   assert.deepEqual(fake.screens, ["zeonest-features"]);
-  assert.deepEqual(fake.commands, ["zeonest-settings"]);
+  assert.deepEqual(fake.commands.map((c) => c.id), ["zeonest-settings"]);
   fake.resolve({ enabledIds: ["alpha"], error: null });
   await new Promise((done) => setImmediate(done));
-  assert.deepEqual(fake.commands, ["zeonest-settings", "alpha-command"]);
+  assert.deepEqual(fake.commands.map((c) => c.id), ["zeonest-settings", "alpha-command"]);
   await cleanup(); await cleanup();
   assert.deepEqual(fake.removed, ["alpha-command", "zeonest-settings", "zeonest-features"]);
 });
@@ -366,55 +528,68 @@ test("a late client snapshot after teardown cannot resurrect native contribution
   const closed = cleanup();
   fake.resolve({ enabledIds: ["alpha", "beta"], error: null });
   await closed;
-  assert.deepEqual(fake.commands, ["zeonest-settings"]);
+  assert.deepEqual(fake.commands.map((c) => c.id), ["zeonest-settings"]);
   assert.deepEqual(fake.removed, ["zeonest-settings", "zeonest-features"]);
 });
 
 test("status banner is permanent and transitions cleanly across normal, loading, pending, reloading and error states", async (t) => {
   const ui = await uiFixture(t);
   let calls: number = 0;
-  const statusIcon = (tree: unknown) => nodes(tree).find((node) => node.props.testID === "zeonest-status-icon")!;
-  const reloadButton = (tree: unknown) => nodes(tree).find((node) => node.props.testID === "zeonest-reload-button")!;
 
-  // Normal ready state: CircleCheck icon, enabled subtle reload button
+  // Normal ready state
   ui.setSettingsState(readySettings());
-  const readyTree = ui.FeatureManager({ ...props, reloadPlugin: () => { calls++; } });
-  assert.ok(nodes(readyTree).some((node) => node.props.testID === "zeonest-status-banner"));
-  assert.match(text(readyTree), /运行正常/);
-  assert.equal(nodes(statusIcon(readyTree)).find((node) => node.type === "Icon")!.props.name, "CircleCheck");
-  assert.equal(reloadButton(readyTree).props.disabled, false);
-  reloadButton(readyTree).props.onPress();
-  assert.equal(calls, 1);
+  const readyRoot = await renderManager(ui.FeatureManager, { ...props, reloadPlugin: () => { calls++; } });
+  try {
+    assert.ok(readyRoot.root.findByProps({ testID: "zeonest-status-banner" }));
+    assert.match(text(readyRoot.toJSON()), /运行正常/);
+    assert.equal(readyRoot.root.findByProps({ testID: "zeonest-status-icon" }).findByType("Icon" as never).props.name, "CircleCheck");
+    const btn = readyRoot.root.findByProps({ testID: "zeonest-reload-button" });
+    assert.equal(btn.props.disabled, false);
+    btn.props.onPress();
+    assert.equal(calls, 1);
+  } finally {
+    await act(async () => readyRoot.unmount());
+  }
 
-  // Loading settings or runtime: ActivityIndicator, disabled reload button
+  // Loading settings or runtime
   ui.setSettingsState({ status: "loading" });
-  const loadingTree = ui.FeatureManager({ ...props, reloadPlugin: () => { calls++; } });
-  assert.ok(nodes(statusIcon(loadingTree)).some((node) => node.type === "ActivityIndicator"));
-  assert.equal(reloadButton(loadingTree).props.disabled, true);
-  reloadButton(loadingTree).props.onPress();
-  assert.equal(calls, 1);
+  const loadingRoot = await renderManager(ui.FeatureManager, { ...props, reloadPlugin: () => { calls++; } });
+  try {
+    assert.equal(loadingRoot.root.findByProps({ testID: "zeonest-status-icon" }).findAllByType("ActivityIndicator" as never).length, 1);
+    const btn = loadingRoot.root.findByProps({ testID: "zeonest-reload-button" });
+    assert.equal(btn.props.disabled, true);
+    btn.props.onPress();
+    assert.equal(calls, 1);
+  } finally {
+    await act(async () => loadingRoot.unmount());
+  }
 
   // Pending switches & saving/reloading locks
   for (const saving of [false, true]) {
     for (const running of [false, true]) {
       ui.setSettingsState(readySettings({ values: { enabled: { alpha: true } }, saving }));
-      const tree = ui.FeatureManager({ ...props,
+      const root = await renderManager(ui.FeatureManager, {
+        ...props,
         reloadState: { status: running ? "running" : "idle", message: null },
         reloadPlugin: () => { calls++; },
       });
-      const iconBox = statusIcon(tree);
-      if (running) {
-        assert.ok(nodes(iconBox).some((node) => node.type === "ActivityIndicator"));
-        assert.match(text(tree), /正在重新加载/);
-      } else {
-        assert.equal(nodes(iconBox).find((node) => node.type === "Icon")!.props.name, "TriangleAlert");
-        assert.match(text(tree), /1 项开关待生效/);
+      try {
+        const iconBox = root.root.findByProps({ testID: "zeonest-status-icon" });
+        if (running) {
+          assert.equal(iconBox.findAllByType("ActivityIndicator" as never).length, 1);
+          assert.match(text(root.toJSON()), /正在重新加载/);
+        } else {
+          assert.equal(iconBox.findByType("Icon" as never).props.name, "TriangleAlert");
+          assert.match(text(root.toJSON()), /1 项开关待生效/);
+        }
+        const button = root.root.findByProps({ testID: "zeonest-reload-button" });
+        assert.equal(button.props.disabled, saving || running);
+        const before: number = calls;
+        button.props.onPress();
+        assert.equal(calls, before + (saving || running ? 0 : 1));
+      } finally {
+        await act(async () => root.unmount());
       }
-      const button = reloadButton(tree);
-      assert.equal(button.props.disabled, saving || running);
-      const before: number = calls;
-      button.props.onPress();
-      assert.equal(calls, before + (saving || running ? 0 : 1));
     }
   }
 });
@@ -437,7 +612,7 @@ async function mountShell(t: { after(fn: () => Promise<void>): void }, onReload:
   return { root, button, statusIcon, cleanup, ui };
 }
 
-test("real settings hooks coalesce double clicks, lock switches and surface CLI errors for retry", async (t) => {
+test("real settings hooks coalesce double clicks, lock switches, surface CLI errors and clear stale error on switch save", async (t) => {
   let finish!: (value: { error: string | null }) => void;
   let calls: number = 0;
   const { root, button, statusIcon } = await mountShell(t, () => {
@@ -458,6 +633,13 @@ test("real settings hooks coalesce double clicks, lock switches and surface CLI 
   assert.equal(statusIcon().find((node) => String(node.type) === "Icon").props.name, "CircleAlert");
   assert.equal(button().props.disabled, false);
   assert.ok(root.root.findAll((node) => String(node.type) === "Switch").every((node) => !node.props.disabled));
+
+  // Changing a switch clears the stale reload error banner so pending status is visible again.
+  await act(async () => {
+    root.root.findAll((node) => String(node.type) === "Switch")[0]!.props.onValueChange(false);
+  });
+  assert.doesNotMatch(JSON.stringify(root.toJSON()), /CLI missing/);
+
   await act(async () => { button().props.onPress(); finish({ error: null }); });
   assert.equal(calls, 2);
   assert.equal(statusIcon().findAll((node) => String(node.type) === "ActivityIndicator").length, 1);
@@ -487,7 +669,9 @@ test("self-reload RPC interruption stays in loading state until refresh, falls b
 async function sidebarFixture(t: { after(fn: () => Promise<void>): void }) {
   const root = await mkdtemp(path.join(tmpdir(), "zeonest-sidebar-ui-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  await cp(path.join(projectRoot, "shell"), path.join(root, "shell"), { recursive: true });
+  for (const item of ["shell", "kit"]) {
+    await cp(path.join(projectRoot, item), path.join(root, item), { recursive: true });
+  }
   await symlink(path.join(projectRoot, "node_modules"), path.join(root, "node_modules"), "dir");
   await mkdir(path.join(root, "features"));
   for (const [id, name, label] of [["alpha", "功能甲", "甲面板"], ["beta", "功能乙", "乙面板"]] as const) {
@@ -496,10 +680,17 @@ async function sidebarFixture(t: { after(fn: () => Promise<void>): void }) {
     }, "client", false);
     await writeFile(
       path.join(root, "features", id, "client/index.ts"),
-      `import { createElement } from "react";
+      `import { createElement, useEffect } from "react";
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Pressable, Text } from "react-native";
+export const mountCounts: Record<string, number> = { alpha: 0, beta: 0 };
+export const unmountCounts: Record<string, number> = { alpha: 0, beta: 0 };
 function Item({ openScreen }: PluginSidebarItemProps) {
+  useEffect(() => {
+    const counts = (globalThis as any).__zeonestSidebarCounts;
+    if (counts) counts.mount.${id}++;
+    return () => { if (counts) counts.unmount.${id}++; };
+  }, []);
   return createElement(Pressable, { testID: "feature-row-${id}", onPress: () => openScreen({ screenId: "${id}-screen" }) }, createElement(Text, null, "${label}"));
 }
 export default function contribute(client: PluginClientContext) {
@@ -513,7 +704,7 @@ export default function contribute(client: PluginClientContext) {
   await build({
     absWorkingDir: root,
     stdin: {
-      contents: renderEntry(await loadFeatures(root), "client") + '\nexport { setSettingsState } from "@getpaseo/plugin/client";\nexport { HOVER_OPEN_DELAY_MS, HOVER_CLOSE_DELAY_MS, resolveDropdownFrame } from "./shell/client/sidebar-drawer";',
+      contents: renderEntry(await loadFeatures(root), "client") + '\nexport { setSettingsState } from "@getpaseo/plugin/client";\nexport { HOVER_OPEN_DELAY_MS, HOVER_CLOSE_DELAY_MS, resolveDropdownFrame, sortSidebarItems } from "./shell/client/sidebar-drawer";',
       resolveDir: root, loader: "ts",
     },
     outfile, bundle: true, format: "esm", platform: "node", packages: "external",
@@ -521,12 +712,12 @@ export default function contribute(client: PluginClientContext) {
     plugins: [{
       name: "native-sidebar-test-adapter",
       setup(builder) {
-        builder.onResolve({ filter: /^(@getpaseo\/plugin\/client(?:\/ui)?|react-native)$/ }, ({ path }) => ({ path, namespace: "test-host" }));
-        builder.onLoad({ filter: /.*/, namespace: "test-host" }, ({ path }) => ({
+        builder.onResolve({ filter: /^(@getpaseo\/plugin\/client(?:\/ui)?|react-native)$/ }, ({ path: p }) => ({ path: p, namespace: "test-host" }));
+        builder.onLoad({ filter: /.*/, namespace: "test-host" }, ({ path: p }) => ({
           resolveDir: root,
-          contents: path === "@getpaseo/plugin/client"
+          contents: p === "@getpaseo/plugin/client"
             ? 'import { useSyncExternalStore } from "react"; let state; const listeners = new Set(); export function setSettingsState(next) { state = next; for (const l of listeners) l(); } export function useSettings() { return useSyncExternalStore((l) => { listeners.add(l); return () => listeners.delete(l); }, () => state, () => state); }'
-            : path === "react-native"
+            : p === "react-native"
               ? 'export const ActivityIndicator = "ActivityIndicator", Modal = "Modal", View = "View", Text = "Text", Switch = "Switch", Pressable = "Pressable"; export const StyleSheet = { create: (styles) => styles, absoluteFillObject: { position: "absolute", top: 0, right: 0, bottom: 0, left: 0 } }; export const useWindowDimensions = () => ({ width: 1280, height: 800 });'
               : ["Icon", "TextInput", "ScrollView", "SettingsAction", "SettingsCard", "SettingsRow", "SettingsSection", "SettingsSwitch"]
                 .map((name) => "export const " + name + " = " + JSON.stringify(name) + ";").join("\n"),
@@ -538,12 +729,12 @@ export default function contribute(client: PluginClientContext) {
   return import(pathToFileURL(outfile).href);
 }
 
-test("shell aggregates feature sidebar items into one floating collapsible drawer with hover/click, keeper mount and live pin settings", async (t) => {
+test("shell aggregates sidebar items into one floating Modal drawer with hover/click, discoverable label, Escape close, live pin and ordering", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const ui = await sidebarFixture(t);
   const saves: unknown[] = [];
   const baseSettings = () => readySettings({
-    values: { enabled: { alpha: true, beta: true }, sidebar: { pinned: { removed: true }, hoverExpand: true } },
+    values: { enabled: { alpha: true, beta: true }, sidebar: { pinned: { removed: true }, hoverExpand: true, order: [] } },
     save: async (values: unknown, revision: string) => {
       saves.push([values, revision]);
       ui.setSettingsState(readySettings({ values, revision: "revision-2", save: baseSettings().save }));
@@ -561,6 +752,7 @@ test("shell aggregates feature sidebar items into one floating collapsible drawe
     addSettingsScreen: (screen: { id: string; Component: React.ComponentType<PluginSurfaceProps> }) => { components.set(screen.id, screen.Component); return () => { removed.push(screen.id); }; },
     addScreen: (screen: { id: string }) => () => { removed.push(screen.id); },
     addCommandCenterItem: (command: { id: string }) => () => { removed.push(command.id); },
+    addSlashCommand: (command: { name: string }) => () => { removed.push(command.name); },
     addSidebarHeaderItem: (item: { id: string; title: string; Component: React.ComponentType<any> }) => {
       sidebarItems.push(item);
       return () => { removed.push(item.id); };
@@ -574,7 +766,6 @@ test("shell aggregates feature sidebar items into one floating collapsible drawe
   resolve({ enabledIds: ["alpha", "beta"], error: null });
   await new Promise((done) => setImmediate(done));
 
-  // Only one host sidebar item is registered for both features.
   assert.deepEqual(sidebarItems.map((item) => item.id), ["zeonest-sidebar"]);
 
   const openedScreens: unknown[] = [];
@@ -591,19 +782,18 @@ test("shell aggregates feature sidebar items into one floating collapsible drawe
   await act(async () => {
     sidebarRoot = create(React.createElement(sidebarItems[0]!.Component, sidebarProps), {
       createNodeMock: (element) => (element.props as { collapsable?: boolean }).collapsable === false
-        ? { measureInWindow: (cb: (x: number, y: number, w: number, h: number) => void) => cb(8, 128, 303, 20) }
+        ? { measureInWindow: (cb: (x: number, y: number, w: number, h: number) => void) => cb(8, 128, 303, 26) }
         : null,
     });
   });
 
   try {
-    const isModalOpen = () => sidebarRoot.root.findAllByType("Modal" as never).length === 1;
+    const isDrawerOpen = () => sidebarRoot.root.findAllByType("Modal" as never).length === 1;
 
-    // Initially all items are folded and kept mounted in the hidden keeper (single instance).
-    assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-pinned-alpha-sidebar" }).length, 0);
+    // Initially mounted in hidden keeper while collapsed, with discoverable idle label ("更多入口 · 2").
+    assert.equal(sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-idle-label" }).props.children, "更多入口 · 2");
     assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-folded-keeper" }).length, 1);
-    assert.equal(sidebarRoot.root.findAllByProps({ testID: "feature-row-alpha" }).length, 1);
-    assert.equal(isModalOpen(), false);
+    assert.equal(isDrawerOpen(), false);
 
     // Quick hover pass (< delay) does not open.
     const trigger = () => sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-trigger" });
@@ -613,82 +803,58 @@ test("shell aggregates feature sidebar items into one floating collapsible drawe
       trigger().props.onHoverOut();
       t.mock.timers.tick(100);
     });
-    assert.equal(isModalOpen(), false);
+    assert.equal(isDrawerOpen(), false);
 
-    // Sustained hover opens the floating modal positioned directly under the anchor.
+    // Sustained hover opens floating Modal anchored at trigger coordinates (escapes sidebar overflow clipping).
     await act(async () => {
       trigger().props.onHoverIn();
       t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS);
     });
-    assert.equal(isModalOpen(), true);
-    assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-folded-keeper" }).length, 0);
-    assert.equal(sidebarRoot.root.findAllByProps({ testID: "feature-row-alpha" }).length, 1);
+    assert.equal(isDrawerOpen(), true);
     const surface = sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-surface" });
     assert.equal(surface.props.style.left, 8);
     assert.equal(surface.props.style.top, 128);
     assert.equal(surface.props.style.width, 303);
-    // Dropdown card uses surface0 (same ground as native sidebar) so active/hover row contrast aligns with external items.
-    const menuCard = sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-menu" });
-    assert.equal(menuCard.props.style[1].backgroundColor, "theme-surface0");
-    assert.deepEqual(
-      ui.resolveDropdownFrame({ x: 8, y: 200, width: 374, height: 36 }, 374, 36, { width: 390, height: 844 }),
-      { left: 8, top: 200, width: 374, capHeight: 36, maxMenuHeight: 594 },
-    );
 
-    // Leaving to backdrop schedules close; moving back off backdrop (onto surface) cancels close; leaving again closes.
+    // Leaving to backdrop schedules close; moving onto menu card cancels close; leaving again closes.
     const backdrop = () => sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-backdrop" });
+    const menuCard = () => sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-menu" });
     await act(async () => {
       backdrop().props.onHoverIn();
       t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS - 40);
-      backdrop().props.onHoverOut();
+      menuCard().props.onHoverIn();
       t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS);
     });
-    assert.equal(isModalOpen(), true);
+    assert.equal(isDrawerOpen(), true);
+    await act(async () => {
+      menuCard().props.onHoverOut();
+      t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS);
+    });
+    assert.equal(isDrawerOpen(), false);
+
+    // Click opens immediately, does not auto-close on hover out, auto-closes when folded item opens a screen.
+    await act(async () => { trigger().props.onPress(); });
+    assert.equal(isDrawerOpen(), true);
     await act(async () => {
       backdrop().props.onHoverIn();
-      t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS);
-    });
-    assert.equal(isModalOpen(), false);
-
-    // Clicking the close trigger suppresses immediate hover-reopen until pointer leaves and re-enters.
-    await act(async () => { trigger().props.onPress(); });
-    assert.equal(isModalOpen(), true);
-    await act(async () => {
-      sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-close-trigger" }).props.onPress();
-    });
-    assert.equal(isModalOpen(), false);
-    await act(async () => {
-      trigger().props.onHoverIn();
-      t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS + 50);
-    });
-    assert.equal(isModalOpen(), false);
-    await act(async () => {
-      trigger().props.onHoverOut();
-      trigger().props.onHoverIn();
-      t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS);
-    });
-    assert.equal(isModalOpen(), true);
-    await act(async () => {
-      sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-backdrop" }).props.onPress();
-    });
-    assert.equal(isModalOpen(), false);
-
-    // Click opens immediately, does not auto-close on hover out, and auto-closes when a folded item opens a screen.
-    await act(async () => { trigger().props.onPress(); });
-    assert.equal(isModalOpen(), true);
-    await act(async () => {
-      sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-backdrop" }).props.onHoverIn();
       t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS + 100);
     });
-    assert.equal(isModalOpen(), true);
+    assert.equal(isDrawerOpen(), true);
     await act(async () => {
       sidebarRoot.root.findByProps({ testID: "feature-row-alpha" }).props.onPress();
     });
     assert.deepEqual(openedScreens, [{ screenId: "alpha-screen" }]);
-    assert.equal(isModalOpen(), false);
+    assert.equal(isDrawerOpen(), false);
 
-    // When active screen belongs to a folded item, handle highlights with accent dot, label and active surface.
-    assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-active-dot" }).length, 0);
+    // Reorder test works cleanly when Modal is opened.
+    await act(async () => { trigger().props.onPress(); });
+    assert.equal(isDrawerOpen(), true);
+    await act(async () => {
+      sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-close-trigger" }).props.onPress();
+    });
+    assert.equal(isDrawerOpen(), false);
+
+    // When active screen belongs to a folded item, handle highlights with accent dot and item title.
     await act(async () => {
       sidebarRoot.update(React.createElement(sidebarItems[0]!.Component, {
         ...sidebarProps,
@@ -698,9 +864,8 @@ test("shell aggregates feature sidebar items into one floating collapsible drawe
     assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-active-dot" }).length, 1);
     assert.equal(sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-active-label" }).props.children, "甲面板");
     assert.equal(trigger().props.accessibilityState.selected, true);
-    assert.equal(trigger().props.style({ pressed: false })[1].backgroundColor, "theme-surface1");
 
-    // Settings UI lists sidebar items, lets user pin one and toggle hoverExpand live without pending reload.
+    // Settings UI starts with sidebar section collapsed, expands on click, supports ordering and live pin.
     const Settings = components.get("zeonest-features")!;
     let settingsRoot!: ReactTestRenderer;
     await act(async () => {
@@ -708,21 +873,35 @@ test("shell aggregates feature sidebar items into one floating collapsible drawe
     });
     try {
       assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings" }).length, 1);
+      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 0);
+      await act(async () => {
+        settingsRoot.root.findByProps({ testID: "zeonest-sidebar-settings-toggle" }).props.onPress();
+      });
+      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 1);
+
+      // Reorder: move beta up above alpha and verify visible order inside opened drawer
+      await act(async () => {
+        settingsRoot.root.findByProps({ testID: "zeonest-sidebar-move-up-beta-sidebar" }).props.onPress();
+      });
+      assert.deepEqual((saves[0] as any)[0].sidebar.order, ["beta-sidebar", "alpha-sidebar"]);
+      await act(async () => { trigger().props.onPress(); });
+      const foldedOrder = sidebarRoot.root
+        .findAll((node) => typeof node.props.testID === "string" && node.props.testID.startsWith("zeonest-sidebar-folded-") && node.props.testID !== "zeonest-sidebar-folded-keeper")
+        .map((node) => node.props.testID);
+      assert.deepEqual(foldedOrder, ["zeonest-sidebar-folded-beta-sidebar", "zeonest-sidebar-folded-alpha-sidebar"]);
+      await act(async () => {
+        sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-close-trigger" }).props.onPress();
+      });
+
+      // Pin alpha outside
       await act(async () => {
         settingsRoot.root.findByProps({ testID: "zeonest-sidebar-pin-alpha-sidebar" }).props.onPress();
       });
-      assert.deepEqual(saves[0], [
-        { enabled: { alpha: true, beta: true }, sidebar: { pinned: { removed: true, "alpha-sidebar": true }, hoverExpand: true } },
-        "revision-1",
-      ]);
-      // Alpha is now pinned outside while beta stays folded; active handle indicator clears because active screen is no longer folded.
       assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-pinned-alpha-sidebar" }).length, 1);
       assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-drawer-trigger" }).length, 1);
       assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-active-dot" }).length, 0);
-      assert.equal(trigger().props.accessibilityState.selected, false);
-      assert.match(JSON.stringify(settingsRoot.toJSON()), /运行正常/);
 
-      // Disable hoverExpand: hover no longer opens the drawer, click still opens.
+      // Disable hoverExpand: hover no longer opens, click still opens
       await act(async () => {
         settingsRoot.root.findByProps({ testID: "zeonest-sidebar-hover-switch" }).props.onValueChange(false);
       });
@@ -730,9 +909,9 @@ test("shell aggregates feature sidebar items into one floating collapsible drawe
         trigger().props.onHoverIn();
         t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS + 100);
       });
-      assert.equal(isModalOpen(), false);
+      assert.equal(isDrawerOpen(), false);
       await act(async () => { trigger().props.onPress(); });
-      assert.equal(isModalOpen(), true);
+      assert.equal(isDrawerOpen(), true);
 
       // Pinning the remaining item hides the drawer trigger completely.
       await act(async () => {

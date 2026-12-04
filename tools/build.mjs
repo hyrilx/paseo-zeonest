@@ -4,7 +4,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadFeatures, projectRoot, renderEntry } from "./features.mjs";
-import { boundaryPlugin, createSourceChecker, runtimeSources, sourceLocation } from "./boundaries.mjs";
+import { boundaryPlugin, checkSettingsScreenIds, createSourceChecker, runtimeSources, sourceLocation } from "./boundaries.mjs";
 
 /** Validate both graphs before writing either bundle; output directories are disposable. */
 export async function buildPlugin(root = projectRoot) {
@@ -13,6 +13,7 @@ export async function buildPlugin(root = projectRoot) {
   // Output directories are reserved exclusively for this tool.
   for (const side of outputs) await rm(path.join(root, side), { recursive: true, force: true });
   const features = await loadFeatures(root);
+  checkSettingsScreenIds(root, features);
   const sources = await runtimeSources(root, features);
   const check = createSourceChecker(root);
   for (const file of sources) check(file, sourceLocation(root, file).runtime);
@@ -34,7 +35,7 @@ export async function buildPlugin(root = projectRoot) {
       ...common,
       stdin: { contents: renderEntry(features, runtime), resolveDir: root, sourcefile: `.zeonest-entry.${runtime}.ts`, loader: "ts" },
       outfile: path.join(root, runtime, "bundle.js"), platform: runtime === "server" ? "node" : "neutral",
-      target: runtime === "server" ? "node20" : "es2020", mainFields: ["module", "main"],
+      target: runtime === "server" ? "node22" : "es2020", mainFields: ["module", "main"],
       plugins: [boundaryPlugin(root, runtime, check)],
     });
     results[runtime] = result;

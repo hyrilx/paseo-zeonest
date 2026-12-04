@@ -20,38 +20,37 @@
   ],
   "scripts": {
     "typecheck": "node tools/typecheck.mjs",
-    "build": "node tools/typecheck.mjs --runtime && node tools/build.mjs && node tools/check-bundles.mjs && node tools/readme.mjs",
+    "build": "node tools/typecheck.mjs --runtime && node tools/build.mjs && node tools/check-bundles.mjs",
     "feature:new": "node tools/new-feature.mjs",
     "docs:features": "node tools/readme.mjs",
     "hooks:install": "git config --local core.hooksPath .githooks",
     "bundle:check": "node tools/check-bundles.mjs",
     "test": "node tools/test.mjs",
-    "check": "npm run typecheck && npm test && npm run build",
+    "test:package": "node --import tsx --test tests/package.test.ts",
+    "check": "npm run typecheck && npm run docs:features -- --check && npm test && npm run test:package && npm run build",
     "prepack": "node tools/prepare.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.15.4",
+    "@lezer/markdown": "1.8.1",
     "@tanstack/react-query": "5.90.21",
     "@types/node": "^22.19.0",
     "@types/react": "~19.2.0",
     "@types/react-test-renderer": "^19.3.1",
     "@types/semver": "^7.8.0",
-    "esbuild": "^0.28.2",
-    "react": "19.1.0",
-    "react-native": "0.81.5",
-    "react-test-renderer": "^19.1.0",
-    "tsx": "^4.21.0",
-    "typescript": "^5.9.3",
-    "zod": "^4.4.3"
-  },
-  "dependencies": {
-    "@lezer/markdown": "1.8.1",
     "diff": "^9.0.0",
+    "esbuild": "^0.28.2",
     "json5": "2.2.3",
     "jsonc-parser": "^3.3.1",
     "minimatch": "^11.0.8",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "react-test-renderer": "^19.1.0",
     "semver": "^7.8.6",
     "smol-toml": "^1.9.1",
-    "yaml": "^2.9.1"
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
+    "yaml": "^2.9.1",
+    "zod": "^4.4.3"
   }
 }

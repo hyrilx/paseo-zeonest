@@ -8,13 +8,13 @@ import type { RegisteredSidebarItem, SidebarRegistry } from "./sidebar-store";
 export const HOVER_OPEN_DELAY_MS = 150;
 export const HOVER_CLOSE_DELAY_MS = 180;
 
-const TRIGGER_HEIGHT_DESKTOP = 22;
-const TRIGGER_HEIGHT_COMPACT = 36;
+const TRIGGER_HEIGHT_DESKTOP = 26;
+const TRIGGER_HEIGHT_COMPACT = 38;
 const TRIGGER_HORIZONTAL_INSET = 8;
-const DROPDOWN_GAP = 2;
+const DROPDOWN_GAP = 4;
 const VIEWPORT_MARGIN = 12;
 const MIN_MENU_HEIGHT = 120;
-const FALLBACK_PANEL_WIDTH = 303;
+const FALLBACK_PANEL_WIDTH = 280;
 
 interface AnchorRect {
   x: number;
@@ -38,11 +38,18 @@ const styles = StyleSheet.create({
   triggerButton: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
+    justifyContent: "space-between",
     gap: 6,
     paddingHorizontal: 10,
-    borderRadius: 6,
+    borderRadius: 7,
     borderWidth: 1,
+  },
+  triggerLead: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+    minWidth: 0,
   },
   activeDot: {
     width: 6,
@@ -50,7 +57,7 @@ const styles = StyleSheet.create({
     borderRadius: 3,
     flexShrink: 0,
   },
-  activeLabel: {
+  triggerText: {
     fontWeight: "500",
     flexShrink: 1,
   },
@@ -65,8 +72,8 @@ const styles = StyleSheet.create({
     overflow: "hidden",
     elevation: 12,
     shadowColor: "#000",
-    shadowOpacity: 0.28,
-    shadowRadius: 18,
+    shadowOpacity: 0.24,
+    shadowRadius: 16,
     shadowOffset: { width: 0, height: 8 },
   },
   dropdownList: {
@@ -74,13 +81,34 @@ const styles = StyleSheet.create({
   },
 });
 
+export function sortSidebarItems(
+  items: readonly RegisteredSidebarItem[],
+  order: readonly string[],
+): RegisteredSidebarItem[] {
+  if (order.length === 0) return [...items];
+  const rank = new Map<string, number>();
+  order.forEach((id, index) => {
+    if (!rank.has(id)) rank.set(id, index);
+  });
+  return [...items].sort((left, right) => {
+    const leftRank = rank.get(left.id);
+    const rightRank = rank.get(right.id);
+    if (leftRank !== undefined && rightRank !== undefined) return leftRank - rightRank;
+    if (leftRank !== undefined) return -1;
+    if (rightRank !== undefined) return 1;
+    return 0;
+  });
+}
+
 export function partitionSidebarItems(
   items: readonly RegisteredSidebarItem[],
   pinned: Readonly<Record<string, boolean>>,
+  order: readonly string[] = [],
 ): { pinnedItems: RegisteredSidebarItem[]; foldedItems: RegisteredSidebarItem[] } {
+  const ordered = sortSidebarItems(items, order);
   const pinnedItems: RegisteredSidebarItem[] = [];
   const foldedItems: RegisteredSidebarItem[] = [];
-  for (const item of items) {
+  for (const item of ordered) {
     if (pinned[item.id] === true) pinnedItems.push(item);
     else foldedItems.push(item);
   }
@@ -120,8 +148,8 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
     [settings],
   );
   const { pinnedItems, foldedItems } = useMemo(
-    () => partitionSidebarItems(items, sidebarConfig.pinned),
-    [items, sidebarConfig.pinned],
+    () => partitionSidebarItems(items, sidebarConfig.pinned, sidebarConfig.order),
+    [items, sidebarConfig.pinned, sidebarConfig.order],
   );
 
   const triggerRef = useRef<View>(null);
@@ -171,23 +199,27 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
     setTriggerHovered(false);
   }, [clearOpenTimer, clearCloseTimer]);
 
-  const openWithMeasurement = useCallback((trigger: OpenTrigger) => {
-    clearOpenTimer();
-    clearCloseTimer();
-    suppressHoverRef.current = false;
-    openTriggerRef.current = trigger;
+  const measureAnchor = useCallback((onMeasured?: () => void) => {
     const node = triggerRef.current;
     if (node && typeof node.measureInWindow === "function") {
       node.measureInWindow((x, y, width, height) => {
         if (width > 0 && height > 0) {
           setAnchor({ x, y, width, height });
         }
-        setOpen(true);
+        onMeasured?.();
       });
     } else {
-      setOpen(true);
+      onMeasured?.();
     }
-  }, [clearOpenTimer, clearCloseTimer]);
+  }, []);
+
+  const openWithMeasurement = useCallback((trigger: OpenTrigger) => {
+    clearOpenTimer();
+    clearCloseTimer();
+    suppressHoverRef.current = false;
+    openTriggerRef.current = trigger;
+    measureAnchor(() => setOpen(true));
+  }, [clearOpenTimer, clearCloseTimer, measureAnchor]);
 
   const scheduleHoverOpen = useCallback(() => {
     if (!hoverEnabled || open || suppressHoverRef.current) return;
@@ -214,6 +246,27 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
   useEffect(() => {
     if (foldedItems.length === 0 && open) closeNow();
   }, [foldedItems.length, open, closeNow]);
+
+  // Re-measure anchor position when viewport dimensions change while the modal is open.
+  useEffect(() => {
+    if (!open) return;
+    measureAnchor();
+  }, [open, window.width, window.height, measureAnchor]);
+
+  // Close reliably on Escape key in web hosts even if focus stays outside the modal.
+  useEffect(() => {
+    if (!open || itemProps.layout.platform !== "web") return;
+    const host = globalThis as unknown as {
+      addEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
+      removeEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
+    };
+    if (typeof host.addEventListener !== "function" || typeof host.removeEventListener !== "function") return;
+    const onKeyDown = (event: { key?: string }) => {
+      if (event.key === "Escape") closeNow(true);
+    };
+    host.addEventListener("keydown", onKeyDown);
+    return () => { host.removeEventListener?.("keydown", onKeyDown); };
+  }, [open, itemProps.layout.platform, closeNow]);
 
   useEffect(() => () => {
     clearOpenTimer();
@@ -244,10 +297,10 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
     : (open
       ? `收起 Zeonest 折叠菜单（${foldedCount} 项）`
       : `展开 Zeonest 折叠菜单（${foldedCount} 项）`);
-  const activeLabelStyle = {
-    color: colors.foreground,
-    fontSize: itemProps.layout.compact ? 13 : 11,
-    lineHeight: itemProps.layout.compact ? 18 : 15,
+  const textStyle = {
+    color: hasActiveFolded || open || triggerHovered ? colors.foreground : colors.foregroundMuted,
+    fontSize: itemProps.layout.compact ? 13 : 12,
+    lineHeight: itemProps.layout.compact ? 18 : 16,
   };
 
   return (
@@ -294,26 +347,36 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
                   height: triggerHeight,
                   backgroundColor: open || pressed || triggerHovered
                     ? colors.surface2
-                    : hasActiveFolded ? colors.surface1 : "transparent",
-                  borderColor: open || triggerHovered || hasActiveFolded ? colors.border : "transparent",
+                    : colors.surface1,
+                  borderColor: colors.border,
                 },
               ]}
             >
-              {activeFoldedItem && (
-                <>
-                  <View
-                    testID="zeonest-sidebar-active-dot"
-                    style={[styles.activeDot, { backgroundColor: colors.accent }]}
-                  />
+              <View style={styles.triggerLead}>
+                {activeFoldedItem ? (
+                  <>
+                    <View
+                      testID="zeonest-sidebar-active-dot"
+                      style={[styles.activeDot, { backgroundColor: colors.accent }]}
+                    />
+                    <Text
+                      testID="zeonest-sidebar-active-label"
+                      numberOfLines={1}
+                      style={[styles.triggerText, textStyle]}
+                    >
+                      {activeFoldedItem.title}
+                    </Text>
+                  </>
+                ) : (
                   <Text
-                    testID="zeonest-sidebar-active-label"
+                    testID="zeonest-sidebar-idle-label"
                     numberOfLines={1}
-                    style={[styles.activeLabel, activeLabelStyle]}
+                    style={[styles.triggerText, textStyle]}
                   >
-                    {activeFoldedItem.title}
+                    {`更多入口 · ${foldedCount}`}
                   </Text>
-                </>
-              )}
+                )}
+              </View>
               <Icon
                 name={open ? "ChevronUp" : "ChevronDown"}
                 size={14}
@@ -368,6 +431,7 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
                     accessibilityLabel={triggerLabel}
                     accessibilityState={{ expanded: true, selected: hasActiveFolded }}
                     onPress={() => closeNow(true)}
+                    onHoverIn={clearCloseTimer}
                     style={({ pressed }) => [
                       styles.triggerButton,
                       {
@@ -377,18 +441,26 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
                       },
                     ]}
                   >
-                    {activeFoldedItem && (
-                      <>
-                        <View style={[styles.activeDot, { backgroundColor: colors.accent }]} />
-                        <Text numberOfLines={1} style={[styles.activeLabel, activeLabelStyle]}>
-                          {activeFoldedItem.title}
+                    <View style={styles.triggerLead}>
+                      {activeFoldedItem ? (
+                        <>
+                          <View style={[styles.activeDot, { backgroundColor: colors.accent }]} />
+                          <Text numberOfLines={1} style={[styles.triggerText, textStyle]}>
+                            {activeFoldedItem.title}
+                          </Text>
+                        </>
+                      ) : (
+                        <Text numberOfLines={1} style={[styles.triggerText, textStyle]}>
+                          {`更多入口 · ${foldedCount}`}
                         </Text>
-                      </>
-                    )}
+                      )}
+                    </View>
                     <Icon name="ChevronUp" size={14} color={colors.foreground} />
                   </Pressable>
-                  <View
+                  <Pressable
                     testID="zeonest-sidebar-drawer-menu"
+                    onHoverIn={clearCloseTimer}
+                    onHoverOut={scheduleHoverClose}
                     style={[
                       styles.dropdownCard,
                       {
@@ -411,7 +483,7 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
                         ))}
                       </View>
                     </ScrollView>
-                  </View>
+                  </Pressable>
                 </View>
               </View>
             </Modal>
