@@ -29,15 +29,22 @@ export function packageEnabled(entry: unknown): boolean {
 export function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 }
-export function resourceRules(text: string, kind: "skill" | "extension", path: string, enabled: boolean): string {
-  const key = kind === "skill" ? "skills" : "extensions";
+type ResourceKind = "skill" | "extension" | "prompt" | "theme";
+const resourceKeyMap: Record<ResourceKind, typeof resourceTypes[number]> = {
+  skill: "skills",
+  extension: "extensions",
+  prompt: "prompts",
+  theme: "themes",
+};
+export function resourceRules(text: string, kind: ResourceKind, path: string, enabled: boolean): string {
+  const key = resourceKeyMap[kind];
   const current = stringList(parseObject(text)[key]);
   const next = current.filter((item) => item !== `+${path}` && item !== `-${path}`);
   next.push(`${enabled ? "+" : "-"}${path}`);
   return setProperty(text, [key], next);
 }
-export function resourceLoading(text: string, resource: { kind: "skill" | "extension"; path: string; scope: "global" | "project"; packageSource?: string; packageRoot?: string }, enabled: boolean, project: boolean): string {
-  const key = resource.kind === "skill" ? "skills" : "extensions";
+export function resourceLoading(text: string, resource: { kind: ResourceKind; path: string; scope: "global" | "project"; packageSource?: string; packageRoot?: string }, enabled: boolean, project: boolean): string {
+  const key = resourceKeyMap[resource.kind];
   if (!resource.packageSource) {
     // Pi resolves explicit project paths before global resources. A +/- rule alone cannot shadow a global source.
     if (project && resource.scope === "global") {
@@ -74,6 +81,19 @@ export function skillMetadata(text: string): { name: string; description: string
   const { document } = skillFrontmatter(text);
   return { name: typeof document.get("name") === "string" ? String(document.get("name")) : "", description: typeof document.get("description") === "string" ? String(document.get("description")) : "", modelInvocation: document.get("disable-model-invocation") !== true };
 }
+/** Returns skill Markdown body stripped of YAML frontmatter and optional duplicate top H1 heading. */
+export function skillInstructionsBody(text: string, skillName?: string): string {
+  const match = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.exec(text);
+  const body = (match ? text.slice(match[0].length) : text).trim();
+  if (!skillName) return body;
+  const firstLine = /^#{1,6}[ \t]+(.*?)[ \t]*#*[ \t]*(?:\r?\n|$)/.exec(body);
+  if (!firstLine?.[1] || firstLine[1].trim().toLowerCase() !== skillName.trim().toLowerCase()) return body;
+  return body.slice(firstLine[0].length).trim();
+}
+export function normalizePluginSource(value: string): string {
+  const match = /^\$?\s*pi\s+install\s+(\S+)\s*$/.exec(value.trim());
+  return match?.[1] ?? value;
+}
 export function setModelInvocation(text: string, enabled: boolean): string {
   const { match, document } = skillFrontmatter(text);
   document.set("disable-model-invocation", !enabled);
@@ -99,6 +119,17 @@ export function validateConfig(kind: string, text: string, project: boolean): Js
     }
     for (const key of ["defaultProvider", "defaultModel"]) if (value[key] !== undefined && typeof value[key] !== "string") throw new Error(`${key} 必须是字符串。`);
     if (value.defaultThinkingLevel !== undefined && !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(String(value.defaultThinkingLevel))) throw new Error("不支持的思考等级。");
+    for (const key of ["steeringMode", "followUpMode"]) {
+      if (value[key] !== undefined && value[key] !== "one-at-a-time" && value[key] !== "all") throw new Error(`${key} 必须是 one-at-a-time 或 all。`);
+    }
+    if (value.compaction !== undefined) {
+      if (!isObject(value.compaction)) throw new Error("compaction 必须是对象。");
+      if (value.compaction.enabled !== undefined && typeof value.compaction.enabled !== "boolean") throw new Error("compaction.enabled 必须是布尔值。");
+      for (const key of ["reserveTokens", "keepRecentTokens"]) {
+        const n = value.compaction[key];
+        if (n !== undefined && (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0)) throw new Error(`compaction.${key} 必须是非负整数。`);
+      }
+    }
     if (value.codemode !== undefined) {
       if (!isObject(value.codemode)) throw new Error("codemode 必须是对象。");
       const { mode, inlineBudget } = value.codemode;

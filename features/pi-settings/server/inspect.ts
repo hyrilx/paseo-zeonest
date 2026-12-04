@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import { clearTimeout, setTimeout } from "node:timers";
-import type { CatalogModel, PackageUpdate, RegistryPackage } from "../shared/contracts";
+import type { CatalogModel, DiscoveredModel, PackageUpdate, RegistryPackage, SkillShResult } from "../shared/contracts";
 import { isObject } from "../shared/config";
 import { githubRepository, npmName } from "../shared/management";
 
@@ -87,6 +87,25 @@ export function completedModel(output: string, provider: string, id: string) {
   }
   return false;
 }
+
+function responseSnippet(output: string): string | undefined {
+  for (const line of output.split(/\r?\n/)) {
+    if (!line.startsWith("{")) continue;
+    try {
+      const event: unknown = JSON.parse(line);
+      if (isObject(event) && event.type === "message_end" && isObject(event.message) && Array.isArray(event.message.content)) {
+        const text = event.message.content
+          .filter((part): part is { type: string; text: string } => isObject(part) && part.type === "text" && typeof part.text === "string")
+          .map((part) => part.text.trim())
+          .filter(Boolean)
+          .join(" ");
+        if (text) return text.slice(0, 120);
+      }
+    } catch { /* Ignore non-event output. */ }
+  }
+  return undefined;
+}
+
 export function inspectModel(input: HostInvocation, provider: string, id: string) {
   return temporary(async (cwd) => {
     const invocation = { ...input, cwd };
@@ -97,7 +116,8 @@ export function inspectModel(input: HostInvocation, provider: string, id: string
     const { code, output } = await run(invocation, [...safeFlags, "--provider", provider, "--model", id, "--print", "--mode", "json",
       "--system-prompt", "This is a connectivity test.", "--append-system-prompt", "Return only the requested test response.", "Reply with OK only."]);
     if (code !== 0 || !completedModel(output, provider, id)) throw new Error("模型未正常响应；请检查凭据、协议和服务地址。");
-    return { elapsedMs: Date.now() - start };
+    const responseText = responseSnippet(output);
+    return { elapsedMs: Date.now() - start, ...(responseText ? { responseText } : {}) };
   });
 }
 
@@ -113,9 +133,10 @@ export function parseMcpProbe(output: string, name: string) {
 export function inspectMcp(input: Omit<HostInvocation, "agentDir">, name: string, config: Record<string, unknown>) {
   return temporary(async (dir) => {
     writeFileSync(join(dir, "mcp.json"), JSON.stringify({ mcpServers: { [name]: config } }), { mode: 0o600 });
+    const start = Date.now();
     // Never reuse stored OAuth tokens or the current project trust state for a probe.
     const { output } = await run({ ...input, cwd: dir, agentDir: dir }, ["mcp", "list", "--json"]);
-    return parseMcpProbe(output, name);
+    return { ...parseMcpProbe(output, name), elapsedMs: Date.now() - start };
   });
 }
 
@@ -123,21 +144,21 @@ function metadata(value: unknown): RegistryPackage | undefined {
   if (!isObject(value) || typeof value.name !== "string" || npmName(`npm:${value.name}`) !== value.name || typeof value.version !== "string") return;
   return { name: value.name, version: value.version.slice(0, 120), description: typeof value.description === "string" ? value.description.slice(0, 500) : "" };
 }
-async function publicMetadata(url: string, signal: AbortSignal, accept = "application/json"): Promise<string> {
+async function publicMetadata(url: string, signal: AbortSignal, accept = "application/json", extraHeaders?: Record<string, string>, timeoutMs = 8_000): Promise<string> {
   const request = new AbortController();
   const abort = () => request.abort();
-  const timer = setTimeout(abort, 8_000);
+  const timer = setTimeout(abort, timeoutMs);
   signal.addEventListener("abort", abort, { once: true });
   try {
     if (signal.aborted) abort();
-    const res = await fetch(url, { redirect: "error", signal: request.signal, headers: { Accept: accept, "User-Agent": "zeonest-pi-settings" } });
-    if (!res.ok || !res.body) throw new Error();
+    const res = await fetch(url, { redirect: "error", signal: request.signal, headers: { Accept: accept, "User-Agent": "zeonest-pi-settings", ...extraHeaders } });
+    if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = []; let size = 0;
     try {
       for (;;) {
         const { done, value } = await reader.read(); if (done) break;
-        size += value.byteLength; if (size > MAX_OUTPUT) throw new Error();
+        size += value.byteLength; if (size > MAX_OUTPUT * 2) throw new Error("响应过大");
         chunks.push(value);
       }
     } finally { void reader.cancel().catch(() => {}); }
@@ -153,6 +174,175 @@ export async function searchRegistry(query: string, signal: AbortSignal) {
   if (!isObject(value) || !Array.isArray(value.objects)) throw new Error("npm 注册表未返回有效的搜索结果。");
   return value.objects.slice(0, 25).flatMap((x) => { const result = isObject(x) ? metadata(x.package) : undefined; return result ? [result] : []; });
 }
+
+function formatInstalls(count: unknown): string {
+  if (typeof count !== "number" || !Number.isFinite(count) || count <= 0) return "";
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M 次安装`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}K 次安装`;
+  return `${count} 次安装`;
+}
+
+export async function searchSkillsSh(query: string, signal: AbortSignal): Promise<SkillShResult[]> {
+  let payload: unknown;
+  try {
+    const raw = await publicMetadata(`https://skills.sh/api/search?${new URLSearchParams({ q: query, limit: "30" })}`, signal);
+    payload = JSON.parse(raw);
+  } catch {
+    throw new Error("无法连接 skills.sh 搜索接口；请检查网络或改用 npm/Git 安装。");
+  }
+  const items = isObject(payload) && Array.isArray(payload.skills) ? payload.skills : [];
+  return items
+    .map((item) => {
+      if (!isObject(item)) return null;
+      const name = typeof item.name === "string" ? item.name.trim() : "";
+      const source = typeof item.source === "string" ? item.source.trim() : "";
+      const slug = typeof item.id === "string" ? item.id.trim() : "";
+      if (!name || (!source && !slug)) return null;
+      const count = typeof item.installs === "number" ? item.installs : 0;
+      return {
+        package: `${source || slug}@${name}`.slice(0, 240),
+        name: name.slice(0, 120),
+        installs: formatInstalls(count),
+        url: slug ? `https://skills.sh/${slug}` : "",
+        _count: count,
+      };
+    })
+    .filter((item): item is SkillShResult & { _count: number } => item !== null)
+    .sort((a, b) => b._count - a._count)
+    .slice(0, 30)
+    .map(({ package: pkg, name, installs, url }) => ({ package: pkg, name, installs, url }));
+}
+
+const CONTEXT_WINDOW_FIELDS = ["context_length", "contextLength", "context_window", "contextWindow", "max_model_len", "max_input_tokens", "inputTokenLimit"];
+const MAX_TOKENS_FIELDS = ["max_output_tokens", "maxOutputTokens", "max_completion_tokens", "outputTokenLimit"];
+const REASONING_FIELDS = ["supports_reasoning", "supportsReasoning", "reasoning", "thinking"];
+const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function firstPositiveInt(record: Record<string, unknown>, fields: readonly string[]): number | undefined {
+  for (const field of fields) {
+    const raw = record[field];
+    const num = typeof raw === "string" && /^\d+$/.test(raw.trim()) ? Number(raw) : raw;
+    if (typeof num === "number" && Number.isSafeInteger(num) && num > 0) return num;
+  }
+  return undefined;
+}
+
+export function buildModelsEndpoint(baseUrl: string, api = "openai-completions"): URL {
+  const url = new URL(baseUrl.trim());
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Base URL 必须是 HTTP 或 HTTPS 地址。");
+  const cleanPath = url.pathname.replace(/\/+$/, "");
+  if (api === "google-generative-ai") {
+    url.pathname = cleanPath.endsWith("/models") ? cleanPath : `${cleanPath || "/v1beta"}/models`;
+  } else if (cleanPath.endsWith("/models")) {
+    url.pathname = cleanPath;
+  } else if (/\/v\d+(?:beta\d*)?$/i.test(cleanPath) || cleanPath.includes("/v1/")) {
+    url.pathname = `${cleanPath}/models`;
+  } else {
+    url.pathname = `${cleanPath}/v1/models`;
+  }
+  return url;
+}
+
+export function parseDiscoveredModels(payload: unknown): DiscoveredModel[] {
+  const list = Array.isArray(payload)
+    ? payload
+    : isObject(payload) && Array.isArray(payload.data)
+      ? payload.data
+      : isObject(payload) && Array.isArray(payload.models)
+        ? payload.models
+        : [];
+  const seen = new Set<string>();
+  const models: DiscoveredModel[] = [];
+  for (const item of list) {
+    if (!isObject(item)) continue;
+    const rawId = typeof item.id === "string" ? item.id.trim() : typeof item.name === "string" ? item.name.trim().replace(/^models\//, "") : "";
+    if (!rawId || seen.has(rawId)) continue;
+    seen.add(rawId);
+    const displayName = typeof item.displayName === "string" && item.displayName.trim()
+      ? item.displayName.trim()
+      : typeof item.name === "string" && item.name.trim() && item.name.trim() !== rawId
+        ? item.name.trim()
+        : undefined;
+    const contextWindow = firstPositiveInt(item, CONTEXT_WINDOW_FIELDS);
+    const maxTokens = firstPositiveInt(item, MAX_TOKENS_FIELDS);
+    const reasoning = REASONING_FIELDS.some((field) => item[field] === true) ? true : undefined;
+    const rawModalities = isObject(item.modalities) && Array.isArray(item.modalities.input)
+      ? item.modalities.input
+      : Array.isArray(item.input_modalities)
+        ? item.input_modalities
+        : isObject(item.architecture) && Array.isArray(item.architecture.input_modalities)
+          ? item.architecture.input_modalities
+          : Array.isArray(item.input)
+            ? item.input
+            : undefined;
+    const input = rawModalities
+      ? [...new Set(rawModalities.filter((m): m is string => typeof m === "string").map((m) => m.trim().toLowerCase()).filter((m) => m === "text" || m === "image"))]
+      : undefined;
+    const efforts = [item.supported_efforts, item.supportedEfforts, item.reasoning_levels, isObject(item.effort) ? item.effort.supported_levels : undefined].find(Array.isArray);
+    let thinkingLevelMap: Record<string, string | null> | undefined;
+    if (efforts) {
+      const advertised = new Set(efforts.filter((e): e is string => typeof e === "string"));
+      if (EFFORT_LEVELS.some((level) => advertised.has(level))) {
+        thinkingLevelMap = {};
+        for (const level of EFFORT_LEVELS) {
+          if (advertised.has(level)) {
+            if (level === "xhigh" || level === "max") thinkingLevelMap[level] = level;
+          } else {
+            thinkingLevelMap[level] = null;
+          }
+        }
+      }
+    }
+    models.push({
+      id: rawId.slice(0, 300),
+      ...(displayName ? { name: displayName.slice(0, 200) } : {}),
+      ...(reasoning ? { reasoning: true } : {}),
+      ...(input?.length ? { input } : {}),
+      ...(contextWindow ? { contextWindow } : {}),
+      ...(maxTokens ? { maxTokens } : {}),
+      ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+    });
+    if (models.length >= 500) break;
+  }
+  return models;
+}
+
+export async function discoverEndpointModels(
+  input: { baseUrl: string; api?: string; apiKey?: string; headers?: Record<string, string> },
+  signal: AbortSignal,
+): Promise<{ endpoint: string; models: DiscoveredModel[] }> {
+  const api = input.api?.trim() || "openai-completions";
+  const endpoint = buildModelsEndpoint(input.baseUrl, api);
+  const headers: Record<string, string> = { ...(input.headers ?? {}) };
+  const resolvedKey = input.apiKey?.trim()
+    ? (/^[A-Z][A-Z0-9_]*$/.test(input.apiKey.trim()) && process.env[input.apiKey.trim()]
+      ? process.env[input.apiKey.trim()]!
+      : input.apiKey.trim())
+    : undefined;
+  const hasHeader = (name: string) => Object.keys(headers).some((key) => key.toLowerCase() === name.toLowerCase());
+  if (resolvedKey) {
+    if (api === "anthropic-messages") {
+      if (!hasHeader("x-api-key")) headers["x-api-key"] = resolvedKey;
+      if (!hasHeader("anthropic-version")) headers["anthropic-version"] = "2023-06-01";
+    } else if (api === "google-generative-ai") {
+      if (!hasHeader("x-goog-api-key")) headers["x-goog-api-key"] = resolvedKey;
+    } else if (!hasHeader("authorization")) {
+      headers.Authorization = `Bearer ${resolvedKey}`;
+    }
+  }
+  let text: string;
+  try {
+    text = await publicMetadata(endpoint.toString(), signal, "application/json", headers, 15_000);
+  } catch (e) {
+    throw new Error(`发现模型失败（${endpoint.toString()}）：${e instanceof Error ? e.message : "网络或鉴权错误"}`);
+  }
+  let payload: unknown;
+  try { payload = JSON.parse(text); } catch { throw new Error("端点返回的模型列表不是有效的 JSON。"); }
+  const models = parseDiscoveredModels(payload);
+  if (!models.length) throw new Error("端点返回成功，但未解析到可用模型。");
+  return { endpoint: endpoint.toString(), models };
+}
+
 export async function latestPackage(name: string, signal: AbortSignal) {
   if (npmName(`npm:${name}`) !== name) throw new Error("无效的 npm 包名。");
   const result = metadata(await registry(`${encodeURIComponent(name)}/latest`, signal));

@@ -1,19 +1,29 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { commitChanges, discardChanges, inventoryModels, listWorkspaces, packageVersion, prepareChanges, preparePackage, prepareResource, probeMcp, readPreferences, readResource, readSnapshot, searchPackages, startSubscription, subscriptionAction, subscriptionCatalog, testModel } from "../shared/contracts";
+import { commitChanges, discardChanges, discoverProviderModels, inventoryModels, listWorkspaces, packageVersion, prepareChanges, preparePackage, prepareResource, probeMcp, readPreferences, readResource, readSnapshot, removeApiKey, runtimeCatalog, saveApiKey, searchPackages, searchSkills, startSubscription, subscriptionAction, subscriptionCatalog, testModel } from "../shared/contracts";
+import { piHostPreferences } from "../shared/settings";
 import { PiSettingsService } from "./service";
 
 export default function contributeSettings(server: PluginServerContext) {
   // One subprocess belongs to one host installation. Lazily create configuration-only resources.
   let instance: PiSettingsService | undefined;
   let closed = false;
+  const hostSettings = typeof server.registerSettings === "function" ? server.registerSettings(piHostPreferences) : undefined;
   const service = (paseo: PluginHandlerContext["paseo"]) => {
     if (closed) throw new Error("Pi 设置服务已停止。");
     if (!instance) {
-      instance = new PiSettingsService({ workspaceDirectory: async (id) => {
-        const workspace = await paseo.workspaces.ref(id).refresh();
-        if (!workspace || workspace.archivingAt) throw new Error("工作区不存在或已归档，请重新选择。");
-        return workspace.workspaceDirectory ?? workspace.projectRootPath;
-      } });
+      instance = new PiSettingsService({
+        readHostPreferences: hostSettings
+          ? async () => {
+              const state = await hostSettings.read();
+              return state.status === "ready" ? state.values : null;
+            }
+          : undefined,
+        workspaceDirectory: async (id) => {
+          const workspace = await paseo.workspaces.ref(id).refresh();
+          if (!workspace || workspace.archivingAt) throw new Error("工作区不存在或已归档，请重新选择。");
+          return workspace.workspaceDirectory ?? workspace.projectRootPath;
+        },
+      });
     }
     return instance;
   };
@@ -36,11 +46,16 @@ export default function contributeSettings(server: PluginServerContext) {
   server.handle(readResource, (input, { paseo }) => service(paseo).readResource(input, input.id));
   server.handle(inventoryModels, (input, { paseo }) => service(paseo).listModels(input));
   server.handle(subscriptionCatalog, (input, { paseo }) => service(paseo).listSubscriptions(input));
+  server.handle(runtimeCatalog, (input, { paseo }) => service(paseo).listRuntimeCatalog(input));
+  server.handle(saveApiKey, (input, { paseo }) => service(paseo).saveApiKey(input));
+  server.handle(removeApiKey, (input, { paseo }) => service(paseo).removeApiKey(input));
+  server.handle(discoverProviderModels, (input, { paseo }) => service(paseo).discoverModels(input));
   server.handle(startSubscription, (input, { paseo }) => service(paseo).startSubscription(input));
   server.handle(subscriptionAction, (input, { paseo }) => service(paseo).subscriptionAction(input));
   server.handle(testModel, (input, { paseo }) => service(paseo).testModel(input));
   server.handle(probeMcp, (input, { paseo }) => service(paseo).testMcp(input));
   server.handle(searchPackages, (input, { paseo }) => service(paseo).searchPackages(input.query));
+  server.handle(searchSkills, (input, { paseo }) => service(paseo).searchSkills(input.query));
   server.handle(packageVersion, (input, { paseo }) => service(paseo).packageVersion(input, input.source));
   server.handle(prepareChanges, (input, { paseo }) => service(paseo).prepare(input, input.edits));
   server.handle(prepareResource, (input, { paseo }) => service(paseo).prepareResource(input, input.id, input.text, input.revision));

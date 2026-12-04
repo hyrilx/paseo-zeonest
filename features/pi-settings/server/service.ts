@@ -6,12 +6,13 @@ import { dirname, isAbsolute, join } from "node:path";
 import { spawn } from "node:child_process";
 import process from "node:process";
 import { clearInterval, setInterval, setTimeout, clearTimeout } from "node:timers";
-import type { ConfigDocument, DocumentKind, PackageRequest, Preferences, Preview, Resource, Scope, Snapshot } from "../shared/contracts";
+import type { ConfigDocument, DocumentKind, PackageRequest, Preferences, Preview, Resource, RuntimeCatalog, Scope, Snapshot } from "../shared/contracts";
 import { preferencesSchema } from "../shared/contracts";
+import type { PiHostPreferences } from "../shared/settings";
 import { isObject, packageEnabled, parseObject, resourceTypes, setProperty, skillMetadata, sourceOf, validateConfig } from "../shared/config";
 import { discover, packageIdentity, packagePath, resolveResourcePath } from "./discovery";
-import { inspectMcp, inspectModel, inspectModels, inspectPackage, searchRegistry } from "./inspect";
-import { loadSubscriptions, SubscriptionLogin, subscriptionSdk } from "./subscriptions";
+import { discoverEndpointModels, inspectMcp, inspectModel, inspectModels, inspectPackage, searchRegistry, searchSkillsSh } from "./inspect";
+import { loadSubscriptions, removeProviderApiKey, saveProviderApiKey, SubscriptionLogin, subscriptionSdk } from "./subscriptions";
 import type { subscriptionAction } from "../shared/contracts";
 import type { z } from "zod";
 import { assertRevision, atomicWrite, canonical, copyTree, fileDiff, hash, lockTargets, readState, revalidate, target, treeDiff, treeState, validateTreeLinks, MAX_TEXT, type FileState, type Target, type TreeState } from "./files";
@@ -41,6 +42,7 @@ export const runCommand: Runner = (executable, args, options) => new Promise((do
 interface Options {
   home?: string; agentDir?: string; runner?: Runner; now?: () => number;
   writeFile?: typeof atomicWrite;
+  readHostPreferences?: () => Promise<PiHostPreferences | null>;
   workspaceDirectory(id: string): Promise<string>;
 }
 export class PiSettingsService {
@@ -71,9 +73,36 @@ export class PiSettingsService {
     this.plans.delete(token); if (plan.staging) rmSync(plan.staging, { recursive: true, force: true }); return true;
   }
   dispose() { this.disposed = true; this.abort.abort(); clearInterval(this.cleanupTimer); for (const token of this.plans.keys()) this.discard(token); }
-  private preferences(): { state: FileState; values: Preferences } {
+  private filePreferences(): { state: FileState; values: Preferences } {
     const state = readState(this.preferencesTarget);
     return { state: { ...state, mode: 0o600 }, values: preferencesSchema.parse(parseObject(state.text ?? "{}")) };
+  }
+  private async resolvedPreferences(): Promise<{ state: FileState; values: Preferences }> {
+    const hostPrefs = this.options.readHostPreferences ? await this.options.readHostPreferences() : null;
+    if (hostPrefs) {
+      let fileState: FileState;
+      let backups: Record<string, unknown> = {};
+      try {
+        const agentDir = resolveResourcePath(hostPrefs.agentDir || this.defaultAgentDir, this.home, this.home);
+        const backupTarget = target(join(agentDir, "zeonest-pi-settings.json"), agentDir);
+        fileState = { ...readState(backupTarget), mode: 0o600 };
+        const parsed = preferencesSchema.parse(parseObject(fileState.text ?? "{}"));
+        backups = parsed.packageBackups;
+      } catch {
+        fileState = { ...readState(this.preferencesTarget), mode: 0o600 };
+      }
+      return {
+        state: fileState,
+        values: preferencesSchema.parse({
+          version: 1,
+          agentDir: hostPrefs.agentDir,
+          piExecutable: hostPrefs.piExecutable,
+          confirmDiff: hostPrefs.confirmDiff,
+          packageBackups: backups,
+        }),
+      };
+    }
+    return this.filePreferences();
   }
   private async location(scope: Scope, prefs: Preferences) {
     const agentDir = resolveResourcePath(prefs.agentDir || this.defaultAgentDir, this.home, this.home);
@@ -84,7 +113,9 @@ export class PiSettingsService {
     return { agentDir, directory, base };
   }
   private document(kind: DocumentKind, base: string, agentDir: string): FileState {
-    const t = kind === "preferences" ? this.preferencesTarget : kind === "models" ? target(join(agentDir, "models.json"), agentDir) : target(join(base, `${kind === "mcp" ? "mcp" : "settings"}.json`), base);
+    const t = kind === "preferences"
+      ? (this.options.readHostPreferences ? target(join(agentDir, "zeonest-pi-settings.json"), agentDir) : this.preferencesTarget)
+      : kind === "models" ? target(join(agentDir, "models.json"), agentDir) : target(join(base, `${kind === "mcp" ? "mcp" : "settings"}.json`), base);
     const state = readState(t);
     return kind === "preferences" || kind === "models" || base === agentDir ? { ...state, mode: 0o600 } : state;
   }
@@ -94,7 +125,7 @@ export class PiSettingsService {
     if (this.probing || this.subscriptionBusy) throw new Error("已有 Pi 检查或订阅操作正在运行，请稍候。");
     this.probing = true;
     try {
-      const { state, values } = this.preferences(); assertRevision(state, request.preferencesRevision);
+      const { state, values } = await this.resolvedPreferences(); assertRevision(state, request.preferencesRevision);
       const { agentDir } = await this.location({}, values);
       this.active();
       const config = this.document(kind, agentDir, agentDir); assertRevision(config, request.revision);
@@ -112,13 +143,88 @@ export class PiSettingsService {
       return loadSubscriptions(host, { patterns: request.patterns, refresh: request.refresh });
     });
   }
+  /** Non-destructive runtime catalog read for automatic UI loading; gracefully reports SDK unavailability. */
+  async listRuntimeCatalog(request: { patterns: string[]; refresh?: string }): Promise<RuntimeCatalog> {
+    this.active();
+    const { values } = await this.resolvedPreferences();
+    const { agentDir } = await this.location({}, values);
+    this.active();
+    for (const name of ["auth.json", "models-store.json"]) target(join(agentDir, name), agentDir);
+    try {
+      const catalog = await loadSubscriptions(
+        { executable: values.piExecutable, agentDir, signal: this.abort.signal },
+        { patterns: request.patterns, refresh: request.refresh },
+      );
+      return { ...catalog, sdkAvailable: true };
+    } catch (error) {
+      return {
+        providers: [],
+        allProviders: [],
+        models: [],
+        rules: [],
+        refreshFailed: Boolean(request.refresh),
+        sdkAvailable: false,
+        error: error instanceof Error ? error.message : "无法读取 Pi 运行时目录。",
+      };
+    }
+  }
+  async saveApiKey(request: { provider: string; apiKey: string; serverUrl?: string }) {
+    this.active();
+    if (this.subscriptionBusy || this.probing) throw new Error("已有 Pi 认证或检查操作正在运行，请稍候。");
+    const llama = request.provider === "llama.cpp";
+    if (!llama && !request.apiKey.trim()) throw new Error("请填写 API Key。");
+    if (llama) {
+      const url = request.serverUrl?.trim() ?? "";
+      if (!/^https?:\/\//i.test(url)) throw new Error("请输入 http:// 或 https:// 开头的 llama.cpp 路由地址。");
+    }
+    this.subscriptionBusy = true;
+    try {
+      const { values } = await this.resolvedPreferences();
+      const { agentDir } = await this.location({}, values);
+      this.active();
+      subscriptionSdk(values.piExecutable);
+      const targets = ["auth.json", "models-store.json", "settings.json"].map((name) => target(join(agentDir, name), agentDir).real);
+      const release = lockTargets(targets);
+      try {
+        return await saveProviderApiKey(
+          { executable: values.piExecutable, agentDir, signal: this.abort.signal },
+          request.provider,
+          request.apiKey.trim(),
+          llama ? request.serverUrl?.trim() : undefined,
+        );
+      } finally { release(); }
+    } finally { this.subscriptionBusy = false; }
+  }
+  async removeApiKey(request: { provider: string }) {
+    this.active();
+    if (this.subscriptionBusy || this.probing) throw new Error("已有 Pi 认证或检查操作正在运行，请稍候。");
+    this.subscriptionBusy = true;
+    try {
+      const { values } = await this.resolvedPreferences();
+      const { agentDir } = await this.location({}, values);
+      this.active();
+      subscriptionSdk(values.piExecutable);
+      const targets = ["auth.json", "models-store.json", "settings.json"].map((name) => target(join(agentDir, name), agentDir).real);
+      const release = lockTargets(targets);
+      try {
+        return await removeProviderApiKey(
+          { executable: values.piExecutable, agentDir, signal: this.abort.signal },
+          request.provider,
+        );
+      } finally { release(); }
+    } finally { this.subscriptionBusy = false; }
+  }
+  discoverModels(input: { baseUrl: string; api?: string; apiKey?: string; headers?: Record<string, string> }) {
+    this.active();
+    return discoverEndpointModels(input, this.abort.signal);
+  }
   async startSubscription(request: { preferencesRevision: string; revision: string; confirmed: true; provider: string; action: "login" | "logout" }) {
     this.active();
     if (request.confirmed !== true) throw new Error("请先确认订阅操作。");
     if (this.subscriptionBusy || this.probing) throw new Error("已有 Pi 检查或订阅操作正在运行，请稍候。");
     this.subscriptionBusy = true;
     try {
-      const { state, values } = this.preferences(); assertRevision(state, request.preferencesRevision);
+      const { state, values } = await this.resolvedPreferences(); assertRevision(state, request.preferencesRevision);
       const { agentDir } = await this.location({}, values);
       this.active();
       const models = this.document("models", agentDir, agentDir); assertRevision(models, request.revision);
@@ -150,9 +256,10 @@ export class PiSettingsService {
     });
   }
   searchPackages(query: string) { this.active(); return searchRegistry(query, this.abort.signal); }
+  searchSkills(query: string) { this.active(); return searchSkillsSh(query, this.abort.signal); }
   async packageVersion(scope: Scope, source: string) {
     this.active();
-    const { values } = this.preferences();
+    const { values } = await this.resolvedPreferences();
     const { base, agentDir } = await this.location(scope, values);
     const config = parseObject(this.document("settings", base, agentDir).text ?? "{}");
     if (!Array.isArray(config.packages) || !config.packages.some((entry) => sourceOf(entry) === source)) throw new Error("此范围未配置这个包，请刷新后重试。");
@@ -187,7 +294,7 @@ export class PiSettingsService {
     this.active(); this.expire();
     const warnings: string[] = [];
     let prefs: Preferences; let prefState: FileState;
-    try { ({ state: prefState, values: prefs } = this.preferences()); }
+    try { ({ state: prefState, values: prefs } = await this.resolvedPreferences()); }
     catch { prefState = readState(this.preferencesTarget); prefs = preferencesSchema.parse({}); warnings.push("本页偏好文件无效；目录选择和写入已停用，请在 Paseo 的插件设置中修复后保存。"); }
     const { agentDir, directory, base } = await this.location(scope, prefs);
     const documents: ConfigDocument[] = [];
@@ -212,13 +319,37 @@ export class PiSettingsService {
     const selected = safeObject(documents.find((d) => d.kind === "settings")!.text);
     const scopes = [{ base: agentDir, scope: "global" as const, settings: safeObject(globalSettings) }, ...(scope.workspaceId ? [{ base, scope: "project" as const, settings: selected, cwd: directory }] : [])];
     const found = discover(scopes, this.home);
+    const currentScope = scope.workspaceId ? "project" : "global";
     const packages = (Array.isArray(selected.packages) ? selected.packages : []).map((entry) => {
-      const source = sourceOf(entry); let path: string | null = null; let version: string | null = null;
+      const source = sourceOf(entry);
+      let path: string | null = null;
+      let version: string | null = null;
+      let description: string | null = null;
       try {
         const root = packagePath(source, base, this.home); if (existsSync(root)) path = root;
-        if (path && existsSync(join(path, "package.json"))) { const metadata = parseObject(readFileSync(join(path, "package.json"), "utf8")); if (typeof metadata.version === "string") version = metadata.version; }
+        if (path && existsSync(join(path, "package.json"))) {
+          const metadata = parseObject(readFileSync(join(path, "package.json"), "utf8"));
+          if (typeof metadata.version === "string") version = metadata.version;
+          if (typeof metadata.description === "string" && metadata.description.trim()) description = metadata.description.trim().slice(0, 300);
+        }
       } catch { warnings.push(`无法定位包：${source}`); }
-      return { source, path, version, enabled: packageEnabled(entry) };
+      const enabled = packageEnabled(entry);
+      const filtered = enabled && isObject(entry) && resourceTypes.some((key) => Array.isArray(entry[key]));
+      const pkgResources = found.resources.filter((r) => r.packageSource === source && r.scope === currentScope);
+      const counts = {
+        extensions: pkgResources.filter((r) => r.kind === "extension").length,
+        skills: pkgResources.filter((r) => r.kind === "skill").length,
+        prompts: pkgResources.filter((r) => r.kind === "prompt").length,
+        themes: pkgResources.filter((r) => r.kind === "theme").length,
+      };
+      const status: "loaded" | "installed" | "missing" | "disabled" = !enabled
+        ? "disabled"
+        : !path
+          ? "missing"
+          : pkgResources.some((r) => r.enabled)
+            ? "loaded"
+            : "installed";
+      return { source, path, version, description, enabled, filtered, status, counts };
     });
     return { scope, directory, agentDir, defaultAgentDir: this.defaultAgentDir, preferences: prefs, documents, globalSettings, globalMcp, packages, resources: found.resources, warnings: [...warnings, ...found.warnings] };
   }
@@ -234,7 +365,7 @@ export class PiSettingsService {
   private async addPlan(scope: Scope, title: string, edits: Edit[], guards: FileState[], trees: TreeEdit[] = [], staging?: string): Promise<Preview> {
     this.active(); this.expire();
     if (this.plans.size >= 8) throw new Error("待确认操作过多，请先取消旧操作或等待过期。");
-    const { values, state } = this.preferences();
+    const { values, state } = await this.resolvedPreferences();
     const { directory } = await this.location(scope, values);
     for (const edit of edits) if (Buffer.byteLength(edit.after, "utf8") > MAX_TEXT || edit.after.includes("\u0000")) throw new Error("配置必须是不含 NUL 的 UTF-8 文本，最大 1 MiB。");
     const changed = edits.filter((e) => e.before.text !== e.after);
@@ -257,10 +388,15 @@ export class PiSettingsService {
   async prepare(scope: Scope, requests: { kind: DocumentKind; text: string; revision: string }[]) {
     this.active();
     // Repairing an invalid preference file is allowed, but no other write may silently fall back to defaults.
-    const prefState = readState(this.preferencesTarget);
     const onlyPrefs = requests.length === 1 && requests[0]?.kind === "preferences";
     let prefs: Preferences;
-    try { prefs = this.preferences().values; } catch { if (!onlyPrefs) throw new Error("请先修复页面偏好文件。"); prefs = preferencesSchema.parse({}); }
+    let prefState: FileState;
+    try { ({ state: prefState, values: prefs } = await this.resolvedPreferences()); }
+    catch {
+      if (!onlyPrefs) throw new Error("请先修复页面偏好文件。");
+      prefState = readState(this.preferencesTarget);
+      prefs = preferencesSchema.parse({});
+    }
     const { base, agentDir } = await this.location(scope, prefs);
     const kinds = new Set<string>(); const edits: Edit[] = [];
     for (const request of requests) {
@@ -273,9 +409,9 @@ export class PiSettingsService {
       } else validateConfig(request.kind, request.text, Boolean(scope.workspaceId));
       const before = this.document(request.kind, base, agentDir); assertRevision(before, request.revision); edits.push({ before, after: request.text });
     }
-    if (onlyPrefs) {
+    if (onlyPrefs && !this.options.readHostPreferences) {
       // addPlan normally reads valid preferences; an explicit repair still requires confirmation.
-      try { this.preferences(); } catch {
+      try { this.filePreferences(); } catch {
         const preview: Preview = { token: randomUUID(), title: "修复页面偏好", expiresAt: new Date(this.now() + 1_200_000).toISOString(), confirmationRequired: true, changes: edits.map((e) => fileDiff(e.before.target.path, e.before.text, e.after)), artifacts: [], warnings: [] };
         this.plans.set(preview.token, { preview, edits, guards: [prefState], trees: [], scope, directory: (await this.location(scope, prefs)).directory }); return preview;
       }
@@ -292,7 +428,7 @@ export class PiSettingsService {
   }
   async preparePackage(scope: Scope, request: PackageRequest): Promise<Preview> {
     this.active(); if (this.staging) throw new Error("另一个包操作正在暂存，请等待完成。");
-    const { state: prefState, values: prefs } = this.preferences(); assertRevision(prefState, request.preferencesRevision);
+    const { state: prefState, values: prefs } = await this.resolvedPreferences(); assertRevision(prefState, request.preferencesRevision);
     const { base, agentDir } = await this.location(scope, prefs);
     const settings = this.document("settings", base, agentDir); assertRevision(settings, request.revision);
     const config = validateConfig("settings", settings.text ?? "{}", Boolean(scope.workspaceId));
@@ -359,7 +495,7 @@ export class PiSettingsService {
     this.active(); this.expire(); const plan = this.plans.get(token);
     if (!plan) throw new Error("预览已过期或已取消，请重新生成。");
     if (plan.preview.confirmationRequired && !confirmed) throw new Error("此操作需要确认 diff。");
-    let prefs: Preferences; try { prefs = this.preferences().values; } catch { prefs = preferencesSchema.parse({}); }
+    let prefs: Preferences; try { prefs = (await this.resolvedPreferences()).values; } catch { prefs = preferencesSchema.parse({}); }
     if ((await this.location(plan.scope, prefs)).directory !== plan.directory) throw new Error("目标工作区或 agent 目录已改变，请重新生成预览。");
     const release = lockTargets([...plan.edits.map((e) => e.before.target.real), ...plan.guards.map((g) => g.target.real), ...plan.trees.map((t) => t.target.real)]);
     const applied: Edit[] = []; const promoted: { tree: TreeEdit; backup: string; hadOriginal: boolean }[] = [];

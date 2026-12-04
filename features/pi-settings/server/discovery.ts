@@ -46,19 +46,27 @@ function applyRules(path: string, rules: string[], base: string, home: string, i
   return enabled;
 }
 export interface DiscoveryScope { base: string; scope: "global" | "project"; settings: JsonObject; cwd?: string }
-interface Candidate { path: string; root: string; scope: "global" | "project"; kind: "skill" | "extension"; source?: string; enabled: boolean; manifestRules?: string[] }
+type ResourceKind = Resource["kind"];
+interface Candidate { path: string; root: string; scope: "global" | "project"; kind: ResourceKind; source?: string; enabled: boolean; manifestRules?: string[] }
+const pluralKey: Record<ResourceKind, "skills" | "extensions" | "prompts" | "themes"> = {
+  skill: "skills",
+  extension: "extensions",
+  prompt: "prompts",
+  theme: "themes",
+};
 export function discover(scopes: DiscoveryScope[], home: string) {
   const warnings: string[] = []; const resources: Resource[] = []; const candidates: Candidate[] = [];
   const seen = new Set<string>(); let visited = 0;
-  function collect(path: string, root: string, scope: DiscoveryScope["scope"], kind: Candidate["kind"], source?: string, enabled = true, depth = 0) {
+  function collect(path: string, root: string, scope: DiscoveryScope["scope"], kind: ResourceKind, source?: string, enabled = true, depth = 0) {
     if (++visited > 15_000) throw new Error("资源扫描超过 15000 项，请缩小资源目录或 glob。");
     if (depth > 24 || !existsSync(path)) return;
     const real = canonical(path); const key = `${scope}:${kind}:${real}:${source ?? ""}`;
     if (seen.has(key)) return; seen.add(key);
     const info = statSync(real);
     if (info.isFile()) {
-      if (kind === "skill" && extname(path).toLowerCase() !== ".md") return;
+      if ((kind === "skill" || kind === "prompt") && extname(path).toLowerCase() !== ".md") return;
       if (kind === "extension" && !/\.[cm]?[jt]s$/.test(path)) return;
+      if (kind === "theme" && extname(path).toLowerCase() !== ".json") return;
       candidates.push({ path, root, scope, kind, source, enabled }); return;
     }
     if (!info.isDirectory()) return;
@@ -66,13 +74,15 @@ export function discover(scopes: DiscoveryScope[], home: string) {
       const entry = ["index.ts", "index.js", "index.mjs", "index.cjs"].map((file) => join(path, file)).find(existsSync);
       if (entry) { collect(entry, root, scope, kind, source, enabled, depth + 1); return; }
       if (depth > 0) return;
-    } else if (existsSync(join(path, "SKILL.md"))) { collect(join(path, "SKILL.md"), root, scope, kind, source, enabled, depth + 1); return; }
+    } else if (kind === "skill" && existsSync(join(path, "SKILL.md"))) {
+      collect(join(path, "SKILL.md"), root, scope, kind, source, enabled, depth + 1); return;
+    }
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
       collect(join(path, entry.name), root, scope, kind, source, enabled, depth + 1);
     }
   }
-  function addPatterns(patterns: string[], base: string, scope: DiscoveryScope["scope"], kind: Candidate["kind"], source?: string, enabled = true) {
+  function addPatterns(patterns: string[], base: string, scope: DiscoveryScope["scope"], kind: ResourceKind, source?: string, enabled = true) {
     for (const pattern of patterns) {
       if (/^[-!]/.test(pattern) || pattern.startsWith("builtin:")) continue;
       const input = pattern.replace(/^\+/, "");
@@ -91,7 +101,7 @@ export function discover(scopes: DiscoveryScope[], home: string) {
   for (const scope of scopes) {
     try {
       for (const kind of ["skill", "extension"] as const) {
-        const plural = kind === "skill" ? "skills" : "extensions";
+        const plural = pluralKey[kind];
         collect(join(scope.base, plural), scope.base, scope.scope, kind);
         addPatterns(stringList(scope.settings[plural]), scope.base, scope.scope, kind);
         if (kind === "skill") {
@@ -120,8 +130,8 @@ export function discover(scopes: DiscoveryScope[], home: string) {
           const metadata = parseObject(readFileSync(join(root, "package.json"), "utf8"));
           if (isObject(metadata.pi)) manifest = metadata.pi;
         }
-        for (const kind of ["skill", "extension"] as const) {
-          const plural = kind === "skill" ? "skills" : "extensions";
+        for (const kind of ["skill", "extension", "prompt", "theme"] as const) {
+          const plural = pluralKey[kind];
           const patterns = Object.keys(manifest).length ? stringList(manifest[plural]) : [plural];
           const start = candidates.length;
           addPatterns(patterns, root, scope.scope, kind, source, packageEnabled(entry) && !(isObject(entry) && entry.autoload === false));
@@ -142,24 +152,41 @@ export function discover(scopes: DiscoveryScope[], home: string) {
       }
       if (emitted.has(`${kind}:${real}`)) continue;
       let text = "";
-      if (statSync(real).size <= MAX_TEXT) text = readFileSync(real, "utf8");
+      if (kind === "skill" && statSync(real).size <= MAX_TEXT) text = readFileSync(real, "utf8");
       const owner = scopes.find((x) => x.scope === scope)!;
+      const plural = pluralKey[kind];
       let enabled = candidate.enabled;
-      if (source) {
+      const pkgRoot = source ? packagePath(source, owner.base, home) : undefined;
+      if (source && pkgRoot) {
         const entry = (Array.isArray(owner.settings.packages) ? owner.settings.packages : []).find((e) => sourceOf(e) === source);
-        const rules = isObject(entry) ? entry[kind === "skill" ? "skills" : "extensions"] : undefined;
-        const root = packagePath(source, owner.base, home);
-        if (!applyRules(path, candidate.manifestRules ?? [], root, home, true, false)) continue;
-        if (Array.isArray(rules)) enabled = applyRules(path, stringList(rules), root, home, enabled, !(isObject(entry) && entry.autoload === false));
+        const rules = isObject(entry) ? entry[plural] : undefined;
+        if (!applyRules(path, candidate.manifestRules ?? [], pkgRoot, home, true, false)) continue;
+        if (Array.isArray(rules)) enabled = applyRules(path, stringList(rules), pkgRoot, home, enabled, !(isObject(entry) && entry.autoload === false));
         const delta = projectSources.get(packageIdentity(source, owner.base, home));
-        if (scope === "global" && isObject(delta) && delta.autoload === false) enabled = applyRules(path, stringList(delta[kind === "skill" ? "skills" : "extensions"]), root, home, enabled, false);
+        if (scope === "global" && isObject(delta) && delta.autoload === false) enabled = applyRules(path, stringList(delta[plural]), pkgRoot, home, enabled, false);
       }
-      if (!source) enabled = applyRules(path, stringList(owner.settings[kind === "skill" ? "skills" : "extensions"]), owner.base, home, enabled, false);
+      if (!source) enabled = applyRules(path, stringList(owner.settings[plural]), owner.base, home, enabled, false);
       let metadata = { name: "", description: "", modelInvocation: true };
       if (kind === "skill") try { metadata = skillMetadata(text); } catch { warnings.push(`技能 frontmatter 无效，Pi 可能不会加载：${path}`); }
-      const name = metadata.name || (basename(path) === "SKILL.md" ? basename(dirname(path)) : basename(path));
-      resources.push({ id: hash(`${scope}\0${source ?? ""}\0${real}`), path, scope, kind, name,
-        description: metadata.description, packageSource: source, packageRoot: source ? packagePath(source, owner.base, home) : undefined, enabled, modelInvocation: metadata.modelInvocation });
+      const baseName = basename(path);
+      const name = metadata.name
+        || (kind === "skill" && baseName === "SKILL.md" ? basename(dirname(path))
+          : kind === "extension" && /^index\.[cm]?[jt]s$/.test(baseName) && basename(dirname(path)) !== "extensions" ? basename(dirname(path))
+            : baseName);
+      const relPath = pkgRoot ? relative(pkgRoot, path).split("\\").join("/") : undefined;
+      resources.push({
+        id: hash(`${scope}\0${source ?? ""}\0${real}`),
+        path,
+        ...(relPath && !relPath.startsWith("..") ? { relativePath: relPath } : {}),
+        scope,
+        kind,
+        name,
+        description: metadata.description,
+        packageSource: source,
+        packageRoot: pkgRoot,
+        enabled,
+        modelInvocation: metadata.modelInvocation,
+      });
       emitted.add(`${kind}:${real}`);
     } catch { warnings.push(`无法读取资源：${candidate.path}`); }
   }

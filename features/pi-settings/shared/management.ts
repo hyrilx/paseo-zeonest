@@ -47,6 +47,75 @@ export function toggleSubscriptionModel(catalog: SubscriptionCatalog, patterns: 
   return [...new Set(kept)];
 }
 
+export function toggleProviderModels(catalog: SubscriptionCatalog, patterns: string[], providerId: string, enabled: boolean): string[] | undefined {
+  const scope = subscriptionScope(catalog, patterns);
+  if (!scope) throw new Error("匹配规则已更改，请重新读取目录后再切换模型。");
+  const providerRefs = catalog.models.filter((item) => item.provider === providerId).map((item) => `${item.provider}/${item.id}`);
+  if (!providerRefs.length) return patterns;
+  let next = [...patterns];
+  if (enabled) {
+    for (const ref of providerRefs) {
+      if (!scope.active.has(ref)) next = toggleSubscriptionModel(catalog, next, ref, true);
+    }
+    const after = subscriptionScope(catalog, next);
+    if (after && after.active.size === catalog.models.length && next.every((p) => !p.includes(":"))) return undefined;
+    return next;
+  }
+  const toDisable = providerRefs.filter((ref) => scope.active.has(ref));
+  if (toDisable.length >= scope.active.size) throw new Error("至少保留一个可用模型；不能停用最后一个模型。");
+  for (const ref of toDisable) next = toggleSubscriptionModel(catalog, next, ref, false);
+  return next;
+}
+
+export function staleModelPatterns(catalog: SubscriptionCatalog, patterns: string[]): string[] {
+  const scope = subscriptionScope(catalog, patterns);
+  if (!scope) return [];
+  return patterns.filter((pattern) => (scope.matches(pattern) ?? []).length === 0);
+}
+
+export function pruneStalePatterns(catalog: SubscriptionCatalog, patterns: string[]): string[] | undefined {
+  const stale = new Set(staleModelPatterns(catalog, patterns));
+  const kept = patterns.filter((pattern) => !stale.has(pattern));
+  return kept.length ? kept : undefined;
+}
+
+export const BUILTIN_TOOLS = ["read", "grep", "find", "ls", "edit", "write", "bash"] as const;
+export const DEFAULT_BUILTIN_TOOLS = ["read", "bash", "edit", "write"] as const;
+export const TOOL_PRESETS = {
+  default: ["read", "bash", "edit", "write"],
+  "read-only": ["read", "grep", "find", "ls"],
+  full: ["read", "grep", "find", "ls", "edit", "write", "bash"],
+} as const;
+
+export function resolveBuiltinTools(rules: string[] | undefined): string[] {
+  if (rules === undefined) return [...DEFAULT_BUILTIN_TOOLS];
+  if (rules.length === 0) return [];
+  const allModifiers = rules.every((item) => /^[+-]/.test(item));
+  const active = new Set<string>(allModifiers ? DEFAULT_BUILTIN_TOOLS : []);
+  for (const item of rules) {
+    if (item.startsWith("+")) active.add(item.slice(1));
+    else if (item.startsWith("-")) active.delete(item.slice(1));
+    else active.add(item);
+  }
+  return BUILTIN_TOOLS.filter((name) => active.has(name));
+}
+
+export function setBuiltinToolEnabled(rules: string[] | undefined, tool: string, enabled: boolean): string[] | undefined {
+  const preservedModifiers = (rules ?? []).filter((item) => /^[+-]?codemode$/.test(item));
+  const active = new Set(resolveBuiltinTools(rules));
+  if (enabled) active.add(tool); else active.delete(tool);
+  const next = BUILTIN_TOOLS.filter((name) => active.has(name));
+  const isDefault = next.length === DEFAULT_BUILTIN_TOOLS.length && DEFAULT_BUILTIN_TOOLS.every((name) => active.has(name));
+  if (isDefault && !preservedModifiers.length) return undefined;
+  return [...next, ...preservedModifiers];
+}
+
+export function applyToolPreset(rules: string[] | undefined, preset: keyof typeof TOOL_PRESETS): string[] | undefined {
+  const preservedModifiers = (rules ?? []).filter((item) => /^[+-]?codemode$/.test(item));
+  if (preset === "default" && !preservedModifiers.length) return undefined;
+  return [...TOOL_PRESETS[preset], ...preservedModifiers];
+}
+
 export function npmName(source: string): string | undefined {
   const name = source.startsWith("npm:") ? source.slice(4) : "";
   return name.length <= 214 && /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name) ? name : undefined;
