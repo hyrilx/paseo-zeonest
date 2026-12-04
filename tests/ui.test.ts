@@ -816,18 +816,23 @@ test("shell aggregates sidebar items into one floating Modal drawer with hover/c
     assert.equal(surface.props.style.top, 128);
     assert.equal(surface.props.style.width, 303);
 
-    // Leaving to backdrop schedules close; moving onto menu card cancels close; leaving again closes.
+    // Dropdown menu is a plain View (never a Pressable wrapping nested SidebarRow Pressables) inside a continuous hover bridge.
+    const menuCard = sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-menu" });
+    assert.equal(menuCard.type, "View");
+    assert.equal(menuCard.props.onHoverOut, undefined);
+    assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-drawer-bridge" }).length, 1);
+
+    // Leaving to backdrop schedules close; moving back off backdrop (onto surface/menu) cancels close; leaving again closes.
     const backdrop = () => sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-backdrop" });
-    const menuCard = () => sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-menu" });
     await act(async () => {
       backdrop().props.onHoverIn();
       t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS - 40);
-      menuCard().props.onHoverIn();
+      backdrop().props.onHoverOut();
       t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS);
     });
     assert.equal(isDrawerOpen(), true);
     await act(async () => {
-      menuCard().props.onHoverOut();
+      backdrop().props.onHoverIn();
       t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS);
     });
     assert.equal(isDrawerOpen(), false);

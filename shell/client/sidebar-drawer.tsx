@@ -64,8 +64,10 @@ const styles = StyleSheet.create({
   modalRoot: {
     flex: 1,
   },
+  dropdownBridge: {
+    paddingTop: DROPDOWN_GAP,
+  },
   dropdownCard: {
-    marginTop: DROPDOWN_GAP,
     borderWidth: 1,
     borderRadius: 10,
     paddingVertical: 6,
@@ -253,20 +255,37 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
     measureAnchor();
   }, [open, window.width, window.height, measureAnchor]);
 
-  // Close reliably on Escape key in web hosts even if focus stays outside the modal.
+  // Close reliably on Escape key or when pointer leaves the browser viewport on web.
   useEffect(() => {
     if (!open || itemProps.layout.platform !== "web") return;
     const host = globalThis as unknown as {
       addEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
       removeEventListener?: (type: string, listener: (event: { key?: string }) => void) => void;
+      document?: {
+        documentElement?: {
+          addEventListener?: (type: string, listener: () => void) => void;
+          removeEventListener?: (type: string, listener: () => void) => void;
+        };
+      };
     };
-    if (typeof host.addEventListener !== "function" || typeof host.removeEventListener !== "function") return;
     const onKeyDown = (event: { key?: string }) => {
       if (event.key === "Escape") closeNow(true);
     };
-    host.addEventListener("keydown", onKeyDown);
-    return () => { host.removeEventListener?.("keydown", onKeyDown); };
-  }, [open, itemProps.layout.platform, closeNow]);
+    const onDocumentLeave = () => {
+      scheduleHoverClose();
+    };
+    if (typeof host.addEventListener === "function") {
+      host.addEventListener("keydown", onKeyDown);
+    }
+    const docEl = host.document?.documentElement;
+    if (docEl && typeof docEl.addEventListener === "function") {
+      docEl.addEventListener("mouseleave", onDocumentLeave);
+    }
+    return () => {
+      host.removeEventListener?.("keydown", onKeyDown);
+      docEl?.removeEventListener?.("mouseleave", onDocumentLeave);
+    };
+  }, [open, itemProps.layout.platform, closeNow, scheduleHoverClose]);
 
   useEffect(() => () => {
     clearOpenTimer();
@@ -457,33 +476,33 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
                     </View>
                     <Icon name="ChevronUp" size={14} color={colors.foreground} />
                   </Pressable>
-                  <Pressable
-                    testID="zeonest-sidebar-drawer-menu"
-                    onHoverIn={clearCloseTimer}
-                    onHoverOut={scheduleHoverClose}
-                    style={[
-                      styles.dropdownCard,
-                      {
-                        maxHeight: frame.maxMenuHeight,
-                        backgroundColor: colors.surface0,
-                        borderColor: colors.border,
-                      },
-                    ]}
-                  >
-                    <ScrollView
-                      testID="zeonest-sidebar-drawer-scroll"
-                      bounces={false}
-                      keyboardShouldPersistTaps="handled"
+                  <View testID="zeonest-sidebar-drawer-bridge" style={styles.dropdownBridge}>
+                    <View
+                      testID="zeonest-sidebar-drawer-menu"
+                      style={[
+                        styles.dropdownCard,
+                        {
+                          maxHeight: frame.maxMenuHeight,
+                          backgroundColor: colors.surface0,
+                          borderColor: colors.border,
+                        },
+                      ]}
                     >
-                      <View style={styles.dropdownList}>
-                        {foldedItems.map((item) => (
-                          <View key={item.id} testID={`zeonest-sidebar-folded-${item.id}`}>
-                            <item.Component {...foldedItemProps} />
-                          </View>
-                        ))}
-                      </View>
-                    </ScrollView>
-                  </Pressable>
+                      <ScrollView
+                        testID="zeonest-sidebar-drawer-scroll"
+                        bounces={false}
+                        keyboardShouldPersistTaps="handled"
+                      >
+                        <View style={styles.dropdownList}>
+                          {foldedItems.map((item) => (
+                            <View key={item.id} testID={`zeonest-sidebar-folded-${item.id}`}>
+                              <item.Component {...foldedItemProps} />
+                            </View>
+                          ))}
+                        </View>
+                      </ScrollView>
+                    </View>
+                  </View>
                 </View>
               </View>
             </Modal>
