@@ -1,20 +1,79 @@
-import type { PluginButtonContentProps, PluginButtonRegistration, PluginClientContext } from "@getpaseo/plugin/client";
+import type {
+  PluginButtonContentProps,
+  PluginButtonRegistration,
+  PluginClientContext,
+  PluginSubscriptionHandle,
+} from "@getpaseo/plugin/client";
 import type { ComponentType } from "react";
-import { expandStatus, listStatuses } from "../shared/contracts";
+import { expandStatus, watchStatuses, type BridgeSnapshot } from "../shared/contracts";
 import { errorMessage, pillLabel } from "../shared/text";
 import { createStatusStore } from "./store";
 import { StatusDetails } from "./details";
 import type { StatusScope } from "./details";
 
-// One poll per installation, not per pill or per open popover. Updates preserve native registrations.
-export function startStatusClient(client: PluginClientContext, intervalMs = 1000) {
+export interface StatusClientOptions {
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  maxReconnectAttempts?: number;
+}
+
+const DEFAULT_RECONNECT_BASE_MS = 1000;
+const DEFAULT_RECONNECT_MAX_MS = 30000;
+const DEFAULT_MAX_RECONNECT_ATTEMPTS = 8;
+
+function isTerminalSubscriptionError(error: unknown): boolean {
+  if (!error) return false;
+  return /未启用|已停止|plugin stopped|invalid event/i.test(errorMessage(error));
+}
+
+function safeReleaseHandle(handle: PluginSubscriptionHandle | undefined) {
+  if (!handle) return;
+  try {
+    const released = typeof handle.release === "function" ? handle.release() : handle();
+    if (released && typeof (released as Promise<void>).catch === "function") {
+      void (released as Promise<void>).catch(() => {});
+    }
+  } catch {
+    // Ignore teardown release errors.
+  }
+}
+
+// One live subscription per installation, not per pill or per open popover. Updates preserve native registrations.
+export function startStatusClient(client: PluginClientContext, options: StatusClientOptions = {}) {
+  const reconnectBaseMs = options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS;
+  const reconnectMaxMs = options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS;
+  const maxReconnectAttempts = options.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS;
+
   const source = createStatusStore();
   const pills = new Map<string, { registration: PluginButtonRegistration; Content: ComponentType<PluginButtonContentProps>; label: string; warning: boolean; workspaceId: string }>();
   let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let deadline: ReturnType<typeof setTimeout> | undefined;
   let nextId = 0;
   let reported = false;
+  let generation = 0;
+  let reconnectAttempt = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let activeController: AbortController | undefined;
+  let activeHandle: PluginSubscriptionHandle | undefined;
+
+  function clearReconnectTimer() {
+    if (reconnectTimer !== undefined) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+  }
+
+  function releaseActiveSubscription() {
+    generation++;
+    const controller = activeController;
+    const handle = activeHandle;
+    activeController = undefined;
+    activeHandle = undefined;
+    if (controller && !controller.signal.aborted) {
+      controller.abort();
+    }
+    safeReleaseHandle(handle);
+  }
+
   function reconcile() {
     const groups = new Map<string, { scope: StatusScope; count: number; warnings: number; label: string; title: string }>();
     for (const entry of source.get()) {
@@ -59,29 +118,78 @@ export function startStatusClient(client: PluginClientContext, intervalMs = 1000
       pills.set(id, { registration, Content, label, warning, workspaceId: scope.workspaceId });
     }
   }
-  async function poll() {
+
+  function handleSubscriptionEnded(error: unknown, expectedGeneration: number) {
+    if (stopped || expectedGeneration !== generation) return;
+    releaseActiveSubscription();
+    const message = error !== undefined
+      ? "无法订阅 Pi 状态，旧状态已隐藏：" + errorMessage(error)
+      : "Pi 状态订阅已关闭，旧状态已隐藏。";
+    source.fail(message);
+    reconcile();
+    if (!reported) {
+      console.error("[pi-status-bridge]", message);
+      reported = true;
+    }
+    if (isTerminalSubscriptionError(error)) return;
+    if (reconnectAttempt >= maxReconnectAttempts) return;
+    const delayMs = Math.min(reconnectMaxMs, reconnectBaseMs * 2 ** reconnectAttempt);
+    reconnectAttempt++;
+    clearReconnectTimer();
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      if (!stopped) connect();
+    }, delayMs);
+  }
+
+  function connect() {
+    if (stopped) return;
+    clearReconnectTimer();
+    releaseActiveSubscription();
+    const currentGeneration = generation;
+    const controller = new AbortController();
+    activeController = controller;
     try {
-      const snapshot = await Promise.race([
-        client.rpc(listStatuses, {}),
-        new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error("读取 Pi 状态超时")), 10000); }),
-      ]);
-      if (stopped) return;
-      source.apply(snapshot); reconcile(); reported = false;
+      const handle = client.subscribe(
+        watchStatuses,
+        {},
+        (snapshot: BridgeSnapshot) => {
+          if (stopped || currentGeneration !== generation) return;
+          reconnectAttempt = 0;
+          reported = false;
+          source.apply(snapshot);
+          reconcile();
+        },
+        {
+          signal: controller.signal,
+          onClosed(closed) {
+            handleSubscriptionEnded(closed.error, currentGeneration);
+          },
+        },
+      );
+      if (stopped || currentGeneration !== generation) {
+        void handle.ready?.catch(() => {});
+        safeReleaseHandle(handle);
+        return;
+      }
+      activeHandle = handle;
+      void handle.ready?.catch((error: unknown) => {
+        handleSubscriptionEnded(error, currentGeneration);
+      });
     } catch (error) {
-      if (stopped) return;
-      const message = "无法读取 Pi 状态，旧状态已隐藏：" + errorMessage(error);
-      source.fail(message); reconcile();
-      if (!reported) { console.error("[pi-status-bridge]", message); reported = true; }
-    } finally {
-      clearTimeout(deadline); deadline = undefined;
-      if (!stopped) timer = setTimeout(() => { void poll(); }, intervalMs);
+      handleSubscriptionEnded(error, currentGeneration);
     }
   }
-  void poll();
+
+  connect();
+
   return () => {
     if (stopped) return;
-    stopped = true; clearTimeout(timer); clearTimeout(deadline);
+    stopped = true;
+    clearReconnectTimer();
+    releaseActiveSubscription();
     for (const pill of pills.values()) pill.registration.remove();
-    pills.clear(); source.clear();
+    pills.clear();
+    source.clear();
   };
 }

@@ -1,4 +1,4 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const statusSchema = z.object({
@@ -13,6 +13,9 @@ export const snapshotSchema = z.object({
 export type BridgeSnapshot = z.infer<typeof snapshotSchema>;
 export const listStatuses = defineRpc({
   name: "zeonest.pi-status-bridge.list", input: z.object({}), output: snapshotSchema,
+});
+export const watchStatuses = defineSubscription({
+  name: "zeonest.pi-status-bridge.watch", input: z.object({}), event: snapshotSchema,
 });
 export const expandStatus = defineRpc({
   name: "zeonest.pi-status-bridge.expand",
