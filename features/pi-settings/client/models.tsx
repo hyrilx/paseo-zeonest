@@ -7,6 +7,7 @@ import { customModels, staleModelPatterns, subscriptionScope, toggleProviderMode
 import { Badge, Banner, Button, CodeInput, NativeControlRow, SectionCard, StatusDot } from "./components";
 import { API_IDENTITIES, MapFields, ModelAdvanced } from "./entity";
 import { Caption, Field, Heading, ListRow, matches, row, type Theme } from "./layout";
+import { ProviderBadgeIcon } from "./provider-icon";
 
 export function modelCatalog(document: JsonObject, inventory: CatalogModel[]) {
   return [...new Map([...customModels(document), ...inventory].map((model) => [`${model.provider}/${model.id}`, model])).values()];
@@ -127,8 +128,8 @@ export function ModelDefaults({ theme, project, disabled, settings, global, upda
   );
 }
 
-export function ModelsInventory({ theme, inventory, probeCatalog, project, settings, global, disabled, canProbe, reload, test, changeSettings }: {
-  theme: Theme; inventory: CatalogModel[]; probeCatalog: CatalogModel[] | null; project: boolean; settings: JsonObject; global: JsonObject; disabled: boolean; canProbe: boolean;
+export function ModelsInventory({ theme, hostId, inventory, probeCatalog, project, settings, global, disabled, canProbe, reload, test, changeSettings }: {
+  theme: Theme; hostId?: string; inventory: CatalogModel[]; probeCatalog: CatalogModel[] | null; project: boolean; settings: JsonObject; global: JsonObject; disabled: boolean; canProbe: boolean;
   reload(): void; test(model: CatalogModel): void; changeSettings(update: (text: string) => string): void;
 }) {
   const [query, setQuery] = useState(""); const [selected, setSelected] = useState<string>();
@@ -155,7 +156,12 @@ export function ModelsInventory({ theme, inventory, probeCatalog, project, setti
       <Caption theme={theme}>{rules.length ? `${explicit ? "本范围" : "全局"}已配置 ${rules.length} 条规则。` : "当前不限模型。添加规则后，选模列表将按规则筛选。"}</Caption>
       {!visible.length && <Caption theme={theme}>{query ? "没有匹配的模型。" : "暂无可用模型。点击右上角读取目录，或添加供应商。"}</Caption>}
       {active && (
-        <SectionCard theme={theme} title={`${active.provider}/${active.id}`} subtitle={[active.context && `上下文 ${active.context}`, active.maxOutput && `输出 ${active.maxOutput}`, active.reasoning && "思考", active.images && "图片"].filter(Boolean).join(" · ")}>
+        <SectionCard
+          theme={theme}
+          leading={<ProviderBadgeIcon providerId={active.provider} hostId={hostId} theme={theme} size={18} framed surface="surface0" />}
+          title={`${active.provider}/${active.id}`}
+          subtitle={[active.context && `上下文 ${active.context}`, active.maxOutput && `输出 ${active.maxOutput}`, active.reasoning && "思考", active.images && "图片"].filter(Boolean).join(" · ")}
+        >
           <View style={row}>
             <Button label="设为默认" small theme={theme} disabled={disabled || (settings.defaultProvider === active.provider && settings.defaultModel === active.id)} onPress={() => changeSettings((text) => setProperty(setProperty(text, ["defaultProvider"], active.provider), ["defaultModel"], active.id))} />
             <Button label={rules.includes(selected!) ? "移除精确规则" : "添加精确规则"} small theme={theme} disabled={disabled} onPress={() => toggle(active)} />
@@ -167,7 +173,8 @@ export function ModelsInventory({ theme, inventory, probeCatalog, project, setti
         <ScrollView nestedScrollEnabled style={{ maxHeight: 420, flexGrow: 0 }} contentContainerStyle={{ gap: 2 }} keyboardShouldPersistTaps="handled">
           {Array.from(groups, ([groupName, items]) => (
             <Fragment key={groupName}>
-              <View style={{ paddingHorizontal: 6, paddingTop: 8, paddingBottom: 2 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 6, paddingTop: 10, paddingBottom: 3 }}>
+                <ProviderBadgeIcon providerId={groupName} hostId={hostId} theme={theme} size={14} muted />
                 <Caption theme={theme}>{groupName} · {items.length}</Caption>
               </View>
               {items.map((model) => {
@@ -186,6 +193,7 @@ export function ModelsInventory({ theme, inventory, probeCatalog, project, setti
 export function AddProviderPicker({
   open,
   theme,
+  hostId,
   providers,
   onClose,
   onAddCustom,
@@ -194,6 +202,7 @@ export function AddProviderPicker({
 }: {
   open: boolean;
   theme: Theme;
+  hostId?: string;
   providers: readonly RuntimeProvider[];
   onClose(): void;
   onAddCustom(): void;
@@ -227,11 +236,28 @@ export function AddProviderPicker({
             <View style={{ gap: 6 }}>
               <Caption theme={theme}>自定义端点（models.json）</Caption>
               <Pressable accessibilityRole="button" accessibilityLabel="添加 OpenAI / Anthropic 兼容端点" onPress={() => { setQuery(""); onClose(); onAddCustom(); }} style={({ pressed }) => cardStyle(pressed, false)}>
-                <View style={{ ...row, justifyContent: "space-between" }}>
-                  <Text style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>OpenAI / Anthropic 兼容端点</Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                  <View
+                    style={{
+                      width: 30,
+                      height: 30,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: c.border,
+                      backgroundColor: c.surface0,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Icon name="Cpu" size={16} color={c.accent} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>OpenAI / Anthropic 兼容端点</Text>
+                    <Caption theme={theme}>自定义 Base URL、API Key、请求头与模型列表</Caption>
+                  </View>
                   <Icon name="Plus" size={14} color={c.accent} />
                 </View>
-                <Caption theme={theme}>自定义 Base URL、API Key、请求头与模型列表</Caption>
               </Pressable>
             </View>
           )}
@@ -242,8 +268,13 @@ export function AddProviderPicker({
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 {availableOAuth.map((p) => (
                   <Pressable key={`oauth:${p.id}`} accessibilityRole="button" accessibilityLabel={`连接订阅 ${p.oauthName ?? p.name}`} onPress={() => { setQuery(""); onClose(); onSelectOAuth(p.id); }} style={({ pressed }) => cardStyle(pressed)}>
-                    <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>{p.oauthName ?? p.name}</Text>
-                    <Caption theme={theme}>OAuth 订阅</Caption>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                      <ProviderBadgeIcon providerId={p.id} hostId={hostId} theme={theme} size={18} framed surface="surface0" />
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>{p.oauthName ?? p.name}</Text>
+                        <Caption theme={theme}>OAuth 订阅</Caption>
+                      </View>
+                    </View>
                   </Pressable>
                 ))}
               </View>
@@ -256,8 +287,13 @@ export function AddProviderPicker({
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 {availableApiKey.map((p) => (
                   <Pressable key={`apikey:${p.id}`} accessibilityRole="button" accessibilityLabel={`配置 API Key ${p.name}`} onPress={() => { setQuery(""); onClose(); onSelectApiKey(p.id); }} style={({ pressed }) => cardStyle(pressed)}>
-                    <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>{p.name}</Text>
-                    <Caption theme={theme}>{p.id === "llama.cpp" ? "本地路由 URL + 可选密钥" : `${p.modelCount} 个内置模型`}</Caption>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                      <ProviderBadgeIcon providerId={p.id} hostId={hostId} theme={theme} size={18} framed surface="surface0" />
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <Text numberOfLines={1} style={{ color: c.foreground, fontSize: 13, fontWeight: "600" }}>{p.name}</Text>
+                        <Caption theme={theme}>{p.id === "llama.cpp" ? "本地路由 URL + 可选密钥" : `${p.modelCount} 个内置模型`}</Caption>
+                      </View>
+                    </View>
                   </Pressable>
                 ))}
               </View>
@@ -277,6 +313,7 @@ type AuthReply = { action: "status" | "cancel" | "reply"; id?: number; value?: s
 
 export function RuntimeProviderDetail({
   theme,
+  hostId,
   mode,
   provider,
   catalog,
@@ -303,6 +340,7 @@ export function RuntimeProviderDetail({
   onChangeOverride,
 }: {
   theme: Theme;
+  hostId?: string;
   mode: "oauth" | "apikey";
   provider: RuntimeProvider;
   catalog: RuntimeCatalog;
@@ -450,6 +488,7 @@ export function RuntimeProviderDetail({
     <View style={{ gap: 14 }}>
       <Heading
         title={isOAuth ? (provider.oauthName ?? provider.name) : provider.name}
+        leading={<ProviderBadgeIcon providerId={provider.id} hostId={hostId} theme={theme} size={20} framed surface="surface1" />}
         theme={theme}
         detail={`${provider.id} · ${isOAuth ? "OAuth 订阅" : "API Key 供应商"}${providerModels.length ? ` · ${enabledCount}/${providerModels.length} 启用` : ""}`}
         action={
@@ -643,6 +682,7 @@ export function RuntimeProviderDetail({
 
 export function CustomProviderDetail({
   theme,
+  hostId,
   name,
   entry,
   raw,
@@ -663,6 +703,7 @@ export function CustomProviderDetail({
   onOpenSource,
 }: {
   theme: Theme;
+  hostId?: string;
   name: string;
   entry: JsonObject;
   raw: string;
@@ -730,6 +771,7 @@ export function CustomProviderDetail({
     <View style={{ gap: 14 }}>
       <Heading
         title={displayName || name}
+        leading={<ProviderBadgeIcon providerId={name} hostId={hostId} theme={theme} size={20} framed surface="surface1" />}
         theme={theme}
         detail={project ? "自定义供应商属于全局 models.json，请切换到全局范围编辑。" : `${name} · ${existingModels.length} 个模型`}
         action={
@@ -882,6 +924,7 @@ export function CustomProviderDetail({
 
 export function CustomModelDetail({
   theme,
+  hostId,
   providerName,
   model,
   index,
@@ -897,6 +940,7 @@ export function CustomModelDetail({
   onDelete,
 }: {
   theme: Theme;
+  hostId?: string;
   providerName: string;
   model: JsonObject;
   index: number;
@@ -932,6 +976,7 @@ export function CustomModelDetail({
     <View style={{ gap: 14 }}>
       <Heading
         title={id || `未命名模型 #${index + 1}`}
+        leading={<ProviderBadgeIcon providerId={providerName} hostId={hostId} theme={theme} size={18} framed surface="surface1" />}
         theme={theme}
         detail={`${providerName}/${id || "..."}`}
         action={
