@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import type { Configuration, TargetKey } from "../shared/contracts";
-import { androidGradleTask, discoverAndroidBuildOutputs, extractVariantsFromGradleTasks, inspectAndroidProject, parseGradleSettings, parseLauncherActivity } from "../server/android";
+import { androidGradleTask, discoverAndroidBuildOutputs, extractVariantsFromGradleTasks, inspectAndroidProject, mergeSyncedVariants, parseGradleSettings, parseLauncherActivity } from "../server/android";
 import { androidInstallInvocations, parseAdbDevicesOutput } from "../server/android-sdk";
+import { gradleRuntime } from "../server/gradle-runtime.ts";
+import { gradleOptions } from "../server/options";
 import { projectDirs, workspaceRoot } from "../server/paths";
+import { discoverStandardJdks } from "../server/toolchains";
 import { Workbench, type Workspace } from "../server/workbench";
 
 function put(file: string, body: string, executable = false) {
@@ -81,6 +84,9 @@ test("parseGradleSettings, inspectAndroidProject and parseLauncherActivity handl
     assert.equal(app.defaultVariant, "freeDebug");
     assert.equal(info.modules[1]?.path, ":features:alarm");
     assert.equal(info.modules[1]?.kind, "library");
+    assert.equal(info.modules[1]?.kmpLibrary, true);
+    assert.deepEqual(info.modules[1]?.variants, ["androidMain"]);
+    assert.equal(info.modules[1]?.defaultVariant, "androidMain");
 
     assert.equal(parseLauncherActivity(`<manifest><application><activity android:name="com.x.Splash"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity></application></manifest>`), "com.x.Splash");
     assert.deepEqual(androidGradleTask(":app", "freeDebug", "build", "apk"), [":app:assembleFreeDebug"]);
@@ -436,6 +442,182 @@ test("Android convention plugins, version catalogs, namespace resolution, flavor
     assert.ok(scanned.dirs.includes("docs"), "docs subproject must be scanned");
     assert.ok(!scanned.dirs.includes("app/src"), "sub-module src/ must be skipped");
     assert.ok(!scanned.dirs.includes("tests/fixtures"), "fixtures/ must be skipped");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("review regressions: self-closing activities, KMP AAR, mergeSyncedVariants, signingConfigs, apply false, AGP JDK floor, standard JDKs, pure JVM Gradle isolation", () => {
+  const root = workspaceRoot(mkdtempSync(join(tmpdir(), "zeonest-android-review-")));
+  try {
+    // 1. parseLauncherActivity must not be hijacked by preceding self-closing <activity ... /> or comments, and <activity-alias> launches its own android:name
+    const multiActivityManifest = `
+      <manifest package="com.example.multi">
+        <application>
+          <!-- <activity android:name=".CommentedOut"><intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter></activity> -->
+          <activity android:name=".SettingsActivity" android:exported="false" />
+          <activity android:name=".AboutActivity" />
+          <activity android:name="MainActivity" android:exported="true">
+            <intent-filter>
+              <action android:name="android.intent.action.MAIN" />
+              <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+          </activity>
+        </application>
+      </manifest>
+    `;
+    assert.equal(parseLauncherActivity(multiActivityManifest), "MainActivity");
+
+    const aliasManifest = `
+      <manifest package="com.example.alias">
+        <application>
+          <activity android:name=".InternalMain" android:exported="false" />
+          <activity-alias android:name=".LauncherAlias" android:targetActivity=".InternalMain" android:exported="true">
+            <intent-filter>
+              <action android:name="android.intent.action.MAIN" />
+              <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+          </activity-alias>
+        </application>
+      </manifest>
+    `;
+    assert.equal(parseLauncherActivity(aliasManifest), ".LauncherAlias");
+
+    // 2. Groovy multi-line unparenthesized include + apply false on root + signingConfigs.getByName inside buildTypes + src/androidMain/AndroidManifest.xml + package precompiled plugin
+    const groovySettings = `
+      include ':app',
+              ':kmp-lib'
+    `;
+    const parsedSettings = parseGradleSettings(groovySettings);
+    assert.deepEqual(parsedSettings.modules.map((m) => m.path), [":app", ":kmp-lib"]);
+
+    const repo = join(root, "android-repo");
+    put(join(repo, "settings.gradle"), groovySettings);
+    put(join(repo, "build.gradle.kts"), `
+      plugins {
+        alias(libs.plugins.android.application) apply false
+        id("com.android.library") version "8.7.0" apply false
+      }
+    `);
+    put(join(repo, "buildSrc/settings.gradle.kts"), `rootProject.name = "buildSrc"`);
+    put(join(repo, "buildSrc/src/main/kotlin/com/acme/kmp-android.gradle.kts"), `
+      package com.acme
+      plugins { id("com.android.kotlin.multiplatform.library") }
+    `);
+    put(join(repo, "app/build.gradle.kts"), `
+      plugins { id("com.android.application") }
+      android {
+        namespace = "com.example.multi"
+        defaultConfig { applicationId = "com.example.multi" }
+        buildTypes {
+          release {
+            signingConfig = signingConfigs.getByName("uploadKey")
+          }
+          create("qa") {
+            initWith(getByName("debug"))
+          }
+        }
+      }
+    `);
+    put(join(repo, "app/src/androidMain/AndroidManifest.xml"), multiActivityManifest);
+    put(join(repo, "kmp-lib/build.gradle.kts"), `plugins { id("com.acme.kmp-android") }`);
+
+    // Root build.gradle.kts with only `apply false` must NOT be detected as an Android module when settings has no static modules
+    const applyFalseInfo = inspectAndroidProject(repo, ".", `rootProject.name = "empty"`);
+    assert.equal(applyFalseInfo.modules.length, 0);
+
+    const info = inspectAndroidProject(repo, ".", groovySettings);
+    const app = info.modules.find((m) => m.path === ":app")!;
+    const kmpLib = info.modules.find((m) => m.path === ":kmp-lib")!;
+    assert.ok(app && kmpLib);
+    // signingConfigs.getByName("uploadKey") must NOT become a fake buildType; qa MUST be detected!
+    assert.deepEqual(app.variants, ["debug", "release", "qa"]);
+    // Bare class name MainActivity resolved with namespace
+    assert.equal(app.launcherActivity, "com.example.multi.MainActivity");
+    // KMP library uses single-variant androidMain model, not debug/release
+    assert.equal(kmpLib.kmpLibrary, true);
+    assert.deepEqual(kmpLib.variants, ["androidMain"]);
+    assert.equal(kmpLib.defaultVariant, "androidMain");
+    assert.deepEqual(androidGradleTask(":kmp-lib", "androidMain", "build", "apk"), [":kmp-lib:assembleAndroidMain"]);
+
+    // KMP library .aar output without -debug suffix is discovered cleanly
+    put(join(repo, "kmp-lib/build/outputs/aar/kmp-lib.aar"), "aar-bytes");
+    const kmpAars = discoverAndroidBuildOutputs(repo, "kmp-lib", "androidMain", "aar");
+    assert.equal(kmpAars.length, 1);
+    assert.equal(kmpAars[0]?.name, "kmp-lib.aar");
+
+    // 3. mergeSyncedVariants replaces static guesses when Sync is complete and updates defaultVariant
+    const syncedModules = mergeSyncedVariants(
+      [{ path: ":app", dir: "app", kind: "application", variants: ["debug", "release"], defaultVariant: "debug" }],
+      [":app:assembleDemoDebug", ":app:assembleDemoRelease", ":app:assembleProdDebug", ":app:assembleProdRelease"],
+      false,
+    );
+    assert.deepEqual(syncedModules[0]?.variants, ["demoDebug", "demoRelease", "prodDebug", "prodRelease"]);
+    assert.equal(syncedModules[0]?.defaultVariant, "demoDebug");
+
+    // 4. AGP 8 / Gradle 8 Android minimum Java 17 vs pure JVM Gradle 8 allowing Java 8
+    assert.equal(gradleRuntime("8.11.1", "1.8.0_402", undefined, { agpVersion: "8.7.0" }).status, "incompatible");
+    assert.equal(gradleRuntime("8.11.1", "17.0.12", undefined, { agpVersion: "8.7.0" }).status, "compatible");
+    assert.equal(gradleRuntime("8.11.1", "1.8.0_402").status, "compatible");
+
+    // 5. Non-structural flags (--parallel, -x test) stay out of Gradle probe context
+    assert.deepEqual(gradleOptions(["--parallel", "-x", "test", "--offline"], false).context, []);
+
+    // 6. Pure JVM Gradle project does NOT inject ANDROID_HOME or attach androidSdk, AND discovers JDKs in ~/.jdks + ~/.sdkman without mise/JAVA_HOME
+    const fakeHome = join(root, "home");
+    const sdkRoot = join(root, "fake-sdk");
+    mkdirSync(join(sdkRoot, "platforms/android-36"), { recursive: true });
+    put(join(fakeHome, ".jdks/temurin-17/bin/java"), `console.log('openjdk version "17.0.12"');`, true);
+    put(join(fakeHome, ".jdks/temurin-17/release"), `JAVA_VERSION="17.0.12"\n`);
+    put(join(fakeHome, ".sdkman/candidates/java/21.0.5-tem/bin/java"), `console.log('openjdk version "21.0.5"');`, true);
+    put(join(fakeHome, ".sdkman/candidates/java/21.0.5-tem/release"), `JAVA_VERSION="21.0.5"\n`);
+
+    const jvmRepo = join(root, "jvm-only");
+    put(join(jvmRepo, "settings.gradle.kts"), `rootProject.name = "spring-api"\ninclude(":api")`);
+    put(join(jvmRepo, "buildSrc/settings.gradle.kts"), `rootProject.name = "buildSrc"`);
+    put(join(jvmRepo, "gradle/wrapper/gradle-wrapper.properties"), `distributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip\n`);
+    put(join(jvmRepo, "gradle/wrapper/gradle-wrapper.jar"), "jar");
+    put(join(jvmRepo, "gradlew"), `console.log("ok")`, true);
+    put(join(jvmRepo, "api/build.gradle.kts"), `plugins { id("java") }`);
+
+    const wb = new Workbench(join(root, "wb-data"), {
+      HOME: fakeHome,
+      ANDROID_HOME: sdkRoot,
+      PATH: dirname(process.execPath),
+    });
+    try {
+      const ws: Workspace = { id: "jvm-ws", root: jvmRepo };
+      const disc = wb.discover(ws);
+      assert.equal(disc.targets.some((t) => t.adapter === "android"), false);
+      assert.equal(disc.targets.some((t) => t.project === "buildSrc"), false, "buildSrc must not be duplicated as standalone Gradle root");
+      const gradleProbeTarget = disc.targets.find((t) => t.adapter === "gradle")!;
+      const toolList = wb.tools(ws, gradleProbeTarget);
+      assert.ok(toolList.candidates.length >= 2, "must discover JDKs from ~/.jdks and ~/.sdkman without mise or JAVA_HOME");
+      assert.equal(toolList.candidates.every((c) => c.androidSdk === undefined), true, "pure JVM Gradle project must never attach Android SDK");
+    } finally {
+      void wb.close();
+    }
+
+    // 7. Symlinked Homebrew/JVM JDKs beyond 64 sibling formulas must be discovered
+    if (process.platform !== "win32") {
+      const brewOpt = join(root, "brew-opt");
+      const cellarJdk = join(root, "cellar/openjdk@17");
+      put(join(cellarJdk, "libexec/openjdk.jdk/Contents/Home/bin/java"), `console.log('openjdk version "17.0.12"');`, true);
+      mkdirSync(brewOpt, { recursive: true });
+      for (let i = 0; i < 80; i++) mkdirSync(join(brewOpt, `aaa-formula-${String(i).padStart(3, "0")}`));
+      symlinkSync(cellarJdk, join(brewOpt, "openjdk@17"));
+      const linkedJvm = join(fakeHome, "Library/Java/JavaVirtualMachines/openjdk-17.jdk");
+      mkdirSync(dirname(linkedJvm), { recursive: true });
+      symlinkSync(join(cellarJdk, "libexec/openjdk.jdk"), linkedJvm);
+      const foundJdks = discoverStandardJdks({ HOME: fakeHome }, [brewOpt]);
+      if (process.platform === "darwin") {
+        assert.ok(foundJdks.includes(join(brewOpt, "openjdk@17/libexec/openjdk.jdk/Contents/Home/bin/java")), "must follow Homebrew openjdk symlink past 64 formulas");
+        assert.ok(foundJdks.includes(join(linkedJvm, "Contents/Home/bin/java")), "must follow symlinked JVM bundle");
+      }
+      const symlinkSdkman = join(fakeHome, ".sdkman/candidates/java/linked-17");
+      symlinkSync(join(fakeHome, ".jdks/temurin-17"), symlinkSdkman);
+      assert.ok(discoverStandardJdks({ HOME: fakeHome }, [brewOpt]).includes(join(symlinkSdkman, "bin/java")), "must follow symlinked SDKMAN JDK");
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

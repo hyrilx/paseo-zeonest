@@ -79,10 +79,10 @@ export function gradleOptions(args: string[], probe: boolean) {
   const flagsByPhase: Record<string, Rule> = probe ? {} : { "--tests": value, "--args": value, "--rerun": true };
   // Diagnostic & execution flags do not alter which tasks exist; keep them out of probe context matching.
   const nonStructural = new Set([
-    "--offline", "--refresh-dependencies", "--build-cache", "--no-build-cache",
+    "--offline", "--refresh-dependencies", "--parallel", "--no-parallel", "--build-cache", "--no-build-cache",
     "--configuration-cache", "--no-configuration-cache", "--continue", "--rerun-tasks",
     "--stacktrace", "--full-stacktrace", "--info", "--debug", "--warn", "--quiet", "-s", "-i", "-q",
-    "--warning-mode", "--max-workers", "--tests", "--args", "--rerun",
+    "--warning-mode", "--max-workers", "--exclude-task", "-x", "--tests", "--args", "--rerun",
   ]);
   const context: string[] = [];
   parse(forwarded, {

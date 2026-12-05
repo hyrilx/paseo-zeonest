@@ -99,6 +99,7 @@ export function AndroidDeck({
   );
   const quickFlags = useMemo(() => commonOptions(target).slice(0, 4), [target]);
   const isLibrary = activeModule.kind === "library";
+  const isDynamicFeature = activeModule.kind === "dynamic-feature";
   const resolvedAppId = matchingArtifacts.find((a) => a.applicationId)?.applicationId ?? activeModule.applicationId;
 
   const isRunning = !!activeRun;
@@ -150,7 +151,7 @@ export function AndroidDeck({
             colors={colors}
             primary
             icon="Hammer"
-            label={isLibrary ? "Build AAR" : `Build ${selection.format.toUpperCase()}`}
+            label={isLibrary ? "Build AAR" : isDynamicFeature ? "Build APK" : `Build ${selection.format.toUpperCase()}`}
             disabled={!canBuild}
             onPress={() => onRunAction("build")}
           />
@@ -225,6 +226,8 @@ export function AndroidDeck({
             <Heading colors={colors}>Variant</Heading>
             {isLibrary ? (
               <Badge colors={colors}>AAR</Badge>
+            ) : isDynamicFeature ? (
+              <Badge colors={colors}>APK</Badge>
             ) : (
               <View style={styles.inline}>
                 <Chip colors={colors} label="APK" active={selection.format === "apk"} disabled={busy} onPress={() => onChangeSelection({ ...selection, format: "apk" })} />

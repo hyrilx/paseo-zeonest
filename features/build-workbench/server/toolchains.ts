@@ -13,7 +13,7 @@ import { cargoContext } from "./rust-projects";
 import { cmakeBuildDir } from "./cmake";
 import { object, tauriConfig, type ProjectTarget } from "./projects";
 import { resolveTauriCli, type TauriCliRequest } from "./tauri-cli";
-import { gradleJvmOverride, gradleRuntime, javaRelease } from "./gradle-runtime.ts";
+import { gradleJvmOverride, gradleRuntime, javaMajorVersion, javaRelease } from "./gradle-runtime.ts";
 import { androidGradleTask } from "./android";
 import { assertValidDeviceSerial, detectAndroidSdk } from "./android-sdk";
 
@@ -157,6 +157,54 @@ function gradleDistribution(launcher: string) {
   return { identity: files.sort(), safe: safe && launcherJar && real === join(home, "bin/gradle") };
 }
 
+function scanJdkEntries(root: string, filter?: (name: string) => boolean, maxEntries = 2048, maxMatches = 64): string[] {
+  let dir;
+  try { dir = opendirSync(root); }
+  catch { return []; }
+  const found: string[] = [];
+  try {
+    for (let i = 0, entry; i < maxEntries && found.length < maxMatches && (entry = dir.readSync()) !== null; i++) {
+      if (entry.name.startsWith(".")) continue;
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      if (filter && !filter(entry.name)) continue;
+      found.push(join(root, entry.name));
+    }
+  } finally { dir.closeSync(); }
+  return found;
+}
+
+export function discoverStandardJdks(env: NodeJS.ProcessEnv, brewRoots = ["/opt/homebrew/opt", "/usr/local/opt"]): string[] {
+  const home = env.HOME || homedir();
+  const candidates: string[] = [];
+  if (process.platform === "darwin") {
+    for (const root of ["/Library/Java/JavaVirtualMachines", join(home, "Library/Java/JavaVirtualMachines")]) {
+      for (const dir of scanJdkEntries(root)) candidates.push(join(dir, "Contents/Home/bin/java"));
+    }
+    for (const apps of ["/Applications", join(home, "Applications")]) {
+      for (const dir of scanJdkEntries(apps, (name) => /^Android Studio.*\.app$/iu.test(name))) {
+        candidates.push(join(dir, "Contents/jbr/Contents/Home/bin/java"));
+      }
+    }
+    for (const brewOpt of brewRoots) {
+      for (const dir of scanJdkEntries(brewOpt, (name) => /^openjdk(?:@\d+)?$/u.test(name))) {
+        candidates.push(join(dir, "libexec/openjdk.jdk/Contents/Home/bin/java"));
+        candidates.push(join(dir, "bin/java"));
+      }
+    }
+  } else if (process.platform === "linux") {
+    for (const dir of scanJdkEntries("/usr/lib/jvm")) candidates.push(join(dir, "bin/java"));
+    candidates.push(join(home, "android-studio/jbr/bin/java"), "/opt/android-studio/jbr/bin/java");
+  }
+  // Cross-platform JetBrains/Android Studio downloaded JDKs & SDKMAN (including symlinked installs)
+  for (const dir of scanJdkEntries(join(home, ".jdks"))) {
+    candidates.push(join(dir, "Contents/Home/bin/java"), join(dir, "bin/java"));
+  }
+  for (const dir of scanJdkEntries(join(home, ".sdkman/candidates/java"))) {
+    candidates.push(join(dir, "bin/java"));
+  }
+  return candidates;
+}
+
 function nativeTools(t: ProjectTarget, env: NodeJS.ProcessEnv, checked: Checks, root: string): Tool[] {
   if (t.xcode) {
     return xcodeExecutables(env).map((xcode) => {
@@ -170,12 +218,8 @@ function nativeTools(t: ProjectTarget, env: NodeJS.ProcessEnv, checked: Checks, 
   const jar = t.gradle.jar ? resolveWithin(root, t.gradle.jar) : undefined;
   const gradles = wrapper ? [wrapper] : installedExecutables("gradle", env);
   const preferred = env.JAVA_HOME && isAbsolute(env.JAVA_HOME) ? executables("java", { PATH: join(env.JAVA_HOME, "bin") }) : [];
-  const systemJdks = process.platform === "darwin"
-    ? directories("/Library/Java/JavaVirtualMachines").map((dir) => join(dir, "Contents/Home/bin/java"))
-    : process.platform === "linux"
-      ? directories("/usr/lib/jvm").map((dir) => join(dir, "bin/java"))
-      : [];
-  const rawJavas = [...preferred, ...installedExecutables("java", env, t.requirements.miseJava), ...systemJdks]
+  const standardJdks = discoverStandardJdks(env);
+  const rawJavas = [...preferred, ...installedExecutables("java", env, t.requirements.miseJava), ...standardJdks]
     .filter((path) => executable(path) && (process.platform !== "darwin" || realpathSync(path) !== "/usr/bin/java") && !autoInstallRisk(path));
   const seenJava = new Set<string>();
   const javaExecutables = rawJavas.filter((path) => {
@@ -186,7 +230,8 @@ function nativeTools(t: ProjectTarget, env: NodeJS.ProcessEnv, checked: Checks, 
   });
   const context = gradleEnvironment(env, resolveWithin(root, t.cwd));
   const override = gradleJvmOverride(root, t.cwd, context.home, env);
-  const sdk = (t.adapter === "android" || t.gradle) ? detectAndroidSdk(env, root, t.project) : undefined;
+  const isAndroidGradle = t.adapter === "android" || !!t.gradle.androidProject;
+  const sdk = isAndroidGradle ? detectAndroidSdk(env, root, t.project) : undefined;
   const distributions = new Map(gradles.map((gradle) => [gradle, wrapper ? undefined : gradleDistribution(gradle)]));
   const rank = { compatible: 0, unknown: 1, incompatible: 2 } as const;
   return javaExecutables.flatMap((java) => gradles.map((gradle) => {
@@ -211,7 +256,14 @@ function nativeTools(t: ProjectTarget, env: NodeJS.ProcessEnv, checked: Checks, 
     const tool = makeTool(t, checked, [java, gradle, ...(jar ? [jar] : [])], gradle, runEnv,
       `${wrapper ? "Gradle Wrapper" : "Gradle"} · ${javaHome}`, { java }, overrides,
       [context.identity, !!wrapper, distro?.identity, javaFiles, t.gradle?.distributionVersion, override, sdk?.root]);
-    tool.candidate.gradleRuntime = gradleRuntime(t.gradle?.distributionVersion, javaRelease(javaHome), override);
+    const release = javaRelease(javaHome);
+    const major = javaMajorVersion(release) ?? 0;
+    tool.candidate.gradleRuntime = gradleRuntime(
+      t.gradle?.distributionVersion,
+      release,
+      override,
+      isAndroidGradle ? { agpVersion: t.android?.agpVersion ?? t.gradle?.agpVersion } : undefined,
+    );
     if (sdk) {
       tool.candidate.androidSdk = {
         root: sdk.root,
@@ -221,9 +273,23 @@ function nativeTools(t: ProjectTarget, env: NodeJS.ProcessEnv, checked: Checks, 
         emulatorPath: sdk.emulatorPath,
       };
     }
-    return { ...tool, gradlePersistent: context.safe && !!distro?.safe && javaFiles.slice(0, 2).every((value) => isAbsolute(value)) && javaFiles.slice(2).some((value) => isAbsolute(value)) };
+    return {
+      tool: { ...tool, gradlePersistent: context.safe && !!distro?.safe && javaFiles.slice(0, 2).every((value) => isAbsolute(value)) && javaFiles.slice(2).some((value) => isAbsolute(value)) },
+      major,
+    };
   }))
-    .sort((a, b) => rank[a.candidate.gradleRuntime?.status ?? "unknown"] - rank[b.candidate.gradleRuntime?.status ?? "unknown"])
+    .sort((a, b) => {
+      const statusDiff = rank[a.tool.candidate.gradleRuntime?.status ?? "unknown"] - rank[b.tool.candidate.gradleRuntime?.status ?? "unknown"];
+      if (statusDiff !== 0) return statusDiff;
+      if (isAndroidGradle && a.tool.candidate.gradleRuntime?.status === "compatible") {
+        // Prefer modern LTS JDKs (17/21) over older majors on Android when both are compatible.
+        const ltsScore = (m: number) => (m === 21 || m === 17 ? 2 : m >= 17 ? 1 : 0);
+        const scoreDiff = ltsScore(b.major) - ltsScore(a.major);
+        if (scoreDiff !== 0) return scoreDiff;
+      }
+      return 0;
+    })
+    .map((entry) => entry.tool)
     .slice(0, 32);
 }
 
@@ -568,7 +634,7 @@ export function buildArguments(
     if (!/^[A-Za-z][\w-]{0,127}$/u.test(variant)) throw new Error("无效的 Android 构建变体（Variant）");
     const format: "apk" | "aab" | "aar" = mod.kind === "library"
       ? "aar"
-      : effectiveAction === "run"
+      : mod.kind === "dynamic-feature" || effectiveAction === "run"
         ? "apk"
         : (androidSel?.format ?? "apk");
     if (effectiveAction === "run") {

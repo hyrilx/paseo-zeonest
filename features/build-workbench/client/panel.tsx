@@ -72,9 +72,10 @@ function shortToolPill(candidate?: rpc.Candidate, loading?: boolean, verifying?:
   if (verifying) return "检查工具中…";
   if (candidate.gradleRuntime?.status === "incompatible") return "JDK 不兼容";
   if (candidate.androidSdk) {
-    const jdkMatch = /(?:openjdk|java) version "([^"+]+)/iu.exec(candidate.version ?? "")?.[1];
+    const jdkRaw = /(?:openjdk|java) version "([^"+]+)/iu.exec(candidate.version ?? "")?.[1];
+    const jdkMajor = jdkRaw ? /^(?:1\.)?(\d+)/u.exec(jdkRaw)?.[1] : undefined;
     const sdk = candidate.androidSdk.platforms[0]?.replace(/^android-/u, "API ") ?? "SDK";
-    return jdkMatch ? `JDK ${jdkMatch.split(".")[0]} · ${sdk}` : `JDK · ${sdk}`;
+    return jdkMajor ? `JDK ${jdkMajor} · ${sdk}` : `JDK · ${sdk}`;
   }
   if (candidate.version) {
     return candidate.version.length > 26 ? candidate.version.slice(0, 24) + "…" : candidate.version;

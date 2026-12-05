@@ -7,7 +7,7 @@ import { wrapperVersion } from "./gradle-runtime.ts";
 import { inspectAndroidProject, parseGradleSettings } from "./android";
 import { at, digest, projectDirs, readText, resolveWithin } from "./paths";
 
-export type Gradle = { wrapper?: string; jar?: string; distributionVersion?: string; volatile?: boolean };
+export type Gradle = { wrapper?: string; jar?: string; distributionVersion?: string; volatile?: boolean; androidProject?: boolean; agpVersion?: string };
 export type Xcode = { kind: "workspace" | "project"; derived: string; volatile?: boolean };
 
 function scanInputs(root: string, project: string, extension: RegExp, hidden = false) {
@@ -117,6 +117,7 @@ export function discoverGradle(root: string, dirs: string[], notices: string[], 
       }
       const settingsText = inputs[0] ?? inputs[1] ?? "";
       const input = gradleInputs(root, project, settingsText);
+      includedBuildRoots.add(at(project, "buildSrc"));
       for (const inc of input.includedBuilds) {
         includedBuildRoots.add(at(project, inc));
       }
@@ -128,6 +129,8 @@ export function discoverGradle(root: string, dirs: string[], notices: string[], 
       // Inspect for Android modules — if found, expose a first-class Android target
       const androidInfo = inspectAndroidProject(root, project, settingsText);
       if (androidInfo.modules.length > 0) {
+        gradle.androidProject = true;
+        gradle.agpVersion = androidInfo.agpVersion;
         targets.push({
           adapter: "android",
           project,

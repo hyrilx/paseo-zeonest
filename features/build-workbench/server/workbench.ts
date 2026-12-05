@@ -343,7 +343,7 @@ export class Workbench {
           ...t,
           android: {
             ...t.android,
-            modules: mergeSyncedVariants(t.android.modules, syncedTasks),
+            modules: mergeSyncedVariants(t.android.modules, syncedTasks, probes.some((p) => p.limited)),
             syncedAt: latestSync?.syncedAt,
             stale,
             sdkRoot: projectSdk?.root,
@@ -438,16 +438,20 @@ export class Workbench {
       return match ? { ...candidate, probeOptions: match.options } : candidate;
     });
     const state = this.#state(w.id);
-    const savedTool = state.tools[t.adapter] ?? (t.adapter === "android" ? state.tools.gradle : undefined);
+    const mirrored = t.adapter === "android" && state.tools.gradle && candidates.some((c) => c.id === state.tools.gradle)
+      ? state.tools.gradle
+      : undefined;
+    const savedTool = state.tools[t.adapter] ?? mirrored;
     return { candidates, requirement: requirement(t), issues: toolIssues(t, this.environment, w.root), selected: savedTool };
   }
 
   selectTool(w: Workspace, key: TargetKey, id: string) {
+    const t = this.#lookup(w, key);
     const { candidates } = this.tools(w, key);
     if (!candidates.some((tool) => tool.id === id)) throw new Error("所选工具不在工作区候选列表中");
     const state = this.#state(w.id);
     state.tools[key.adapter] = id;
-    if (key.adapter === "android" || key.adapter === "gradle") {
+    if (t.gradle?.androidProject && (key.adapter === "android" || key.adapter === "gradle")) {
       state.tools.android = id;
       state.tools.gradle = id;
     }

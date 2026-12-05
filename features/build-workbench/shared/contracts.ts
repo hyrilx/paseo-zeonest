@@ -9,6 +9,7 @@ export const androidModule = z.object({
   path: z.string().min(1).max(256),
   dir: path,
   kind: z.enum(["application", "library", "dynamic-feature"]),
+  kmpLibrary: z.boolean().optional(),
   applicationId: z.string().max(256).optional(),
   namespace: z.string().max(256).optional(),
   launcherActivity: z.string().max(256).optional(),

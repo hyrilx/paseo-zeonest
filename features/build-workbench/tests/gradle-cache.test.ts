@@ -45,7 +45,7 @@ if (process.argv.includes('tasks')) {
   if (process.argv.includes('--parallel')) console.log('module:assembleParallel');
 } else {
   if (process.argv.includes(':module:assembleParallel') && !process.argv.includes('--parallel')) process.exit(90);
-  if (process.argv.includes(':module:assembleParallel')) setTimeout(() => {}, 250);
+  if (process.argv.includes(':module:assembleProd') || process.argv.includes(':module:assembleParallel')) setTimeout(() => {}, 250);
   console.log('built');
 }
 `, true);
@@ -261,18 +261,18 @@ test("Gradle allows diagnostic flags without re-probe while keeping structural c
   project(directory);
   const author = { id: "writer", root: directory };
   const peer = { ...author, id: "reader" };
-  const name = ":module:assembleParallel";
-  const options = ["--offline", "--parallel", "--max-workers", "2"];
+  const name = ":module:assembleProd";
+  const options = ["--offline", "-Pchannel=staging", "--max-workers", "2"];
   const w = open();
-  const c = configuration(w, author, probe(), [...options, "--workbench-task-filter=Parallel"]);
+  const c = configuration(w, author, probe(), [...options, "--workbench-task-filter=Prod"]);
   await w.verify(author, c);
   await execute(w, author, c);
   const peerConfig = configuration(w, peer, key(name), options);
   await w.verify(peer, peerConfig);
   assert.ok(found(w, peer, name));
-  // Missing structural --parallel is still rejected, while non-structural --stacktrace/--offline are freely allowed
+  // Missing structural -Pchannel=staging is still rejected, while non-structural --parallel/-x/--stacktrace/--offline are freely allowed
   assert.throws(() => w.preview(peer, { ...peerConfig, options: ["--offline", "--max-workers", "2"] }), /未确认此目标/u);
-  assert.ok(w.preview(peer, { ...peerConfig, options: ["--parallel", "--stacktrace", "--info"] }).command.argv.includes(name));
+  assert.ok(w.preview(peer, { ...peerConfig, options: ["-Pchannel=staging", "--parallel", "-x", "test", "--stacktrace", "--info"] }).command.argv.includes(name));
   const withTaskOption = { ...peerConfig, options: [...options, "--rerun"] };
   const start = (config: Configuration) => {
     const reply = w.start(peer, config, w.preview(peer, config).fingerprint);
