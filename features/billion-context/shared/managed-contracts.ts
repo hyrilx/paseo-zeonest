@@ -1,4 +1,4 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 const statusSchema = z.object({
@@ -10,6 +10,11 @@ const statusSchema = z.object({
 });
 export type ServiceStatus = z.infer<typeof statusSchema>;
 export const serviceStatus = defineRpc({ name: "zeonest.billion-context.service.status", input: z.object({}), output: statusSchema });
+export const serviceStatusSubscription = defineSubscription({
+  name: "zeonest.billion-context.service.status.watch",
+  input: z.object({ attempt: z.number().int().nonnegative().optional() }),
+  event: statusSchema,
+});
 const actionSchema = z.enum(["start", "stop", "restart", "rotate"]);
 export type ServiceAction = z.infer<typeof actionSchema>;
 export const serviceControl = defineRpc({
@@ -17,3 +22,6 @@ export const serviceControl = defineRpc({
   input: z.object({ action: actionSchema, revision: z.string().min(1).max(128), confirmPortChange: z.boolean().optional() }),
   output: statusSchema,
 });
+export const settingsScreenId = "billion-context-settings";
+export const serviceAlertNotificationKey = "billion-context:service-error";
+export const serviceAlertNotificationKind = "billion-context-alert";

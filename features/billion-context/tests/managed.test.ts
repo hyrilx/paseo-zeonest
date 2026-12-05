@@ -4,11 +4,12 @@ import { mkdtemp, readFile, rm, stat, writeFile, symlink } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
-import { ManagedService } from "../server/managed-service";
+import { ManagedService, type ServiceAlert } from "../server/managed-service";
 import { ManagedStore, managedDirectory } from "../server/managed-store";
 import { launcherEnvironment, type ManagedPlatform, type OwnedIdentity } from "../server/managed-platform";
+import type { ServiceStatus } from "../shared/managed-contracts";
 
-async function fixture(t: { after(fn: () => Promise<void>): void }) {
+async function fixture(t: { after(fn: () => Promise<void>): void }, monitorIntervalMs = 5000) {
   const directory = await mkdtemp(join(tmpdir(), "zeonest-managed-"));
   const ports = new Map<number, OwnedIdentity>(); const running = new Set<number>();
   const launches: { command: string; port: number }[] = []; const signals: number[] = [];
@@ -27,9 +28,17 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     },
     signal: (pid) => { signals.push(pid); if (state.keepAliveOnStop) return; running.delete(pid); for (const [port, identity] of ports) if (identity.pid === pid) ports.delete(port); },
   };
-  const store = new ManagedStore(directory); const manager = new ManagedService(store, platform);
+  const store = new ManagedStore(directory); const manager = new ManagedService(store, platform, monitorIntervalMs);
   t.after(async () => { await manager.close(); await rm(directory, { recursive: true, force: true }); });
   return { directory, ports, running, launches, signals, state, platform, store, manager };
+}
+async function waitUntil(predicate: () => boolean, timeoutMs = 1500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail("timed out waiting for expected condition");
 }
 test("managed launcher allocates once, persists identity, and shares concurrent readiness", async (t) => {
   const f = await fixture(t); assert.equal((await f.manager.status()).phase, "unconfigured");
@@ -142,4 +151,93 @@ test("confirmed rotation leaves an unrelated port owner alone when the recorded 
   f.ports.set(41000, foreign); f.running.add(foreign.pid);
   const result = await f.manager.control("rotate", (await f.manager.status()).revision, "fake", true);
   assert.equal(result.port, 41001); assert.equal(f.ports.get(41000), foreign); assert.deepEqual(f.signals, []);
+});
+test("subscribe pushes real-time status changes across start, stop, restart, rotate and disable, then cleans up", async (t) => {
+  const f = await fixture(t);
+  const events: ServiceStatus[] = [];
+  const unsubscribe = f.manager.subscribe((status) => { events.push(status); });
+  await f.manager.enable("fake");
+  await waitUntil(() => events.some((e) => e.phase === "running" && e.pid === 1000));
+  const running = events.at(-1)!;
+  const restarted = await f.manager.control("restart", running.revision, "fake");
+  assert.equal(events.at(-1)?.pid, restarted.pid);
+  const rotated = await f.manager.control("rotate", restarted.revision, "fake", true);
+  assert.equal(events.at(-1)?.port, rotated.port);
+  const stopped = await f.manager.control("stop", rotated.revision, "fake");
+  assert.equal(events.at(-1)?.phase, "stopped");
+  await f.manager.disable();
+  assert.equal(events.at(-1)?.enabled, false);
+  const countBeforeUnsubscribe = events.length;
+  unsubscribe();
+  await f.manager.status();
+  assert.equal(events.length, countBeforeUnsubscribe);
+});
+test("background monitor stays silent during normal running and manual stop", async (t) => {
+  const f = await fixture(t, 20);
+  const alerts: ServiceAlert[] = [];
+  await f.manager.enable("fake", async () => "fake", { onAlert: (alert) => { alerts.push(alert); } });
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(alerts.length, 0);
+  const running = await f.manager.status();
+  await f.manager.control("stop", running.revision, "fake");
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(alerts.length, 0);
+  await f.manager.disable();
+  await assert.rejects(f.manager.enable("fake", async () => "fake", { onAlert: (alert) => { alerts.push(alert); } }), /手动停止/);
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(alerts.length, 0);
+});
+test("background monitor pushes status and alerts on unexpected exit recovery and recovery failure", async (t) => {
+  const f = await fixture(t, 20);
+  const alerts: ServiceAlert[] = [];
+  const events: ServiceStatus[] = [];
+  const unsubscribe = f.manager.subscribe((status) => { events.push(status); });
+  t.after(unsubscribe);
+  await f.manager.enable("fake", async () => "fake", { onAlert: (alert) => { alerts.push(alert); } });
+  await waitUntil(() => events.some((e) => e.phase === "running" && e.pid === 1000));
+  // Simulate unexpected crash while auto-recovery can succeed
+  f.ports.clear(); f.running.clear();
+  await waitUntil(() => events.some((e) => e.phase === "running" && e.pid === 1001) && alerts.length >= 1);
+  assert.match(alerts[0]!.title, /异常退出/);
+  assert.match(alerts[0]!.body, /自动恢复/);
+  // Simulate unexpected crash where auto-recovery fails
+  f.state.failSpawn = true;
+  f.ports.clear(); f.running.clear();
+  await waitUntil(() => events.some((e) => e.phase === "error") && alerts.length >= 2);
+  assert.match(alerts.at(-1)!.body, /自动恢复失败/);
+  assert.match(alerts.at(-1)!.body, /launch failure/);
+});
+test("background monitor alerts on health check failure and port conflict, and isolates alert errors", async (t) => {
+  const f = await fixture(t, 20);
+  const alerts: ServiceAlert[] = [];
+  const events: ServiceStatus[] = [];
+  const unsubscribe = f.manager.subscribe((status) => { events.push(status); });
+  t.after(unsubscribe);
+  await f.manager.enable("fake", async () => "fake", {
+    onAlert: async (alert) => {
+      alerts.push(alert);
+      throw new Error("notification transport failed");
+    },
+  });
+  await waitUntil(() => events.some((e) => e.phase === "running"));
+  // Health check fails while PID stays alive
+  f.state.failProbe = true;
+  await waitUntil(() => events.some((e) => e.phase === "conflict") && alerts.some((a) => /健康检查失败/.test(a.body)));
+  // Process dies and another process occupies the fixed port
+  f.state.failProbe = false; f.ports.clear(); f.running.clear(); f.state.occupied.add(41000);
+  await waitUntil(() => alerts.some((a) => /端口冲突/.test(a.body)));
+  // Service manager remains healthy and usable despite throwing alert handler
+  const status = await f.manager.status();
+  assert.equal(status.phase, "conflict");
+});
+test("initial startup failure triggers alert while preserving startup error", async (t) => {
+  const f = await fixture(t);
+  const alerts: ServiceAlert[] = [];
+  f.state.failSpawn = true;
+  await assert.rejects(
+    f.manager.enable("missing", async () => "missing", { onAlert: (alert) => { alerts.push(alert); } }),
+    /launch failure/,
+  );
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0]!.body, /启动失败.*launch failure/);
 });

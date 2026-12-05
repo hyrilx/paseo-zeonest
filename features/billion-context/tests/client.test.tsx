@@ -4,10 +4,17 @@ import { createRequire } from "node:module";
 import { build } from "esbuild";
 import React, { StrictMode } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
-import type { PluginAgentCommandContext, PluginClientContext, PluginCommandCenterItemContribution, PluginScreenProps } from "@getpaseo/plugin/client";
+import type { PluginAgentCommandContext, PluginClientContext, PluginCommandCenterItemContribution, PluginNotificationOpenContext, PluginNotificationOpenHandler, PluginScreenProps } from "@getpaseo/plugin/client";
 import { preferencesSchema } from "../shared/settings";
 import { listDashboardWorkspaces, resolveDashboard, screenId } from "../shared/contracts";
-import { serviceStatus, serviceControl, type ServiceStatus } from "../shared/managed-contracts";
+import {
+  serviceAlertNotificationKind,
+  serviceControl,
+  serviceStatus,
+  serviceStatusSubscription,
+  settingsScreenId,
+  type ServiceStatus,
+} from "../shared/managed-contracts";
 
 const require = createRequire(import.meta.url);
 const compiled = await build({
@@ -16,7 +23,42 @@ const compiled = await build({
   plugins: [{ name: "native-host", setup(builder) {
     builder.onResolve({ filter: /^(@getpaseo\/plugin\/client(?:\/ui)?|react-native)$/ }, (args) => ({ path: args.path, namespace: "test-host" }));
     builder.onLoad({ filter: /.*/, namespace: "test-host" }, (args) => ({ loader: "js", contents: args.path.endsWith("/client")
-      ? `export const useRpc = contract => input => globalThis.__billionHost.rpc[contract.name](input); export const useSettings = () => globalThis.__billionHost.settings; export const openExternalUrl = url => globalThis.__billionHost.external(url);`
+      ? `import { useEffect, useRef, useState } from "react";
+        export const useRpc = contract => input => globalThis.__billionHost.rpc[contract.name](input);
+        export const useSettings = () => globalThis.__billionHost.settings;
+        export const openExternalUrl = url => globalThis.__billionHost.external(url);
+        export function useSubscription(contract, input, onEvent) {
+          const onEventRef = useRef(onEvent);
+          onEventRef.current = onEvent;
+          const key = JSON.stringify(input ?? {});
+          const [state, setState] = useState({ status: "connecting" });
+          useEffect(() => {
+            let active = true;
+            setState({ status: "connecting" });
+            const sub = globalThis.__billionHost.subscribe;
+            if (!sub) {
+              setState({ status: "error", error: new Error("subscribe mock missing") });
+              return;
+            }
+            let cleanup;
+            try {
+              const handle = sub(contract.name, input, {
+                event(payload) { if (active) onEventRef.current(payload); },
+                closed(error) { if (active) setState(error ? { status: "error", error } : { status: "closed" }); },
+              });
+              cleanup = handle;
+              Promise.resolve(handle?.ready).then(
+                () => { if (active) setState((current) => current.status === "connecting" ? { status: "live" } : current); },
+                (error) => { if (active) setState({ status: "error", error: error instanceof Error ? error : new Error(String(error)) }); },
+              );
+            } catch (error) {
+              setState({ status: "error", error: error instanceof Error ? error : new Error(String(error)) });
+              return;
+            }
+            return () => { active = false; cleanup?.(); };
+          }, [contract, key]);
+          return state;
+        }`
       : `import React from 'react'; const component = name => props => React.createElement(name, props, props.children);
         export const Text = component('Text'), View = component('View'), Pressable = component('Pressable'), ScrollView = component('ScrollView'), Icon = component('Icon'), ExternalLink = component('ExternalLink'), SidebarRow = component('SidebarRow');
         export const SettingsAction = component('SettingsAction'), SettingsCard = component('SettingsCard'), SettingsInput = component('SettingsInput'), SettingsRow = component('SettingsRow'), SettingsSection = component('SettingsSection'), SettingsSelect = component('SettingsSelect');` }));
@@ -25,7 +67,9 @@ const compiled = await build({
 const module = { exports: {} as { DashboardScreen: React.ComponentType<PluginScreenProps>; DashboardSidebar: React.ComponentType<any>; DashboardSettings: React.ComponentType<any>; contribute(client: PluginClientContext): () => void } };
 new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, module, module.exports);
 const { DashboardScreen, DashboardSidebar, DashboardSettings, contribute } = module.exports;
-const globals = globalThis as typeof globalThis & { __billionHost: { rpc: Record<string, (input: any) => Promise<any>>; settings: any; external(url: string): Promise<void> }; IS_REACT_ACT_ENVIRONMENT: boolean };
+type SubscriptionObserver = { event(payload: unknown): void; closed(error?: Error): void };
+type SubscribeFn = (name: string, input: any, observer: SubscriptionObserver) => ((() => void) & { ready?: Promise<void> });
+const globals = globalThis as typeof globalThis & { __billionHost: { rpc: Record<string, (input: any) => Promise<any>>; subscribe?: SubscribeFn; settings: any; external(url: string): Promise<void> }; IS_REACT_ACT_ENVIRONMENT: boolean };
 globals.IS_REACT_ACT_ENVIRONMENT = true;
 const props: PluginScreenProps = { params: {}, host: { id: "remote-host", label: "Host" }, layout: { compact: true, platform: "web" }, theme: { colors: {
   surface0: "surface0", surface1: "surface1", surface2: "surface2", border: "border", foreground: "foreground", foregroundMuted: "muted", accent: "accent", accentForeground: "accentText", statusSuccess: "success", statusWarning: "warning", statusDanger: "danger",
@@ -237,7 +281,7 @@ test("late route/host results cannot open a previous session", async (t) => {
   assert.deepEqual(opened, [{ ...target, serverId: "new-host" }]);
 });
 function commandHost() {
-  const commands: PluginCommandCenterItemContribution[] = [], removed: string[] = [];
+  const commands: PluginCommandCenterItemContribution[] = [], notifications: PluginNotificationOpenHandler[] = [], removed: string[] = [];
   const client = {
     rpc() { assert.fail("Command Center registration must not poll agents or call RPCs"); },
     openScreen() { assert.fail("must use the selected command host, not the client entry host"); },
@@ -245,8 +289,15 @@ function commandHost() {
     addScreen: () => () => { removed.push("screen"); },
     addSidebarHeaderItem: () => () => { removed.push("sidebar"); },
     addCommandCenterItem(value: PluginCommandCenterItemContribution) { commands.push(value); return () => { removed.push("command"); }; },
+    onNotificationOpen(handler: PluginNotificationOpenHandler) { notifications.push(handler); return () => { removed.push("notification"); }; },
   } as unknown as PluginClientContext;
-  return { client, commands, removed };
+  return { client, commands, notifications, removed };
+}
+function notificationContext(data: Record<string, any> | undefined, openSettings: (id: string) => void) {
+  return {
+    event: { type: "opened", notificationId: "notif-1", data },
+    openSettings,
+  } as unknown as PluginNotificationOpenContext;
 }
 function sessionContext(agentId: string, workspaceId: string, openScreen: PluginAgentCommandContext["openScreen"]) {
   return { context: "agent", agent: { id: agentId }, workspace: { id: workspaceId }, openScreen } as PluginAgentCommandContext;
@@ -287,30 +338,80 @@ test("Command Center selection directly opens the exact session in its workspace
   assert.deepEqual(opened, [{ ...target, workspaceId: "selected-workspace", serverId: "selected-host" }]);
   assert.equal(find(root, "SettingsSelect"), undefined);
 });
-test("client contribution removes command/sidebar/screen once and rolls back partial registration", async () => {
+test("client contribution removes notification/command/sidebar/screen once and rolls back partial registration", async () => {
   const { client, commands, removed } = commandHost();
-  const stop = contribute(client); stop(); stop(); assert.deepEqual(removed, ["command", "sidebar", "screen"]);
+  const stop = contribute(client); stop(); stop(); assert.deepEqual(removed, ["notification", "command", "sidebar", "screen"]);
   assert.throws(() => contribute({ ...client, addSidebarHeaderItem() { throw new Error("registration failed"); } }));
-  assert.deepEqual(removed, ["command", "sidebar", "screen", "screen"]);
+  assert.deepEqual(removed, ["notification", "command", "sidebar", "screen", "screen"]);
   let partial!: PluginCommandCenterItemContribution;
   assert.throws(() => contribute({ ...client, addCommandCenterItem(value: PluginCommandCenterItemContribution) {
     partial = value; throw new Error("command registration failed");
   } }));
   assert.deepEqual(removed.slice(-2), ["sidebar", "screen"]);
+  assert.throws(() => contribute({ ...client, onNotificationOpen() { throw new Error("notification registration failed"); } }));
+  assert.deepEqual(removed.slice(-3), ["command", "sidebar", "screen"]);
   for (const command of [...commands, partial]) {
     if (command.context !== "agent") assert.fail("agent command required");
     await command.onSelect(sessionContext("a", "w", () => { assert.fail("removed command must not navigate"); }));
   }
 });
+test("onNotificationOpen opens Billion Context settings only for matching alerts and stops after cleanup", async (t) => {
+  const { client, notifications } = commandHost();
+  const stop = contribute(client); t.after(stop);
+  assert.equal(notifications.length, 1);
+  const opened: string[] = [];
+  await notifications[0]!(notificationContext({ kind: serviceAlertNotificationKind }, (id) => { opened.push(id); }));
+  assert.deepEqual(opened, [settingsScreenId]);
+  await notifications[0]!(notificationContext({ kind: "other-feature-alert" }, (id) => { opened.push(id); }));
+  await notifications[0]!(notificationContext(undefined, (id) => { opened.push(id); }));
+  assert.deepEqual(opened, [settingsScreenId]);
+  stop();
+  await notifications[0]!(notificationContext({ kind: serviceAlertNotificationKind }, (id) => { opened.push(id); }));
+  assert.deepEqual(opened, [settingsScreenId]);
+});
 function settingsHost() {
-  const saves: any[] = [], controls: any[] = [];
+  const saves: any[] = [], controls: any[] = [], statusReads: any[] = [];
   const state: any = { status: "ready", revision: "v1", values: preferencesSchema.parse({}), saving: false, saveError: null,
     save: async (values: unknown, revision: string) => { saves.push({ values, revision }); state.saveError = "revision conflict"; return false; }, reload: async () => {}, reset: async () => true };
   const service: ServiceStatus = { enabled: true, busy: false, revision: "r1", phase: "running", origin: "http://127.0.0.1:42001", port: 42001, pid: 1234, instanceId: "owned-instance", startedAt: 1700000000000, version: "0.1.215" };
-  globals.__billionHost = { settings: state, rpc: {
-    [serviceStatus.name]: async () => ({ ...service }),
+  const activeSubs = new Set<{ input: any; observer: SubscriptionObserver }>();
+  const subscriptionHistory: { name: string; input: any; released: boolean }[] = [];
+  let failSubscribe: Error | undefined;
+  let manualInitialPush = false;
+  const subscribe: SubscribeFn = (name, input, observer) => {
+    const entry = { name, input, released: false };
+    subscriptionHistory.push(entry);
+    if (name !== serviceStatusSubscription.name) throw new Error("unexpected subscription: " + name);
+    const live = { input, observer };
+    activeSubs.add(live);
+    const ready = failSubscribe
+      ? Promise.reject(failSubscribe)
+      : Promise.resolve().then(() => {
+        if (!entry.released && !manualInitialPush) observer.event({ ...service });
+      });
+    const release = Object.assign(() => {
+      entry.released = true;
+      activeSubs.delete(live);
+    }, { ready });
+    return release;
+  };
+  globals.__billionHost = { settings: state, subscribe, rpc: {
+    [serviceStatus.name]: async (input) => { statusReads.push(input); return { ...service }; },
     [serviceControl.name]: async (input) => { controls.push(input); return { ...service, revision: "r2" }; },
-  }, external: async () => {} }; return { state, saves, service, controls };
+  }, external: async () => {} };
+  return {
+    state,
+    saves,
+    service,
+    controls,
+    statusReads,
+    activeSubs,
+    subscriptionHistory,
+    setFailSubscribe(error?: Error) { failSubscribe = error; },
+    setManualInitialPush(value: boolean) { manualInitialPush = value; },
+    push(next: ServiceStatus) { for (const sub of [...activeSubs]) sub.observer.event({ ...next }); },
+    closeAll(error?: Error) { for (const sub of [...activeSubs]) sub.observer.closed(error); },
+  };
 }
 function findByTestId(root: ReactTestRenderer, testID: string) {
   return root.root.findAll((node) => typeof node.type === "string" && node.props.testID === testID)[0];
@@ -349,13 +450,27 @@ test("managed settings remove legacy server address and retain client port templ
   await act(async () => findByTestId(root, "zeonest-kit-save")!.props.onPress());
   assert.equal(saves.length, 1); assert.match(JSON.stringify(root.toJSON()), /端口可用/);
 });
-test("configuration shows live process identity, service controls and lifecycle policy", async (t) => {
-  settingsHost(); const root = await mount(t, <StrictMode><DashboardSettings {...props} /></StrictMode>);
-  assert.match(find(root, "SettingsRow", "服务运行状态")!.props.hint, /运行中/);
+test("configuration subscribes to live status without 3s polling, updates in real time, and retains manual refresh", async (t) => {
+  const host = settingsHost(); const root = await mount(t, <StrictMode><DashboardSettings {...props} /></StrictMode>);
+  assert.equal(host.statusReads.length, 0);
+  assert.equal(host.activeSubs.size, 1);
+  assert.match(find(root, "SettingsRow", "服务运行状态")!.props.hint, /运行中.*实时同步/);
   assert.equal(find(root, "SettingsRow", "固定服务地址")!.props.hint, "http://127.0.0.1:42001");
   assert.match(find(root, "SettingsRow", "进程与版本")!.props.hint, /PID 1234.*0.1.215/);
   assert.match(find(root, "SettingsRow", "实例身份")!.props.hint, /owned-instance.*2023-11-14/);
   assert.match(JSON.stringify(root.toJSON()), /服务独立于插件生命周期/); assert.equal(find(root, "SettingsAction", "启动服务")!.props.disabled, true);
+  // Real-time push updates UI without manual refresh
+  await act(async () => host.push({ ...host.service, revision: "r2", phase: "error", error: "实时推送异常", pid: undefined }));
+  assert.match(find(root, "SettingsRow", "服务运行状态")!.props.hint, /服务未就绪/);
+  assert.match(JSON.stringify(root.toJSON()), /实时推送异常/);
+  assert.equal(host.statusReads.length, 0);
+  // Manual refresh explicitly invokes serviceStatus RPC
+  await act(async () => find(root, "SettingsAction", "刷新服务状态")!.props.onPress());
+  assert.equal(host.statusReads.length, 1);
+  // Unmounting releases the subscription cleanly
+  await act(async () => root.unmount());
+  assert.equal(host.activeSubs.size, 0);
+  assert.equal(host.subscriptionHistory.at(-1)?.released, true);
 });
 test("forced port change requires a second explicit confirmation and sends the viewed revision", async (t) => {
   const { controls } = settingsHost(); const root = await mount(t, <DashboardSettings {...props} />);
@@ -375,27 +490,53 @@ test("disabled feature still exposes status/explicit stop but not startup/restar
   await act(async () => find(root, "SettingsAction", "停止服务")!.props.onPress());
   await act(async () => find(root, "SettingsAction", "确认停止服务")!.props.onPress()); assert.deepEqual(controls, [{ action: "stop", revision: "r1" }]);
 });
-test("status and control failures remain visible with refresh and do not open a browser", async (t) => {
-  settingsHost(); globals.__billionHost.rpc[serviceStatus.name] = async () => { throw new Error("test status unavailable"); };
-  const root = await mount(t, <DashboardSettings {...props} />); assert.match(JSON.stringify(root.toJSON()), /test status unavailable/);
+test("subscription errors and disconnects expose retry reconnection while preserving manual refresh and control error reporting", async (t) => {
+  const host = settingsHost();
+  host.setFailSubscribe(new Error("test subscription unavailable"));
+  const root = await mount(t, <DashboardSettings {...props} />);
+  assert.match(JSON.stringify(root.toJSON()), /test subscription unavailable/);
+  assert.ok(find(root, "SettingsAction", "重新连接实时状态"));
+  // Manual refresh still works even while subscription failed
   globals.__billionHost.rpc[serviceStatus.name] = async () => ({ enabled: true, busy: false, revision: "r3", phase: "stopped" });
+  await act(async () => find(root, "SettingsAction", "刷新服务状态")!.props.onPress());
+  assert.match(find(root, "SettingsRow", "服务运行状态")!.props.hint, /已手动停止/);
+  // Retry reconnects subscription with a new attempt input and clears the retry banner
+  host.setFailSubscribe(undefined);
+  await act(async () => find(root, "SettingsAction", "重新连接实时状态")!.props.onPress());
+  assert.equal(host.subscriptionHistory.at(-1)?.input.attempt, 1);
+  assert.equal(find(root, "SettingsAction", "重新连接实时状态"), undefined);
+  assert.match(find(root, "SettingsRow", "服务运行状态")!.props.hint, /运行中.*实时同步/);
+  // Closed subscription shows reconnect action again
+  await act(async () => host.closeAll());
+  assert.match(JSON.stringify(root.toJSON()), /实时状态订阅已断开/);
+  assert.ok(find(root, "SettingsAction", "重新连接实时状态"));
+  // Control failure remains visible
   await act(async () => find(root, "SettingsAction", "刷新服务状态")!.props.onPress());
   globals.__billionHost.rpc[serviceControl.name] = async () => { throw new Error("test revision changed"); };
   await act(async () => find(root, "SettingsAction", "启动服务")!.props.onPress()); assert.match(JSON.stringify(root.toJSON()), /test revision changed/);
 });
-test("confirmation is discarded when another client changes service revision", async (t) => {
-  const { service } = settingsHost(); const root = await mount(t, <DashboardSettings {...props} />);
+test("confirmation is discarded when a live subscription update changes service revision", async (t) => {
+  const host = settingsHost(); const root = await mount(t, <DashboardSettings {...props} />);
   await act(async () => find(root, "SettingsAction", "重启服务")!.props.onPress()); assert.ok(find(root, "SettingsAction", "确认重启服务"));
-  service.revision = "r2"; await act(async () => find(root, "SettingsAction", "刷新服务状态")!.props.onPress());
+  await act(async () => host.push({ ...host.service, revision: "r2" }));
   assert.equal(find(root, "SettingsAction", "确认重启服务"), undefined);
 });
-test("old host service responses cannot overwrite the newly selected host", async (t) => {
-  const { service } = settingsHost(); let release!: (value: ServiceStatus) => void;
-  globals.__billionHost.rpc[serviceStatus.name] = () => new Promise((resolve) => { release = resolve; });
+test("old host subscription and late refresh responses cannot overwrite the newly selected host", async (t) => {
+  const host = settingsHost(); host.setManualInitialPush(true);
+  let releaseRefresh!: (value: ServiceStatus) => void;
+  globals.__billionHost.rpc[serviceStatus.name] = () => new Promise((resolve) => { releaseRefresh = resolve; });
   const root = await mount(t, <DashboardSettings {...props} />);
-  globals.__billionHost.rpc[serviceStatus.name] = async () => ({ ...service, origin: "http://127.0.0.1:45000", port: 45000 });
+  const oldSub = [...host.activeSubs][0]!;
+  await act(async () => { find(root, "SettingsAction", "刷新服务状态")!.props.onPress(); });
+  host.setManualInitialPush(false);
+  host.service.origin = "http://127.0.0.1:45000"; host.service.port = 45000;
   await act(async () => root.update(<DashboardSettings {...props} host={{ id: "new-host", label: "New" }} />));
-  await act(async () => release(service)); assert.equal(find(root, "SettingsRow", "固定服务地址")!.props.hint, "http://127.0.0.1:45000");
+  assert.equal(host.subscriptionHistory[0]!.released, true);
+  await act(async () => {
+    oldSub.observer.event({ ...host.service, origin: "http://127.0.0.1:42001", port: 42001 });
+    releaseRefresh({ ...host.service, origin: "http://127.0.0.1:42001", port: 42001 });
+  });
+  assert.equal(find(root, "SettingsRow", "固定服务地址")!.props.hint, "http://127.0.0.1:45000");
 });
 test("invalid settings have explicit reset and reload even with business disabled", async (t) => {
   const { state } = settingsHost(); state.status = "invalid"; state.error = "invalid origin";
