@@ -985,8 +985,12 @@ test("shell aggregates sidebar items into one floating Modal drawer with hover/c
       await act(async () => {
         settingsRoot.root.findByProps({ testID: "zeonest-sidebar-settings-toggle" }).props.onPress();
       });
-      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 1);
-      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-hover-row" }).length, 1);
+      const settingsBody = settingsRoot.root.findByProps({ testID: "zeonest-sidebar-settings-body" });
+      const hoverRow = settingsRoot.root.findByProps({ testID: "zeonest-sidebar-hover-row" });
+      assert.equal(settingsBody.props.style?.borderTopWidth, undefined);
+      assert.equal(settingsBody.props.style?.backgroundColor, undefined);
+      assert.equal(hoverRow.props.style?.borderTopWidth, undefined);
+      assert.equal(hoverRow.props.style?.backgroundColor, undefined);
       assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-pin-list" }).length, 1);
 
       // Reorder: move beta up above alpha and verify visible order inside opened drawer
