@@ -2,7 +2,7 @@
   "id": "pi-settings",
   "name": "Pi 设置",
   "description": "对标 pi-web 管理全局与项目的 Pi 常规、模型、技能、插件和 MCP 配置，支持内置供应商认证与 diff 审阅",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "tags": [
     "pi",
     "configuration"

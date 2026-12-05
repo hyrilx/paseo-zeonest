@@ -15,12 +15,15 @@ export function Caption({ theme, children, selectable, tone }: { theme: Theme; c
   return <Text selectable={selectable} style={{ color, fontSize: 12, lineHeight: 18 }}>{children}</Text>;
 }
 
-export function Heading({ title, detail, action, theme }: { title: string; detail?: string; action?: ReactNode; theme: Theme }) {
+export function Heading({ title, detail, leading, action, theme }: { title: string; detail?: string; leading?: ReactNode; action?: ReactNode; theme: Theme }) {
   return (
     <View style={{ ...row, justifyContent: "space-between", alignItems: "flex-start" }}>
-      <View style={{ flexGrow: 1, flexShrink: 1, minWidth: 120, gap: 2 }}>
-        <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: 17, fontWeight: "600" }}>{title}</Text>
-        {detail ? <Caption theme={theme} selectable>{detail}</Caption> : null}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexGrow: 1, flexShrink: 1, minWidth: 120 }}>
+        {leading}
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: 17, fontWeight: "600" }}>{title}</Text>
+          {detail ? <Caption theme={theme} selectable>{detail}</Caption> : null}
+        </View>
       </View>
       {action}
     </View>
@@ -38,6 +41,7 @@ export function ListRow({
   dimmed,
   dotTone,
   icon,
+  leading,
   indented = false,
   trailing,
   onPress,
@@ -52,6 +56,7 @@ export function ListRow({
   dimmed?: boolean;
   dotTone?: Tone;
   icon?: string;
+  leading?: ReactNode;
   indented?: boolean;
   trailing?: ReactNode;
   onPress(): void;
@@ -78,7 +83,12 @@ export function ListRow({
       })}
     >
       {dotTone ? <StatusDot theme={theme} tone={dotTone} /> : null}
-      {icon ? <Icon name={icon} size={14} color={active ? c.accent : c.foregroundMuted} /> : null}
+      {leading}
+      {icon ? (
+        <View style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+          <Icon name={icon} size={14} color={active ? c.accent : c.foregroundMuted} />
+        </View>
+      ) : null}
       <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
         <Text
           numberOfLines={1}
@@ -197,6 +207,7 @@ export function Pane({
   inDetail,
   onBack,
   backLabel,
+  backIcon,
   list,
   tools,
   sidebarFooter,
@@ -208,6 +219,7 @@ export function Pane({
   inDetail: boolean;
   onBack(): void;
   backLabel?: string;
+  backIcon?: ReactNode;
   list: ReactNode;
   tools?: ReactNode;
   sidebarFooter?: ReactNode;
@@ -239,6 +251,7 @@ export function Pane({
           {compact && (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: c.border, backgroundColor: c.surface1 }}>
               <Button label="返回列表" icon="ChevronLeft" small theme={theme} onPress={onBack} />
+              {backIcon}
               {backLabel ? <Text numberOfLines={1} style={{ flex: 1, color: c.foreground, fontSize: 13, fontWeight: "600" }}>{backLabel}</Text> : null}
             </View>
           )}

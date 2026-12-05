@@ -13,12 +13,13 @@ import {
 import { effectiveMcp, isObject, parseObject, resourceLoading, setModelInvocation, setProperty, sourceOf, stringList, validateConfig, type JsonObject } from "../shared/config";
 import { canCheckPackage, pruneStalePatterns, resolveCodemode, subscriptionScope, toggleProviderModels, toggleSubscriptionModel } from "../shared/management";
 import { McpCodeMode } from "./codemode";
-import { Badge, Banner, Button, CodeInput, DiffModal, EmptyState, ScopeTag, SectionCard, SegmentedControl, SidebarActionButton, SidebarGroupHeader } from "./components";
+import { Badge, Banner, Button, CodeInput, DiffModal, EmptyState, ScopeTag, SectionCard, SegmentedControl, SidebarActionButton, SidebarGroupHeader, StatusDot } from "./components";
 import { EntityForm } from "./entity";
 import { GeneralSettingsPane } from "./general";
 import { Caption, Field, Heading, ListRow, matches, Pane, row, shortenPath } from "./layout";
 import { McpAddPane, type McpAddManualDraft } from "./mcp-add";
 import { AddProviderPicker, CustomModelDetail, CustomProviderDetail, EnabledModelsBanner, isOverridesOnlyEntry, modelCatalog, ModelDefaults, ModelsInventory, providerEntries, RuntimeProviderDetail } from "./models";
+import { ProviderBadgeIcon } from "./provider-icon";
 import { matchingResources, PackageDetail, PackageInstall, ReferencePath, ResourceDetail, SkillAddPane } from "./resources";
 import { ConfigWarnings } from "./warnings";
 
@@ -49,7 +50,7 @@ function skillTarget(resource: Resource, workspaceId: string): PackageTarget | u
 
 export function PiSettingsPage(props: PluginSurfaceProps) { return <Page key={props.host.id} {...props} />; }
 
-function Page({ theme, layout }: PluginSurfaceProps) {
+function Page({ theme, layout, host }: PluginSurfaceProps) {
   const rpcRead = useRpc(readSnapshot);
   const rpcWorkspaces = useRpc(listWorkspaces);
   const rpcPrepare = useRpc(prepareChanges);
@@ -512,6 +513,7 @@ function Page({ theme, layout }: PluginSurfaceProps) {
   let footerSummary: string | null = null;
   let footerExtraAction: React.ReactNode = null;
   let compactTitle = "";
+  let compactIcon: React.ReactNode = null;
 
   if (tab === "models") {
     const visibleOAuth = connectedOAuth.filter((p) => matches(search, p.id, p.name, p.oauthName));
@@ -542,36 +544,44 @@ function Page({ theme, layout }: PluginSurfaceProps) {
         {visibleOAuth.length > 0 && (
           <>
             <SidebarGroupHeader theme={theme} label="OAuth 订阅" count={String(visibleOAuth.length)} />
-            {visibleOAuth.map((p) => (
-              <ListRow
-                key={`oauth:${p.id}`}
-                theme={theme}
-                label={p.oauthName ?? p.name}
-                dotTone="success"
-                badge={scopeBadgeFor(p.id)}
-                active={selection === `oauth:${p.id}`}
-                disabled={blocked}
-                onPress={() => select(`oauth:${p.id}`)}
-              />
-            ))}
+            {visibleOAuth.map((p) => {
+              const isSelected = selection === `oauth:${p.id}`;
+              return (
+                <ListRow
+                  key={`oauth:${p.id}`}
+                  theme={theme}
+                  label={p.oauthName ?? p.name}
+                  leading={<ProviderBadgeIcon providerId={p.id} hostId={host.id} theme={theme} size={15} active={isSelected} />}
+                  badge={scopeBadgeFor(p.id)}
+                  trailing={<StatusDot theme={theme} tone="success" />}
+                  active={isSelected}
+                  disabled={blocked}
+                  onPress={() => select(`oauth:${p.id}`)}
+                />
+              );
+            })}
           </>
         )}
 
         {visibleApiKey.length > 0 && (
           <>
             <SidebarGroupHeader theme={theme} label="API Key 供应商" count={String(visibleApiKey.length)} />
-            {visibleApiKey.map((p) => (
-              <ListRow
-                key={`apikey:${p.id}`}
-                theme={theme}
-                label={p.name}
-                dotTone={p.apiKeyUnresolved ? "danger" : "success"}
-                badge={scopeBadgeFor(p.id)}
-                active={selection === `apikey:${p.id}`}
-                disabled={blocked}
-                onPress={() => select(`apikey:${p.id}`)}
-              />
-            ))}
+            {visibleApiKey.map((p) => {
+              const isSelected = selection === `apikey:${p.id}`;
+              return (
+                <ListRow
+                  key={`apikey:${p.id}`}
+                  theme={theme}
+                  label={p.name}
+                  leading={<ProviderBadgeIcon providerId={p.id} hostId={host.id} theme={theme} size={15} active={isSelected} />}
+                  badge={scopeBadgeFor(p.id)}
+                  trailing={<StatusDot theme={theme} tone={p.apiKeyUnresolved ? "danger" : "success"} />}
+                  active={isSelected}
+                  disabled={blocked}
+                  onPress={() => select(`apikey:${p.id}`)}
+                />
+              );
+            })}
           </>
         )}
 
@@ -580,14 +590,15 @@ function Page({ theme, layout }: PluginSurfaceProps) {
           const obj = isObject(entry) ? entry : {};
           const pModels = Array.isArray(obj.models) ? obj.models : [];
           const displayName = typeof obj.name === "string" && obj.name ? obj.name : pName;
+          const isSelected = selection === entityKey(pName);
           return (
             <View key={pName} style={{ gap: 1, marginBottom: 4 }}>
               <ListRow
                 theme={theme}
                 label={displayName}
-                icon="Cpu"
+                leading={<ProviderBadgeIcon providerId={pName} hostId={host.id} theme={theme} size={15} active={isSelected} />}
                 badge={scopeBadgeFor(pName) ?? (pModels.length ? `${pModels.length}` : undefined)}
-                active={selection === entityKey(pName)}
+                active={isSelected}
                 disabled={blocked}
                 onPress={() => select(entityKey(pName))}
               />
@@ -651,6 +662,7 @@ function Page({ theme, layout }: PluginSurfaceProps) {
       detail = (
         <ModelsInventory
           theme={theme}
+          hostId={host.id}
           inventory={models}
           probeCatalog={inventory ?? runtime?.models ?? null}
           project={project}
@@ -667,10 +679,12 @@ function Page({ theme, layout }: PluginSurfaceProps) {
       const targetProvider = oauthMatch ?? apiKeyMatch!;
       const providerMode = oauthMatch ? "oauth" : "apikey";
       compactTitle = providerMode === "oauth" ? (targetProvider.oauthName ?? targetProvider.name) : targetProvider.name;
+      compactIcon = <ProviderBadgeIcon providerId={targetProvider.id} hostId={host.id} theme={theme} size={15} />;
       detail = (
         <RuntimeProviderDetail
           key={`${providerMode}:${targetProvider.id}`}
           theme={theme}
+          hostId={host.id}
           mode={providerMode}
           provider={targetProvider}
           catalog={runtime}
@@ -707,11 +721,13 @@ function Page({ theme, layout }: PluginSurfaceProps) {
       const { providerName, providerEntry, index, total, model } = cmodelMatch;
       const mId = typeof model.id === "string" ? model.id : "";
       compactTitle = mId || `模型 #${index + 1}`;
+      compactIcon = <ProviderBadgeIcon providerId={providerName} hostId={host.id} theme={theme} size={15} />;
       const isDef = (settings.defaultProvider ?? (project ? global.defaultProvider : undefined)) === providerName && (settings.defaultModel ?? (project ? global.defaultModel : undefined)) === mId;
       detail = (
         <CustomModelDetail
           key={selection}
           theme={theme}
+          hostId={host.id}
           providerName={providerName}
           model={model}
           index={index}
@@ -746,10 +762,12 @@ function Page({ theme, layout }: PluginSurfaceProps) {
     } else if (customMatch) {
       const [pName, pEntry] = customMatch;
       compactTitle = (typeof pEntry.name === "string" && pEntry.name) || pName;
+      compactIcon = <ProviderBadgeIcon providerId={pName} hostId={host.id} theme={theme} size={15} />;
       detail = (
         <CustomProviderDetail
           key={pName}
           theme={theme}
+          hostId={host.id}
           name={pName}
           entry={pEntry}
           raw={JSON.stringify(pEntry, null, 2)}
@@ -1522,6 +1540,7 @@ function Page({ theme, layout }: PluginSurfaceProps) {
           compact={layout.compact}
           inDetail={inDetail}
           backLabel={compactTitle}
+          backIcon={compactIcon}
           onBack={() => { if (!blocked && stageEntity()) setInDetail(false); }}
           tools={tools}
           list={list}
@@ -1622,6 +1641,7 @@ function Page({ theme, layout }: PluginSurfaceProps) {
       <AddProviderPicker
         open={providerPickerOpen}
         theme={theme}
+        hostId={host.id}
         providers={allRuntimeProviders}
         onClose={() => setProviderPickerOpen(false)}
         onAddCustom={addCustomProvider}

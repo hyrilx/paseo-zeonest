@@ -221,12 +221,14 @@ export function SectionCard({
   theme,
   title,
   subtitle,
+  leading,
   action,
   children,
 }: {
   theme: Theme;
   title?: string;
   subtitle?: string;
+  leading?: ReactNode;
   action?: ReactNode;
   children: ReactNode;
 }) {
@@ -244,9 +246,12 @@ export function SectionCard({
     >
       {(title || action) && (
         <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-          <View style={{ flex: 1, minWidth: 120, gap: 2 }}>
-            {title && <Text style={{ color: c.foreground, fontSize: 14, fontWeight: "600" }}>{title}</Text>}
-            {subtitle && <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{subtitle}</Text>}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 120 }}>
+            {leading}
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              {title && <Text style={{ color: c.foreground, fontSize: 14, fontWeight: "600" }}>{title}</Text>}
+              {subtitle && <Text style={{ color: c.foregroundMuted, fontSize: 12, lineHeight: 17 }}>{subtitle}</Text>}
+            </View>
           </View>
           {action}
         </View>

@@ -33,7 +33,7 @@ const compiled = await build({
              const component = name => props => React.createElement(name, props, props.children);
              export const Linking = { openURL: async () => {} };
              export const Text = component('Text'), View = component('View'), Pressable = component('Pressable'), TextInput = component('TextInput'), ScrollView = component('ScrollView');
-             export const Icon = component('Icon'), Markdown = component('Markdown');
+             export const Icon = component('Icon'), ProviderIcon = component('ProviderIcon'), Markdown = component('Markdown');
              export const SettingsAction = component('SettingsAction'), SettingsCard = component('SettingsCard'), SettingsInput = component('SettingsInput'), SettingsRow = component('SettingsRow'), SettingsSection = component('SettingsSection'), SettingsSelect = component('SettingsSelect'), SettingsSwitch = component('SettingsSwitch');
              export const Modal = props => props.open ? React.createElement('Modal', props, props.children) : null;
              Modal.Content = component('ModalContent');`,
@@ -80,7 +80,10 @@ function runtimeFixture(): RuntimeCatalog {
     allProviders: [
       { id: "openai", name: "OpenAI", hasOAuth: true, oauthName: "ChatGPT Plus/Pro", oauthConnected: true, hasApiKey: true, apiKeyConfigured: false, modelCount: 2 },
       { id: "anthropic", name: "Anthropic", hasOAuth: true, oauthName: "Anthropic (Claude Pro/Max)", oauthConnected: false, hasApiKey: true, apiKeyConfigured: true, apiKeySource: "stored", modelCount: 1 },
+      { id: "google-gemini-cli", name: "Google Gemini", hasOAuth: true, oauthName: "Google Gemini CLI", oauthConnected: false, hasApiKey: true, apiKeyConfigured: false, modelCount: 4 },
       { id: "openrouter", name: "OpenRouter", hasOAuth: false, oauthConnected: false, hasApiKey: true, apiKeyConfigured: false, modelCount: 120 },
+      { id: "groq", name: "Groq", hasOAuth: false, oauthConnected: false, hasApiKey: true, apiKeyConfigured: false, modelCount: 12 },
+      { id: "llama.cpp", name: "llama.cpp", hasOAuth: false, oauthConnected: false, hasApiKey: true, apiKeyConfigured: false, modelCount: 0 },
     ],
     models: [
       { provider: "openai", id: "gpt-5.4", name: "GPT-5.4", context: "200000", contextWindow: 200000, maxOutput: "16384", reasoning: true, images: true },
@@ -235,6 +238,75 @@ test("auto-loads runtime catalog, shows connected OAuth/API Key providers, AddPr
   assert.ok(providers["custom-provider"].models.some((m: { id: string }) => m.id === "disc-1"));
   assert.equal(calls.filter((call) => call.method === "commit").length, 0, "diff modal requires explicit confirmation");
   assert.ok(root.root.findAll((node) => String(node.type) === "Modal").length > 0);
+});
+
+test("renders native ProviderIcon across sidebar, detail headings, model inventory, add-provider picker, and compact navigation with fallbacks", async (t) => {
+  const { root, host } = await mount(t, {
+    configure(state) {
+      const modelsDoc = state.documents.find((d) => d.kind === "models")!;
+      modelsDoc.text = JSON.stringify({
+        providers: {
+          "custom-proxy": { api: "openai-completions", baseUrl: "https://proxy.example/v1", models: [{ id: "my-model" }] },
+          mistral: { api: "openai-completions", baseUrl: "https://api.mistral.ai/v1", models: [{ id: "mistral-large" }] },
+        },
+      });
+    },
+  });
+
+  const providerIcons = () => root.root.findAll((node) => String(node.type) === "ProviderIcon");
+  const initialIcons = providerIcons();
+  assert.ok(initialIcons.some((n) => n.props.provider === "codex" && n.props.hostId === "h1" && n.props.size === 15), "openai OAuth row uses codex ProviderIcon with hostId");
+  assert.ok(initialIcons.some((n) => n.props.provider === "claude" && n.props.hostId === "h1" && n.props.size === 15), "anthropic API Key row uses claude ProviderIcon with hostId");
+  assert.ok(initialIcons.some((n) => n.props.provider === "mistral-vibe" && n.props.hostId === "h1" && n.props.size === 15), "custom provider named mistral maps to mistral-vibe ProviderIcon");
+
+  // Unknown custom provider falls back cleanly to Cpu Icon inside its row
+  const customRow = host("Pressable", "custom-proxy");
+  assert.ok(customRow.findAll((n) => String(n.type) === "Icon" && n.props.name === "Cpu").length > 0, "unmapped custom provider uses Cpu fallback icon");
+
+  // Selecting OAuth provider renders framed ProviderIcon in detail header and highlights sidebar icon with accent color
+  await act(async () => host("Pressable", "ChatGPT Plus/Pro").props.onPress());
+  assert.ok(providerIcons().some((n) => n.props.provider === "codex" && n.props.size === 15 && n.props.color === theme.colors.accent), "active sidebar provider icon uses accent color");
+  assert.ok(providerIcons().some((n) => n.props.provider === "codex" && n.props.size === 20 && n.props.hostId === "h1" && n.props.color === theme.colors.foreground), "provider detail heading renders 20px ProviderIcon");
+
+  // Selecting custom model renders provider icon in model detail heading
+  await act(async () => host("Pressable", "mistral-large").props.onPress());
+  assert.ok(providerIcons().some((n) => n.props.provider === "mistral-vibe" && n.props.size === 18 && n.props.hostId === "h1"), "custom model detail heading renders provider icon");
+
+  // Model inventory renders ProviderIcon in provider group headers and selected model card
+  await act(async () => host("Pressable", "全部可用模型").props.onPress());
+  assert.ok(providerIcons().some((n) => n.props.provider === "codex" && n.props.size === 14), "model inventory group header renders 14px ProviderIcon");
+  await act(async () => host("Pressable", "gpt-5.4").props.onPress());
+  assert.ok(providerIcons().some((n) => n.props.provider === "codex" && n.props.size === 18), "selected model card renders 18px ProviderIcon");
+
+  // AddProviderPicker shows mapped ProviderIcons alongside semantic fallback Icons
+  await act(async () => host("Pressable", "添加供应商").props.onPress());
+  const pickerIcons = providerIcons();
+  assert.ok(pickerIcons.some((n) => n.props.provider === "claude" && n.props.size === 18 && n.props.hostId === "h1"), "picker OAuth card renders claude ProviderIcon");
+  assert.ok(pickerIcons.some((n) => n.props.provider === "gemini" && n.props.size === 18 && n.props.hostId === "h1"), "picker google-gemini-cli card renders gemini ProviderIcon");
+  const openRouterCard = host("Pressable", "配置 API Key OpenRouter");
+  assert.ok(openRouterCard.findAll((n) => String(n.type) === "Icon" && n.props.name === "Globe").length > 0, "openrouter uses Globe fallback icon");
+  const llamaCard = host("Pressable", "配置 API Key llama.cpp");
+  assert.ok(llamaCard.findAll((n) => String(n.type) === "Icon" && n.props.name === "Server").length > 0, "llama.cpp uses Server fallback icon");
+  const groqCard = host("Pressable", "配置 API Key Groq");
+  assert.ok(groqCard.findAll((n) => String(n.type) === "Icon" && n.props.name === "Cpu").length > 0, "groq uses Cpu fallback icon");
+});
+
+test("compact layout displays provider icon in detail navigation bar and returns cleanly to list", async (t) => {
+  const { root, host } = await mount(t, { compact: true });
+  const providerIcons = () => root.root.findAll((node) => String(node.type) === "ProviderIcon");
+
+  // Compact list initially shows sidebar rows with icons
+  assert.ok(providerIcons().some((n) => n.props.provider === "claude" && n.props.size === 15), "compact list shows provider icon");
+
+  // Enter Anthropic detail in compact two-level navigation
+  await act(async () => host("Pressable", "Anthropic").props.onPress());
+  const detailIcons = providerIcons().filter((n) => n.props.provider === "claude");
+  assert.ok(detailIcons.some((n) => n.props.size === 15 && n.props.hostId === "h1"), "compact back bar renders 15px ProviderIcon");
+  assert.ok(detailIcons.some((n) => n.props.size === 20 && n.props.hostId === "h1"), "compact detail heading renders 20px ProviderIcon");
+
+  // Return to list
+  await act(async () => host("Pressable", "返回列表").props.onPress());
+  assert.ok(host("Pressable", "ChatGPT Plus/Pro"), "returns cleanly to compact sidebar list");
 });
 
 test("general tab manages built-in tools presets and queue modes, and drafts survive across tabs", async (t) => {
