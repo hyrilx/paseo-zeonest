@@ -2,7 +2,7 @@
 
 ## 环境与依赖
 
-要求 Node.js 22+、npm 和 Paseo 0.15.4+。执行 `npm ci --ignore-scripts` 安装锁定开发依赖。SDK 固定为 `@getpaseo/plugin@0.15.4`，不能用在线文档里的新 API 替代该版本类型。
+要求 Node.js 22+、npm 和 Paseo 0.19.0+。执行 `npm ci --ignore-scripts` 安装锁定开发依赖。SDK 固定为 `@getpaseo/plugin@0.19.0`，不能用在线文档里的新 API 替代该版本类型。
 
 宿主提供 SDK、React、React Native、TanStack Query 与 Zod，保持 external。可静态打包的普通第三方库与开发工具一并维护在根 `devDependencies` 与 `package-lock.json` 中，构建时由 esbuild 静态打入对应端 bundle，不保留悬空的 npm 导入，因此预构建包无需 `node_modules`。若未来确需无法打包的原生模块、外部运行资源或独立安装步骤，须另行决定和验证，不暗中改变安装模型。
 
@@ -48,12 +48,12 @@
 
 ## 源码安装与预构建包
 
-Paseo 0.15.4 支持 manifest `build` 的 argv 数组，准备命令与目录归属以固定版本源码为准：
+Paseo 0.19.0 支持 manifest `build` 的 argv 数组，准备命令与目录归属以固定版本源码为准：
 
-- [manifest](https://github.com/getpaseo/paseo/blob/v0.15.4/packages/server/src/server/plugins/manifest.ts)
-- [准备命令执行](https://github.com/getpaseo/paseo/blob/v0.15.4/packages/server/src/server/plugins/preparation-build.ts)
-- [宿主编译器](https://github.com/getpaseo/paseo/blob/v0.15.4/packages/server/src/server/plugins/compiler-build.ts)
-- [宿主模块](https://github.com/getpaseo/paseo/blob/v0.15.4/packages/server/src/server/plugins/plugin-sdk-specifiers.ts)
+- [manifest](https://github.com/getpaseo/paseo/blob/v0.19.0/packages/server/src/server/plugins/manifest.ts)
+- [准备命令执行](https://github.com/getpaseo/paseo/blob/v0.19.0/packages/server/src/server/plugins/preparation-build.ts)
+- [宿主编译器](https://github.com/getpaseo/paseo/blob/v0.19.0/packages/server/src/server/plugins/compiler-build.ts)
+- [宿主模块](https://github.com/getpaseo/paseo/blob/v0.19.0/packages/server/src/server/plugins/plugin-sdk-specifiers.ts)
 
 仓库的 manifest 声明：
 

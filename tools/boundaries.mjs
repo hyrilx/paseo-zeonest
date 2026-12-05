@@ -4,7 +4,7 @@ import { isBuiltin } from "node:module";
 import path from "node:path";
 import ts from "typescript";
 
-// Paseo v0.15.4 plugin-sdk-specifiers.ts / compiler-esbuild.ts, not the latest docs.
+// Paseo v0.19.0 plugin-sdk-specifiers.ts / compiler-esbuild.ts / compiler-build.ts.
 const clientSdk = ["@getpaseo/plugin/client", "@getpaseo/plugin/client/ui", "@getpaseo/plugin/client/react-native"];
 const serverSdk = ["@getpaseo/plugin/server", "@getpaseo/plugin/server/provider", "@getpaseo/plugin/server/usage", "@getpaseo/plugin/server/acp"];
 export const sdkModules = ["@getpaseo/plugin", ...clientSdk, ...serverSdk];

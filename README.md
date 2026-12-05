@@ -27,7 +27,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 
 ## 安装与使用
 
-需要 Paseo 客户端与 daemon 0.15.4+。
+需要 Paseo 客户端与 daemon 0.19.0+。
 
 插件服务端以 daemon 用户权限运行，可访问文件、进程、凭据和网络。在目标宿主的 **Settings → Plugins** 安装本目录，或运行：
 
@@ -57,7 +57,7 @@ paseo plugin logs zeonest
 
 ## 开发
 
-需要 Node.js 22+ 和 npm，Paseo SDK 固定为 `@getpaseo/plugin@0.15.4`。
+需要 Node.js 22+ 和 npm，Paseo SDK 固定为 `@getpaseo/plugin@0.19.0`。
 
 ```bash
 npm ci --ignore-scripts

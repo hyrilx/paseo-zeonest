@@ -4,6 +4,7 @@ import {
   type PluginClientContribution,
   type PluginCommandCenterItemContribution,
   type PluginClientSlashCommandContribution,
+  type PluginNotificationOpenHandler,
   type PluginSettingsScreenContribution,
   type PluginSidebarItemProps,
   type PluginSurfaceProps,
@@ -56,6 +57,7 @@ function createFeatureClient(
     openSettings: PluginClientContext["openSettings"];
     addCommandCenterItem: PluginClientContext["addCommandCenterItem"];
     addSlashCommand: PluginClientContext["addSlashCommand"];
+    onNotificationOpen: PluginClientContext["onNotificationOpen"];
   },
 ): PluginClientContext {
   return new Proxy(client, {
@@ -65,6 +67,7 @@ function createFeatureClient(
       if (prop === "openSettings") return overrides.openSettings;
       if (prop === "addCommandCenterItem") return overrides.addCommandCenterItem;
       if (prop === "addSlashCommand") return overrides.addSlashCommand;
+      if (prop === "onNotificationOpen") return overrides.onNotificationOpen;
       const value = Reflect.get(target, prop, receiver);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -147,6 +150,15 @@ export function contributeShell(
     } as PluginClientSlashCommandContribution<PluginText>);
   }
 
+  function wrapNotificationOpen(handler: PluginNotificationOpenHandler) {
+    return client.onNotificationOpen((context) =>
+      handler({
+        ...context,
+        openSettings: openFeatureOrHostSettings,
+      }),
+    );
+  }
+
   let startupPromise: Promise<void> | null = null;
   function startClientRuntime(): Promise<void> {
     if (lifetime.closed) return Promise.resolve();
@@ -194,6 +206,7 @@ export function contributeShell(
           openSettings: openFeatureOrHostSettings,
           addCommandCenterItem: wrapCommandCenterItem,
           addSlashCommand: wrapSlashCommand,
+          onNotificationOpen: wrapNotificationOpen,
         });
         try {
           lifetime.add(contribute(featureClient));
