@@ -1,4 +1,4 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const adapter = z.enum(["npm", "pnpm", "cargo", "cmake", "tauri", "gradle", "xcode"]);
@@ -41,6 +41,9 @@ const submitted = z.discriminatedUnion("kind", [
 function rpc<I extends z.ZodType, O extends z.ZodType>(name: string, input: I, output: O) {
   return defineRpc({ name: `zeonest.build-workbench.${name}`, input, output });
 }
+function subscription<I extends z.ZodType, E extends z.ZodType>(name: string, input: I, event: E) {
+  return defineSubscription({ name: `zeonest.build-workbench.${name}`, input, event });
+}
 export const discover = rpc("discover", scope, z.object({ targets: z.array(target), notices: z.array(z.string()), configurations: z.array(saved) }));
 export const tools = rpc("tools", scope.extend({ target: targetKey }), z.object({ candidates: z.array(candidate), requirement: z.string(), issues: z.array(z.string()), selected: toolId.optional() }));
 export const selectTool = rpc("select-tool", scope.extend({ target: targetKey, tool: toolId }), z.object({ selected: toolId }));
@@ -58,6 +61,42 @@ export const list = rpc("list", scope, z.array(run));
 export const detail = rpc("detail", runInput.extend({ cursor: z.number().int().nonnegative() }), z.object({
   run, rows: z.array(log), cursor: z.number().int(), truncated: z.boolean(), artifacts: z.array(artifact), artifactsLimited: z.boolean(),
 }));
+export const runsEvent = z.object({
+  kind: z.literal("snapshot"),
+  runs: z.array(run),
+});
+export const runEvent = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("snapshot"),
+    run,
+    rows: z.array(log),
+    cursor: z.number().int().nonnegative(),
+    truncated: z.boolean(),
+    artifacts: z.array(artifact),
+    artifactsLimited: z.boolean(),
+  }),
+  z.object({
+    kind: z.literal("append"),
+    rows: z.array(log),
+    cursor: z.number().int().nonnegative(),
+    truncated: z.boolean(),
+  }),
+  z.object({
+    kind: z.literal("state"),
+    run,
+    artifacts: z.array(artifact),
+    artifactsLimited: z.boolean(),
+  }),
+]);
+export const watchRuns = subscription("runs", scope, runsEvent);
+export const watchRun = subscription("run", runInput, runEvent);
+
+export const NOTIFICATION_KIND = "build-workbench-run" as const;
+export const notificationData = z.object({
+  kind: z.literal(NOTIFICATION_KIND),
+  workspaceId: scope.shape.workspaceId,
+  runId: z.uuid(),
+});
 
 export type Adapter = z.infer<typeof adapter>;
 export type TargetKey = z.infer<typeof targetKey>;
@@ -69,6 +108,10 @@ export type Command = z.infer<typeof command>;
 export type Run = z.infer<typeof run>;
 export type Artifact = z.infer<typeof artifact>;
 export type Log = z.infer<typeof log>;
+export type RunsEvent = z.infer<typeof runsEvent>;
+export type RunEvent = z.infer<typeof runEvent>;
+export type NotificationData = z.infer<typeof notificationData>;
 export const targetId = ({ adapter, project, name }: TargetKey) => JSON.stringify([adapter, project, name]);
 export const live = (s: Run["status"]) => s === "queued" || s === "running" || s === "stopping";
 export const retryable = (s: Run["status"]) => s === "failed" || s === "stopped" || s === "interrupted";
+export const terminal = (r: Pick<Run, "status" | "endedAt">) => r.endedAt !== undefined || (!live(r.status) && r.status !== "interrupted");

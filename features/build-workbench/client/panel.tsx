@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { TextInput } from "react-native";
-import { useRpc } from "@getpaseo/plugin/client";
-import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { useRpc, useSubscription } from "@getpaseo/plugin/client";
+import type { PluginSubscriptionState, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Icon, Loading } from "@getpaseo/plugin/client/ui";
 import { formatArguments, parseArguments } from "../shared/arguments";
 import * as rpc from "../shared/contracts";
 import type { Candidate, Command, Configuration, Run, Saved, Target } from "../shared/contracts";
+import { subscribeRunFocus } from "./focus-store";
 import { Badge, Button, Caption, Choice, Code, CommandPreview, Field, Heading, Notice, PaneHead, Region, Tab, Tabs, errorMessage, styles } from "./panel-ui.tsx";
 import type { Colors } from "./panel-ui.tsx";
 import { ResizeHandle, RunDock } from "./run-dock.tsx";
@@ -31,6 +32,20 @@ function optionInput(text: string) {
 }
 const blank = { options: "", artifacts: "", name: "", named: "", tool: undefined as string | undefined, optionsTouched: false };
 
+function RunsSubscription({ workspaceId, onSnapshot, onStateChange }: {
+  workspaceId: string;
+  onSnapshot(runs: Run[]): void;
+  onStateChange(state: PluginSubscriptionState): void;
+}) {
+  const state = useSubscription(rpc.watchRuns, { workspaceId }, (event) => {
+    onSnapshot(event.runs);
+  });
+  useEffect(() => {
+    onStateChange(state);
+  }, [state, onStateChange]);
+  return null;
+}
+
 export function BuildPanel(props: PluginWorkspacePanelProps) {
   return <Workbench key={JSON.stringify([props.host.id, props.workspaceId])} {...props} />;
 }
@@ -43,17 +58,17 @@ function Workbench({ workspaceId, layout, theme: { colors } }: PluginWorkspacePa
   const save = useRpc(rpc.save);
   const remove = useRpc(rpc.remove);
   const start = useRpc(rpc.start);
-  const list = useRpc(rpc.list);
   const retry = useRpc(rpc.retry);
   const stop = useRpc(rpc.stop);
   const discovery = useDiscovery(workspaceId);
   const { refresh } = discovery;
-  const [updates, updateRuns] = useState(0);
   const [runs, setRuns] = useState<Run[]>([]);
+  const [runsState, setRunsState] = useState<PluginSubscriptionState>({ status: "connecting" });
+  const [runsReconnect, setRunsReconnect] = useState(0);
   const completions = useRef(new ProbeCompletions());
   const [runId, setRunId] = useState("");
   const [detailTab, setDetailTab] = useState<DetailTab>("output");
-  const [connection, setConnection] = useState("");
+  const connection = runsState.status === "error" ? errorMessage(runsState.error) : "";
   const [selection, select] = useState("");
   const [search, setSearch] = useState("");
   const [onlyNew, showOnlyNew] = useState(false);
@@ -113,23 +128,30 @@ function Workbench({ workspaceId, layout, theme: { colors } }: PluginWorkspacePa
       || (!actual?.version ? "请先检查所选工具" : undefined)
       || (previewError ? "命令预览失败" : undefined) || (!plan ? "正在准备命令预览" : "");
 
-  useEffect(() => { if (pathError) setExpanded(true); }, [pathError]);
+  const handleRunsSnapshot = useCallback((rows: Run[]) => {
+    setRuns(rows);
+    const probes = completions.current.observe(rows);
+    if (probes.length) refresh(probes);
+  }, [refresh]);
+  const reconnectRuns = useCallback(() => {
+    setRunsState({ status: "connecting" });
+    setRunsReconnect((n) => n + 1);
+  }, []);
+  const mountedWorkspace = useRef(workspaceId);
   useEffect(() => {
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const rows = await list({ workspaceId });
-        if (cancelled) return;
-        setRuns(rows); setConnection("");
-        const probes = completions.current.observe(rows);
-        if (probes.length) refresh(probes);
-      } catch (error) { if (!cancelled) setConnection(errorMessage(error)); }
-      if (!cancelled) timer = setTimeout(poll, 1200);
-    }
-    void poll();
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [list, workspaceId, updates, refresh]);
+    if (mountedWorkspace.current === workspaceId) return;
+    mountedWorkspace.current = workspaceId;
+    completions.current = new ProbeCompletions();
+    setRuns([]);
+    setRunId("");
+    setRunsState({ status: "connecting" });
+  }, [workspaceId]);
+  useEffect(() => subscribeRunFocus(workspaceId, (targetRunId) => {
+    setRunId(targetRunId);
+    setDetailTab("output");
+    setConfirmation(undefined);
+  }), [workspaceId]);
+  useEffect(() => { if (pathError) setExpanded(true); }, [pathError]);
   useEffect(() => {
     if (!selected) return;
     let cancelled = false;
@@ -161,7 +183,7 @@ function Workbench({ workspaceId, layout, theme: { colors } }: PluginWorkspacePa
   function submitted(run: Run) {
     completions.current.watch(run);
     setRuns((rows) => [run, ...rows.filter((row) => row.id !== run.id)]);
-    setConfirmation(undefined); setRunId(run.id); setDetailTab("output"); updateRuns((x) => x + 1);
+    setConfirmation(undefined); setRunId(run.id); setDetailTab("output");
   }
   async function submit(next: Plan, id?: string) {
     const result = id ? await retry({ workspaceId, id, fingerprint: next.fingerprint })
@@ -236,6 +258,7 @@ function Workbench({ workspaceId, layout, theme: { colors } }: PluginWorkspacePa
     row.tool === configuration.tool && formatArguments(row.options) === formatArguments(configuration.options) && row.artifacts.join("\n") === artifacts.join("\n"));
 
   return <View style={[local.root, { backgroundColor: colors.surface0 }]} onLayout={({ nativeEvent: { layout: size } }) => setSize((old) => old.width === size.width && old.height === size.height ? old : { width: size.width, height: size.height })}>
+    <RunsSubscription key={`${workspaceId}:${runsReconnect}`} workspaceId={workspaceId} onSnapshot={handleRunsSnapshot} onStateChange={setRunsState} />
     <View style={[local.toolbar, tight && local.toolbarTight, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
       <View style={[styles.inline, local.breadcrumb]}>
         <Text numberOfLines={1} style={[styles.label, local.stack, { color: colors.foregroundMuted }]}>{stack}</Text>
@@ -420,8 +443,8 @@ function Workbench({ workspaceId, layout, theme: { colors } }: PluginWorkspacePa
       }} /> : null}
     <ResizeHandle colors={colors} height={dock} min={minDock} max={maxDock} set={setDockHeight} />
     <RunDock colors={colors} workspaceId={workspaceId} height={dock} navWidth={navWidth} tight={tight} runs={runs} id={runId} tab={detailTab} setTab={setDetailTab}
-      update={updates} connection={connection} busy={!action} select={(id) => { if (!lock.current) { setRunId(id); setConfirmation(undefined); } }} retry={retryRun}
-      stop={() => perform(async () => { await stop({ workspaceId, id: runId }); updateRuns((x) => x + 1); })} />
+      runsState={runsState} reconnectRuns={reconnectRuns} busy={!action} select={(id) => { if (!lock.current) { setRunId(id); setConfirmation(undefined); } }} retry={retryRun}
+      stop={() => perform(async () => { await stop({ workspaceId, id: runId }); })} />
   </View>;
 }
 

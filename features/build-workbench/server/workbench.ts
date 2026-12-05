@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
-import { adapter, artifact, live, log, retryable, run, saved, target, targetId, WORKSPACE_TARGET_LIMIT } from "../shared/contracts";
-import type { Command, Configuration, Log, Run, Saved, TargetKey } from "../shared/contracts";
+import type { PluginNotifications, PluginNotificationSendInput } from "@getpaseo/plugin/server";
+import { adapter, artifact, live, log, NOTIFICATION_KIND, retryable, run, saved, target, targetId, terminal, WORKSPACE_TARGET_LIMIT } from "../shared/contracts";
+import type { Artifact, Command, Configuration, Log, Run, Saved, TargetKey } from "../shared/contracts";
 import { changes, observe } from "./artifacts";
 import { finishCmake, prepareCmake } from "./cmake";
 import { GradleCache, type GradleScope, type NativeResult } from "./gradle-cache";
@@ -22,6 +23,9 @@ const LOG_ROWS = 512;
 const XCODE_PROBE_CHARS = 256 * 1024;
 const MAX_ACTIVE = 12;
 const MAX_RUNNING = 2;
+const DEFAULT_BATCH_MS = 35;
+const BATCH_ROWS = 32;
+const BATCH_CHARS = 16 * 1024;
 const entrySchema = z.object({ run, rows: z.array(log), cursor: z.number(), artifacts: z.array(artifact), artifactsLimited: z.boolean(),
   probeStamp: z.string().optional(), probeRoot: z.string().optional(), probeContext: z.string().optional(), probeTool: z.string().optional(),
   probeFilter: z.string().optional(), probeOptions: z.array(z.string()).optional(), probeSession: z.string().optional(), consumed: z.boolean().optional() });
@@ -29,6 +33,44 @@ const document = z.object({ sequence: z.number(), configurations: z.array(saved)
 type State = z.infer<typeof document>;
 type Entry = z.infer<typeof entrySchema>;
 export type Workspace = { id: string; root: string };
+export type WorkbenchOptions = { notifications?: PluginNotifications; batchMs?: number };
+export type RunDetailSnapshot = { run: Run; rows: Log[]; cursor: number; truncated: boolean; artifacts: Artifact[]; artifactsLimited: boolean };
+export type RunUpdate =
+  | { kind: "append"; rows: Log[]; cursor: number; truncated: boolean }
+  | { kind: "state"; run: Run; artifacts: Artifact[]; artifactsLimited: boolean };
+type RunsSubscriber = { onChange: (runs: Run[]) => void; onClose?: () => void };
+type RunSubscriber = { lastCursor: number; onUpdate: (event: RunUpdate) => void; onClose?: () => void };
+type RunChannel = { workspaceId: string; entry: Entry; subscribers: Set<RunSubscriber>; timer?: ReturnType<typeof setTimeout>; pendingRows: number; pendingChars: number };
+const runKey = (workspaceId: string, id: string) => JSON.stringify([workspaceId, id]);
+
+function formatDuration(ms: number) {
+  if (ms < 1000) return `${ms}ms`;
+  const seconds = ms / 1000;
+  if (seconds < 60) return `${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  const rem = Math.round(seconds % 60);
+  return rem ? `${minutes}m ${rem}s` : `${minutes}m`;
+}
+
+export function buildRunNotification(workspaceId: string, item: Run): PluginNotificationSendInput {
+  const verb = item.operation === "probe" ? "探测" : "构建";
+  const outcome = item.status === "success" ? "成功" : "失败";
+  const project = item.configuration.target.project === "." ? "根目录" : item.configuration.target.project;
+  const duration = item.startedAt !== undefined && item.endedAt !== undefined
+    ? formatDuration(Math.max(0, item.endedAt - item.startedAt))
+    : undefined;
+  const summary = [`#${item.sequence}`, `${item.configuration.target.adapter} · ${project}`, duration, item.result]
+    .filter(Boolean)
+    .join(" · ");
+  const body = summary.length > 240 ? `${summary.slice(0, 237)}...` : summary;
+  return {
+    title: `${verb}${outcome}：${item.configuration.target.name}`,
+    body,
+    key: `build-workbench:${item.id}:${item.status}`,
+    open: { type: "workspace", workspaceId },
+    data: { kind: NOTIFICATION_KIND, workspaceId, runId: item.id },
+  };
+}
 type NativeProbe = { adapter: "gradle" | "xcode"; stamp: string; context: string; tool: string; filter?: string; options: string[]; gradleScope?: GradleScope };
 type Plan = { command: Command; fingerprint: string; operation: Run["operation"]; steps: Invocation[]; outputs: string[]; hints: string[]; locks: string[]; configure?: { base: string; dir: string; stamp: string; tool: string };
   nativeProbe?: NativeProbe; consume?: NativeResult["consume"]; cargoReport?: { source?: string; dir: string };
@@ -79,13 +121,19 @@ export class Workbench {
   readonly #probes = new Set<OwnedProcess>();
   readonly #jobs: Job[] = [];
   readonly #states = new Map<string, State>();
+  readonly #runsSubscribers = new Map<string, Set<RunsSubscriber>>();
+  readonly #runChannels = new Map<string, RunChannel>();
   readonly #gradle: GradleCache;
+  readonly #notifications?: PluginNotifications;
+  readonly #batchMs: number;
   #active = true;
   #verificationRoot?: string;
   #closing?: Promise<void>;
 
-  constructor(private readonly data: string, private readonly environment: NodeJS.ProcessEnv = process.env) {
+  constructor(private readonly data: string, private readonly environment: NodeJS.ProcessEnv = process.env, options?: WorkbenchOptions) {
     this.#gradle = new GradleCache(join(data, "gradle-tasks"));
+    this.#notifications = options?.notifications;
+    this.#batchMs = Math.max(0, options?.batchMs ?? DEFAULT_BATCH_MS);
   }
 
   accept = () => { if (!this.#active) throw new Error("构建工作台未启用或已停止"); };
@@ -336,6 +384,172 @@ export class Workbench {
       truncated: cursor < (entry.rows[0]?.cursor ?? entry.cursor + 1) - 1 };
   }
 
+  subscribeRuns(w: Workspace, onChange: (runs: Run[]) => void, onClose?: () => void) {
+    this.accept();
+    const initial = this.list(w);
+    const subscriber: RunsSubscriber = { onChange, onClose };
+    let set = this.#runsSubscribers.get(w.id);
+    if (!set) {
+      set = new Set();
+      this.#runsSubscribers.set(w.id, set);
+    }
+    set.add(subscriber);
+    let active = true;
+    const unsubscribe = () => {
+      if (!active) return;
+      active = false;
+      const current = this.#runsSubscribers.get(w.id);
+      if (!current) return;
+      current.delete(subscriber);
+      if (current.size === 0) this.#runsSubscribers.delete(w.id);
+    };
+    return { initial, unsubscribe };
+  }
+
+  subscribeRun(w: Workspace, id: string, onUpdate: (event: RunUpdate) => void, onClose?: () => void) {
+    this.accept();
+    const entry = this.#entry(w, id);
+    const initial: RunDetailSnapshot = {
+      run: { ...entry.run },
+      rows: entry.rows.map((row) => ({ ...row })),
+      cursor: entry.cursor,
+      truncated: 0 < (entry.rows[0]?.cursor ?? entry.cursor + 1) - 1,
+      artifacts: entry.artifacts.map((item) => ({ ...item })),
+      artifactsLimited: entry.artifactsLimited,
+    };
+    if (terminal(entry.run)) {
+      return { initial, terminal: true, unsubscribe: () => {} };
+    }
+    const key = runKey(w.id, id);
+    let channel = this.#runChannels.get(key);
+    if (!channel) {
+      channel = { workspaceId: w.id, entry, subscribers: new Set(), pendingRows: 0, pendingChars: 0 };
+      this.#runChannels.set(key, channel);
+    }
+    const subscriber: RunSubscriber = { lastCursor: entry.cursor, onUpdate, onClose };
+    channel.subscribers.add(subscriber);
+    let active = true;
+    const unsubscribe = () => {
+      if (!active) return;
+      active = false;
+      const current = this.#runChannels.get(key);
+      if (!current) return;
+      current.subscribers.delete(subscriber);
+      if (current.subscribers.size === 0) {
+        if (current.timer) clearTimeout(current.timer);
+        this.#runChannels.delete(key);
+      }
+    };
+    return { initial, terminal: false, unsubscribe };
+  }
+
+  subscriberCounts() {
+    let runs = 0;
+    for (const set of this.#runsSubscribers.values()) runs += set.size;
+    let runCount = 0;
+    for (const channel of this.#runChannels.values()) runCount += channel.subscribers.size;
+    return { runs, run: runCount };
+  }
+
+  #emitRuns(workspaceId: string) {
+    const subscribers = this.#runsSubscribers.get(workspaceId);
+    if (!subscribers?.size) return;
+    const state = this.#states.get(workspaceId);
+    if (!state) return;
+    const snapshot = state.history.map((item) => ({ ...item.run }));
+    for (const sub of [...subscribers]) {
+      try { sub.onChange(snapshot.map((item) => ({ ...item }))); }
+      catch { /* Isolate subscriber callback errors from workbench state. */ }
+    }
+  }
+
+  #scheduleLogFlush(workspaceId: string, entry: Entry, addedRows: number, addedChars: number) {
+    const channel = this.#runChannels.get(runKey(workspaceId, entry.run.id));
+    if (!channel || !channel.subscribers.size) return;
+    channel.pendingRows += addedRows;
+    channel.pendingChars += addedChars;
+    if (this.#batchMs === 0 || channel.pendingRows >= BATCH_ROWS || channel.pendingChars >= BATCH_CHARS) {
+      this.#flushRunLogs(channel);
+      return;
+    }
+    if (!channel.timer) {
+      channel.timer = setTimeout(() => {
+        channel.timer = undefined;
+        this.#flushRunLogs(channel);
+      }, this.#batchMs);
+      channel.timer.unref();
+    }
+  }
+
+  #flushRunLogs(channel: RunChannel) {
+    if (channel.timer) { clearTimeout(channel.timer); channel.timer = undefined; }
+    channel.pendingRows = 0;
+    channel.pendingChars = 0;
+    const { entry } = channel;
+    const firstCursor = entry.rows[0]?.cursor ?? entry.cursor + 1;
+    for (const sub of [...channel.subscribers]) {
+      const truncated = sub.lastCursor < firstCursor - 1;
+      const rows = entry.rows.filter((row) => row.cursor > sub.lastCursor).map((row) => ({ ...row }));
+      if (!rows.length && !truncated) continue;
+      sub.lastCursor = entry.cursor;
+      try { sub.onUpdate({ kind: "append", rows, cursor: entry.cursor, truncated }); }
+      catch { /* Isolate subscriber callback errors from build execution. */ }
+    }
+  }
+
+  #emitRunState(workspaceId: string, entry: Entry, finished = false) {
+    const key = runKey(workspaceId, entry.run.id);
+    const channel = this.#runChannels.get(key);
+    if (!channel || !channel.subscribers.size) return;
+    this.#flushRunLogs(channel);
+    const subscribers = [...channel.subscribers];
+    if (finished) {
+      if (channel.timer) clearTimeout(channel.timer);
+      channel.subscribers.clear();
+      this.#runChannels.delete(key);
+    }
+    for (const sub of subscribers) {
+      try {
+        sub.onUpdate({
+          kind: "state",
+          run: { ...entry.run },
+          artifacts: entry.artifacts.map((item) => ({ ...item })),
+          artifactsLimited: entry.artifactsLimited,
+        });
+      } catch { /* Isolate subscriber callback errors. */ }
+    }
+  }
+
+  #closeSubscribers() {
+    const callbacks: Array<() => void> = [];
+    for (const set of this.#runsSubscribers.values()) {
+      for (const sub of set) if (sub.onClose) callbacks.push(sub.onClose);
+    }
+    this.#runsSubscribers.clear();
+    for (const channel of this.#runChannels.values()) {
+      if (channel.timer) clearTimeout(channel.timer);
+      for (const sub of channel.subscribers) if (sub.onClose) callbacks.push(sub.onClose);
+      channel.subscribers.clear();
+    }
+    this.#runChannels.clear();
+    for (const callback of callbacks) {
+      try { callback(); } catch { /* Ignore teardown callback errors. */ }
+    }
+  }
+
+  #notifyFinished(workspaceId: string, item: Run) {
+    if (!this.#active || !this.#notifications) return;
+    if (item.status !== "success" && item.status !== "failed") return;
+    const payload = buildRunNotification(workspaceId, item);
+    try {
+      void Promise.resolve(this.#notifications.send(payload)).catch(() => {
+        // Notification failures must never affect build task state.
+      });
+    } catch {
+      // Ignore synchronous errors from host notification transport.
+    }
+  }
+
   start(w: Workspace, configuration: Configuration, expected: string) {
     return this.#submit(w, configuration, expected);
   }
@@ -359,6 +573,7 @@ export class Workbench {
     catch (e) { state.history = old; throw e; }
     this.#jobs.push({ workspace: w, plan, entry });
     this.#pump();
+    if (entry.run.status === "queued") this.#emitRuns(w.id);
     return { kind: "started" as const, run: { ...entry.run } };
   }
   retry(w: Workspace, id: string, fingerprint?: string, previewOnly = false) {
@@ -386,6 +601,8 @@ export class Workbench {
         job.before = observe(job.workspace.root, job.plan.outputs);
         Object.assign(job.entry.run, { status: "running", startedAt: Date.now() });
         this.#checkpoint(job);
+        this.#emitRunState(job.workspace.id, job.entry);
+        this.#emitRuns(job.workspace.id);
         this.#step(job, current.steps, 0);
         running.push(job);
       } catch (e) { this.#finish(job, "failed", (e as Error).message); }
@@ -407,6 +624,8 @@ export class Workbench {
       invocation = refreshed.steps.at(-1)!;
       job.entry.run.command = { ...refreshed.command, preparation: job.plan.command.preparation };
       this.#checkpoint(job);
+      this.#emitRunState(job.workspace.id, job.entry);
+      this.#emitRuns(job.workspace.id);
     }
     const phase = preparing ? "准备依赖" : job.entry.run.configuration.target.name;
     const relativeCwd = preparing ? job.plan.command.preparation![index]!.cwd : job.plan.command.cwd;
@@ -489,18 +708,21 @@ export class Workbench {
     if (!text) return;
     // Render as text, not terminal control sequences. StringDecoder preserves UTF-8 across pipe reads.
     text = text.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/gu, "");
+    const beforeCursor = entry.cursor;
     for (let offset = 0; offset < text.length; offset += 2048) entry.rows.push({ cursor: ++entry.cursor, stream, text: text.slice(offset, offset + 2048) });
+    const addedRows = entry.cursor - beforeCursor;
     let size = entry.rows.reduce((total, row) => total + row.text.length, 0);
     while (entry.rows.length > LOG_ROWS || size > LOG_CHARS) size -= entry.rows.shift()?.text.length ?? 0;
     if (!job.flush) job.flush = setTimeout(() => { job.flush = undefined; this.#checkpoint(job); }, 500);
+    if (addedRows > 0) this.#scheduleLogFlush(job.workspace.id, entry, addedRows, text.length);
   }
   #sameRoot(root: string) {
     try { return workspaceRoot(root) === root; }
     catch { return false; }
   }
   #finish(job: Job, status: Run["status"], result: string) {
-    if (job.flush) clearTimeout(job.flush);
-    if (job.stopTimer) clearTimeout(job.stopTimer);
+    if (job.flush) { clearTimeout(job.flush); job.flush = undefined; }
+    if (job.stopTimer) { clearTimeout(job.stopTimer); job.stopTimer = undefined; }
     if (job.before && !this.#sameRoot(job.workspace.root)) job.entry.artifactsLimited = true;
     else if (job.before) {
       const found = changes(job.before, observe(job.workspace.root, job.plan.outputs));
@@ -516,7 +738,11 @@ export class Workbench {
     }
     Object.assign(job.entry.run, { status, result, endedAt: Date.now() });
     this.#checkpoint(job);
-    this.#jobs.splice(this.#jobs.indexOf(job), 1);
+    const jobIndex = this.#jobs.indexOf(job);
+    if (jobIndex >= 0) this.#jobs.splice(jobIndex, 1);
+    this.#emitRunState(job.workspace.id, job.entry, true);
+    this.#emitRuns(job.workspace.id);
+    this.#notifyFinished(job.workspace.id, { ...job.entry.run });
   }
   stop(w: Workspace, id: string) {
     const entry = this.#entry(w, id);
@@ -534,14 +760,19 @@ export class Workbench {
       job.stopTimer = setTimeout(() => {
         Object.assign(job.entry.run, { status: "interrupted", result: "未能确认进程组退出；暂不释放输出占用" });
         this.#checkpoint(job);
+        this.#emitRunState(job.workspace.id, job.entry);
+        this.#emitRuns(job.workspace.id);
       }, 5000);
       job.stopTimer.unref();
       this.#checkpoint(job);
+      this.#emitRunState(job.workspace.id, job.entry);
+      this.#emitRuns(job.workspace.id);
     }
   }
   close() {
     if (this.#closing) return this.#closing;
     this.#active = false;
+    this.#closeSubscribers();
     for (const job of [...this.#jobs]) this.#stop(job);
     for (const probe of this.#probes) probe.stop();
     const settling = [...this.#probes, ...this.#jobs.flatMap((job) => job.process ? [job.process] : [])];
