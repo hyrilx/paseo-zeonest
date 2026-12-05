@@ -11,7 +11,7 @@ import { updateReadme } from "../tools/readme.mjs";
 test("clean source preparation and a dependency-free packed install use the same manifest safely", { timeout: 120_000 }, async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "zeonest-package-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  for (const file of ["package.json", "package-lock.json", "paseo-plugin.json", "README.md", "OVERVIEW.md", "tools", "shell", "kit", "features", "tsconfig.json", "index.client.tsx", "index.server.ts"]) {
+  for (const file of ["package.json", "package-lock.json", "paseo-plugin.json", "README.md", "OVERVIEW.md", "assets", "tools", "shell", "kit", "features", "tsconfig.json", "index.client.tsx", "index.server.ts"]) {
     await cp(path.join(projectRoot, file), path.join(root, file), { recursive: true });
   }
   const readme = path.join(root, "README.md");
@@ -25,7 +25,7 @@ test("clean source preparation and a dependency-free packed install use the same
   assert.equal(await updateReadme(root, { check: true }), false);
   const packed = JSON.parse(execFileSync("npm", ["pack", "--ignore-scripts", "--json"], { cwd: root, env, encoding: "utf8" }))[0];
   assert.deepEqual(packed.files.map((file: { path: string }) => file.path).sort(), [
-    "OVERVIEW.md", "README.md", "client/bundle.d.ts", "client/bundle.js", "index.client.tsx", "index.server.ts",
+    "OVERVIEW.md", "README.md", "assets/icon.png", "client/bundle.d.ts", "client/bundle.js", "index.client.tsx", "index.server.ts",
     "package.json", "paseo-plugin.json", "server/bundle.d.ts", "server/bundle.js", "tools/prepare.mjs",
   ].sort());
   execFileSync("tar", ["-xzf", path.join(root, packed.filename), "-C", root]);
@@ -35,6 +35,10 @@ test("clean source preparation and a dependency-free packed install use the same
   assert.equal((await readdir(unpacked)).includes("kit"), false);
   // The prebuilt branch must not invoke npm or call source-only tools/lifecycle scripts.
   const runtimeManifest = JSON.parse(await readFile(path.join(unpacked, "paseo-plugin.json"), "utf8"));
+  assert.equal(runtimeManifest.icon, "assets/icon.png");
+  const iconBytes = await readFile(path.join(unpacked, runtimeManifest.icon));
+  assert.deepEqual([...iconBytes.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.ok(iconBytes.byteLength > 0 && iconBytes.byteLength <= 256 * 1024);
   for (const [binary, ...args] of runtimeManifest.build) {
     const output = execFileSync(binary, args, { cwd: unpacked, env, encoding: "utf8" });
     assert.match(output, /no dependency installation required/);

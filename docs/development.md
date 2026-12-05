@@ -68,7 +68,7 @@ Paseo 0.15.4 支持 manifest `build` 的 argv 数组，准备命令与目录归�
 
 `npm pack` 的 prepack 也使用这个准备入口。使用 `--ignore-scripts` 做 dry-run 时必须先 build/check，不能把旧产物当成新版本。
 
-运行包白名单为 manifest、README、OVERVIEW、两个固定入口、两个 bundle 及其原生类型声明，以及 `tools/prepare.mjs`。不包含 `shell/`、`kit/`、`features/` 手写源码、测试、fixtures、其余开发工具、skills 或 docs。
+运行包白名单为 manifest、README、OVERVIEW、插件图标（`assets/icon.png`）、两个固定入口、两个 bundle 及其原生类型声明，以及 `tools/prepare.mjs`。不包含 `shell/`、`kit/`、`features/` 手写源码、原始 SVG（`assets/icon.svg`）、测试、fixtures、其余开发工具、skills 或 docs。
 
 ## 自动化覆盖
 
