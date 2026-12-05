@@ -42,6 +42,8 @@ test("closing with a pending checkbox saves Markdown and a new client reopens it
   assert.equal(text(right), stored.markdown);
   assert.deepEqual(taskMarkers(text(right)).map(({ checked }) => checked), [true]);
   assert.equal(right.get().hasContent, true);
+  assert.equal(right.get().todoTotal, 1);
+  assert.equal(right.get().todoDone, 1);
 });
 
 test("a clean reopened note reads the newest saved revision; a stale deferred read cannot replace it", async (t) => {
@@ -58,6 +60,31 @@ test("a clean reopened note reads the newest saved revision; a stale deferred re
   old.resolve(saved("迟到的 A")); await old.promise;
   assert.equal(text(a), "A"); assert.equal(text(b), "B");
   close(); a.mount(); await ready(a); assert.equal(text(a), "重新打开");
+});
+
+test("remote update auto-syncs clean open note without losing local draft when dirty", async (t) => {
+  let serverNote = saved("初始版本");
+  const note = create(t, "a", {
+    read: async () => serverNote,
+    save: async (): Promise<SaveResult> => ({ status: "saved", note: serverNote }),
+  });
+  note.mount();
+  await ready(note);
+  assert.equal(text(note), "初始版本");
+
+  serverNote = saved("- [ ] 另一端写入的待办");
+  note.applyRemoteUpdate({ revision: serverNote.revision, hasContent: true, todoTotal: 1, todoDone: 0 });
+  await until(note, (state) => state.markdown === serverNote.markdown);
+  assert.equal(note.get().todoTotal, 1);
+
+  // Dirty note must NOT be overwritten by remote update.
+  edit(note, "本地未保存草稿");
+  const remote2 = saved("远端又更新了");
+  serverNote = remote2;
+  note.applyRemoteUpdate({ revision: remote2.revision, hasContent: true, pinned: true });
+  await Promise.resolve();
+  assert.equal(text(note), "本地未保存草稿");
+  assert.equal(note.get().pinned, true);
 });
 
 test("a late save and the immediate follow-up after close never write into the next conversation", async (t) => {

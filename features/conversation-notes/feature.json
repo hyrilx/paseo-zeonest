@@ -1,8 +1,8 @@
 {
   "id": "conversation-notes",
   "name": "会话笔记",
-  "description": "在对话旁随手记录，在侧边栏集中查看全局笔记和会话笔记。",
-  "version": "0.2.3",
+  "description": "在对话旁浮窗或侧栏随手记录 Markdown 与待办，在笔记中心集中管理全局与会话笔记，支持全文搜索、置顶、分栏预览与跨端实时同步。",
+  "version": "0.3.0",
   "tags": [
     "效率",
     "笔记"

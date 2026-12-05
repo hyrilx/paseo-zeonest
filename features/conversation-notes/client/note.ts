@@ -1,16 +1,39 @@
 import { MAX_NOTE_LENGTH, type Note, type NoteUpdate, type SaveInput, type SaveResult } from "../shared/contracts";
+import { countTasks } from "../shared/snippet";
 
 interface NoteTransport {
   read(): Promise<Note>;
   save(input: NoteUpdate): Promise<SaveResult>;
 }
-type Status = "loading" | "load-error" | "ready" | "pending" | "saving" | "save-error" | "too-long" | "conflict";
-interface Snapshot {
-  status: Status;
+
+export type NoteStatus = "loading" | "load-error" | "ready" | "pending" | "saving" | "save-error" | "too-long" | "conflict";
+
+export interface NoteSnapshot {
+  status: NoteStatus;
   markdown: string;
   hasContent: boolean;
   hasDraft: boolean;
   conflict: Note | null;
+  timestamps: { createdAt: number; updatedAt: number } | null;
+  pinned: boolean;
+  todoTotal: number;
+  todoDone: number;
+}
+
+export interface PresencePatch {
+  hasContent: boolean;
+  todoTotal?: number;
+  todoDone?: number;
+  pinned?: boolean;
+}
+
+export interface RemoteUpdate {
+  revision: string | null;
+  hasContent: boolean;
+  todoTotal?: number;
+  todoDone?: number;
+  pinned?: boolean;
+  timestamps?: { createdAt: number; updatedAt: number } | null;
 }
 
 export function createSessionNote(sessionId: string, transport: {
@@ -22,7 +45,17 @@ export function createSessionNote(sessionId: string, transport: {
 
 export function createNote(transport: NoteTransport, delay = 600) {
   const listeners = new Set<() => void>();
-  let snapshot: Snapshot = { status: "loading", markdown: "", hasContent: false, hasDraft: false, conflict: null };
+  let snapshot: NoteSnapshot = {
+    status: "loading",
+    markdown: "",
+    hasContent: false,
+    hasDraft: false,
+    conflict: null,
+    timestamps: null,
+    pinned: false,
+    todoTotal: 0,
+    todoDone: 0,
+  };
   let base: Note | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let saving: Promise<void> | undefined;
@@ -32,52 +65,69 @@ export function createNote(transport: NoteTransport, delay = 600) {
   let mounts = 0;
   let disposed = false;
 
-  function publish(patch: Partial<Snapshot>) {
+  function publish(patch: Partial<NoteSnapshot>) {
     snapshot = { ...snapshot, ...patch };
     for (const listener of listeners) listener();
   }
+
   function receive(note: Note) {
     base = note;
     loaded = true;
     saveUnconfirmed = false;
-    publish({ status: "ready", markdown: note.markdown,
-      hasContent: !!note.markdown.trim(), hasDraft: false, conflict: null });
+    const tasks = countTasks(note.markdown);
+    publish({
+      status: "ready",
+      markdown: note.markdown,
+      hasContent: !!note.markdown.trim(),
+      hasDraft: false,
+      conflict: null,
+      timestamps: note.timestamps ?? snapshot.timestamps,
+      pinned: note.pinned ?? snapshot.pinned,
+      todoTotal: tasks.todoTotal,
+      todoDone: tasks.todoDone,
+    });
   }
-  async function load() {
+
+  async function load(silent = false) {
     if (disposed || !mounts || snapshot.hasDraft || saving) return;
     const generation = ++loadGeneration;
-    publish({ status: "loading" });
+    if (!silent) publish({ status: "loading" });
     try {
       const note = await transport.read();
-      if (!disposed && mounts && generation === loadGeneration) receive(note);
+      if (!disposed && mounts && generation === loadGeneration && !snapshot.hasDraft && !saving) receive(note);
     } catch {
-      if (!disposed && mounts && generation === loadGeneration) publish({ status: "load-error" });
+      if (!disposed && mounts && generation === loadGeneration && !silent) publish({ status: "load-error" });
     }
   }
+
   function stopTimer() {
     clearTimeout(timer);
     timer = undefined;
   }
+
   function schedule() {
     stopTimer();
     timer = setTimeout(() => { timer = undefined; void flush(); }, delay);
   }
+
   function edit(markdown: string) {
     if (disposed || !base || snapshot.status === "loading" || snapshot.status === "load-error" || markdown === snapshot.markdown) return;
     const hasDraft = !!snapshot.conflict || !!saving || saveUnconfirmed || markdown !== base.markdown;
+    const tasks = countTasks(markdown);
     stopTimer();
     if (!hasDraft) {
-      publish({ markdown, hasDraft, status: "ready", conflict: null });
+      publish({ markdown, hasDraft, status: "ready", conflict: null, todoTotal: tasks.todoTotal, todoDone: tasks.todoDone });
       return;
     }
-    let status: Status;
+    let status: NoteStatus;
     if (snapshot.conflict) status = "conflict";
     else if (markdown.length > MAX_NOTE_LENGTH) status = "too-long";
     else if (saving) status = "saving";
     else if (snapshot.status === "save-error") status = "save-error";
     else { status = "pending"; schedule(); }
-    publish({ markdown, hasDraft, status });
+    publish({ markdown, hasDraft, status, todoTotal: tasks.todoTotal, todoDone: tasks.todoDone });
   }
+
   async function flush(expected?: Note) {
     stopTimer();
     if (disposed || !base || !snapshot.hasDraft || (snapshot.conflict && !expected)) return;
@@ -109,8 +159,18 @@ export function createNote(transport: NoteTransport, delay = 600) {
       loaded = true;
       const current = snapshot.markdown;
       const hasDraft = current !== base.markdown;
-      const status = !hasDraft ? "ready" : current.length > MAX_NOTE_LENGTH ? "too-long" : "pending";
-      publish({ status, hasContent: !!base.markdown.trim(), hasDraft, conflict: null });
+      const status: NoteStatus = !hasDraft ? "ready" : current.length > MAX_NOTE_LENGTH ? "too-long" : "pending";
+      const tasks = countTasks(current);
+      publish({
+        status,
+        hasContent: !!base.markdown.trim(),
+        hasDraft,
+        conflict: null,
+        timestamps: result.timestamps ?? result.note.timestamps ?? snapshot.timestamps,
+        pinned: result.pinned ?? result.note.pinned ?? (!!base.markdown.trim() ? snapshot.pinned : false),
+        todoTotal: tasks.todoTotal,
+        todoDone: tasks.todoDone,
+      });
       if (!saving && snapshot.status === "pending") {
         if (mounts) schedule();
         else void flush();
@@ -120,6 +180,7 @@ export function createNote(transport: NoteTransport, delay = 600) {
     publish({ status: "saving" });
     return job;
   }
+
   return {
     get: () => snapshot,
     isOpen: () => mounts > 0,
@@ -127,8 +188,47 @@ export function createNote(transport: NoteTransport, delay = 600) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
-    setPresence(hasContent: boolean) {
-      if (!disposed && !loaded && snapshot.hasContent !== hasContent) publish({ hasContent });
+    setPresence(input: boolean | PresencePatch) {
+      if (disposed || loaded) return;
+      const patch = typeof input === "boolean" ? { hasContent: input } : input;
+      const next: Partial<NoteSnapshot> = {};
+      if (snapshot.hasContent !== patch.hasContent) next.hasContent = patch.hasContent;
+      if (patch.todoTotal !== undefined && snapshot.todoTotal !== patch.todoTotal) next.todoTotal = patch.todoTotal;
+      if (patch.todoDone !== undefined && snapshot.todoDone !== patch.todoDone) next.todoDone = patch.todoDone;
+      if (patch.pinned !== undefined && snapshot.pinned !== patch.pinned) next.pinned = patch.pinned;
+      if (Object.keys(next).length > 0) publish(next);
+    },
+    setPinned(pinned: boolean) {
+      if (disposed || snapshot.pinned === pinned) return;
+      if (base) base = { ...base, pinned };
+      publish({ pinned });
+    },
+    applyRemoteUpdate(event: RemoteUpdate) {
+      if (disposed) return;
+      const nextPinned = event.pinned ?? snapshot.pinned;
+      if (!loaded || mounts === 0) {
+        if (!snapshot.hasDraft) {
+          const patch: Partial<NoteSnapshot> = {
+            hasContent: event.hasContent,
+            pinned: nextPinned,
+          };
+          if (event.todoTotal !== undefined) patch.todoTotal = event.todoTotal;
+          if (event.todoDone !== undefined) patch.todoDone = event.todoDone;
+          if (event.timestamps !== undefined) patch.timestamps = event.timestamps;
+          publish(patch);
+        } else if (nextPinned !== snapshot.pinned) {
+          publish({ pinned: nextPinned });
+        }
+        return;
+      }
+      if (nextPinned !== snapshot.pinned) {
+        if (base) base = { ...base, pinned: nextPinned };
+        publish({ pinned: nextPinned });
+      }
+      // If the note is open and clean, silently sync newer revisions from other clients/surfaces.
+      if (base && event.revision !== base.revision && !snapshot.hasDraft && !saving && snapshot.status === "ready") {
+        void load(true);
+      }
     },
     mount() {
       if (disposed) return () => {};
@@ -161,4 +261,5 @@ export function createNote(transport: NoteTransport, delay = 600) {
     },
   };
 }
+
 export type SessionNote = ReturnType<typeof createSessionNote>;

@@ -16,7 +16,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 | [Billion Context](features/billion-context/README.md)<br><code>billion-context</code> | 托管 Bili 服务，让 Pi 与 dashboard 使用同一固定实例 | 0.5.0 | <code>context</code> <code>dashboard</code> | hyrilx |
 | [工作台：构建](features/build-workbench/README.md)<br><code>build-workbench</code> | 在工作区发现构建目标、选择工具链，并查看独立的运行输出和产物。 | 0.3.0 | <code>workspace</code> <code>build</code> | hyrilx |
 | [历史对话展开](features/chat-history/README.md)<br><code>chat-history</code> | 将消息中的 Chat history 摘要展开为可折叠的历史对话 | 0.1.3 | <code>chat</code> <code>history</code> | hyrilx |
-| [会话笔记](features/conversation-notes/README.md)<br><code>conversation-notes</code> | 在对话旁随手记录，在侧边栏集中查看全局笔记和会话笔记。 | 0.2.3 | <code>效率</code> <code>笔记</code> | hyrilx |
+| [会话笔记](features/conversation-notes/README.md)<br><code>conversation-notes</code> | 在对话旁浮窗或侧栏随手记录 Markdown 与待办，在笔记中心集中管理全局与会话笔记，支持全文搜索、置顶、分栏预览与跨端实时同步。 | 0.3.0 | <code>效率</code> <code>笔记</code> | hyrilx |
 | [文件活动](features/file-activity/README.md)<br><code>file-activity</code> | 按轮查看当前会话的文件增删改查记录与差异 | 0.1.4 | <code>files</code> <code>conversation</code> | hyrilx |
 | [Pi 设置](features/pi-settings/README.md)<br><code>pi-settings</code> | 对标 pi-web 管理全局与项目的 Pi 常规、模型、技能、插件和 MCP 配置，支持内置供应商认证与 diff 审阅 | 0.2.2 | <code>pi</code> <code>configuration</code> | hyrilx |
 | [Pi 状态桥接](features/pi-status-bridge/README.md)<br><code>pi-status-bridge</code> | 按会话汇总 Pi 插件状态，查看全文并调用映射的展开命令 | 0.3.0 | <code>pi</code> <code>status</code> | hyrilx |

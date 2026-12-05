@@ -1,42 +1,117 @@
 import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { readGlobalNote, readNote, saveGlobalNote, saveNote, type SaveInput } from "../shared/contracts";
+import {
+  noteEvents,
+  pinNote,
+  readGlobalNote,
+  readNote,
+  saveGlobalNote,
+  saveNote,
+  type NoteEvent,
+  type NoteSummary,
+  type SaveInput,
+} from "../shared/contracts";
 import { defaultPreferences, preferences, preferencesSchema } from "../shared/settings";
-import { noteSnippet } from "../shared/snippet";
-import { loadCatalog, type NoteActivity } from "./catalog";
+import { countTasks, noteSnippet } from "../shared/snippet";
+import { loadCatalog, searchCatalogNotes, type NoteActivity } from "./catalog";
 import { createNote, createSessionNote, type SessionNote } from "./note";
 
 const readPreferences = settingsRpc(preferences.id).read;
 
-export function createNoteLibrary(client: Pick<PluginClientContext, "paseo" | "rpc">) {
+type LibraryClient = Pick<PluginClientContext, "paseo" | "rpc"> & Partial<Pick<PluginClientContext, "subscribe">>;
+
+export function createNoteLibrary(client: LibraryClient) {
   const notes = new Map<string, SessionNote>();
   const listeners = new Set<() => void>();
   let activity: NoteActivity = { version: 0, drafts: new Map(), saved: new Map() };
   let disposed = false;
+  let stopEvents: (() => void) | undefined;
+
   function publish(next: NoteActivity) {
     if (disposed) return;
     activity = next;
     for (const listener of listeners) listener();
   }
-  const globalNote = createNote({ read: () => client.rpc(readGlobalNote, {}), save: (input) => client.rpc(saveGlobalNote, input) });
+
+  function recordSavedSummary(sessionId: string, summary: NoteSummary | null) {
+    const version = activity.version + 1;
+    const saved = new Map(activity.saved);
+    saved.set(sessionId, { version, note: summary });
+    publish({ ...activity, version, saved });
+  }
+
+  const globalNote = createNote({
+    read: () => client.rpc(readGlobalNote, {}),
+    save: (input) => client.rpc(saveGlobalNote, input),
+  });
+
   const transport = {
     read: (sessionId: string) => client.rpc(readNote, { sessionId }),
     async save(input: SaveInput) {
       const result = await client.rpc(saveNote, input);
       if (result.status === "saved") {
-        const { sessionId } = input, { markdown } = result.note;
+        const { sessionId } = input;
+        const { markdown } = result.note;
         const hasContent = Boolean(markdown.trim());
         if (!hasContent || result.timestamps) {
-          const version = activity.version + 1;
-          const saved = new Map(activity.saved);
-          const note = hasContent && result.timestamps ? { sessionId, snippet: noteSnippet(markdown), ...result.timestamps } : null;
-          saved.set(sessionId, { version, note });
-          publish({ ...activity, version, saved });
+          const tasks = countTasks(markdown);
+          const summary: NoteSummary | null = hasContent && result.timestamps
+            ? {
+                sessionId,
+                snippet: noteSnippet(markdown),
+                createdAt: result.timestamps.createdAt,
+                updatedAt: result.timestamps.updatedAt,
+                pinned: result.pinned ?? result.note.pinned ?? false,
+                todoTotal: tasks.todoTotal,
+                todoDone: tasks.todoDone,
+                charCount: markdown.length,
+              }
+            : null;
+          recordSavedSummary(sessionId, summary);
         }
       }
       return result;
     },
   };
+
+  function handleEvent(event: NoteEvent) {
+    if (disposed) return;
+    if (event.kind === "global") {
+      globalNote.applyRemoteUpdate({
+        revision: event.revision,
+        hasContent: event.hasContent,
+        todoTotal: event.todoTotal,
+        todoDone: event.todoDone,
+        timestamps: event.timestamps,
+      });
+      return;
+    }
+    recordSavedSummary(event.sessionId, event.summary);
+    const existing = notes.get(event.sessionId);
+    if (existing) {
+      existing.applyRemoteUpdate({
+        revision: event.revision,
+        hasContent: event.hasContent,
+        todoTotal: event.summary?.todoTotal ?? 0,
+        todoDone: event.summary?.todoDone ?? 0,
+        pinned: event.summary?.pinned ?? false,
+        timestamps: event.summary
+          ? { createdAt: event.summary.createdAt, updatedAt: event.summary.updatedAt }
+          : null,
+      });
+    }
+  }
+
+  if (typeof client.subscribe === "function") {
+    try {
+      const handle = client.subscribe(noteEvents, {}, handleEvent);
+      stopEvents = () => {
+        try { handle(); } catch {}
+      };
+    } catch {
+      // Fall back gracefully if subscription is unavailable in a mock/older host.
+    }
+  }
 
   return {
     globalNote,
@@ -57,6 +132,13 @@ export function createNoteLibrary(client: Pick<PluginClientContext, "paseo" | "r
       });
       return note;
     },
+    async pin(sessionId: string, pinned: boolean) {
+      const result = await client.rpc(pinNote, { sessionId, pinned });
+      if (disposed) return result;
+      recordSavedSummary(sessionId, result.summary);
+      notes.get(sessionId)?.setPinned(result.pinned);
+      return result;
+    },
     forgetIdle(id: string) {
       const note = notes.get(id);
       if (note && !note.isOpen() && !note.get().hasDraft) {
@@ -70,6 +152,8 @@ export function createNoteLibrary(client: Pick<PluginClientContext, "paseo" | "r
       return () => { listeners.delete(listener); };
     },
     loadCatalog: (signal: AbortSignal) => loadCatalog(client, activity.version, signal),
+    searchNotes: (sessionIds: readonly string[], query: string, signal: AbortSignal) =>
+      searchCatalogNotes(client, sessionIds, query, signal),
     async loadPreferences() {
       try {
         const result = await client.rpc(readPreferences, {});
@@ -81,6 +165,8 @@ export function createNoteLibrary(client: Pick<PluginClientContext, "paseo" | "r
     },
     dispose() {
       disposed = true;
+      stopEvents?.();
+      stopEvents = undefined;
       globalNote.dispose();
       for (const note of notes.values()) note.dispose();
       notes.clear();
