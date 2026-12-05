@@ -420,62 +420,57 @@ export function FeatureManager({
           </Pressable>
 
           {isSidebarExpanded && (
-            <View
-              testID="zeonest-sidebar-settings-body"
-              style={{
-                gap: 10,
-                borderTopWidth: 1,
-                borderTopColor: colors.border,
-                paddingTop: 10,
-              }}
-            >
+            <>
+              <View style={{ height: 1, backgroundColor: colors.border }} />
+              {/* Keep border/background off switch ancestors so DOM-level settings restylers (e.g. ChatPolish) never mistake the switch's checkbox input wrapper for a 32px text field. */}
               <View
-                testID="zeonest-sidebar-hover-row"
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  paddingVertical: 2,
-                }}
+                testID="zeonest-sidebar-settings-body"
+                style={{ gap: 10 }}
               >
-                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500", lineHeight: 18 }}>
-                    悬停自动展开
-                  </Text>
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
-                    鼠标悬停在侧边栏 Zeonest 折叠条时自动展开浮层菜单
-                  </Text>
+                <View
+                  testID="zeonest-sidebar-hover-row"
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    paddingVertical: 2,
+                  }}
+                >
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500", lineHeight: 18 }}>
+                      悬停自动展开
+                    </Text>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                      鼠标悬停在侧边栏 Zeonest 折叠条时自动展开浮层菜单
+                    </Text>
+                  </View>
+                  <View style={{ flexShrink: 0, justifyContent: "center" }}>
+                    <Switch
+                      testID="zeonest-sidebar-hover-switch"
+                      accessibilityLabel="悬停自动展开侧边栏折叠区"
+                      value={sidebarConfig.hoverExpand}
+                      disabled={toggleDisabled}
+                      trackColor={{ false: colors.border, true: colors.accent }}
+                      ios_backgroundColor={colors.surface2}
+                      hitSlop={6}
+                      onValueChange={(value) => {
+                        if (settings.status !== "ready") return;
+                        saveShellDoc({
+                          ...settings.values,
+                          sidebar: { ...sidebarConfig, hoverExpand: value },
+                        });
+                      }}
+                    />
+                  </View>
                 </View>
-                <View style={{ flexShrink: 0, justifyContent: "center" }}>
-                  <Switch
-                    testID="zeonest-sidebar-hover-switch"
-                    accessibilityLabel="悬停自动展开侧边栏折叠区"
-                    value={sidebarConfig.hoverExpand}
-                    disabled={toggleDisabled}
-                    trackColor={{ false: colors.border, true: colors.accent }}
-                    ios_backgroundColor={colors.surface2}
-                    hitSlop={6}
-                    onValueChange={(value) => {
-                      if (settings.status !== "ready") return;
-                      saveShellDoc({
-                        ...settings.values,
-                        sidebar: { ...sidebarConfig, hoverExpand: value },
-                      });
-                    }}
-                  />
-                </View>
-              </View>
 
-              <View
-                testID="zeonest-sidebar-pin-list"
-                style={{
-                  gap: 6,
-                  borderTopWidth: 1,
-                  borderTopColor: colors.border,
-                  paddingTop: 10,
-                }}
-              >
+                <View style={{ height: 1, backgroundColor: colors.border }} />
+
+                <View
+                  testID="zeonest-sidebar-pin-list"
+                  style={{ gap: 6 }}
+                >
                 {orderedSidebarItems.map((item, index) => {
                   const pinned = sidebarConfig.pinned[item.id] === true;
                   const showFeatureSubtitle = item.featureName && item.featureName !== item.title;
@@ -592,8 +587,9 @@ export function FeatureManager({
                     </View>
                   );
                 })}
+                </View>
               </View>
-            </View>
+            </>
           )}
         </View>
       )}
