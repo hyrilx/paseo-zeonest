@@ -20,7 +20,7 @@ try {
     }
   } else {
     // Prebuilt package: no install or missing-source build commands.
-    for (const file of ["index.client.tsx", "index.server.ts", "client/bundle.js", "server/bundle.js"]) {
+    for (const file of ["assets/icon.png", "index.client.tsx", "index.server.ts", "client/bundle.js", "server/bundle.js"]) {
       if (!await exists(file)) throw new Error("Incomplete prebuilt Zeonest package: missing " + file);
     }
     console.log("Prebuilt Zeonest bundles are ready; no dependency installation required.");
