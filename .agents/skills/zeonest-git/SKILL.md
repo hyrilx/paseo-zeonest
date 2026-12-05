@@ -33,7 +33,7 @@ git branch -vv
   git worktree add -b feature/<主题> /absolute/path/to/worktrees/feature-<主题> <main基线SHA>
   ```
 - 所有读写、安装依赖、测试、构建和提交都在本任务 worktree 中完成，不共用主工作区的 `node_modules` 或在主工作区执行 `switch`/`checkout`/`stash`。不执行会丢失他人内容的 `reset --hard`、`clean -fd` 或强制删除。
-- 新建的独立 worktree 通常尚无本地 CodeGraph 索引；探索代码时优先按需使用当前上下文中可用的 CodeGraph 相关技能与工具，缺少索引时允许在当前任务 worktree 内自行初始化（保持 `.codegraph/.gitignore` 不变，不提交索引文件）。
+- 通过 Paseo 新建的 worktree 会在 `paseo.json` 的 `worktree.setup` 阶段尝试预建本地 CodeGraph 索引；若为 Git 手动创建的 worktree 或索引尚未就绪，进入源码探索前应主动在当前任务 worktree 内自行初始化，并优先使用当前上下文中可用的 CodeGraph 技能与工具（保持 `.codegraph/.gitignore` 不变，不提交索引文件）。
 
 ## 每轮开发、验证与提交
 
