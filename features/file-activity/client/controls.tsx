@@ -33,6 +33,19 @@ export function Choices<Value extends string>({ label, value, options, onChange,
       selected={option.value === value} onPress={() => onChange(option.value)} />)}
   </View>;
 }
+export function PickerOption({ label, value, selected, colors, onSelect }: {
+  label: string; value: string; selected: boolean; colors: Colors; onSelect(): void;
+}) {
+  return <Pressable accessibilityRole="radio" accessibilityLabel={label}
+    aria-checked={selected} accessibilityState={{ checked: selected }} testID={"file-activity-option-" + value}
+    onPress={onSelect} style={({ pressed }) => ({
+      minHeight: 44, paddingHorizontal: 10, paddingVertical: 8, flexDirection: "row", alignItems: "center", gap: 8,
+      borderRadius: 5, backgroundColor: pressed || selected ? colors.surface2 : "transparent",
+    })}>
+    <Icon name={selected ? "Check" : "Minus"} size={14} color={selected ? colors.accent : colors.foregroundMuted} />
+    <Text style={{ color: colors.foreground, fontSize: 13, flex: 1 }}>{label}</Text>
+  </Pressable>;
+}
 export function Picker<Value extends string>({ label, value, options, onChange, display, ...appearance }: ControlProps & {
   label: string; value: Value; options: readonly { label: string; value: Value }[]; onChange(value: Value): void; display?: string;
 }) {
@@ -43,15 +56,8 @@ export function Picker<Value extends string>({ label, value, options, onChange, 
       icon="ChevronsUpDown" align="flex-start" onPress={() => setOpen(true)} />
     {open ? <Modal title={label} open onOpenChange={setOpen}><Modal.Content scrollable={false} contentContainerStyle={{ padding: 8 }}>
       <ScrollView style={{ maxHeight: 400 }}>
-        {options.map((option) => <Pressable key={option.value} accessibilityRole="radio" accessibilityLabel={option.label}
-          aria-checked={option.value === value} accessibilityState={{ checked: option.value === value }} testID={"file-activity-option-" + option.value}
-          onPress={() => { onChange(option.value); setOpen(false); }} style={({ pressed }) => ({
-            minHeight: 44, paddingHorizontal: 10, paddingVertical: 8, flexDirection: "row", alignItems: "center", gap: 8,
-            borderRadius: 5, backgroundColor: pressed || option.value === value ? colors.surface2 : "transparent",
-          })}>
-          <Icon name={option.value === value ? "Check" : "Minus"} size={14} color={option.value === value ? colors.accent : colors.foregroundMuted} />
-          <Text style={{ color: colors.foreground, fontSize: 13, flex: 1 }}>{option.label}</Text>
-        </Pressable>)}
+        {options.map((option) => <PickerOption key={option.value} label={option.label} value={option.value}
+          selected={option.value === value} colors={colors} onSelect={() => { onChange(option.value); setOpen(false); }} />)}
       </ScrollView>
     </Modal.Content></Modal> : null}
   </View>;
