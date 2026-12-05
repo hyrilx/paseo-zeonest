@@ -1,4 +1,8 @@
-import type { PluginClientContext, PluginAgentPanelProps, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import type {
+  PluginAgentPanelProps,
+  PluginClientContext,
+  PluginWorkspacePanelProps,
+} from "@getpaseo/plugin/client";
 import { FileActivityPanel, type Observe } from "./panel";
 import { observeTimeline } from "./timeline";
 import { WorkspaceFileActivityPanel } from "./workspace";
@@ -8,34 +12,118 @@ export function registerFileActivity(client: PluginClientContext) {
   let stopping: Promise<void> | undefined;
   const observers = new Set<ReturnType<typeof observeTimeline>>();
   const removals: (() => unknown)[] = [];
+
   const observe: Observe = (agent, limit, source) => {
     if (stopped) return null;
     const observer = observeTimeline(agent, limit, source);
-    const tracked = { retry: observer.retry, async stop() { try { await observer.stop(); } finally { observers.delete(tracked); } } };
+    const tracked = {
+      retry: observer.retry,
+      async stop() {
+        try {
+          await observer.stop();
+        } finally {
+          observers.delete(tracked);
+        }
+      },
+    };
     observers.add(tracked);
     return tracked;
   };
-  const stop = () => stopping ??= (async () => {
-    stopped = true;
-    await Promise.allSettled([...removals.reverse().map((remove) => Promise.resolve().then(remove)), ...[...observers].map((observer) => observer.stop())]);
-    observers.clear();
-  })();
-  const AgentPanel = (props: PluginAgentPanelProps) => <FileActivityPanel {...props} observe={observe} />;
-  const WorkspacePanel = (props: PluginWorkspacePanelProps) => <WorkspaceFileActivityPanel {...props} observe={observe} />;
+
+  const stop = () =>
+    (stopping ??= (async () => {
+      stopped = true;
+      await Promise.allSettled([
+        ...removals.reverse().map((remove) => Promise.resolve().then(remove)),
+        ...[...observers].map((observer) => observer.stop()),
+      ]);
+      observers.clear();
+    })());
+
+  const AgentPanel = (props: PluginAgentPanelProps) => (
+    <FileActivityPanel {...props} observe={observe} />
+  );
+  const WorkspacePanel = (props: PluginWorkspacePanelProps) => (
+    <WorkspaceFileActivityPanel {...props} observe={observe} />
+  );
+
   try {
-    // Paseo's + menu lists only workspace-context panels, including in the explorer.
-    removals.push(client.addWorkspacePanel({ id: "file-activity", title: "文件活动", icon: "Files", locations: ["explorer"], Component: WorkspacePanel }));
-    removals.push(client.addAgentPanel({ id: "file-activity-agent", title: "文件活动", icon: "Files", locations: ["explorer"], Component: AgentPanel }));
-    removals.push(client.addCommandCenterItem({ id: "file-activity-current", title: "查看当前会话文件活动", icon: "Files", context: "agent", keywords: ["文件", "活动", "diff", "files"],
-      onSelect(context) {
-        if (!stopped) {
-          context.workspaceLayout.open(
-            { panelId: "file-activity-agent", params: { agentId: context.agent.id } },
-            { placement: { type: "explorer" } },
-          );
-        }
-      },
-    }));
-  } catch (error) { void stop(); throw error; }
+    // Paseo's + menu lists workspace-context panels; supporting both explorer & workspace lets users
+    // open in the Explorer by default or drag/split into a wide main pane for large diffs.
+    removals.push(
+      client.addWorkspacePanel({
+        id: "file-activity",
+        title: "文件活动",
+        icon: "Files",
+        locations: ["explorer", "workspace"],
+        Component: WorkspacePanel,
+      }),
+    );
+    removals.push(
+      client.addAgentPanel({
+        id: "file-activity-agent",
+        title: "文件活动",
+        icon: "Files",
+        locations: ["explorer", "workspace"],
+        Component: AgentPanel,
+      }),
+    );
+    removals.push(
+      client.addCommandCenterItem({
+        id: "file-activity-current",
+        title: "查看当前会话文件活动",
+        icon: "Files",
+        context: "agent",
+        keywords: ["文件", "活动", "diff", "files", "activity"],
+        onSelect(context) {
+          if (!stopped) {
+            context.workspaceLayout.open(
+              { panelId: "file-activity-agent", params: { agentId: context.agent.id } },
+              { placement: { type: "explorer" } },
+            );
+          }
+        },
+      }),
+    );
+    removals.push(
+      client.addCommandCenterItem({
+        id: "file-activity-open",
+        title: "打开工作区文件活动",
+        icon: "Files",
+        context: "workspace",
+        keywords: ["文件", "活动", "diff", "files", "workspace"],
+        onSelect(context) {
+          if (!stopped) {
+            context.workspaceLayout.open(
+              { panelId: "file-activity" },
+              { placement: { type: "explorer" } },
+            );
+          }
+        },
+      }),
+    );
+    if (typeof client.addSlashCommand === "function") {
+      removals.push(
+        client.addSlashCommand({
+          name: "file-activity",
+          description: "在侧边栏打开当前会话的文件活动与差异",
+          argumentHint: "",
+          context: "agent",
+          onSubmit(context) {
+            if (!stopped) {
+              context.workspaceLayout.open(
+                { panelId: "file-activity-agent", params: { agentId: context.agent.id } },
+                { placement: { type: "explorer" } },
+              );
+            }
+          },
+        }),
+      );
+    }
+  } catch (error) {
+    void stop();
+    throw error;
+  }
+
   return stop;
 }
