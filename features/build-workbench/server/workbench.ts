@@ -124,7 +124,7 @@ type NativeProbe = {
 type AndroidBuildPlan = {
   module: AndroidModule;
   variant: string;
-  format: "apk" | "aab";
+  format: "apk" | "aab" | "aar";
   action: ActionKind;
   deviceSerial?: string;
   adbPath?: string;
@@ -204,6 +204,7 @@ function classifyArtifactKind(path: string, isDir: boolean, isExecutable: boolea
   const lower = path.toLowerCase();
   if (lower.endsWith(".apk")) return "apk";
   if (lower.endsWith(".aab")) return "aab";
+  if (lower.endsWith(".aar")) return "aar";
   if (lower.endsWith(".dmg") || lower.endsWith(".appimage") || lower.endsWith(".deb") || lower.endsWith(".ipa")) return "bundle";
   if (isExecutable || lower.endsWith(".exe") || lower.endsWith(".dylib") || lower.endsWith(".so") || lower.endsWith(".a")) return "binary";
   return "file";
@@ -1230,7 +1231,7 @@ export class Workbench {
           kind,
           name: basename(relPath),
           sourcePath: relPath,
-          archive: preferArchive && st.isFile() && (kind === "apk" || kind === "aab" || (kind === "binary" && isExec)),
+          archive: preferArchive && st.isFile() && (kind === "apk" || kind === "aab" || kind === "aar" || kind === "bundle" || (kind === "binary" && isExec)),
         });
       } catch { /* Skip non-workspace or unreadable entries. */ }
     };
@@ -1242,7 +1243,7 @@ export class Workbench {
         addCandidate(item.path, item.origin !== "hint");
       }
     }
-    const kindRank: Record<ArtifactKind, number> = { apk: 0, aab: 1, binary: 2, bundle: 3, directory: 4, file: 5 };
+    const kindRank: Record<ArtifactKind, number> = { apk: 0, aab: 1, aar: 2, binary: 3, bundle: 4, directory: 5, file: 6 };
     candidates.sort((a, b) => kindRank[a.kind] - kindRank[b.kind] || (a.name ?? "").localeCompare(b.name ?? ""));
     const top = candidates.slice(0, 8);
     if (top.length) {

@@ -11,7 +11,7 @@ export type ParsedGradleSettings = {
 export type AndroidBuildArtifactInfo = {
   sourcePath: string;
   name: string;
-  kind: "apk" | "aab";
+  kind: "apk" | "aab" | "aar";
   variant: string;
   applicationId?: string;
   versionName?: string;
@@ -251,9 +251,34 @@ export function parseLauncherActivity(manifestXml: string): string | undefined {
   return undefined;
 }
 
+function parseManifestPackage(manifestXml: string): string | undefined {
+  const header = /<manifest\b([^>]*)>/u.exec(manifestXml)?.[1];
+  const pkg = header && /\bpackage\s*=\s*["']([a-zA-Z][\w.]*)["']/u.exec(header)?.[1];
+  return pkg || undefined;
+}
+
+function directAndroidPluginKind(text: string): AndroidModule["kind"] | undefined {
+  if (/["']com\.android\.application["']/u.test(text)) return "application";
+  if (/["']com\.android\.dynamic-feature["']/u.test(text)) return "dynamic-feature";
+  if (/["']com\.android\.(?:library|kotlin\.multiplatform\.library)["']/u.test(text)) return "library";
+  return undefined;
+}
+
+const GRADLE_ROOT_SCRIPTS = new Set([
+  "build.gradle",
+  "build.gradle.kts",
+  "settings.gradle",
+  "settings.gradle.kts",
+  "init.gradle",
+  "init.gradle.kts",
+]);
+
 function readConventionAndroidKinds(root: string, project: string, includedBuilds: string[]): Map<string, AndroidModule["kind"]> {
   const result = new Map<string, AndroidModule["kind"]>();
   const scanRoots = [...new Set(["buildSrc", ...includedBuilds])].map((dir) => at(project, dir));
+  const classKinds = new Map<string, AndroidModule["kind"]>();
+  const buildFiles: string[] = [];
+
   const visit = (rel: string, depth: number) => {
     if (depth > 8) return;
     let dir;
@@ -263,28 +288,109 @@ function readConventionAndroidKinds(root: string, project: string, includedBuild
       for (let item; (item = dir.readSync()) !== null;) {
         if (item.name === "build" || item.name.startsWith(".")) continue;
         const child = at(rel, item.name);
-        if (item.isDirectory()) visit(child, depth + 1);
-        else if (item.isFile() && /\.gradle(?:\.kts)?$/u.test(item.name)) {
-          const text = readText(root, child, 64 * 1024);
-          if (!text) continue;
+        if (item.isDirectory()) {
+          visit(child, depth + 1);
+        } else if (item.isFile() && /\.gradle(?:\.kts)?$/u.test(item.name)) {
+          if (GRADLE_ROOT_SCRIPTS.has(item.name)) {
+            if (item.name === "build.gradle" || item.name === "build.gradle.kts") buildFiles.push(child);
+            continue;
+          }
+          const raw = readText(root, child, 64 * 1024);
+          if (!raw) continue;
+          const cleaned = stripComments(raw);
           const pluginId = item.name.replace(/\.gradle(?:\.kts)?$/u, "");
-          if (/com\.android\.application/u.test(text)) result.set(pluginId, "application");
-          else if (/com\.android\.dynamic-feature/u.test(text)) result.set(pluginId, "dynamic-feature");
-          else if (/com\.android\.(?:library|kotlin\.multiplatform\.library)/u.test(text)) result.set(pluginId, "library");
+          if (!pluginId || !/^[\w.-]+$/u.test(pluginId)) continue;
+          const kind = directAndroidPluginKind(cleaned);
+          if (kind) result.set(pluginId, kind);
+        } else if (item.isFile() && /\.(?:kt|java)$/u.test(item.name)) {
+          const raw = readText(root, child, 64 * 1024);
+          if (!raw) continue;
+          const cleaned = stripComments(raw);
+          const kind = directAndroidPluginKind(cleaned);
+          if (!kind) continue;
+          const pkg = /^\s*package\s+([\w.]+)/mu.exec(cleaned)?.[1];
+          const className = /\bclass\s+([A-Z][\w]*)\b/u.exec(cleaned)?.[1] ?? item.name.replace(/\.(?:kt|java)$/u, "");
+          if (className) {
+            classKinds.set(className, kind);
+            if (pkg) classKinds.set(`${pkg}.${className}`, kind);
+          }
         }
       }
     } finally { dir.closeSync(); }
   };
   for (const dir of scanRoots) visit(dir, 0);
+
+  // Resolve class-based convention plugins registered in gradlePlugin { plugins { register(...) { id = ...; implementationClass = ... } } }
+  if (classKinds.size > 0) {
+    for (const file of buildFiles) {
+      const raw = readText(root, file, 128 * 1024);
+      if (!raw) continue;
+      const cleaned = stripComments(raw);
+      for (const reg of cleaned.matchAll(/\b(?:register|create)\s*\(\s*["'][^"']+["']\s*\)\s*\{([^{}]*)\}/gu)) {
+        const body = reg[1] ?? "";
+        const id = /\bid\s*=\s*["']([\w.-]+)["']/u.exec(body)?.[1];
+        const impl = /\bimplementationClass\s*=\s*["']([\w.$]+)["']/u.exec(body)?.[1];
+        if (!id || !impl) continue;
+        const simple = impl.split(".").at(-1) ?? impl;
+        const kind = classKinds.get(impl) ?? classKinds.get(simple);
+        if (kind) result.set(id, kind);
+      }
+    }
+  }
   return result;
 }
 
-function detectAndroidKind(script: string, conventions: Map<string, AndroidModule["kind"]>): AndroidModule["kind"] | undefined {
-  if (/com\.android\.application|libs\.plugins\.android\.application|androidApplication/u.test(script)) return "application";
-  if (/com\.android\.dynamic-feature|androidDynamicFeature/u.test(script)) return "dynamic-feature";
-  if (/com\.android\.(?:library|kotlin\.multiplatform\.library)|libs\.plugins\.android\.library|androidLibrary/u.test(script)) return "library";
+function readVersionCatalogPlugins(root: string, project: string, conventions: Map<string, AndroidModule["kind"]>): Map<string, AndroidModule["kind"]> {
+  const result = new Map<string, AndroidModule["kind"]>();
+  const toml = readText(root, at(project, "gradle/libs.versions.toml"), 256 * 1024);
+  if (!toml) return result;
+  let inPlugins = false;
+  for (const rawLine of toml.split(/\r?\n/u)) {
+    const line = rawLine.replace(/#.*$/u, "").trim();
+    if (!line) continue;
+    const section = /^\[([^\]]+)\]$/u.exec(line);
+    if (section) {
+      inPlugins = section[1]?.trim() === "plugins";
+      continue;
+    }
+    if (!inPlugins) continue;
+    const entry = /^([\w.-]+)\s*=\s*(.+)$/u.exec(line);
+    if (!entry?.[1] || !entry[2]) continue;
+    const alias = entry[1];
+    const rhs = entry[2].trim();
+    const pluginId = /\bid\s*=\s*["']([^"']+)["']/u.exec(rhs)?.[1]
+      ?? /^["']([^:"']+)["']|^["']([^:"']+):/u.exec(rhs)?.slice(1).find(Boolean);
+    if (!pluginId) continue;
+    const kind = directAndroidPluginKind(`"${pluginId}"`) ?? conventions.get(pluginId);
+    if (kind) {
+      const accessor = alias.replace(/[-_]+/gu, ".");
+      result.set(accessor, kind);
+    }
+  }
+  return result;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function detectAndroidKind(
+  script: string,
+  conventions: Map<string, AndroidModule["kind"]>,
+  catalogPlugins: Map<string, AndroidModule["kind"]>,
+): AndroidModule["kind"] | undefined {
+  const direct = directAndroidPluginKind(script);
+  if (direct) return direct;
+  if (/\blibs\.plugins\.android\.application\b/u.test(script)) return "application";
+  if (/\blibs\.plugins\.android\.dynamic\.feature\b/u.test(script)) return "dynamic-feature";
+  if (/\blibs\.plugins\.android\.library\b/u.test(script)) return "library";
+  for (const [accessor, kind] of catalogPlugins) {
+    if (new RegExp(`\\blibs\\.plugins\\.${escapeRegExp(accessor)}(?![\\w.])`, "u").test(script)) return kind;
+  }
   for (const [id, kind] of conventions) {
-    if (script.includes(id) || script.includes(id.replaceAll("-", "."))) return kind;
+    const quoted = new RegExp(`["']${escapeRegExp(id)}["']`, "u");
+    const backtick = new RegExp(`\`${escapeRegExp(id)}\``, "u");
+    if (quoted.test(script) || backtick.test(script)) return kind;
   }
   const androidBlock = extractBraceBlock(script, /\bandroid\s*\{/u);
   if (androidBlock) {
@@ -305,6 +411,7 @@ function readVersionCatalogMetadata(root: string, project: string): { compileSdk
 export function inspectAndroidProject(root: string, project: string, settingsText: string) {
   const parsed = parseGradleSettings(settingsText);
   const conventions = readConventionAndroidKinds(root, project, parsed.includedBuilds);
+  const catalogPlugins = readVersionCatalogPlugins(root, project, conventions);
   const modules: AndroidModule[] = [];
   let compileSdk: string | undefined;
 
@@ -318,7 +425,7 @@ export function inspectAndroidProject(root: string, project: string, settingsTex
       ?? readText(root, at(dir, "build.gradle"), 256 * 1024);
     if (!buildText) continue;
     const cleaned = stripComments(buildText);
-    const kind = detectAndroidKind(cleaned, conventions);
+    const kind = detectAndroidKind(cleaned, conventions, catalogPlugins);
     if (!kind) continue;
 
     const androidBlock = extractBraceBlock(cleaned, /\bandroid\s*\{/u) ?? cleaned;
@@ -334,17 +441,25 @@ export function inspectAndroidProject(root: string, project: string, settingsTex
       ?? "debug";
 
     let launcherActivity: string | undefined;
+    let manifestPackage: string | undefined;
     if (kind === "application") {
       const manifest = readText(root, at(dir, "src/main/AndroidManifest.xml"), 256 * 1024);
-      if (manifest) launcherActivity = parseLauncherActivity(manifest);
+      if (manifest) {
+        manifestPackage = parseManifestPackage(manifest);
+        const rawActivity = parseLauncherActivity(manifest);
+        if (rawActivity) {
+          const basePkg = namespace ?? manifestPackage ?? applicationId;
+          launcherActivity = rawActivity.startsWith(".") && basePkg ? `${basePkg}${rawActivity}` : rawActivity;
+        }
+      }
     }
 
     modules.push({
       path: mod.path === ":" ? ":" : mod.path,
       dir,
       kind,
-      applicationId: applicationId ?? (kind === "application" ? namespace : undefined),
-      namespace,
+      applicationId: applicationId ?? (kind === "application" ? (namespace ?? manifestPackage) : undefined),
+      namespace: namespace ?? manifestPackage,
       launcherActivity,
       variants,
       defaultVariant,
@@ -369,9 +484,9 @@ export function inspectAndroidProject(root: string, project: string, settingsTex
 export function extractVariantsFromGradleTasks(tasks: readonly string[]): Map<string, string[]> {
   const byModule = new Map<string, Set<string>>();
   for (const task of tasks) {
-    const match = /^(:(?:[\w-]+:)*[\w-]+):(?:assemble|bundle)([A-Z][\w-]*)$/u.exec(task);
+    const match = /^(:(?:[\w-]+:)*[\w-]+)?:(?:assemble|bundle)([A-Z][\w-]*)$/u.exec(task);
     if (!match) continue;
-    const mod = match[1]!;
+    const mod = match[1] || ":";
     const suffix = match[2]!;
     // Skip non-variant test/aggregate/intermediate tasks
     if (/^(?:AndroidTest|UnitTest|Test)$/u.test(suffix) || /(?:AndroidTest|UnitTest|Classes|Resources|Metadata|Lint|Aar|Jar)$/u.test(suffix)) continue;
@@ -404,16 +519,33 @@ export function androidGradleTask(modulePath: string, variant: string, action: "
   return [`${prefix}:${verb}${cap}`];
 }
 
+function variantMatchesPath(childPath: string, variant: string): boolean {
+  const pathLower = childPath.toLowerCase();
+  const variantLower = variant.toLowerCase();
+  if (pathLower.includes(`/${variantLower}/`) || pathLower.includes(`-${variantLower}`) || pathLower.includes(`_${variantLower}`)) {
+    return true;
+  }
+  // Match camelCase flavor+buildType segments (e.g. stagingDebug -> /staging/debug/ or -staging-debug)
+  const parts = variant.replace(/([a-z0-9])([A-Z])/gu, "$1 $2").toLowerCase().split(/\s+/u).filter(Boolean);
+  if (parts.length > 1) {
+    const slash = `/${parts.join("/")}/`;
+    const dash = `-${parts.join("-")}`;
+    const under = `_${parts.join("_")}`;
+    if (pathLower.includes(slash) || pathLower.includes(dash) || pathLower.includes(under)) return true;
+  }
+  return false;
+}
+
 export function discoverAndroidBuildOutputs(
   root: string,
   moduleDir: string,
   variant: string,
-  format: "apk" | "aab",
+  format: "apk" | "aab" | "aar",
   startedAt?: number,
 ): AndroidBuildArtifactInfo[] {
   const found = new Map<string, AndroidBuildArtifactInfo>();
-  const ext = format === "aab" ? ".aab" : ".apk";
-  const outputBase = at(moduleDir, format === "aab" ? "build/outputs/bundle" : "build/outputs/apk");
+  const ext = format === "aab" ? ".aab" : format === "aar" ? ".aar" : ".apk";
+  const outputBase = at(moduleDir, format === "aab" ? "build/outputs/bundle" : format === "aar" ? "build/outputs/aar" : "build/outputs/apk");
   const variantLower = variant.toLowerCase();
 
   const recordFile = (rel: string, meta?: { applicationId?: string; versionName?: string; versionCode?: number; variant?: string }) => {
@@ -470,9 +602,7 @@ export function discoverAndroidBuildOutputs(
             }
           } catch { /* Ignore malformed metadata and fall back to file scan. */ }
         } else if (item.isFile() && item.name.endsWith(ext)) {
-          const pathLower = child.toLowerCase();
-          const matchesVariant = pathLower.includes(`/${variantLower}/`) || pathLower.includes(`-${variantLower}`) || pathLower.includes(`_${variantLower}`);
-          if (matchesVariant && !found.has(child)) {
+          if (variantMatchesPath(child, variant) && !found.has(child)) {
             recordFile(child);
           }
         }

@@ -7,14 +7,7 @@ import type { ActionKind, AndroidDeviceSnapshot, AndroidSelection, Command, Reme
 import { Badge, Button, Caption, Chip, CommandPreview, Field, Heading, Notice, formatElapsed, formatRelativeTime, styles } from "./panel-ui.tsx";
 import type { Colors } from "./panel-ui.tsx";
 import { ArtifactCard } from "./artifacts-pane.tsx";
-import { hasFlagToken, toggleFlagToken } from "./common-options";
-
-const QUICK_FLAGS = [
-  { flag: "--offline", label: "离线 (--offline)" },
-  { flag: "--stacktrace", label: "堆栈 (--stacktrace)" },
-  { flag: "--info", label: "详细 (--info)" },
-  { flag: "--rerun-tasks", label: "重跑 (--rerun-tasks)" },
-] as const;
+import { commonOptions, hasFlagToken, toggleFlagToken } from "./common-options";
 
 export function AndroidDeck({
   colors,
@@ -104,6 +97,9 @@ export function AndroidDeck({
     () => rememberedArtifacts.filter((a) => a.adapter === "android" && a.project === target.project && a.module === activeModule.path && a.variant === selection.variant).slice(0, 3),
     [rememberedArtifacts, target.project, activeModule.path, selection.variant],
   );
+  const quickFlags = useMemo(() => commonOptions(target).slice(0, 4), [target]);
+  const isLibrary = activeModule.kind === "library";
+  const resolvedAppId = matchingArtifacts.find((a) => a.applicationId)?.applicationId ?? activeModule.applicationId;
 
   const isRunning = !!activeRun;
   const canBuild = !busy && !blocked && !isRunning;
@@ -154,14 +150,13 @@ export function AndroidDeck({
             colors={colors}
             primary
             icon="Hammer"
-            label={`Build ${selection.format.toUpperCase()}`}
+            label={isLibrary ? "Build AAR" : `Build ${selection.format.toUpperCase()}`}
             disabled={!canBuild}
             onPress={() => onRunAction("build")}
           />
         )}
         <Button
           colors={colors}
-          primary={!isRunning && canRunOnDevice && selection.format === "apk" && false}
           icon="Play"
           label={selectedDevice ? "Run" : "Run (无设备)"}
           disabled={!canRunOnDevice}
@@ -181,13 +176,13 @@ export function AndroidDeck({
           disabled={!canBuild}
           onPress={() => onRunAction("clean")}
         />
-        {selectedDevice && activeModule.applicationId ? (
+        {selectedDevice && resolvedAppId && !isLibrary ? (
           <Button
             colors={colors}
             icon="OctagonX"
             label="停止应用"
             disabled={busy}
-            onPress={() => onStopApp(selectedDevice.serial, activeModule.applicationId!)}
+            onPress={() => onStopApp(selectedDevice.serial, resolvedAppId)}
           />
         ) : null}
       </View>
@@ -228,10 +223,14 @@ export function AndroidDeck({
         <View style={[styles.tile, local.card, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
           <View style={local.cardHead}>
             <Heading colors={colors}>Variant</Heading>
-            <View style={styles.inline}>
-              <Chip colors={colors} label="APK" active={selection.format === "apk"} disabled={busy} onPress={() => onChangeSelection({ ...selection, format: "apk" })} />
-              <Chip colors={colors} label="AAB" active={selection.format === "aab"} disabled={busy} onPress={() => onChangeSelection({ ...selection, format: "aab" })} />
-            </View>
+            {isLibrary ? (
+              <Badge colors={colors}>AAR</Badge>
+            ) : (
+              <View style={styles.inline}>
+                <Chip colors={colors} label="APK" active={selection.format === "apk"} disabled={busy} onPress={() => onChangeSelection({ ...selection, format: "apk" })} />
+                <Chip colors={colors} label="AAB" active={selection.format === "aab"} disabled={busy} onPress={() => onChangeSelection({ ...selection, format: "aab" })} />
+              </View>
+            )}
           </View>
           <View style={styles.actions}>
             {activeModule.variants.map((variant) => (
@@ -335,11 +334,12 @@ export function AndroidDeck({
       <View style={[styles.tile, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
         <View style={local.cardHead}>
           <View style={styles.actions}>
-            {QUICK_FLAGS.map(({ flag, label }) => (
+            {quickFlags.map(([flag]) => (
               <Chip
                 key={flag}
                 colors={colors}
-                label={label}
+                mono
+                label={flag}
                 active={hasFlagToken(options, flag)}
                 disabled={busy}
                 onPress={() => onChangeOptions(toggleFlagToken(options, flag))}

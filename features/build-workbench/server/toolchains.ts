@@ -96,7 +96,8 @@ export function toolIssues(t: ProjectTarget, env: NodeJS.ProcessEnv, root?: stri
   if (t.xcode && !xcodeExecutables(env).length) issues.push("没有找到完整 Xcode；仅安装 Command Line Tools 无法构建 iPhone Simulator 产物。");
   if (t.gradle && !t.gradle.wrapper && !installedExecutables("gradle", env).length) issues.push("未找到 Gradle Wrapper 或已安装的 Gradle。");
   if (t.adapter === "android" && !detectAndroidSdk(env, root, t.project)) {
-    issues.push("未检测到 Android SDK（请设置 ANDROID_HOME、配置 local.properties 或安装至 ~/Library/Android/sdk）。");
+    const defaultSdkHint = process.platform === "darwin" ? "~/Library/Android/sdk" : "~/Android/Sdk";
+    issues.push(`未检测到 Android SDK（请设置 ANDROID_HOME、配置 local.properties 或安装至 ${defaultSdkHint}）。`);
   }
   return issues;
 }
@@ -169,7 +170,11 @@ function nativeTools(t: ProjectTarget, env: NodeJS.ProcessEnv, checked: Checks, 
   const jar = t.gradle.jar ? resolveWithin(root, t.gradle.jar) : undefined;
   const gradles = wrapper ? [wrapper] : installedExecutables("gradle", env);
   const preferred = env.JAVA_HOME && isAbsolute(env.JAVA_HOME) ? executables("java", { PATH: join(env.JAVA_HOME, "bin") }) : [];
-  const systemJdks = process.platform === "darwin" ? directories("/Library/Java/JavaVirtualMachines").map((dir) => join(dir, "Contents/Home/bin/java")) : [];
+  const systemJdks = process.platform === "darwin"
+    ? directories("/Library/Java/JavaVirtualMachines").map((dir) => join(dir, "Contents/Home/bin/java"))
+    : process.platform === "linux"
+      ? directories("/usr/lib/jvm").map((dir) => join(dir, "bin/java"))
+      : [];
   const rawJavas = [...preferred, ...installedExecutables("java", env, t.requirements.miseJava), ...systemJdks]
     .filter((path) => executable(path) && (process.platform !== "darwin" || realpathSync(path) !== "/usr/bin/java") && !autoInstallRisk(path));
   const seenJava = new Set<string>();
@@ -561,14 +566,18 @@ export function buildArguments(
     if (!mod) throw new Error("请选择有效的 Android 模块");
     const variant = androidSel?.variant ?? mod.defaultVariant;
     if (!/^[A-Za-z][\w-]{0,127}$/u.test(variant)) throw new Error("无效的 Android 构建变体（Variant）");
-    const format = effectiveAction === "run" ? "apk" : (androidSel?.format ?? "apk");
+    const format: "apk" | "aab" | "aar" = mod.kind === "library"
+      ? "aar"
+      : effectiveAction === "run"
+        ? "apk"
+        : (androidSel?.format ?? "apk");
     if (effectiveAction === "run") {
       if (mod.kind !== "application") throw new Error("仅 Android 应用模块（application）支持安装并运行");
       if (!androidSel?.deviceSerial) throw new Error("请先选择要运行的 Android 设备或模拟器");
       assertValidDeviceSerial(androidSel.deviceSerial);
       if (!tool.candidate.androidSdk?.adbPath) throw new Error("未检测到 adb，无法安装并运行到设备");
     }
-    const tasks = androidGradleTask(mod.path, variant, effectiveAction === "clean" ? "clean" : effectiveAction === "run" ? "run" : "build", format);
+    const tasks = androidGradleTask(mod.path, variant, effectiveAction === "clean" ? "clean" : effectiveAction === "run" ? "run" : "build", format === "aab" ? "aab" : "apk");
     return {
       args: ["--no-daemon", "--console=plain", ...tasks, ...selected.forwarded],
       outputs: [],

@@ -5,9 +5,9 @@ import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import type { Configuration, TargetKey } from "../shared/contracts";
-import { androidGradleTask, extractVariantsFromGradleTasks, inspectAndroidProject, parseGradleSettings, parseLauncherActivity } from "../server/android";
-import { parseAdbDevicesOutput } from "../server/android-sdk";
-import { workspaceRoot } from "../server/paths";
+import { androidGradleTask, discoverAndroidBuildOutputs, extractVariantsFromGradleTasks, inspectAndroidProject, parseGradleSettings, parseLauncherActivity } from "../server/android";
+import { androidInstallInvocations, parseAdbDevicesOutput } from "../server/android-sdk";
+import { projectDirs, workspaceRoot } from "../server/paths";
 import { Workbench, type Workspace } from "../server/workbench";
 
 function put(file: string, body: string, executable = false) {
@@ -76,7 +76,7 @@ test("parseGradleSettings, inspectAndroidProject and parseLauncherActivity handl
     assert.equal(app.path, ":app");
     assert.equal(app.kind, "application");
     assert.equal(app.applicationId, "com.demo.alkaa");
-    assert.equal(app.launcherActivity, ".MainActivity");
+    assert.equal(app.launcherActivity, "com.demo.alkaa.MainActivity");
     assert.deepEqual(app.variants, ["freeDebug", "freeRelease", "freeStaging", "proDebug", "proRelease", "proStaging"]);
     assert.equal(app.defaultVariant, "freeDebug");
     assert.equal(info.modules[1]?.path, ":features:alarm");
@@ -326,4 +326,117 @@ test("Android build, sync, clean, run, persistent cache, and remembered APK reus
   assert.ok(reopenedAndroid?.android?.modules[0]?.variants.includes("stagingDebug"));
   assert.equal(reopened.artifactsList(ws).some((a) => a.id === v1Id && a.pinned && a.exists), true);
   assert.ok(reopened.tools(ws, androidKey).candidates[0]?.version, "verified tool version persists across restarts");
+});
+
+test("Android convention plugins, version catalogs, namespace resolution, flavors, AAR outputs, and smart projectDirs", () => {
+  const root = workspaceRoot(mkdtempSync(join(tmpdir(), "zeonest-android-general-")));
+  try {
+    const settings = `
+      include(":app", ":lib-ui", ":jvm-core")
+      pluginManagement { includeBuild("build-logic") }
+    `;
+    put(join(root, "settings.gradle.kts"), settings);
+    // Class-based Now-in-Android style convention plugin + build-logic/convention/build.gradle.kts mentioning com.android.library
+    put(join(root, "build-logic/convention/build.gradle.kts"), `
+      dependencies { compileOnly("com.android.library:com.android.library.gradle.plugin:8.7.0") }
+      gradlePlugin {
+        plugins {
+          register("androidApp") {
+            id = "acme.android.app"
+            implementationClass = "com.acme.buildlogic.AndroidAppConventionPlugin"
+          }
+        }
+      }
+    `);
+    put(join(root, "build-logic/convention/src/main/kotlin/com/acme/buildlogic/AndroidAppConventionPlugin.kt"), `
+      package com.acme.buildlogic
+      class AndroidAppConventionPlugin {
+        fun apply() { pluginManager.apply("com.android.application") }
+      }
+    `);
+    // Version catalog with custom plugin alias names
+    put(join(root, "gradle/libs.versions.toml"), `
+      [plugins]
+      acme-app = { id = "acme.android.app", version = "unspecified" }
+      custom-agp-lib = { id = "com.android.library", version = "8.7.0" }
+    `);
+    // App module uses catalog alias for class-based convention plugin, and namespace differs from applicationId
+    put(join(root, "app/build.gradle.kts"), `
+      plugins { alias(libs.plugins.acme.app) }
+      android {
+        namespace = "com.acme.app.ns"
+        defaultConfig { applicationId = "com.acme.app.prod" }
+      }
+    `);
+    put(join(root, "app/src/main/AndroidManifest.xml"), `
+      <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+        <application>
+          <activity android:name=".HomeActivity">
+            <intent-filter>
+              <action android:name="android.intent.action.MAIN" />
+              <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+          </activity>
+        </application>
+      </manifest>
+    `);
+    // Library module uses custom catalog alias
+    put(join(root, "lib-ui/build.gradle.kts"), `
+      plugins { alias(libs.plugins.custom.agp.lib) }
+    `);
+    // Pure JVM module contains the word "build" and must NOT be misclassified as Android!
+    put(join(root, "jvm-core/build.gradle.kts"), `
+      plugins { kotlin("jvm") }
+      tasks.register("buildReport") {}
+    `);
+
+    const info = inspectAndroidProject(root, ".", settings);
+    assert.deepEqual(info.modules.map((m) => [m.path, m.kind]), [
+      [":app", "application"],
+      [":lib-ui", "library"],
+    ]);
+    const app = info.modules[0]!;
+    assert.equal(app.launcherActivity, "com.acme.app.ns.HomeActivity");
+    // Launch intent with suffixed applicationId uses resolved namespace class name
+    const steps = androidInstallInvocations({
+      adbPath: "/usr/bin/adb",
+      sdkRoot: "/sdk",
+      cwd: root,
+      deviceSerial: "emulator-5554",
+      apkPath: "/tmp/app.apk",
+      applicationId: "com.acme.app.prod.debug",
+      launcherActivity: app.launcherActivity,
+      launchApp: true,
+      env: {},
+    });
+    assert.equal(steps[1]?.args.at(-1), "com.acme.app.prod.debug/com.acme.app.ns.HomeActivity");
+
+    // Root-module Android tasks extraction
+    const rootVariants = extractVariantsFromGradleTasks([":assembleDebug", ":bundleRelease"]);
+    assert.deepEqual(rootVariants.get(":"), ["debug", "release"]);
+
+    // Flavor path matching without output-metadata.json + Library AAR discovery
+    put(join(root, "app/build/outputs/apk/staging/debug/app-staging-debug.apk"), "apk");
+    const flavorApks = discoverAndroidBuildOutputs(root, "app", "stagingDebug", "apk");
+    assert.equal(flavorApks.length, 1);
+    assert.equal(flavorApks[0]?.name, "app-staging-debug.apk");
+
+    put(join(root, "lib-ui/build/outputs/aar/lib-ui-debug.aar"), "aar");
+    const aars = discoverAndroidBuildOutputs(root, "lib-ui", "debug", "aar");
+    assert.equal(aars.length, 1);
+    assert.equal(aars[0]?.kind, "aar");
+
+    // Smart projectDirs: discovers monorepo src/web & docs/ while skipping module src/ and fixtures/
+    put(join(root, "src/web/package.json"), `{"name":"web"}`);
+    put(join(root, "docs/package.json"), `{"name":"docs"}`);
+    put(join(root, "app/src/main/java/com/acme/deep/File.java"), "class File {}");
+    put(join(root, "tests/fixtures/fake/package.json"), `{"name":"fake"}`);
+    const scanned = projectDirs(root);
+    assert.ok(scanned.dirs.includes("src/web"), "monorepo src/web must be scanned");
+    assert.ok(scanned.dirs.includes("docs"), "docs subproject must be scanned");
+    assert.ok(!scanned.dirs.includes("app/src"), "sub-module src/ must be skipped");
+    assert.ok(!scanned.dirs.includes("tests/fixtures"), "fixtures/ must be skipped");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -97,7 +97,7 @@ function gradleInputs(root: string, project: string, settings: string) {
 export function discoverGradle(root: string, dirs: string[], notices: string[], targets: ProjectTarget[]) {
   const includedBuildRoots = new Set<string>();
   for (const project of dirs) {
-    if (includedBuildRoots.has(project)) continue;
+    if ([...includedBuildRoots].some((inc) => project === inc || project.startsWith(inc + "/"))) continue;
     try {
       const names = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"];
       const inputs = names.map((name) => readText(root, at(project, name)));

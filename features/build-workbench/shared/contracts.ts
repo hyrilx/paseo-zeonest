@@ -123,7 +123,7 @@ export const artifact = z.object({
   origin: z.enum(["hint", "native"]).optional(),
 });
 
-export const artifactKind = z.enum(["apk", "aab", "binary", "bundle", "directory", "file"]);
+export const artifactKind = z.enum(["apk", "aab", "aar", "binary", "bundle", "directory", "file"]);
 export const rememberedArtifact = z.object({
   id: z.string().min(1).max(64),
   runId: z.uuid(),

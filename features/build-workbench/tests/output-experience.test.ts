@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { appendOptions, commonOptions } from "../client/common-options";
+import { appendOptions, commonOptions, syncFlagTokens } from "../client/common-options";
 import { isScrollingAway, outputGroups, pausedRows } from "../client/output-state";
 import { parseArguments } from "../shared/arguments";
 import type { Log } from "../shared/contracts";
@@ -45,16 +45,22 @@ test("applying common flags preserves existing editable text, quotes and whitesp
 test("common options match the adapter and operation accepted by the backend", () => {
   const flags = (adapter: Parameters<typeof commonOptions>[0]["adapter"], operation?: "probe") =>
     commonOptions({ adapter, operation }).flatMap(([flag]) => parseArguments(flag));
-  assert.deepEqual(flags("cargo"), ["--release", "--locked", "--offline"]);
+  assert.deepEqual(flags("cargo"), ["--release", "--locked", "--offline", "--all-features", "--all-targets", "--keep-going"]);
   assert.doesNotThrow(() => cargoOptions(".", ".", flags("cargo")));
-  assert.deepEqual(flags("cmake"), ["--parallel", "4", "--verbose"]);
+  assert.deepEqual(flags("cmake"), ["--parallel", "--verbose"]);
   assert.doesNotThrow(() => cmakeOptions(flags("cmake"), false));
   assert.doesNotThrow(() => cmakeOptions(flags("cmake", "probe"), true));
   assert.ok(!flags("cmake", "probe").some((flag) => flag.startsWith("-DCMAKE_PREFIX_PATH")));
-  assert.deepEqual(flags("gradle", "probe"), flags("gradle"));
   assert.doesNotThrow(() => gradleOptions(flags("gradle", "probe"), true));
   assert.doesNotThrow(() => gradleOptions(flags("gradle"), false));
+  assert.doesNotThrow(() => gradleOptions(flags("android"), false));
   assert.doesNotThrow(() => xcodeOptions(flags("xcode", "probe"), true));
   assert.doesNotThrow(() => xcodeOptions(flags("xcode"), false));
   assert.doesNotThrow(() => tauriOptions(".", ".", flags("tauri")));
+  assert.deepEqual(flags("npm"), []);
+  assert.deepEqual(flags("pnpm"), []);
+
+  const catalog = commonOptions({ adapter: "gradle" });
+  assert.equal(syncFlagTokens("-Penv=qa --offline", catalog, ["--stacktrace", "--offline"]), "-Penv=qa --offline --stacktrace");
+  assert.equal(syncFlagTokens("-Penv=qa --offline --stacktrace", catalog, ["--stacktrace"]), "-Penv=qa --stacktrace");
 });

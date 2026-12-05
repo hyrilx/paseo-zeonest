@@ -133,10 +133,11 @@ export async function listAndroidDevices(env: NodeJS.ProcessEnv, root?: string, 
   const sdk = detectAndroidSdk(env, root, project);
   const issues: string[] = [];
   if (!sdk) {
+    const defaultSdkHint = process.platform === "darwin" ? "~/Library/Android/sdk" : "~/Android/Sdk";
     return {
       devices: [],
       avds: [],
-      issues: ["未检测到 Android SDK（请设置 ANDROID_HOME 或安装至 ~/Library/Android/sdk）"],
+      issues: [`未检测到 Android SDK（请设置 ANDROID_HOME、配置 local.properties 或安装至 ${defaultSdkHint}）`],
     };
   }
   const sdkEnv = { ...env, ANDROID_HOME: sdk.root, ANDROID_SDK_ROOT: sdk.root };
@@ -186,7 +187,7 @@ export async function launchAndroidEmulator(avd: string, env: NodeJS.ProcessEnv,
   const already = snapshot.devices.find((d) => d.avdName === avd && d.state === "device");
   if (already) return { started: false, message: `模拟器 ${avd} 已在运行（${already.serial}）` };
   const sdkEnv = { ...env, ANDROID_HOME: snapshot.sdkRoot, ANDROID_SDK_ROOT: snapshot.sdkRoot };
-  const child = spawn(snapshot.emulatorPath, ["-avd", avd, "-no-snapshot-load"], {
+  const child = spawn(snapshot.emulatorPath, ["-avd", avd], {
     cwd: tmpdir(),
     env: sdkEnv,
     detached: true,

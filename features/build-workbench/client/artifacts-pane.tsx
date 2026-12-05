@@ -8,6 +8,7 @@ import type { Colors } from "./panel-ui.tsx";
 const kindLabel: Record<RememberedArtifact["kind"], string> = {
   apk: "APK",
   aab: "AAB",
+  aar: "AAR",
   binary: "二进制",
   bundle: "分发包",
   directory: "目录",
@@ -57,7 +58,7 @@ export function ArtifactCard({
     <View style={[local.card, { borderColor: item.pinned ? colors.accent : colors.border, backgroundColor: colors.surface0 }]}>
       <View style={local.topRow}>
         <View style={[styles.inline, { flex: 1 }]}>
-          <Icon name={item.kind === "apk" || item.kind === "aab" ? "Smartphone" : item.kind === "directory" ? "Folder" : "Package"} size={14} color={colors.accent} />
+          <Icon name={item.kind === "apk" || item.kind === "aab" || item.kind === "aar" ? "Smartphone" : item.kind === "directory" ? "Folder" : "Package"} size={14} color={colors.accent} />
           <Text numberOfLines={1} style={[styles.mono, local.name, { color: colors.foreground }]}>{item.name}</Text>
         </View>
         <View style={styles.inline}>
@@ -95,7 +96,7 @@ export function ArtifactCard({
           </>
         ) : null}
         <Button colors={colors} small icon="Copy" label="路径" onPress={copyPath} />
-        <Button colors={colors} small icon="FolderOpen" label="访达" disabled={busy || !item.exists} onPress={() => onReveal(item)} />
+        <Button colors={colors} small icon="FolderOpen" label="打开目录" disabled={busy || !item.exists} onPress={() => onReveal(item)} />
         {onOpenRun ? <Button colors={colors} small icon="History" label={`#${item.runSequence}`} onPress={() => onOpenRun(item.runId)} /> : null}
         <Button
           colors={colors}

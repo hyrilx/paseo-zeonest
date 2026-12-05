@@ -500,3 +500,121 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
   assert.match(allText(root), /正在连接运行记录/u);
   assert.ok(!harness.invoked.some((c) => c.method === rpc.detail.name), "must not poll rpc.detail");
 });
+
+test("BuildPanel avoids transient warning flashes on target switch/refresh, keeps single toolchain entry, and hides empty common options for npm", async (t) => {
+  const npmTarget: rpc.Target = {
+    adapter: "npm",
+    project: ".",
+    name: "build",
+    source: "package.json",
+    outputs: ["dist"],
+  };
+  const cargoTarget: rpc.Target = {
+    adapter: "cargo",
+    project: "cli",
+    name: "my-cli",
+    source: "cli/Cargo.toml",
+    outputs: [],
+    supportsClean: true,
+  };
+  let resolveTools!: (value: unknown) => void;
+  const subs: ActiveSub[] = [];
+
+  const invoke = async (method: string, input: unknown) => {
+    if (method === rpc.discover.name) {
+      return { targets: [npmTarget, cargoTarget], notices: [], configurations: [] };
+    }
+    if (method === rpc.artifactsList.name) {
+      return [];
+    }
+    if (method === rpc.tools.name) {
+      const target = (input as { target: rpc.TargetKey }).target;
+      if (target.adapter === "cargo") {
+        return new Promise((resolve) => {
+          resolveTools = resolve;
+        });
+      }
+      return {
+        candidates: [{ id: "npm-1", label: "npm", paths: ["/usr/bin/npm"], requirement: "npm", version: "11.0.0" }],
+        requirement: "npm",
+        issues: [],
+        selected: "npm-1",
+      };
+    }
+    if (method === rpc.preview.name) {
+      return {
+        kind: "ready",
+        command: {
+          cwd: ".",
+          argv: ["npm", "run", "build"],
+          source: "package.json",
+          tool: { id: "npm-1", label: "npm", paths: ["/usr/bin/npm"], requirement: "npm", version: "11.0.0" },
+        },
+        fingerprint: "b".repeat(64),
+      };
+    }
+    throw new Error(`unexpected rpc call: ${method}`);
+  };
+
+  const subscribe: PluginSubscribe = (method, input, observer) => {
+    const entry: ActiveSub = {
+      method,
+      input,
+      observer,
+      released: false,
+      resolveReady() {},
+      rejectReady() {},
+      emit(event) { if (!entry.released) observer.event(event); },
+      close(error) { if (!entry.released) observer.closed(error); },
+    };
+    subs.push(entry);
+    const release = () => { entry.released = true; };
+    return Object.assign(release, { ready: Promise.resolve(), release: async () => { entry.released = true; } }) as PluginSubscriptionHandle;
+  };
+
+  const root = await mount(
+    t,
+    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+      <BuildPanel {...panelProps("ws-ui")} />
+    </PluginRpcProvider>,
+  );
+
+  // Flush microtasks for initial discover + tools
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  const initialText = allText(root);
+  // Single toolchain entry: top toolbar pill exists, NO duplicate action-bar "工具链" button
+  assert.ok(findButton(root, "管理工作区工具链"), "top toolbar toolchain pill must exist");
+  assert.equal(findButton(root, "工具链"), undefined, "must not render duplicate 工具链 button in action bar");
+  // npm/pnpm must not show --mode staging or empty 常用选项 button
+  assert.doesNotMatch(initialText, /--mode staging/u);
+  assert.equal(findButton(root, "常用选项"), undefined, "npm target with no universal options must hide 常用选项 button");
+
+  // Switch to Cargo target whose rpc.tools is still pending — must NOT flash warning banner!
+  const cargoChoice = findButton(root, "my-cli");
+  assert.ok(cargoChoice, "cargo target choice must exist");
+  await act(async () => {
+    cargoChoice.props.onPress();
+    await Promise.resolve();
+  });
+
+  const pendingText = allText(root);
+  assert.doesNotMatch(pendingText, /当前不可执行/u, "switching targets must not flash 当前不可执行 banner");
+  assert.doesNotMatch(pendingText, /正在查找工具链/u, "switching targets must not flash 正在查找工具链 banner");
+
+  // Resolve Cargo tools and verify clean transition
+  await act(async () => {
+    resolveTools({
+      candidates: [{ id: "cargo-1", label: "Cargo", paths: ["/usr/bin/cargo"], requirement: "Cargo", version: "1.85.0" }],
+      requirement: "Cargo",
+      issues: [],
+      selected: "cargo-1",
+    });
+    await Promise.resolve();
+  });
+  assert.ok(findButton(root, "常用选项"), "cargo target must show 常用选项 button");
+  assert.equal(findButton(root, "工具链"), undefined, "cargo target must not duplicate 工具链 button");
+});

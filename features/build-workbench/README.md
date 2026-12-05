@@ -6,10 +6,10 @@
 
 ## 核心能力（0.4.0）
 
-- **Android Gradle 专享工作台**：自动静态解析 `settings.gradle(.kts)`、`build.gradle(.kts)`、`includeBuild` 约定插件及 `AndroidManifest.xml`，打开即展示 Android App/Library 模块、Flavor × BuildType 变体（Variant）、`applicationId`、启动 Activity 与 `compileSdk`。无需在数百个 Gradle 任务中大海捞针，直接选择 `Module`、`Variant`、`APK / AAB` 和运行设备，即可一键执行 **Build**、**Run**（构建并经 `adb` 自动安装与启动）、**Sync**、**Clean** 与 **Stop**（含动态计时与 `adb force-stop` 停止设备上的应用）。
+- **Android Gradle 专享工作台**：自动静态解析 `settings.gradle(.kts)`、`build.gradle(.kts)`、`gradle/libs.versions.toml`、`includeBuild`/`buildSrc` 约定插件（支持预编译脚本插件与 `gradlePlugin` 类插件）及 `AndroidManifest.xml`，打开即展示 Android App/Library 模块、Flavor × BuildType 变体（Variant）、`applicationId`、启动 Activity 与 `compileSdk`。无需在数百个 Gradle 任务中大海捞针，直接选择 `Module`、`Variant`、`APK / AAB / AAR` 和运行设备，即可一键执行 **Build**、**Run**（构建并经 `adb` 自动安装与启动）、**Sync**、**Clean** 与 **Stop**（含动态计时与 `adb force-stop` 停止设备上的应用）。
 - **自动识别 Android SDK 与设备/模拟器**：自动按 `local.properties` → `ANDROID_HOME` → `ANDROID_SDK_ROOT` → macOS/Linux 默认路径定位 Android SDK，构建时自动注入缺失的 `ANDROID_HOME`；列出已连接 ADB 设备与可用 AVD，支持直接启动 Android 模拟器。
 - **Gradle / Android 持久 Sync 缓存与变更提示**：复杂工程（含 `settings.gradle.kts`、版本目录 `libs.versions.toml`、`includeBuild`、Gradle Wrapper 及深层多模块）的 Sync 结果按工作区持久化存储于 `PASEO_HOME/zeonest/build-workbench/gradle-tasks/`，跨构建、跨重启持续复用，不再「一次构建即销毁」。构建文件变更后保留上次结果供继续使用，同时明确标注「建议重新 Sync」；诊断/执行参数（`--offline`、`--stacktrace`、`--info`、`--rerun-tasks`、`--max-workers`）不再触发重探测。
-- **跨适配器产物记忆与直接复用**：构建成功后自动识别并归档 Android APK/AAB（解析 `output-metadata.json`）以及 Cargo/CMake/Tauri/Xcode/npm/pnpm 产物至 `PASEO_HOME/zeonest/build-workbench/artifacts/`（单工作区自动保留最近 24 条未固定记录，固定项免淘汰）。即使后续多次重新编译或执行 `Clean`，历史 APK 依然完整保留，可在左侧「产物」标签或控制面板直接 **安装运行**、**仅安装**、**复制路径**、**在访达中显示**、**固定/取消固定** 或 **删除**。
+- **跨适配器产物记忆与直接复用**：构建成功后自动识别并归档 Android APK/AAB/AAR（解析 `output-metadata.json`）以及 Cargo/CMake/Tauri/Xcode/npm/pnpm 产物至 `PASEO_HOME/zeonest/build-workbench/artifacts/`（单工作区自动保留最近 24 条未固定记录，固定项免淘汰）。即使后续多次重新编译或执行 `Clean`，历史 APK 依然完整保留，可在左侧「产物」标签或控制面板直接 **安装运行**、**仅安装**、**复制路径**、**打开所在目录**、**固定/取消固定** 或 **删除**。
 - **统一快捷操作栏与无阻塞工具链**：将 Android 的快捷体验扩展至全部适配器——顶部工具链状态胶囊替代常驻占宽的工具列，兼容 JDK 自动优先排序并持久化版本验证缓存；Cargo/CMake/Gradle/Xcode 支持一键 Clean 与快捷选项芯片切换；运行中主按钮动态转为带实时计时的「停止」。
 
 ## 数据访问与安全边界
@@ -33,4 +33,4 @@
 ## 验证方式
 
 1. 运行 `npm run check`（分端类型检查、README 目录同步、全量单元测试、打包集成测试与双端构建）及 `npm pack --dry-run --ignore-scripts`。
-2. 在已授权的独立预览宿主（`~/.paseo-zeonest-preview`）更新到当前提交并打开真实项目（`alkaa`、`homent-system`、`lone-singer-music`、`vofa_bridge`、`eligos`、`paseo-zeonest`）执行端到端与明暗/宽窄屏浏览器视觉验收。
+2. 在已授权的独立预览宿主（`~/.paseo-zeonest-preview`）更新到当前提交，使用真实多栈项目执行端到端与明暗/宽窄屏浏览器视觉验收。

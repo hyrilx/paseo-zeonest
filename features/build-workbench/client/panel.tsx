@@ -13,7 +13,7 @@ import { ResizeHandle, RunDock } from "./run-dock.tsx";
 import type { DetailTab } from "./run-dock.tsx";
 import { defaultTool, limitDock, ProbeCompletions } from "./workbench-state";
 import { useDiscovery } from "./use-discovery";
-import { appendOptions, commonOptions, hasFlagToken, toggleFlagToken } from "./common-options";
+import { commonOptions, hasFlagToken, toggleFlagToken } from "./common-options";
 import { OptionPicker } from "./option-picker.tsx";
 import { ToolchainModal, type ToolList } from "./toolchain-modal.tsx";
 import { ArtifactsPane, ArtifactCard } from "./artifacts-pane.tsx";
@@ -67,8 +67,8 @@ function readTabState(raw: unknown): PersistedTabState {
   return { selection, dockHeight, android: parsedAndroid.success ? parsedAndroid.data : undefined };
 }
 
-function shortToolPill(candidate?: rpc.Candidate, verifying?: boolean): string {
-  if (!candidate) return "选择工具链";
+function shortToolPill(candidate?: rpc.Candidate, loading?: boolean, verifying?: boolean): string {
+  if (!candidate) return loading ? "读取工具链…" : "选择工具链";
   if (verifying) return "检查工具中…";
   if (candidate.gradleRuntime?.status === "incompatible") return "JDK 不兼容";
   if (candidate.androidSdk) {
@@ -158,7 +158,7 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
 
   const [toolRevision, reloadTools] = useState(0);
   const [automaticTool, setAutomaticTool] = useState<{ selection: string; id: string }>();
-  const [available, setAvailable] = useState<{ key: string; value?: ToolList; error?: string }>();
+  const [available, setAvailable] = useState<{ selection: string; key: string; value?: ToolList; error?: string }>();
   const [checkError, setCheckError] = useState("");
   const [verifying, setVerifying] = useState(false);
   const verifyingRef = useRef(false);
@@ -166,7 +166,7 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
   const aliveWorkspace = useRef(workspaceId);
   aliveWorkspace.current = workspaceId;
 
-  const [preview, setPreview] = useState<{ key: string; plan?: Plan; error?: string; field?: "options" | "artifacts" }>();
+  const [preview, setPreview] = useState<{ selection: string; key: string; plan?: Plan; error?: string; field?: "options" | "artifacts" }>();
   const [confirmation, setConfirmation] = useState<{ key?: string; plan: Plan; id?: string }>();
   const [actionError, setActionError] = useState("");
   const lock = useRef(false);
@@ -276,8 +276,10 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
   }, [devices, effectiveAndroidSel?.deviceSerial]);
 
   const toolsKey = JSON.stringify([selection, discovery.revision, toolRevision]);
-  const currentTools = available?.key === toolsKey && selected ? available : undefined;
+  const exactTools = available?.key === toolsKey && selected ? available : undefined;
+  const currentTools = selected && available?.selection === selection ? available : undefined;
   const tools = currentTools?.value;
+  const toolsLoading = !!selected && !exactTools;
   const tool = draft.tool ?? (automaticTool?.selection === selection ? automaticTool.id : tools ? defaultTool(tools.candidates, tools.selected) : "");
   const actual = tools?.candidates.find((item) => item.id === tool);
   const suggestedOptions = actual?.probeOptions?.length ? formatArguments(actual.probeOptions) : "";
@@ -303,6 +305,7 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
   const planKey = configuration && JSON.stringify([toolsKey, configuration]);
   const currentPreview = preview?.key === planKey ? preview : undefined;
   const plan = currentPreview?.plan;
+  const displayPlan = currentPreview?.plan ?? (preview?.selection === selection ? preview.plan : undefined);
   const pathError = artifactError ?? (currentPreview?.field === "artifacts" ? currentPreview.error : undefined);
   const previewError = currentPreview?.field ? undefined : currentPreview?.error;
   const confirm = confirmation && (confirmation.id ? confirmation.id === runId : confirmation.key === planKey && !!planKey) ? confirmation : undefined;
@@ -314,6 +317,7 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
   }, [runs, selected]);
 
   const action = !busy && !connection;
+  // Transient loading/busy states disable actions without flashing a layout-shifting warning banner.
   const blocked = busy ? "正在提交操作" : connection ? "无法读取运行状态" : discovery.busy ? "正在刷新目标"
     : !selected ? (selection ? "原目标已失效，请重新选择" : "请先选择目标") : selected.blocked
       || (currentTools?.error ? "无法读取工具链，请重试" : !tools ? "正在查找工具链" : undefined)
@@ -321,6 +325,25 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
       || (actual?.gradleRuntime?.status === "incompatible" ? "所选 JDK 不兼容，请点右上角工具链切换" : undefined)
       || (parsed.error || artifactError || currentPreview?.field ? "请修正配置中的字段错误" : undefined)
       || (previewError ? "命令预览失败" : "");
+
+  const blockingNotice = useMemo(() => {
+    if (!selected || actionError || confirm) return undefined;
+    if (connection) return { title: "无法读取运行状态", message: connection, toolAction: false };
+    if (selected.blocked) return { title: "当前目标不可执行", message: selected.blocked, toolAction: false };
+    if (currentTools?.error) return { title: "无法读取工具链", message: currentTools.error, toolAction: true };
+    if (exactTools?.value && !actual) {
+      return {
+        title: "未找到可用工具链",
+        message: tool ? "所选工具已失效，请在工具链中重选。" : "当前环境缺少可用工具，请打开工具链查看环境提示。",
+        toolAction: true,
+      };
+    }
+    if (actual?.gradleRuntime?.status === "incompatible") {
+      return { title: "JDK 版本不兼容", message: actual.gradleRuntime.reason, toolAction: true };
+    }
+    if (previewError) return { title: "当前不可执行", message: previewError, toolAction: false };
+    return undefined;
+  }, [selected, actionError, confirm, connection, currentTools?.error, exactTools?.value, actual, tool, previewError]);
 
   // Handle runs snapshot + auto-refresh discovery on probe/sync completion + auto-refresh artifacts on build success
   const handleRunsSnapshot = useCallback((rows: Run[]) => {
@@ -368,10 +391,10 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
     let cancelled = false;
     getTools({ workspaceId, target: selected }).then((value) => {
       if (cancelled) return;
-      setAvailable({ key: toolsKey, value });
+      setAvailable({ selection, key: toolsKey, value });
       const id = defaultTool(value.candidates, value.selected);
       if (id) setAutomaticTool((old) => (old?.selection === selection ? old : { selection, id }));
-    }, (error) => { if (!cancelled) setAvailable({ key: toolsKey, error: errorMessage(error) }); });
+    }, (error) => { if (!cancelled) setAvailable({ selection, key: toolsKey, error: errorMessage(error) }); });
     return () => { cancelled = true; };
   }, [selected, selection, getTools, workspaceId, toolsKey]);
 
@@ -403,11 +426,11 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
     let cancelled = false;
     const timer = setTimeout(() => {
       void getPreview({ workspaceId, configuration }).then((result) => {
-        if (!cancelled) setPreview(result.kind === "invalid" ? { key: planKey, error: result.message, field: result.field } : { key: planKey, plan: result });
-      }, (error) => { if (!cancelled) setPreview({ key: planKey, error: errorMessage(error) }); });
+        if (!cancelled) setPreview(result.kind === "invalid" ? { selection, key: planKey, error: result.message, field: result.field } : { selection, key: planKey, plan: result });
+      }, (error) => { if (!cancelled) setPreview({ selection, key: planKey, error: errorMessage(error) }); });
     }, 180);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [configuration, planKey, actual?.gradleRuntime?.status, getPreview, workspaceId]);
+  }, [configuration, planKey, selection, actual?.gradleRuntime?.status, getPreview, workspaceId]);
 
   function perform(task: () => Promise<void>, onError = (message: string) => { setActionError(message); setCompactArea("config"); }) {
     if (lock.current) return;
@@ -595,13 +618,14 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
 
   const toolTone = currentTools?.error || actual?.gradleRuntime?.status === "incompatible"
     ? "danger"
-    : !actual || (tools?.issues.length ?? 0) > 0
+    : (exactTools?.value && !actual) || (tools?.issues.length ?? 0) > 0
       ? "warning"
-      : actual.version
+      : actual?.version
         ? "success"
         : undefined;
 
-  const genericQuickOptions = useMemo(() => (selected ? commonOptions(selected).slice(0, 4) : []), [selected]);
+  const allCommonOptions = useMemo(() => (selected ? commonOptions(selected) : []), [selected]);
+  const genericQuickOptions = useMemo(() => allCommonOptions.slice(0, 4), [allCommonOptions]);
   const targetArtifacts = useMemo(() => {
     if (!selected) return [];
     return rememberedArtifacts.filter((a) => a.adapter === selected.adapter && a.project === selected.project && (selected.adapter === "android" || a.targetName === selected.name)).slice(0, 3);
@@ -646,12 +670,12 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
               <View style={[local.statusDot, { backgroundColor: toolTone === "danger" ? colors.statusDanger : toolTone === "warning" ? colors.statusWarning : toolTone === "success" ? colors.statusSuccess : colors.foregroundMuted }]} />
               <Icon name="Wrench" size={12} color={colors.foregroundMuted} />
               <Text numberOfLines={1} style={[styles.label, local.toolPillText, { color: colors.foreground }]}>
-                {shortToolPill(actual, verifying)}
+                {shortToolPill(actual, toolsLoading, verifying)}
               </Text>
             </Pressable>
           ) : null}
 
-          {activeRunForTarget ? (
+          {compact && compactArea !== "config" && activeRunForTarget ? (
             <Button
               colors={colors}
               danger
@@ -802,20 +826,20 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
         {/* Main Control Deck Column */}
         <View style={[styles.pane, compact && compactArea !== "config" && local.hidden]}>
           <Region label="构建控制面板" content={[local.editor, tight && local.editorTight]}>
-            {discovery.failure ? (
+            {(compact || nav !== "targets") && discovery.failure ? (
               <Notice colors={colors} tone="warning" title="目标刷新失败" action={<Button colors={colors} small label="重试刷新" onPress={() => refresh()} />}>
                 {discovery.result ? "保留上次结果。" : discovery.failure}
               </Notice>
             ) : null}
             {actionError ? <Notice colors={colors} tone="danger" title="操作未提交">{actionError}</Notice> : null}
-            {blocked && selected && !actionError && !confirm ? (
+            {blockingNotice ? (
               <Notice
                 colors={colors}
                 tone="warning"
-                title={actual?.gradleRuntime?.status === "incompatible" ? "JDK 版本不兼容" : "当前不可执行"}
-                action={toolTone === "danger" || toolTone === "warning" ? <Button colors={colors} small icon="Wrench" label="选择工具链" onPress={() => setToolchainOpen(true)} /> : undefined}
+                title={blockingNotice.title}
+                action={blockingNotice.toolAction ? <Button colors={colors} small icon="Wrench" label="切换工具链" onPress={() => setToolchainOpen(true)} /> : undefined}
               >
-                {actual?.gradleRuntime?.status === "incompatible" ? actual.gradleRuntime.reason : currentTools?.error ?? previewError ?? blocked}
+                {blockingNotice.message}
               </Notice>
             ) : null}
             {discovery.feedback && !discovery.failure && newAvailable ? (
@@ -874,7 +898,7 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
                   setDraft((old) => ({ ...old, named: name, name }));
                   toast.show(`已保存配置「${name}」`, { variant: "success" });
                 })}
-                planCommand={plan?.command}
+                planCommand={displayPlan?.command}
                 onRunAction={(act) => perform(() => executeAction(act))}
                 onStopRun={handleStopRun}
                 rememberedArtifacts={rememberedArtifacts}
@@ -927,7 +951,6 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
                       onPress={() => perform(() => executeAction("clean"))}
                     />
                   ) : null}
-                  <Button colors={colors} icon="Wrench" label="工具链" onPress={() => setToolchainOpen(true)} />
                 </View>
 
                 {/* Inline Quick Option Toggle Chips */}
@@ -960,7 +983,7 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
                   error={parsed.error ?? (currentPreview?.field === "options" ? currentPreview.error : undefined)}
                   hint={suggestedOptions && options === suggestedOptions ? "已带入匹配的同步选项，可自由编辑。" : undefined}
                   maxLength={65536}
-                  action={<Button colors={colors} label="常用选项" disabled={busy} onPress={() => setPicker(selection)} />}
+                  action={allCommonOptions.length > 0 ? <Button colors={colors} label="常用选项" disabled={busy} onPress={() => setPicker(selection)} /> : undefined}
                 />
                 {suggestedOptions && options !== suggestedOptions ? (
                   <View style={[styles.actions, local.fieldInset]}>
@@ -1033,16 +1056,16 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
                 </View>
 
                 {/* Collapsible Command Preview */}
-                {plan ? (
+                {displayPlan ? (
                   <View style={[local.expander, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
                     <Pressable accessibilityRole="button" accessibilityState={{ expanded: showGenericPreview }} onPress={() => setShowGenericPreview((v) => !v)} style={local.expanderHead}>
                       <Icon name={showGenericPreview ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
                       <Text style={[styles.label, { color: colors.foreground, fontWeight: "600" }]}>命令预览</Text>
                       <Text numberOfLines={1} style={[styles.mono, { flex: 1, color: colors.foregroundMuted, fontSize: 11 }]}>
-                        {formatArguments(plan.command.argv)}
+                        {formatArguments(displayPlan.command.argv)}
                       </Text>
                     </Pressable>
-                    {showGenericPreview ? <View style={local.expanderBody}><CommandPreview plan={plan.command} colors={colors} /></View> : null}
+                    {showGenericPreview ? <View style={local.expanderBody}><CommandPreview plan={displayPlan.command} colors={colors} /></View> : null}
                   </View>
                 ) : null}
 
@@ -1069,15 +1092,16 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
       </View>
 
       {/* Modals */}
-      {selected && picker === selection ? (
+      {selected && picker === selection && allCommonOptions.length > 0 ? (
         <OptionPicker
           key={selection}
           colors={colors}
           target={selected}
           context={`${family[selected.adapter]} · ${selected.operation ? "同步" : "构建"}`}
+          currentOptions={options}
           close={() => setPicker("")}
-          apply={(flags) => {
-            setOptions(appendOptions(options, flags));
+          apply={(nextOptions) => {
+            setOptions(nextOptions);
             setPicker("");
             requestAnimationFrame(() => argsInput.current?.focus());
           }}

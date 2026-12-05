@@ -4,17 +4,24 @@ import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import type { Target } from "../shared/contracts";
 import { Button, Caption, Code, styles } from "./panel-ui.tsx";
 import type { Colors } from "./panel-ui.tsx";
-import { commonOptions } from "./common-options";
+import { commonOptions, hasFlagToken, syncFlagTokens } from "./common-options";
 
-export function OptionPicker({ colors, target, context, close, apply }: {
-  colors: Colors; target: Target; context: string; close(): void; apply(flags: string[]): void;
+export function OptionPicker({ colors, target, context, currentOptions, close, apply }: {
+  colors: Colors;
+  target: Target;
+  context: string;
+  currentOptions: string;
+  close(): void;
+  apply(nextOptions: string): void;
 }) {
-  const [checked, setChecked] = useState<string[]>([]);
   const options = commonOptions(target);
+  const [checked, setChecked] = useState<string[]>(() =>
+    options.filter(([flag]) => hasFlagToken(currentOptions, flag)).map(([flag]) => flag),
+  );
   return <Modal open title="常用选项" onOpenChange={(open) => { if (!open) close(); }}>
     <Modal.Content style={{ backgroundColor: colors.surface1 }} contentContainerStyle={local.content}>
       <View style={local.body}>
-        <Caption colors={colors}>勾选后插入到命令选项末尾，保留已有输入。</Caption>
+        <Caption colors={colors}>勾选或取消常用选项，不会影响已手写的其他自定义参数。</Caption>
         <View accessibilityLabel={context} style={[local.group, { borderColor: colors.border }]}>
           <View style={[local.legend, { backgroundColor: colors.surface1 }]}><Caption colors={colors}>{context}</Caption></View>
           {options.map(([flag, description]) => {
@@ -35,7 +42,7 @@ export function OptionPicker({ colors, target, context, close, apply }: {
         </View>
         <View style={[styles.actions, local.actions]}>
           <Button colors={colors} label="取消" onPress={close} />
-          <Button colors={colors} label="应用选项" primary disabled={!checked.length} onPress={() => apply(options.map(([flag]) => flag).filter((flag) => checked.includes(flag)))} />
+          <Button colors={colors} label="应用选项" primary onPress={() => apply(syncFlagTokens(currentOptions, options, checked))} />
         </View>
       </View>
     </Modal.Content>
