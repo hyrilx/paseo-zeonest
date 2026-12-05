@@ -64,7 +64,10 @@ export function FeatureManager({
   statusFilter = "all",
   setStatusFilter,
 }: Props) {
-  const [sidebarExpanded, setSidebarExpanded] = useState(false);
+  const [sidebarToggle, setSidebarToggle] = useState<{ needle: string; expanded: boolean }>({
+    needle: "",
+    expanded: false,
+  });
   const [searchFocused, setSearchFocused] = useState(false);
   const colors = theme.colors;
   const reloading = reloadState.status === "running";
@@ -106,11 +109,13 @@ export function FeatureManager({
   });
 
   const sidebarMatchesQuery = Boolean(needle) && [
-    "侧边栏", "折叠", "卷轴", "常驻", "悬停", "排序", "sidebar", "pin", "hover",
+    "侧边栏", "折叠", "卷轴", "常驻", "悬停", "排序", "sidebar", "pin", "hover", "zeonest",
     ...orderedSidebarItems.flatMap((item) => [item.title, item.featureName, item.id]),
   ].some((value) => value.toLowerCase().includes(needle));
   const showSidebarSettings = orderedSidebarItems.length > 0 && (!needle || sidebarMatchesQuery);
-  const isSidebarExpanded = sidebarExpanded || sidebarMatchesQuery;
+  const isSidebarExpanded = sidebarToggle.needle === needle
+    ? sidebarToggle.expanded
+    : sidebarMatchesQuery;
   const pinnedCount = orderedSidebarItems.filter((item) => sidebarConfig.pinned[item.id] === true).length;
   const twoColumns = !layout.compact && width >= MIN_CARD_WIDTH * 2 + CARD_GAP;
   const muted = { color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 };
@@ -148,9 +153,10 @@ export function FeatureManager({
     const [moved] = nextOrder.splice(index, 1);
     if (!moved) return;
     nextOrder.splice(targetIndex, 0, moved);
+    const hiddenOrder = sidebarConfig.order.filter((id) => !nextOrder.includes(id));
     saveShellDoc({
       ...settings.values,
-      sidebar: { ...sidebarConfig, order: nextOrder },
+      sidebar: { ...sidebarConfig, order: [...nextOrder, ...hiddenOrder] },
     });
   }
 
@@ -370,48 +376,78 @@ export function FeatureManager({
       )}
 
       {showSidebarSettings && (
-        <SettingsCard testID="zeonest-sidebar-settings">
-          <View style={{ paddingHorizontal: 14, paddingVertical: 10, gap: 10 }}>
-            <Pressable
-              testID="zeonest-sidebar-settings-toggle"
-              accessibilityRole="button"
-              accessibilityLabel={isSidebarExpanded ? "收起侧边栏折叠区管理" : "展开侧边栏折叠区管理"}
-              accessibilityState={{ expanded: isSidebarExpanded }}
-              onPress={() => setSidebarExpanded((value) => !value)}
-              style={({ pressed }) => ({
-                ...inline,
-                minHeight: layout.compact ? 40 : 34,
-                borderRadius: 6,
-                backgroundColor: pressed ? colors.surface2 : "transparent",
-              })}
-            >
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 14, fontWeight: "600", lineHeight: 20 }}>
-                  侧边栏折叠区
-                </Text>
-                <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
-                  {pinnedCount > 0
-                    ? `常驻外部 ${pinnedCount} / ${orderedSidebarItems.length} 项 · 悬停展开：${sidebarConfig.hoverExpand ? "开" : "关"} · 立即生效`
-                    : `全部 ${orderedSidebarItems.length} 项收入折叠区 · 悬停展开：${sidebarConfig.hoverExpand ? "开" : "关"} · 立即生效`}
-                </Text>
-              </View>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
-                  {isSidebarExpanded ? "收起" : "管理"}
-                </Text>
-                <Icon name={isSidebarExpanded ? "ChevronUp" : "ChevronDown"} size={14} color={colors.foregroundMuted} />
-              </View>
-            </Pressable>
+        <View
+          testID="zeonest-sidebar-settings"
+          style={{
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.surface1,
+            borderRadius: 10,
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            gap: 10,
+          }}
+        >
+          <Pressable
+            testID="zeonest-sidebar-settings-toggle"
+            accessibilityRole="button"
+            accessibilityLabel={isSidebarExpanded ? "收起侧边栏折叠区管理" : "展开侧边栏折叠区管理"}
+            accessibilityState={{ expanded: isSidebarExpanded }}
+            onPress={() => setSidebarToggle({ needle, expanded: !isSidebarExpanded })}
+            style={({ pressed }) => ({
+              ...inline,
+              minHeight: layout.compact ? 40 : 34,
+              borderRadius: 6,
+              backgroundColor: pressed ? colors.surface2 : "transparent",
+            })}
+          >
+            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+              <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 14, fontWeight: "600", lineHeight: 20 }}>
+                侧边栏折叠区
+              </Text>
+              <Text numberOfLines={layout.compact ? 2 : 1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                {pinnedCount > 0
+                  ? `常驻外部 ${pinnedCount} / ${orderedSidebarItems.length} 项 · 悬停展开：${sidebarConfig.hoverExpand ? "开" : "关"} · 立即生效`
+                  : `全部 ${orderedSidebarItems.length} 项收入折叠区 · 悬停展开：${sidebarConfig.hoverExpand ? "开" : "关"} · 立即生效`}
+              </Text>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
+                {isSidebarExpanded ? "收起" : "管理"}
+              </Text>
+              <Icon name={isSidebarExpanded ? "ChevronUp" : "ChevronDown"} size={14} color={colors.foregroundMuted} />
+            </View>
+          </Pressable>
 
-            {isSidebarExpanded && (
-              <View testID="zeonest-sidebar-settings-body" style={{
-                gap: 10, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 10,
-              }}>
-                <View style={inline}>
-                  <View style={{ flexShrink: 1, gap: 2 }}>
-                    <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500", lineHeight: 18 }}>悬停自动展开</Text>
-                    <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>鼠标悬停在侧边栏折叠条时自动展开浮层菜单</Text>
-                  </View>
+          {isSidebarExpanded && (
+            <View
+              testID="zeonest-sidebar-settings-body"
+              style={{
+                gap: 10,
+                borderTopWidth: 1,
+                borderTopColor: colors.border,
+                paddingTop: 10,
+              }}
+            >
+              <View
+                testID="zeonest-sidebar-hover-row"
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  paddingVertical: 2,
+                }}
+              >
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "500", lineHeight: 18 }}>
+                    悬停自动展开
+                  </Text>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+                    鼠标悬停在侧边栏 Zeonest 折叠条时自动展开浮层菜单
+                  </Text>
+                </View>
+                <View style={{ flexShrink: 0, justifyContent: "center" }}>
                   <Switch
                     testID="zeonest-sidebar-hover-switch"
                     accessibilityLabel="悬停自动展开侧边栏折叠区"
@@ -429,127 +465,137 @@ export function FeatureManager({
                     }}
                   />
                 </View>
-
-                <View testID="zeonest-sidebar-pin-list" style={{
-                  gap: 6, borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 10,
-                }}>
-                  {orderedSidebarItems.map((item, index) => {
-                    const pinned = sidebarConfig.pinned[item.id] === true;
-                    const showFeatureSubtitle = item.featureName && item.featureName !== item.title;
-                    return (
-                      <View
-                        key={item.id}
-                        style={{
-                          flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8,
-                          paddingVertical: 4,
-                        }}
-                      >
-                        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-                          <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "500", lineHeight: 18 }}>
-                            {item.title}
-                          </Text>
-                          {showFeatureSubtitle && (
-                            <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-                              {item.featureName}
-                            </Text>
-                          )}
-                        </View>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                          {orderedSidebarItems.length > 1 && (
-                            <>
-                              <Pressable
-                                testID={`zeonest-sidebar-move-up-${item.id}`}
-                                accessibilityRole="button"
-                                accessibilityLabel={`上移 ${item.title}`}
-                                accessibilityState={{ disabled: toggleDisabled || index === 0 }}
-                                disabled={toggleDisabled || index === 0}
-                                hitSlop={4}
-                                onPress={() => moveSidebarItem(item.id, -1)}
-                                style={({ pressed }) => ({
-                                  width: layout.compact ? 36 : 30, height: layout.compact ? 36 : 30,
-                                  borderRadius: 6, borderWidth: 1, borderColor: colors.border,
-                                  alignItems: "center", justifyContent: "center",
-                                  backgroundColor: pressed ? colors.surface2 : colors.surface0,
-                                  opacity: toggleDisabled || index === 0 ? 0.35 : 1,
-                                })}
-                              >
-                                <Icon name="ArrowUp" size={13} color={colors.foregroundMuted} />
-                              </Pressable>
-                              <Pressable
-                                testID={`zeonest-sidebar-move-down-${item.id}`}
-                                accessibilityRole="button"
-                                accessibilityLabel={`下移 ${item.title}`}
-                                accessibilityState={{ disabled: toggleDisabled || index === orderedSidebarItems.length - 1 }}
-                                disabled={toggleDisabled || index === orderedSidebarItems.length - 1}
-                                hitSlop={4}
-                                onPress={() => moveSidebarItem(item.id, 1)}
-                                style={({ pressed }) => ({
-                                  width: layout.compact ? 36 : 30, height: layout.compact ? 36 : 30,
-                                  borderRadius: 6, borderWidth: 1, borderColor: colors.border,
-                                  alignItems: "center", justifyContent: "center",
-                                  backgroundColor: pressed ? colors.surface2 : colors.surface0,
-                                  opacity: toggleDisabled || index === orderedSidebarItems.length - 1 ? 0.35 : 1,
-                                })}
-                              >
-                                <Icon name="ArrowDown" size={13} color={colors.foregroundMuted} />
-                              </Pressable>
-                            </>
-                          )}
-                          <Pressable
-                            testID={`zeonest-sidebar-pin-${item.id}`}
-                            accessibilityRole="checkbox"
-                            accessibilityLabel={`${item.title}：常驻侧边栏外部`}
-                            accessibilityState={{ checked: pinned, disabled: toggleDisabled }}
-                            disabled={toggleDisabled}
-                            hitSlop={4}
-                            onPress={() => {
-                              if (settings.status !== "ready") return;
-                              saveShellDoc({
-                                ...settings.values,
-                                sidebar: {
-                                  ...sidebarConfig,
-                                  pinned: { ...sidebarConfig.pinned, [item.id]: !pinned },
-                                },
-                              });
-                            }}
-                            style={({ pressed }) => ({
-                              flexDirection: "row",
-                              alignItems: "center",
-                              gap: 5,
-                              minHeight: layout.compact ? 36 : 30,
-                              paddingHorizontal: 10,
-                              borderRadius: 7,
-                              borderWidth: 1,
-                              borderColor: pinned ? colors.accent : colors.border,
-                              backgroundColor: pinned
-                                ? colors.accent
-                                : pressed ? colors.surface2 : colors.surface0,
-                              opacity: toggleDisabled ? 0.5 : pressed ? 0.85 : 1,
-                            })}
-                          >
-                            <Icon
-                              name="Pin"
-                              size={12}
-                              color={pinned ? colors.accentForeground : colors.foregroundMuted}
-                            />
-                            <Text style={{
-                              color: pinned ? colors.accentForeground : colors.foreground,
-                              fontSize: 12,
-                              fontWeight: pinned ? "600" : "500",
-                              lineHeight: 16,
-                            }}>
-                              {pinned ? "已常驻" : "常驻"}
-                            </Text>
-                          </Pressable>
-                        </View>
-                      </View>
-                    );
-                  })}
-                </View>
               </View>
-            )}
-          </View>
-        </SettingsCard>
+
+              <View
+                testID="zeonest-sidebar-pin-list"
+                style={{
+                  gap: 6,
+                  borderTopWidth: 1,
+                  borderTopColor: colors.border,
+                  paddingTop: 10,
+                }}
+              >
+                {orderedSidebarItems.map((item, index) => {
+                  const pinned = sidebarConfig.pinned[item.id] === true;
+                  const showFeatureSubtitle = item.featureName && item.featureName !== item.title;
+                  return (
+                    <View
+                      key={item.id}
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        minHeight: layout.compact ? 40 : 34,
+                        paddingVertical: 4,
+                      }}
+                    >
+                      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                        <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 13, fontWeight: "500", lineHeight: 18 }}>
+                          {item.title}
+                        </Text>
+                        {showFeatureSubtitle && (
+                          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+                            {item.featureName}
+                          </Text>
+                        )}
+                      </View>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        {orderedSidebarItems.length > 1 && (
+                          <>
+                            <Pressable
+                              testID={`zeonest-sidebar-move-up-${item.id}`}
+                              accessibilityRole="button"
+                              accessibilityLabel={`上移 ${item.title}`}
+                              accessibilityState={{ disabled: toggleDisabled || index === 0 }}
+                              disabled={toggleDisabled || index === 0}
+                              hitSlop={4}
+                              onPress={() => moveSidebarItem(item.id, -1)}
+                              style={({ pressed }) => ({
+                                width: layout.compact ? 36 : 30, height: layout.compact ? 36 : 30,
+                                borderRadius: 6, borderWidth: 1, borderColor: colors.border,
+                                alignItems: "center", justifyContent: "center",
+                                backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                                opacity: toggleDisabled || index === 0 ? 0.35 : 1,
+                              })}
+                            >
+                              <Icon name="ArrowUp" size={13} color={colors.foregroundMuted} />
+                            </Pressable>
+                            <Pressable
+                              testID={`zeonest-sidebar-move-down-${item.id}`}
+                              accessibilityRole="button"
+                              accessibilityLabel={`下移 ${item.title}`}
+                              accessibilityState={{ disabled: toggleDisabled || index === orderedSidebarItems.length - 1 }}
+                              disabled={toggleDisabled || index === orderedSidebarItems.length - 1}
+                              hitSlop={4}
+                              onPress={() => moveSidebarItem(item.id, 1)}
+                              style={({ pressed }) => ({
+                                width: layout.compact ? 36 : 30, height: layout.compact ? 36 : 30,
+                                borderRadius: 6, borderWidth: 1, borderColor: colors.border,
+                                alignItems: "center", justifyContent: "center",
+                                backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                                opacity: toggleDisabled || index === orderedSidebarItems.length - 1 ? 0.35 : 1,
+                              })}
+                            >
+                              <Icon name="ArrowDown" size={13} color={colors.foregroundMuted} />
+                            </Pressable>
+                          </>
+                        )}
+                        <Pressable
+                          testID={`zeonest-sidebar-pin-${item.id}`}
+                          accessibilityRole="checkbox"
+                          accessibilityLabel={`${item.title}：常驻侧边栏外部`}
+                          accessibilityState={{ checked: pinned, disabled: toggleDisabled }}
+                          disabled={toggleDisabled}
+                          hitSlop={4}
+                          onPress={() => {
+                            if (settings.status !== "ready") return;
+                            saveShellDoc({
+                              ...settings.values,
+                              sidebar: {
+                                ...sidebarConfig,
+                                pinned: { ...sidebarConfig.pinned, [item.id]: !pinned },
+                              },
+                            });
+                          }}
+                          style={({ pressed }) => ({
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 5,
+                            minHeight: layout.compact ? 36 : 30,
+                            paddingHorizontal: 10,
+                            borderRadius: 7,
+                            borderWidth: 1,
+                            borderColor: pinned ? colors.accent : colors.border,
+                            backgroundColor: pinned
+                              ? colors.accent
+                              : pressed ? colors.surface2 : colors.surface0,
+                            opacity: toggleDisabled ? 0.5 : pressed ? 0.85 : 1,
+                          })}
+                        >
+                          <Icon
+                            name="Pin"
+                            size={12}
+                            color={pinned ? colors.accentForeground : colors.foregroundMuted}
+                          />
+                          <Text style={{
+                            color: pinned ? colors.accentForeground : colors.foreground,
+                            fontSize: 12,
+                            fontWeight: pinned ? "600" : "500",
+                            lineHeight: 16,
+                          }}>
+                            {pinned ? "已常驻" : "常驻"}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            </View>
+          )}
+        </View>
       )}
 
       {featureCatalog.length > 0 && setStatusFilter && (

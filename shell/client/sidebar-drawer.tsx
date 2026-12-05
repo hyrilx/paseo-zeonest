@@ -4,9 +4,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { Modal, Pressable, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { normalizeSidebarSettings, shellSettings } from "../shared/settings";
 import type { RegisteredSidebarItem, SidebarRegistry } from "./sidebar-store";
+import { buildZeonestMarkSvg } from "./zeonest-icon";
 
 export const HOVER_OPEN_DELAY_MS = 150;
 export const HOVER_CLOSE_DELAY_MS = 180;
+export const HOVER_CLICK_GUARD_MS = 500;
 
 const TRIGGER_HEIGHT_DESKTOP = 26;
 const TRIGGER_HEIGHT_COMPACT = 38;
@@ -50,6 +52,17 @@ const styles = StyleSheet.create({
     gap: 6,
     flexShrink: 1,
     minWidth: 0,
+  },
+  brandIcon: {
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  triggerTrail: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
   },
   activeDot: {
     width: 6,
@@ -157,7 +170,9 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
   const triggerRef = useRef<View>(null);
   const openTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const hoverGuardTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const openTriggerRef = useRef<OpenTrigger | null>(null);
+  const hoverClickGuardedRef = useRef(false);
   const suppressHoverRef = useRef(false);
   const [measuredWidth, setMeasuredWidth] = useState(0);
   const [triggerHovered, setTriggerHovered] = useState(false);
@@ -192,14 +207,32 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
     }
   }, []);
 
+  const clearHoverGuardTimer = useCallback(() => {
+    if (hoverGuardTimer.current !== undefined) {
+      clearTimeout(hoverGuardTimer.current);
+      hoverGuardTimer.current = undefined;
+    }
+    hoverClickGuardedRef.current = false;
+  }, []);
+
+  const armHoverClickGuard = useCallback(() => {
+    clearHoverGuardTimer();
+    hoverClickGuardedRef.current = true;
+    hoverGuardTimer.current = setTimeout(() => {
+      hoverGuardTimer.current = undefined;
+      hoverClickGuardedRef.current = false;
+    }, HOVER_CLICK_GUARD_MS);
+  }, [clearHoverGuardTimer]);
+
   const closeNow = useCallback((suppressHover = false) => {
     clearOpenTimer();
     clearCloseTimer();
+    clearHoverGuardTimer();
     if (suppressHover) suppressHoverRef.current = true;
     openTriggerRef.current = null;
     setOpen(false);
     setTriggerHovered(false);
-  }, [clearOpenTimer, clearCloseTimer]);
+  }, [clearOpenTimer, clearCloseTimer, clearHoverGuardTimer]);
 
   const measureAnchor = useCallback((onMeasured?: () => void) => {
     const node = triggerRef.current;
@@ -218,10 +251,25 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
   const openWithMeasurement = useCallback((trigger: OpenTrigger) => {
     clearOpenTimer();
     clearCloseTimer();
+    clearHoverGuardTimer();
     suppressHoverRef.current = false;
     openTriggerRef.current = trigger;
-    measureAnchor(() => setOpen(true));
-  }, [clearOpenTimer, clearCloseTimer, measureAnchor]);
+    measureAnchor(() => {
+      if (trigger === "hover") armHoverClickGuard();
+      setOpen(true);
+    });
+  }, [clearOpenTimer, clearCloseTimer, clearHoverGuardTimer, armHoverClickGuard, measureAnchor]);
+
+  const handleOpenTriggerPress = useCallback(() => {
+    // If hover auto-expanded right as the user clicked intending to open, promote to click-pinned instead of closing.
+    if (openTriggerRef.current === "hover" && hoverClickGuardedRef.current) {
+      clearCloseTimer();
+      clearHoverGuardTimer();
+      openTriggerRef.current = "click";
+      return;
+    }
+    closeNow(true);
+  }, [clearCloseTimer, clearHoverGuardTimer, closeNow]);
 
   const scheduleHoverOpen = useCallback(() => {
     if (!hoverEnabled || open || suppressHoverRef.current) return;
@@ -238,12 +286,13 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
     closeTimer.current = setTimeout(() => {
       closeTimer.current = undefined;
       if (openTriggerRef.current === "hover") {
+        clearHoverGuardTimer();
         openTriggerRef.current = null;
         setOpen(false);
         setTriggerHovered(false);
       }
     }, HOVER_CLOSE_DELAY_MS);
-  }, [clearCloseTimer]);
+  }, [clearCloseTimer, clearHoverGuardTimer]);
 
   useEffect(() => {
     if (foldedItems.length === 0 && open) closeNow();
@@ -290,7 +339,8 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
   useEffect(() => () => {
     clearOpenTimer();
     clearCloseTimer();
-  }, [clearOpenTimer, clearCloseTimer]);
+    clearHoverGuardTimer();
+  }, [clearOpenTimer, clearCloseTimer, clearHoverGuardTimer]);
 
   const foldedItemProps = useMemo<PluginSidebarItemProps>(() => ({
     ...itemProps,
@@ -322,6 +372,16 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
     lineHeight: itemProps.layout.compact ? 18 : 16,
   };
 
+  const iconSize = itemProps.layout.compact ? 15 : 14;
+  const idleIconColor = hasActiveFolded
+    ? colors.accent
+    : open || triggerHovered
+      ? colors.foreground
+      : colors.foregroundMuted;
+  const openIconColor = hasActiveFolded ? colors.accent : colors.foreground;
+  const idleIconSvg = buildZeonestMarkSvg(idleIconColor);
+  const openIconSvg = buildZeonestMarkSvg(openIconColor);
+
   return (
     <View testID="zeonest-sidebar-root" style={styles.root}>
       {pinnedItems.map((item) => (
@@ -347,8 +407,9 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
               accessibilityLabel={triggerLabel}
               accessibilityState={{ expanded: open, selected: hasActiveFolded }}
               hitSlop={itemProps.layout.compact ? 4 : 2}
+              onPressIn={clearOpenTimer}
               onPress={() => {
-                if (open) closeNow(true);
+                if (open) handleOpenTriggerPress();
                 else openWithMeasurement("click");
               }}
               onHoverIn={() => {
@@ -372,35 +433,40 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
               ]}
             >
               <View style={styles.triggerLead}>
+                <View testID="zeonest-sidebar-brand-icon" style={styles.brandIcon}>
+                  <Icon icon={{ svg: idleIconSvg }} size={iconSize} color={idleIconColor} />
+                </View>
                 {activeFoldedItem ? (
-                  <>
-                    <View
-                      testID="zeonest-sidebar-active-dot"
-                      style={[styles.activeDot, { backgroundColor: colors.accent }]}
-                    />
-                    <Text
-                      testID="zeonest-sidebar-active-label"
-                      numberOfLines={1}
-                      style={[styles.triggerText, textStyle]}
-                    >
-                      {activeFoldedItem.title}
-                    </Text>
-                  </>
+                  <Text
+                    testID="zeonest-sidebar-active-label"
+                    numberOfLines={1}
+                    style={[styles.triggerText, textStyle]}
+                  >
+                    {`Zeonest · ${activeFoldedItem.title}`}
+                  </Text>
                 ) : (
                   <Text
                     testID="zeonest-sidebar-idle-label"
                     numberOfLines={1}
                     style={[styles.triggerText, textStyle]}
                   >
-                    {`更多入口 · ${foldedCount}`}
+                    {`Zeonest · ${foldedCount}`}
                   </Text>
                 )}
               </View>
-              <Icon
-                name={open ? "ChevronUp" : "ChevronDown"}
-                size={14}
-                color={open || triggerHovered || hasActiveFolded ? colors.foreground : colors.foregroundMuted}
-              />
+              <View style={styles.triggerTrail}>
+                {activeFoldedItem && (
+                  <View
+                    testID="zeonest-sidebar-active-dot"
+                    style={[styles.activeDot, { backgroundColor: colors.accent }]}
+                  />
+                )}
+                <Icon
+                  name={open ? "ChevronUp" : "ChevronDown"}
+                  size={14}
+                  color={open || triggerHovered || hasActiveFolded ? colors.foreground : colors.foregroundMuted}
+                />
+              </View>
             </Pressable>
           </View>
 
@@ -449,7 +515,7 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
                     accessibilityRole="button"
                     accessibilityLabel={triggerLabel}
                     accessibilityState={{ expanded: true, selected: hasActiveFolded }}
-                    onPress={() => closeNow(true)}
+                    onPress={handleOpenTriggerPress}
                     onHoverIn={clearCloseTimer}
                     style={({ pressed }) => [
                       styles.triggerButton,
@@ -461,20 +527,25 @@ export function SidebarDrawer({ registry, ...itemProps }: SidebarDrawerProps) {
                     ]}
                   >
                     <View style={styles.triggerLead}>
+                      <View style={styles.brandIcon}>
+                        <Icon icon={{ svg: openIconSvg }} size={iconSize} color={openIconColor} />
+                      </View>
                       {activeFoldedItem ? (
-                        <>
-                          <View style={[styles.activeDot, { backgroundColor: colors.accent }]} />
-                          <Text numberOfLines={1} style={[styles.triggerText, textStyle]}>
-                            {activeFoldedItem.title}
-                          </Text>
-                        </>
+                        <Text numberOfLines={1} style={[styles.triggerText, textStyle]}>
+                          {`Zeonest · ${activeFoldedItem.title}`}
+                        </Text>
                       ) : (
                         <Text numberOfLines={1} style={[styles.triggerText, textStyle]}>
-                          {`更多入口 · ${foldedCount}`}
+                          {`Zeonest · ${foldedCount}`}
                         </Text>
                       )}
                     </View>
-                    <Icon name="ChevronUp" size={14} color={colors.foreground} />
+                    <View style={styles.triggerTrail}>
+                      {activeFoldedItem && (
+                        <View style={[styles.activeDot, { backgroundColor: colors.accent }]} />
+                      )}
+                      <Icon name="ChevronUp" size={14} color={colors.foreground} />
+                    </View>
                   </Pressable>
                   <View testID="zeonest-sidebar-drawer-bridge" style={styles.dropdownBridge}>
                     <View
