@@ -42,6 +42,8 @@ test("closing with a pending checkbox saves Markdown and a new client reopens it
   assert.equal(text(right), stored.markdown);
   assert.deepEqual(taskMarkers(text(right)).map(({ checked }) => checked), [true]);
   assert.equal(right.get().hasContent, true);
+  assert.equal(right.get().todoTotal, 1);
+  assert.equal(right.get().todoDone, 1);
 });
 
 test("a clean reopened note reads the newest saved revision; a stale deferred read cannot replace it", async (t) => {
@@ -58,6 +60,31 @@ test("a clean reopened note reads the newest saved revision; a stale deferred re
   old.resolve(saved("迟到的 A")); await old.promise;
   assert.equal(text(a), "A"); assert.equal(text(b), "B");
   close(); a.mount(); await ready(a); assert.equal(text(a), "重新打开");
+});
+
+test("remote update auto-syncs clean open note without losing local draft when dirty", async (t) => {
+  let serverNote = saved("初始版本");
+  const note = create(t, "a", {
+    read: async () => serverNote,
+    save: async (): Promise<SaveResult> => ({ status: "saved", note: serverNote }),
+  });
+  note.mount();
+  await ready(note);
+  assert.equal(text(note), "初始版本");
+
+  serverNote = saved("- [ ] 另一端写入的待办");
+  note.applyRemoteUpdate({ revision: serverNote.revision, hasContent: true, todoTotal: 1, todoDone: 0 });
+  await until(note, (state) => state.markdown === serverNote.markdown);
+  assert.equal(note.get().todoTotal, 1);
+
+  // Dirty note must NOT be overwritten by remote update.
+  edit(note, "本地未保存草稿");
+  const remote2 = saved("远端又更新了");
+  serverNote = remote2;
+  note.applyRemoteUpdate({ revision: remote2.revision, hasContent: true, pinned: true });
+  await Promise.resolve();
+  assert.equal(text(note), "本地未保存草稿");
+  assert.equal(note.get().pinned, true);
 });
 
 test("a late save and the immediate follow-up after close never write into the next conversation", async (t) => {
@@ -164,4 +191,91 @@ test("over-limit edits stay available locally and saving resumes after shortenin
   assert.equal(text(note).length, MAX_NOTE_LENGTH + 1);
   edit(note, "缩短"); await note.flush();
   assert.equal(text(note), "缩短"); assert.equal(writes, 1); assert.equal(note.get().hasDraft, false);
+});
+
+test("undo and redo coalesce continuous typing, separate discrete edits, restore selection, and recover cleared notes", async (t) => {
+  let serverNote = saved("初始");
+  const note = create(t, "a", {
+    read: async () => serverNote,
+    save: async (request) => {
+      serverNote = saved(request.markdown);
+      return { status: "saved", note: serverNote };
+    },
+  });
+  const close = note.mount();
+  await ready(note);
+  assert.equal(note.get().canUndo, false);
+  assert.equal(note.get().canRedo, false);
+
+  // Rapid single-char typing coalesces into one undo step.
+  note.edit("初始a", { selectionBefore: { start: 2, end: 2 }, coalesce: true });
+  note.edit("初始ab", { selectionBefore: { start: 3, end: 3 }, coalesce: true });
+  note.edit("初始abc", { selectionBefore: { start: 4, end: 4 }, coalesce: true });
+  assert.equal(note.get().canUndo, true);
+
+  // Discrete formatting pushes its own step with exact before/after selection.
+  note.edit("初始**abc**", { selectionBefore: { start: 2, end: 5 }, selectionAfter: { start: 4, end: 7 }, coalesce: false });
+  // Discrete clear pushes its own step.
+  note.edit("", { selectionBefore: { start: 4, end: 7 }, selectionAfter: { start: 0, end: 0 }, coalesce: false });
+  assert.equal(text(note), "");
+
+  // Undo clear -> recovers formatted note.
+  const afterUndoClear = note.undo({ start: 0, end: 0 });
+  assert.equal(text(note), "初始**abc**");
+  assert.deepEqual(afterUndoClear?.selection, { start: 4, end: 7 });
+  assert.equal(note.get().canRedo, true);
+
+  // Undo bold -> recovers plain text with selection around "abc".
+  const afterUndoBold = note.undo({ start: 4, end: 7 });
+  assert.equal(text(note), "初始abc");
+  assert.deepEqual(afterUndoBold?.selection, { start: 2, end: 5 });
+
+  // Undo coalesced typing burst -> back to "初始" (matches base, so status returns to ready!).
+  const afterUndoBurst = note.undo({ start: 5, end: 5 });
+  assert.equal(text(note), "初始");
+  assert.deepEqual(afterUndoBurst?.selection, { start: 2, end: 2 });
+  assert.equal(note.get().canUndo, false);
+  assert.equal(note.get().hasDraft, false);
+  assert.equal(note.get().status, "ready");
+
+  // Redo twice brings back bold text.
+  note.redo({ start: 2, end: 2 });
+  assert.equal(text(note), "初始abc");
+  const afterRedoBold = note.redo({ start: 5, end: 5 });
+  assert.equal(text(note), "初始**abc**");
+  assert.deepEqual(afterRedoBold?.selection, { start: 4, end: 7 });
+
+  // New edit clears redo stack.
+  note.edit("初始**abc**!", { coalesce: false });
+  assert.equal(note.get().canRedo, false);
+
+  // Save and reopen unchanged note -> history stays intact!
+  await note.flush();
+  close();
+  note.mount();
+  await ready(note);
+  assert.equal(note.get().canUndo, true);
+
+  // External revision change resets history cleanly.
+  serverNote = saved("远端新版本");
+  note.applyRemoteUpdate({ revision: serverNote.revision, hasContent: true });
+  await until(note, (state) => state.markdown === "远端新版本");
+  assert.equal(note.get().canUndo, false);
+  assert.equal(note.get().canRedo, false);
+});
+
+test("undo stack stays bounded to 100 entries for long sessions", async (t) => {
+  const note = create(t, "a", {
+    read: async () => blank,
+    save: async (request) => ({ status: "saved", note: saved(request.markdown) }),
+  });
+  note.mount();
+  await ready(note);
+  for (let i = 1; i <= 130; i++) {
+    note.edit(`step-${i}`, { coalesce: false });
+  }
+  let steps = 0;
+  while (note.undo()) steps++;
+  assert.equal(steps, 100);
+  assert.equal(text(note), "step-30");
 });
