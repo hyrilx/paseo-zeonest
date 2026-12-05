@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Modal as NativeModal, Pressable, StyleSheet, Text, View } from "react-native";
-import type { PluginHostProps } from "@getpaseo/plugin/client";
+import { useComposers, type PluginComposer, type PluginHostProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, Modal as PaseoModal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import type { PlaceholderDefinition, PromptDraft, PromptRecord, SelectPlaceholder } from "../shared/contracts";
 import {
@@ -354,6 +354,11 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     gap: 8,
   },
+  footerCompact: {
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 8,
+  },
   footerRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -361,11 +366,35 @@ const styles = StyleSheet.create({
     gap: 10,
     flexWrap: "wrap",
   },
+  footerColumnCompact: {
+    gap: 8,
+  },
+  targetStatusRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  targetStatusDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 999,
+    flexShrink: 0,
+  },
   footerButtons: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
     marginLeft: "auto",
+    flexWrap: "wrap",
+  },
+  footerButtonsCompact: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 8,
+    flexWrap: "wrap",
   },
   emptyState: {
     alignItems: "center",
@@ -393,6 +422,30 @@ const styles = StyleSheet.create({
     padding: 10,
   },
 });
+
+function describeComposerContext(context: PluginComposer["context"]): string {
+  switch (context) {
+    case "agent":
+      return "当前对话输入框";
+    case "draft":
+      return "新会话草稿输入框";
+    case "new-workspace":
+      return "新建工作区输入框";
+  }
+}
+
+/**
+ * Wait one animation frame in browsers after React commits modal unmount so native-web modal
+ * cleanup has fully released focus; in non-DOM test runtimes resolve immediately.
+ */
+function waitForNextFrame(): Promise<void> {
+  if (typeof globalThis.requestAnimationFrame === "function") {
+    return new Promise((resolve) => {
+      globalThis.requestAnimationFrame(() => resolve());
+    });
+  }
+  return Promise.resolve();
+}
 
 function formatSeparatorDisplay(separator: string): string {
   if (separator === "\n") return "换行";
@@ -660,6 +713,7 @@ export function PromptApplyModal({
   const { colors } = theme;
   const dark = useMemo(() => isDarkSurface(colors.surface0), [colors.surface0]);
   const toast = useToast();
+  const focusedComposers = useComposers({ focused: true });
   const modalState = useSyncExternalStore(library.subscribeModal, library.getModalState, library.getModalState);
   const listState = useSyncExternalStore(library.subscribeList, library.getListState, library.getListState);
 
@@ -667,18 +721,52 @@ export function PromptApplyModal({
   const [selectedPrompt, setSelectedPrompt] = useState<PromptDraft | null>(null);
   const [cameFromPicker, setCameFromPicker] = useState(true);
   const [values, setValues] = useState<PlaceholderValueMap>({});
-  const [copying, setCopying] = useState(false);
-  const [copyError, setCopyError] = useState<string | null>(null);
-  const [copySucceeded, setCopySucceeded] = useState(false);
+  const [submittingMode, setSubmittingMode] = useState<"insert" | "copy" | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionSucceeded, setActionSucceeded] = useState<"insert" | "copy" | null>(null);
+  const pendingFocusRef = useRef<{
+    composer: PluginComposer;
+    text: string;
+    destination: string;
+  } | null>(null);
 
   const isOwner = modalState.activeHostId === hostId;
   const open = isOwner && modalState.open;
+  const targetComposer = focusedComposers[0] ?? modalState.capturedComposer;
+  const hasTargetComposer = targetComposer !== null;
+  const targetLabel = targetComposer ? describeComposerContext(targetComposer.context) : null;
+
+  // Focus the target composer only after React commits modal unmount so the modal overlay does not block focus().
+  useEffect(() => {
+    if (open) return;
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    pendingFocusRef.current = null;
+    void (async () => {
+      try {
+        await waitForNextFrame();
+        await pending.composer.focus();
+        toast.show(`Prompt 已插入${pending.destination}`, { variant: "success" });
+      } catch (focusError) {
+        const reason = focusError instanceof Error && focusError.message ? focusError.message : "无法聚焦输入框";
+        try {
+          await copyText(pending.text);
+          toast.show(`已写入${pending.destination}但聚焦失败（${reason}），已同时复制到剪贴板`, { variant: "warning" });
+        } catch {
+          toast.error(`已写入${pending.destination}，但自动聚焦与复制剪贴板均失败`);
+        }
+      } finally {
+        setSubmittingMode(null);
+      }
+    })();
+  }, [open, toast]);
 
   useEffect(() => {
     if (!open) return;
     setQuery("");
-    setCopyError(null);
-    setCopySucceeded(false);
+    setActionError(null);
+    setActionSucceeded(null);
+    setSubmittingMode(null);
     if (modalState.draftOverride) {
       const analysis = analyzeTemplate(modalState.draftOverride.template, modalState.draftOverride.placeholders);
       setSelectedPrompt(modalState.draftOverride);
@@ -735,32 +823,81 @@ export function PromptApplyModal({
     setSelectedPrompt(prompt);
     setCameFromPicker(true);
     setValues(createInitialValues(parsed.effectivePlaceholders));
-    setCopyError(null);
-    setCopySucceeded(false);
+    setActionError(null);
+    setActionSucceeded(null);
   }
 
   function resetToDefaults() {
     if (!analysis) return;
     setValues(createInitialValues(analysis.effectivePlaceholders));
-    setCopyError(null);
+    setActionError(null);
+    setActionSucceeded(null);
   }
 
-  async function applyText(text: string) {
-    if (copying) return;
-    setCopying(true);
-    setCopyError(null);
+  function revealFallbackPrompt(fallbackPrompt?: PromptRecord) {
+    if (!fallbackPrompt || selectedPrompt) return;
+    const parsed = analyzeTemplate(fallbackPrompt.template, fallbackPrompt.placeholders);
+    setSelectedPrompt(fallbackPrompt);
+    setCameFromPicker(true);
+    setValues(createInitialValues(parsed.effectivePlaceholders));
+  }
+
+  async function copyToClipboard(text: string, fallbackPrompt?: PromptRecord) {
+    if (submittingMode) return;
+    setSubmittingMode("copy");
+    setActionError(null);
     try {
       await copyText(text);
-      setCopySucceeded(true);
+      setActionSucceeded("copy");
       toast.show("Prompt 已复制到剪贴板，可直接粘贴到对话框", { variant: "success" });
       library.closeApplyModal();
     } catch (error) {
-      const message = error instanceof Error ? error.message : "剪贴板不可用";
-      setCopyError(`无法写入剪贴板（${message}），请在下方手动全选复制。`);
+      const message = error instanceof Error && error.message ? error.message : "剪贴板不可用";
+      revealFallbackPrompt(fallbackPrompt);
+      setActionError(`无法写入剪贴板（${message}），请在下方手动全选复制。`);
       toast.error("复制到剪贴板失败");
     } finally {
-      setCopying(false);
+      setSubmittingMode(null);
     }
+  }
+
+  async function insertToComposer(text: string, fallbackPrompt?: PromptRecord) {
+    if (submittingMode) return;
+    if (!targetComposer) {
+      await copyToClipboard(text, fallbackPrompt);
+      return;
+    }
+    setSubmittingMode("insert");
+    setActionError(null);
+    const destination = describeComposerContext(targetComposer.context);
+    const composer = targetComposer;
+
+    try {
+      composer.insertText(text);
+    } catch (insertError) {
+      const reason = insertError instanceof Error && insertError.message ? insertError.message : "输入框不可用";
+      try {
+        await copyText(text);
+        setActionSucceeded("copy");
+        toast.show(`无法写入${destination}（${reason}），已回退复制到剪贴板`, { variant: "warning" });
+        library.closeApplyModal();
+      } catch (copyError) {
+        const copyReason = copyError instanceof Error && copyError.message ? copyError.message : "剪贴板不可用";
+        revealFallbackPrompt(fallbackPrompt);
+        setActionError(
+          `无法写入${destination}（${reason}），且回退复制到剪贴板失败（${copyReason}），请在下方手动全选复制。`,
+        );
+        toast.error("写入输入框与复制剪贴板均失败");
+      } finally {
+        setSubmittingMode(null);
+      }
+      return;
+    }
+
+    // Close the modal first so the modal focus trap unmounts before `composer.focus()` runs in the post-close effect.
+    setActionSucceeded("insert");
+    pendingFocusRef.current = { composer, text, destination };
+    library.closeApplyModal();
   }
 
   if (!open) return null;
@@ -879,9 +1016,19 @@ export function PromptApplyModal({
                     <ActionButton
                       colors={colors}
                       small
-                      icon="Copy"
-                      label="直接复制"
-                      onPress={() => { void applyText(renderPrompt(prompt.template, prompt.placeholders, {})); }}
+                      variant={hasTargetComposer ? "primary" : "secondary"}
+                      icon={hasTargetComposer ? "CornerDownLeft" : "Copy"}
+                      label={hasTargetComposer ? "直接插入" : "直接复制"}
+                      disabled={submittingMode !== null}
+                      testID={`prompt-picker-quick-apply-${prompt.id}`}
+                      onPress={() => {
+                        const rendered = renderPrompt(prompt.template, prompt.placeholders, {});
+                        if (hasTargetComposer) {
+                          void insertToComposer(rendered, prompt);
+                        } else {
+                          void copyToClipboard(rendered, prompt);
+                        }
+                      }}
                     />
                   ) : (
                     <Icon name="ChevronRight" size={16} color={colors.foregroundMuted} />
@@ -1094,12 +1241,13 @@ export function PromptApplyModal({
       </View>
     ) : null;
 
-  const previewContent = copyError ? (
+  const previewContent = actionError ? (
     <View style={{ gap: 8 }}>
-      <Text accessibilityLiveRegion="polite" style={[styles.stepSub, { color: colors.statusDanger }]}>
-        {copyError}
+      <Text testID="prompt-apply-error-text" accessibilityLiveRegion="polite" style={[styles.stepSub, { color: colors.statusDanger }]}>
+        {actionError}
       </Text>
       <TextInput
+        testID="prompt-apply-fallback-input"
         editable={false}
         multiline
         selectTextOnFocus
@@ -1119,25 +1267,91 @@ export function PromptApplyModal({
     />
   );
 
-  const footer = (
-    <View style={[styles.footer, { borderTopColor: colors.border, backgroundColor: colors.surface0 }]}>
-      <View style={styles.footerRow}>
-        <Text style={[styles.stepSub, { color: colors.foregroundMuted, flexShrink: 1 }]}>
-          完成后自动复制到剪贴板，可直接粘贴到对话框。
-        </Text>
-        <View style={styles.footerButtons}>
-          <ActionButton colors={colors} label="取消" onPress={() => library.closeApplyModal()} />
+  const busy = submittingMode !== null;
+
+  const targetStatus = (
+    <View style={styles.targetStatusRow} testID="prompt-apply-target-status">
+      <View
+        style={[
+          styles.targetStatusDot,
+          { backgroundColor: hasTargetComposer ? colors.statusSuccess : colors.foregroundMuted },
+        ]}
+      />
+      <Text numberOfLines={layout.compact ? 2 : 1} style={[styles.stepSub, { color: colors.foregroundMuted, flexShrink: 1 }]}>
+        {hasTargetComposer
+          ? layout.compact
+            ? `目标：${targetLabel}`
+            : `目标：${targetLabel} · 插入后自动聚焦`
+          : "未检测到聚焦输入框，确认后将复制到剪贴板。"}
+      </Text>
+    </View>
+  );
+
+  const footerButtons = (
+    <View style={layout.compact ? styles.footerButtonsCompact : styles.footerButtons}>
+      <ActionButton
+        colors={colors}
+        variant="ghost"
+        label="取消"
+        disabled={busy}
+        testID="prompt-apply-cancel"
+        onPress={() => library.closeApplyModal()}
+      />
+      {hasTargetComposer ? (
+        <>
+          <ActionButton
+            colors={colors}
+            variant="secondary"
+            icon={actionSucceeded === "copy" ? "Check" : "Copy"}
+            label={submittingMode === "copy" ? "正在复制…" : "复制"}
+            disabled={busy}
+            testID="prompt-apply-copy"
+            onPress={() => { void copyToClipboard(renderedResult.text); }}
+          />
           <ActionButton
             colors={colors}
             variant="primary"
-            icon={copySucceeded ? "Check" : "Copy"}
-            label={copying ? "正在复制…" : "复制到剪贴板"}
-            disabled={copying}
+            icon={actionSucceeded === "insert" ? "Check" : "CornerDownLeft"}
+            label={submittingMode === "insert" ? "正在插入…" : "插入到输入框"}
+            disabled={busy}
             testID="prompt-apply-confirm"
-            onPress={() => { void applyText(renderedResult.text); }}
+            onPress={() => { void insertToComposer(renderedResult.text); }}
           />
+        </>
+      ) : (
+        <ActionButton
+          colors={colors}
+          variant="primary"
+          icon={actionSucceeded === "copy" ? "Check" : "Copy"}
+          label={submittingMode === "copy" ? "正在复制…" : "复制到剪贴板"}
+          disabled={busy}
+          testID="prompt-apply-confirm"
+          onPress={() => { void copyToClipboard(renderedResult.text); }}
+        />
+      )}
+    </View>
+  );
+
+  const footer = (
+    <View
+      testID="prompt-apply-footer"
+      style={[
+        styles.footer,
+        layout.compact && styles.footerCompact,
+        { borderTopColor: colors.border, backgroundColor: colors.surface0 },
+      ]}
+    >
+      {layout.compact ? (
+        <View style={styles.footerColumnCompact}>
+          {targetStatus}
+          {footerButtons}
         </View>
-      </View>
+      ) : (
+        <View style={styles.footerRow}>
+          {targetStatus}
+          {footerButtons}
+        </View>
+      )}
     </View>
   );
 
@@ -1154,7 +1368,8 @@ export function PromptApplyModal({
             testID="prompt-apply-back"
             onPress={() => {
               setSelectedPrompt(null);
-              setCopyError(null);
+              setActionError(null);
+              setActionSucceeded(null);
             }}
           />
         ) : null}
@@ -1165,7 +1380,9 @@ export function PromptApplyModal({
           <Text style={[styles.stepSub, { color: colors.foregroundMuted }]}>
             {analysis && analysis.effectivePlaceholders.length > 0
               ? `当前需配置 ${activeCount} / ${analysis.effectivePlaceholders.length} 个占位符 · 右侧高亮颜色与各占位符一一对应`
-              : "该 Prompt 不包含占位符，确认后可直接复制"}
+              : hasTargetComposer
+                ? "该 Prompt 不包含占位符，确认后可直接插入输入框"
+                : "该 Prompt 不包含占位符，确认后可直接复制"}
           </Text>
         </View>
         {analysis && analysis.effectivePlaceholders.length > 0 ? (

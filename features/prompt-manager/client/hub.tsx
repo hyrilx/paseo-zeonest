@@ -683,7 +683,10 @@ export function PromptManagerHub({
     const token = params.modal === "apply" ? `${params.modal}:${params.promptId ?? ""}:${params.ts ?? ""}` : null;
     if (token && appliedParamRef.current !== token) {
       appliedParamRef.current = token;
-      library.openApplyModal({ promptId: params.promptId || undefined });
+      library.openApplyModal({
+        promptId: params.promptId || undefined,
+        preserveCapturedComposer: true,
+      });
     }
   }, [library, params.modal, params.promptId, params.ts]);
 

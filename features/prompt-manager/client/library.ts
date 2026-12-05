@@ -1,4 +1,4 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginComposer } from "@getpaseo/plugin/client";
 import {
   deletePrompt,
   listPrompts,
@@ -21,8 +21,16 @@ export interface ApplyModalState {
   open: boolean;
   initialPromptId: string | null;
   draftOverride: PromptDraft | null;
+  capturedComposer: PluginComposer | null;
   requestId: number;
   activeHostId: string | null;
+}
+
+export interface OpenApplyModalOptions {
+  promptId?: string;
+  draft?: PromptDraft;
+  composer?: PluginComposer | null;
+  preserveCapturedComposer?: boolean;
 }
 
 export interface PromptLibrary {
@@ -36,7 +44,7 @@ export interface PromptLibrary {
   getModalState(): ApplyModalState;
   registerModalHost(hostId: string): () => void;
   hasModalHost(): boolean;
-  openApplyModal(options?: { promptId?: string; draft?: PromptDraft }): boolean;
+  openApplyModal(options?: OpenApplyModalOptions): boolean;
   closeApplyModal(): void;
 
   dispose(): void;
@@ -59,6 +67,7 @@ export function createPromptLibrary(client: RpcClient): PromptLibrary {
     open: false,
     initialPromptId: null,
     draftOverride: null,
+    capturedComposer: null,
     requestId: 0,
     activeHostId: null,
   };
@@ -159,12 +168,19 @@ export function createPromptLibrary(client: RpcClient): PromptLibrary {
     };
   }
 
-  function openApplyModal(options?: { promptId?: string; draft?: PromptDraft }): boolean {
+  function openApplyModal(options?: OpenApplyModalOptions): boolean {
     if (disposed) return false;
+    const nextCapturedComposer =
+      options?.composer !== undefined
+        ? options.composer
+        : options?.preserveCapturedComposer
+          ? modalState.capturedComposer
+          : null;
     setModalState({
       open: true,
       initialPromptId: options?.promptId ?? null,
       draftOverride: options?.draft ?? null,
+      capturedComposer: nextCapturedComposer,
       requestId: modalState.requestId + 1,
       activeHostId: mountedHosts[0] ?? null,
     });
@@ -178,6 +194,7 @@ export function createPromptLibrary(client: RpcClient): PromptLibrary {
       open: false,
       initialPromptId: null,
       draftOverride: null,
+      capturedComposer: null,
     });
   }
 
@@ -203,6 +220,14 @@ export function createPromptLibrary(client: RpcClient): PromptLibrary {
       disposed = true;
       inflightRefresh = null;
       mountedHosts.length = 0;
+      modalState = {
+        ...modalState,
+        open: false,
+        initialPromptId: null,
+        draftOverride: null,
+        capturedComposer: null,
+        activeHostId: null,
+      };
       listListeners.clear();
       modalListeners.clear();
     },
