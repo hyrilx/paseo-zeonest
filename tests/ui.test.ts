@@ -1,3 +1,4 @@
+import { findSvgIconProblem } from "@getpaseo/plugin";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
@@ -729,7 +730,7 @@ export default function contribute(client: PluginClientContext) {
   await build({
     absWorkingDir: root,
     stdin: {
-      contents: renderEntry(await loadFeatures(root), "client") + '\nexport { setSettingsState } from "@getpaseo/plugin/client";\nexport { HOVER_OPEN_DELAY_MS, HOVER_CLOSE_DELAY_MS, resolveDropdownFrame, sortSidebarItems } from "./shell/client/sidebar-drawer";',
+      contents: renderEntry(await loadFeatures(root), "client") + '\nexport { setSettingsState } from "@getpaseo/plugin/client";\nexport { HOVER_OPEN_DELAY_MS, HOVER_CLOSE_DELAY_MS, HOVER_CLICK_GUARD_MS, resolveDropdownFrame, sortSidebarItems } from "./shell/client/sidebar-drawer";\nexport { buildZeonestMarkSvg } from "./shell/client/zeonest-icon";',
       resolveDir: root, loader: "ts",
     },
     outfile, bundle: true, format: "esm", platform: "node", packages: "external",
@@ -815,8 +816,15 @@ test("shell aggregates sidebar items into one floating Modal drawer with hover/c
   try {
     const isDrawerOpen = () => sidebarRoot.root.findAllByType("Modal" as never).length === 1;
 
-    // Initially mounted in hidden keeper while collapsed, with discoverable idle label ("更多入口 · 2").
-    assert.equal(sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-idle-label" }).props.children, "更多入口 · 2");
+    // Initially mounted in hidden keeper while collapsed, with Zeonest brand icon and label ("Zeonest · 2").
+    assert.equal(sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-idle-label" }).props.children, "Zeonest · 2");
+    const brandIconWrap = sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-brand-icon" });
+    const brandIcon = brandIconWrap.findByType("Icon" as never);
+    assert.equal(typeof brandIcon.props.icon?.svg, "string");
+    assert.equal(findSvgIconProblem(brandIcon.props.icon.svg), null);
+    assert.equal(findSvgIconProblem(ui.buildZeonestMarkSvg("#0F4C81")), null);
+    assert.equal(findSvgIconProblem(ui.buildZeonestMarkSvg("rgb(161, 165, 164)")), null);
+    assert.equal(findSvgIconProblem(ui.buildZeonestMarkSvg("invalid\"color")), null);
     assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-folded-keeper" }).length, 1);
     assert.equal(isDrawerOpen(), false);
 
@@ -829,6 +837,22 @@ test("shell aggregates sidebar items into one floating Modal drawer with hover/c
       t.mock.timers.tick(100);
     });
     assert.equal(isDrawerOpen(), false);
+
+    // Pressing mouse down during pending hover delay cancels hover auto-open so the click opens cleanly as click-pinned.
+    await act(async () => {
+      trigger().props.onHoverIn();
+      t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS - 20);
+      trigger().props.onPressIn();
+      t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS);
+    });
+    assert.equal(isDrawerOpen(), false);
+    await act(async () => { trigger().props.onPress(); });
+    assert.equal(isDrawerOpen(), true);
+    await act(async () => {
+      sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-close-trigger" }).props.onPress();
+    });
+    assert.equal(isDrawerOpen(), false);
+    await act(async () => { trigger().props.onHoverOut(); });
 
     // Sustained hover opens floating Modal anchored at trigger coordinates (escapes sidebar overflow clipping).
     await act(async () => {
@@ -847,8 +871,46 @@ test("shell aggregates sidebar items into one floating Modal drawer with hover/c
     assert.equal(menuCard.props.onHoverOut, undefined);
     assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-drawer-bridge" }).length, 1);
 
-    // Leaving to backdrop schedules close; moving back off backdrop (onto surface/menu) cancels close; leaving again closes.
+    // Clicking the trigger right after hover auto-expanded promotes to click-pinned instead of immediately closing.
     const backdrop = () => sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-backdrop" });
+    await act(async () => {
+      t.mock.timers.tick(ui.HOVER_CLICK_GUARD_MS - 100);
+      sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-close-trigger" }).props.onPress();
+    });
+    assert.equal(isDrawerOpen(), true);
+    await act(async () => {
+      backdrop().props.onHoverIn();
+      t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS + 100);
+    });
+    assert.equal(isDrawerOpen(), true);
+    // Subsequent click on the now click-pinned trigger closes it.
+    await act(async () => {
+      sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-close-trigger" }).props.onPress();
+    });
+    assert.equal(isDrawerOpen(), false);
+    await act(async () => { trigger().props.onHoverOut(); });
+
+    // Re-open by hover; after guard expires, clicking trigger dismisses cleanly.
+    await act(async () => {
+      trigger().props.onHoverIn();
+      t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS);
+      t.mock.timers.tick(ui.HOVER_CLICK_GUARD_MS);
+    });
+    assert.equal(isDrawerOpen(), true);
+    await act(async () => {
+      sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-drawer-close-trigger" }).props.onPress();
+    });
+    assert.equal(isDrawerOpen(), false);
+    await act(async () => { trigger().props.onHoverOut(); });
+
+    // Hover open again and verify backdrop hover-close debounce & cancel.
+    await act(async () => {
+      trigger().props.onHoverIn();
+      t.mock.timers.tick(ui.HOVER_OPEN_DELAY_MS);
+    });
+    assert.equal(isDrawerOpen(), true);
+
+    // Leaving to backdrop schedules close; moving back off backdrop (onto surface/menu) cancels close; leaving again closes.
     await act(async () => {
       backdrop().props.onHoverIn();
       t.mock.timers.tick(ui.HOVER_CLOSE_DELAY_MS - 40);
@@ -884,7 +946,7 @@ test("shell aggregates sidebar items into one floating Modal drawer with hover/c
     });
     assert.equal(isDrawerOpen(), false);
 
-    // When active screen belongs to a folded item, handle highlights with accent dot and item title.
+    // When active screen belongs to a folded item, handle highlights with accent dot and "Zeonest · <title>".
     await act(async () => {
       sidebarRoot.update(React.createElement(sidebarItems[0]!.Component, {
         ...sidebarProps,
@@ -892,7 +954,7 @@ test("shell aggregates sidebar items into one floating Modal drawer with hover/c
       }));
     });
     assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-active-dot" }).length, 1);
-    assert.equal(sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-active-label" }).props.children, "甲面板");
+    assert.equal(sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-active-label" }).props.children, "Zeonest · 甲面板");
     assert.equal(trigger().props.accessibilityState.selected, true);
 
     // Settings UI starts with sidebar section collapsed, expands on click, supports ordering and live pin.
@@ -902,12 +964,30 @@ test("shell aggregates sidebar items into one floating Modal drawer with hover/c
       settingsRoot = create(React.createElement(Settings, props as unknown as PluginSurfaceProps));
     });
     try {
-      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings" }).length, 1);
+      const sidebarCard = settingsRoot.root.findByProps({ testID: "zeonest-sidebar-settings" });
+      assert.equal(sidebarCard.type, "View");
       assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 0);
+
+      // Searching a sidebar keyword auto-expands the panel, and clicking toggle still collapses it cleanly.
+      await act(async () => {
+        settingsRoot.root.findByProps({ accessibilityLabel: "搜索功能" }).props.onChangeText("侧边栏");
+      });
+      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 1);
+      await act(async () => {
+        settingsRoot.root.findByProps({ testID: "zeonest-sidebar-settings-toggle" }).props.onPress();
+      });
+      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 0);
+      await act(async () => {
+        settingsRoot.root.findByProps({ testID: "zeonest-search-clear" }).props.onPress();
+      });
+      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 0);
+
       await act(async () => {
         settingsRoot.root.findByProps({ testID: "zeonest-sidebar-settings-toggle" }).props.onPress();
       });
       assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 1);
+      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-hover-row" }).length, 1);
+      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-pin-list" }).length, 1);
 
       // Reorder: move beta up above alpha and verify visible order inside opened drawer
       await act(async () => {
