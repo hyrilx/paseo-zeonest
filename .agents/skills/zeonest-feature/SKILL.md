@@ -12,7 +12,7 @@ description: 在 Zeonest 仓库新增、修改或移除静态集成的 Paseo 子
 ## 工作方式
 
 1. 确定实际需求、运行端、是否需要配置/业务 RPC 及数据访问。缺少影响行为的决定时先询问。
-2. 读取正在修改的子功能及已有测试，不把原生配置注册误放入可关闭业务入口。
+2. 探索与读取正在修改的子功能及已有测试（当前上下文具备 CodeGraph 相关技能与工具时优先按需使用，工作目录缺少索引时允许自行初始化），不把原生配置注册误放入可关闭业务入口。
 3. 新功能使用脚手架：
    `npm run feature:new -- <id> --name "名称" --description "说明" [--author "作者"] [--runtime client|server|both] [--settings] [--rpc] [--tag 标签]`。
    作者优先取仓库根目录 `.author`；文件不存在或为空时须传 `--author`。脚手架只在 `features/<id>/` 生成接入、README 与基础测试，不改壳或根入口。
