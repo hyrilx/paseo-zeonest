@@ -4,6 +4,7 @@ import test from "node:test";
 import type {
   PluginClientContext,
   PluginCommandCenterItemContribution,
+  PluginComposer,
   PluginScreenContribution,
   PluginScreenProps,
   PluginSidebarItemContribution,
@@ -20,8 +21,9 @@ import { createSamplePromptDraft } from "../shared/template";
 interface MockHostState {
   copied: string[];
   copyFailure: Error | null;
-  toasts: Array<{ kind: "show" | "error"; message: string }>;
+  toasts: Array<{ kind: "show" | "error"; message: string; variant?: string }>;
   preferences: PromptManagerPreferences;
+  focusedComposers: PluginComposer[];
 }
 
 const mockHostState: MockHostState = {
@@ -29,7 +31,69 @@ const mockHostState: MockHostState = {
   copyFailure: null,
   toasts: [],
   preferences: { ...defaultPromptManagerPreferences },
+  focusedComposers: [],
 };
+
+interface FakeComposerHandle {
+  composer: PluginComposer;
+  calls: Array<{ method: "insertText" | "setPrompt" | "focus"; value?: string }>;
+}
+
+function createFakeComposer(options?: {
+  context?: PluginComposer["context"];
+  insertError?: Error | null;
+  focusError?: Error | null;
+  onFocus?: () => void;
+}): FakeComposerHandle {
+  const calls: FakeComposerHandle["calls"] = [];
+  let prompt = "";
+  const composer: PluginComposer = {
+    context: options?.context ?? "agent",
+    get prompt() {
+      return prompt;
+    },
+    attachments: [],
+    agent: {
+      provider: null,
+      model: null,
+      mode: null,
+      thinking: null,
+      options: {},
+      metadata: {},
+    },
+    setPrompt(text: string) {
+      calls.push({ method: "setPrompt", value: text });
+      prompt = text;
+    },
+    insertText(text: string) {
+      calls.push({ method: "insertText", value: text });
+      if (options?.insertError) throw options.insertError;
+      prompt += text;
+    },
+    async focus() {
+      calls.push({ method: "focus" });
+      options?.onFocus?.();
+      if (options?.focusError) throw options.focusError;
+    },
+    addAttachment() {},
+    removeAttachment() {},
+    async setProvider() {},
+    async setModel() {},
+    async setMode() {},
+    async setThinking() {},
+    async setOptions() {},
+    async setMetadata() {},
+  };
+  return { composer, calls };
+}
+
+function resetMockHost() {
+  mockHostState.copied = [];
+  mockHostState.copyFailure = null;
+  mockHostState.toasts = [];
+  mockHostState.focusedComposers = [];
+  mockHostState.preferences = { ...defaultPromptManagerPreferences };
+}
 
 const nativeHostPlugin = {
   name: "prompt-manager-test-host",
@@ -57,9 +121,13 @@ const nativeHostPlugin = {
           globalThis.__promptMockHost.copied.push(text);
         };
         export const useToast = () => ({
-          show(message) { globalThis.__promptMockHost.toasts.push({ kind: 'show', message }); },
+          show(message, options) { globalThis.__promptMockHost.toasts.push({ kind: 'show', message, variant: options?.variant }); },
           error(message) { globalThis.__promptMockHost.toasts.push({ kind: 'error', message }); },
         });
+        export const useComposers = (selector) => {
+          if (selector && selector.focused) return globalThis.__promptMockHost.focusedComposers;
+          return [];
+        };
         export const useSettings = () => ({
           status: 'ready',
           values: globalThis.__promptMockHost.preferences,
@@ -201,10 +269,8 @@ function textOf(node: ReactTestInstance): string {
     .join("");
 }
 
-test("Command Center inserts prompt in-place via Sidebar Modal, guides placeholders, and copies to clipboard", async () => {
-  mockHostState.copied = [];
-  mockHostState.copyFailure = null;
-  mockHostState.toasts = [];
+test("Command Center inserts prompt in-place via Sidebar Modal, guides placeholders, and falls back to clipboard when no composer is focused", async () => {
+  resetMockHost();
 
   const harness = createHarness();
   const sidebarProps: PluginSidebarItemProps = {
@@ -221,7 +287,7 @@ test("Command Center inserts prompt in-place via Sidebar Modal, guides placehold
     renderer = create(createElement(harness.sidebar.Component, sidebarProps));
   });
 
-  // Invoke Command Center "Prompt：插入 Prompt"
+  // Invoke Command Center "Prompt：插入 Prompt" with no focused composer
   const insertCmd = harness.commands.get("prompt-manager-insert");
   assert.ok(insertCmd);
   assert.equal(insertCmd.context, "global");
@@ -229,6 +295,7 @@ test("Command Center inserts prompt in-place via Sidebar Modal, guides placehold
   await act(async () => {
     await insertCmd.onSelect({
       context: "global",
+      composers: () => [],
       openScreen: (input: { screenId: string; params?: Record<string, string> }) => { harness.openedScreens.push(input); },
     } as never);
   });
@@ -241,6 +308,14 @@ test("Command Center inserts prompt in-place via Sidebar Modal, guides placehold
   await act(async () => {
     findByTestId(renderer, "prompt-picker-item-p-1").props.onPress();
   });
+
+  // No focused composer -> fallback UI shows copy-only primary action and no secondary copy button
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-target-status")), /未检测到聚焦输入框/);
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-confirm")), /复制到剪贴板/);
+  assert.equal(
+    renderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "prompt-apply-copy").length,
+    0,
+  );
 
   // Fill text placeholder, customize multi-select, toggle checkbox off, toggle optional-line off
   await act(async () => {
@@ -285,9 +360,8 @@ test("Command Center inserts prompt in-place via Sidebar Modal, guides placehold
 });
 
 test("Command Center falls back to openScreen when Sidebar is not mounted, and surfaces clipboard failure", async () => {
-  mockHostState.copied = [];
+  resetMockHost();
   mockHostState.copyFailure = new Error("clipboard denied");
-  mockHostState.toasts = [];
 
   const harness = createHarness();
   const insertCmd = harness.commands.get("prompt-manager-insert")!;
@@ -644,6 +718,349 @@ test("Interactive UX features respect live host preferences toggles on both wide
     await act(async () => { compactRenderer.unmount(); });
     harness.cleanup();
   } finally {
-    mockHostState.preferences = { ...defaultPromptManagerPreferences };
+    resetMockHost();
   }
+});
+
+test("Focused Composer inserts rendered prompt directly with focus, and preserves secondary manual copy", async () => {
+  resetMockHost();
+  let modalOpenDuringFocus: boolean | null = null;
+  let renderer!: ReactTestRenderer;
+  const agentHandle = createFakeComposer({
+    context: "agent",
+    onFocus() {
+      modalOpenDuringFocus = renderer.root.findAllByType("Modal" as never).length > 0;
+    },
+  });
+  mockHostState.focusedComposers = [agentHandle.composer];
+
+  const plainRecord: PromptRecord = {
+    id: "p-plain",
+    revision: "33333333-3333-4333-8333-333333333333",
+    name: "快速总结",
+    description: "无占位符纯文本模板",
+    tags: ["快捷"],
+    template: "请总结以上变更并列出风险点。",
+    placeholders: [],
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_100,
+  };
+
+  const harness = createHarness([makeSampleRecord("p-1"), plainRecord]);
+  const sidebarProps: PluginSidebarItemProps = {
+    theme,
+    host: { id: "local", label: "Local" },
+    layout: { compact: false, platform: "web" },
+    currentScreen: null,
+    openScreen: (input) => { harness.openedScreens.push(input); },
+    openPopover: () => {},
+  };
+
+  await act(async () => {
+    renderer = create(createElement(harness.sidebar.Component, sidebarProps));
+  });
+
+  const insertCmd = harness.commands.get("prompt-manager-insert")!;
+  await act(async () => {
+    await insertCmd.onSelect({
+      context: "global",
+      composers: () => [agentHandle.composer],
+      openScreen: (input: { screenId: string; params?: Record<string, string> }) => { harness.openedScreens.push(input); },
+    } as never);
+  });
+
+  // Plain template quick action shows "直接插入" when a composer is focused
+  assert.match(textOf(findByTestId(renderer, "prompt-picker-quick-apply-p-plain")), /直接插入/);
+
+  // Pick parameterized prompt and confirm primary action -> insertText then focus
+  await act(async () => {
+    findByTestId(renderer, "prompt-picker-item-p-1").props.onPress();
+  });
+  await act(async () => {
+    findByTestId(renderer, "apply-text-target").props.onChangeText("runtime.tsx");
+    findByTestId(renderer, "apply-select-focus-opt-1").props.onPress();
+    findByTestId(renderer, "apply-checkbox-strict_mode").props.onPress();
+    findByTestId(renderer, "apply-optional-include_tests").props.onPress();
+  });
+
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-target-status")), /当前对话输入框/);
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-confirm")), /插入到输入框/);
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-copy")), /复制/);
+
+  const expectedText =
+    "请帮我审查 runtime.tsx 的代码改动，重点关注 逻辑正确性。\n请优先总结最关键的 2~3 个问题，保持简洁。";
+
+  await act(async () => {
+    findByTestId(renderer, "prompt-apply-confirm").props.onPress();
+  });
+
+  assert.deepEqual(agentHandle.calls, [
+    { method: "insertText", value: expectedText },
+    { method: "focus" },
+  ]);
+  assert.equal(modalOpenDuringFocus, false, "Modal must dismiss before calling composer.focus()");
+  assert.deepEqual(mockHostState.copied, []);
+  assert.ok(
+    mockHostState.toasts.some(
+      (item) => item.kind === "show" && item.variant === "success" && item.message.includes("当前对话输入框"),
+    ),
+  );
+  assert.equal(renderer.root.findAllByType("Modal" as never).length, 0);
+
+  // Reopen with a "draft" composer and choose secondary manual copy instead of inserting
+  const draftHandle = createFakeComposer({ context: "draft" });
+  mockHostState.focusedComposers = [draftHandle.composer];
+  mockHostState.toasts = [];
+
+  await act(async () => {
+    await insertCmd.onSelect({
+      context: "global",
+      composers: () => [draftHandle.composer],
+      openScreen: (input: { screenId: string; params?: Record<string, string> }) => { harness.openedScreens.push(input); },
+    } as never);
+  });
+  await act(async () => {
+    findByTestId(renderer, "prompt-picker-item-p-plain").props.onPress();
+  });
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-target-status")), /新会话草稿输入框/);
+
+  await act(async () => {
+    findByTestId(renderer, "prompt-apply-copy").props.onPress();
+  });
+
+  assert.deepEqual(draftHandle.calls, []);
+  assert.deepEqual(mockHostState.copied, ["请总结以上变更并列出风险点。"]);
+  assert.ok(mockHostState.toasts.some((item) => item.kind === "show" && item.message.includes("剪贴板")));
+  assert.equal(renderer.root.findAllByType("Modal" as never).length, 0);
+
+  // Quick-insert button on a plain prompt with "new-workspace" composer inserts directly
+  const newWorkspaceHandle = createFakeComposer({ context: "new-workspace" });
+  mockHostState.focusedComposers = [newWorkspaceHandle.composer];
+  mockHostState.toasts = [];
+
+  await act(async () => {
+    await insertCmd.onSelect({
+      context: "global",
+      composers: () => [newWorkspaceHandle.composer],
+      openScreen: (input: { screenId: string; params?: Record<string, string> }) => { harness.openedScreens.push(input); },
+    } as never);
+  });
+  await act(async () => {
+    findByTestId(renderer, "prompt-picker-quick-apply-p-plain").props.onPress();
+  });
+
+  assert.deepEqual(newWorkspaceHandle.calls, [
+    { method: "insertText", value: "请总结以上变更并列出风险点。" },
+    { method: "focus" },
+  ]);
+  assert.ok(
+    mockHostState.toasts.some(
+      (item) => item.kind === "show" && item.variant === "success" && item.message.includes("新建工作区输入框"),
+    ),
+  );
+  assert.equal(renderer.root.findAllByType("Modal" as never).length, 0);
+
+  await act(async () => { renderer.unmount(); });
+  harness.cleanup();
+  resetMockHost();
+});
+
+test("Composer insertText or focus failure gracefully falls back to clipboard, and dual failure preserves selectable text", async () => {
+  resetMockHost();
+
+  const plainRecord: PromptRecord = {
+    id: "p-plain",
+    revision: "33333333-3333-4333-8333-333333333333",
+    name: "快速总结",
+    description: "",
+    tags: [],
+    template: "请输出简要结论。",
+    placeholders: [],
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_000_100,
+  };
+
+  const harness = createHarness([plainRecord]);
+  const sidebarProps: PluginSidebarItemProps = {
+    theme,
+    host: { id: "local", label: "Local" },
+    layout: { compact: false, platform: "web" },
+    currentScreen: null,
+    openScreen: (input) => { harness.openedScreens.push(input); },
+    openPopover: () => {},
+  };
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(createElement(harness.sidebar.Component, sidebarProps));
+  });
+
+  const insertCmd = harness.commands.get("prompt-manager-insert")!;
+
+  // Case A: insertText throws -> falls back to clipboard with warning toast & closes modal
+  const failingInsert = createFakeComposer({
+    context: "agent",
+    insertError: new Error("composer disposed"),
+  });
+  mockHostState.focusedComposers = [failingInsert.composer];
+
+  await act(async () => {
+    await insertCmd.onSelect({
+      context: "global",
+      composers: () => [failingInsert.composer],
+      openScreen: () => {},
+    } as never);
+  });
+  await act(async () => {
+    findByTestId(renderer, "prompt-picker-item-p-plain").props.onPress();
+  });
+  await act(async () => {
+    findByTestId(renderer, "prompt-apply-confirm").props.onPress();
+  });
+
+  assert.deepEqual(mockHostState.copied, ["请输出简要结论。"]);
+  assert.ok(
+    mockHostState.toasts.some(
+      (item) => item.kind === "show" && item.variant === "warning" && item.message.includes("回退复制到剪贴板"),
+    ),
+  );
+  assert.equal(renderer.root.findAllByType("Modal" as never).length, 0);
+
+  // Case B: insertText succeeds, focus rejects -> backs up to clipboard with warning toast & closes modal
+  mockHostState.copied = [];
+  mockHostState.toasts = [];
+  const failingFocus = createFakeComposer({
+    context: "agent",
+    focusError: new Error("tab closed"),
+  });
+  mockHostState.focusedComposers = [failingFocus.composer];
+
+  await act(async () => {
+    await insertCmd.onSelect({
+      context: "global",
+      composers: () => [failingFocus.composer],
+      openScreen: () => {},
+    } as never);
+  });
+  await act(async () => {
+    findByTestId(renderer, "prompt-picker-item-p-plain").props.onPress();
+  });
+  await act(async () => {
+    findByTestId(renderer, "prompt-apply-confirm").props.onPress();
+  });
+
+  assert.deepEqual(failingFocus.calls, [
+    { method: "insertText", value: "请输出简要结论。" },
+    { method: "focus" },
+  ]);
+  assert.deepEqual(mockHostState.copied, ["请输出简要结论。"]);
+  assert.ok(
+    mockHostState.toasts.some(
+      (item) => item.kind === "show" && item.variant === "warning" && item.message.includes("聚焦失败"),
+    ),
+  );
+  assert.equal(renderer.root.findAllByType("Modal" as never).length, 0);
+
+  // Case C: quick-insert fails AND clipboard fails -> reveals selectable fallback TextInput & keeps modal open
+  mockHostState.copied = [];
+  mockHostState.toasts = [];
+  mockHostState.copyFailure = new Error("clipboard denied");
+  const dualFail = createFakeComposer({
+    context: "agent",
+    insertError: new Error("input detached"),
+  });
+  mockHostState.focusedComposers = [dualFail.composer];
+
+  await act(async () => {
+    await insertCmd.onSelect({
+      context: "global",
+      composers: () => [dualFail.composer],
+      openScreen: () => {},
+    } as never);
+  });
+  await act(async () => {
+    findByTestId(renderer, "prompt-picker-quick-apply-p-plain").props.onPress();
+  });
+
+  assert.equal(renderer.root.findAllByType("Modal" as never).length, 1);
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-error-text")), /回退复制到剪贴板失败/);
+  assert.equal(findByTestId(renderer, "prompt-apply-fallback-input").props.value, "请输出简要结论。");
+  assert.ok(mockHostState.toasts.some((item) => item.kind === "error"));
+
+  await act(async () => { renderer.unmount(); });
+  harness.cleanup();
+  resetMockHost();
+});
+
+test("Compact fallback navigation preserves composer captured by Command Center and clears it after close", async () => {
+  resetMockHost();
+  const capturedHandle = createFakeComposer({ context: "agent" });
+
+  const harness = createHarness([makeSampleRecord("p-1")]);
+  const insertCmd = harness.commands.get("prompt-manager-insert")!;
+
+  // Sidebar is unmounted (compact drawer closed), Command Center captures focused composer before navigating
+  await insertCmd.onSelect({
+    context: "global",
+    composers: () => [capturedHandle.composer],
+    openScreen: (input: { screenId: string; params?: Record<string, string> }) => { harness.openedScreens.push(input); },
+  } as never);
+
+  assert.equal(harness.openedScreens.length, 1);
+  // After navigating to Prompt Manager screen, live focused composer is now empty
+  mockHostState.focusedComposers = [];
+
+  const compactScreenProps: PluginScreenProps = {
+    theme,
+    host: { id: "local", label: "Local" },
+    layout: { compact: true, platform: "ios" },
+    params: harness.openedScreens[0]!.params ?? {},
+  };
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(createElement(harness.screen.Component, compactScreenProps));
+  });
+
+  assert.equal(renderer.root.findAllByType("Modal" as never).length, 1);
+
+  await act(async () => {
+    findByTestId(renderer, "prompt-picker-item-p-1").props.onPress();
+  });
+
+  // Compact layout renders vertical footer with captured target, secondary copy, and primary insert
+  assert.equal(
+    renderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "prompt-apply-split").length,
+    0,
+  );
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-target-status")), /目标：当前对话输入框/);
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-copy")), /复制/);
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-confirm")), /插入到输入框/);
+
+  await act(async () => {
+    findByTestId(renderer, "prompt-apply-confirm").props.onPress();
+  });
+
+  assert.equal(capturedHandle.calls.length, 2);
+  assert.equal(capturedHandle.calls[0]!.method, "insertText");
+  assert.equal(capturedHandle.calls[1]!.method, "focus");
+  assert.equal(renderer.root.findAllByType("Modal" as never).length, 0);
+
+  // Opening apply modal manually from manager list afterwards does NOT leak the previous captured composer
+  await act(async () => {
+    findByTestId(renderer, "prompt-list-item-p-1").props.onPress();
+  });
+  await act(async () => {
+    findByTestId(renderer, "prompt-editor-apply-btn").props.onPress();
+  });
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-target-status")), /未检测到聚焦输入框/);
+  assert.match(textOf(findByTestId(renderer, "prompt-apply-confirm")), /复制到剪贴板/);
+  assert.equal(
+    renderer.root.findAll((node) => typeof node.type === "string" && node.props?.testID === "prompt-apply-copy").length,
+    0,
+  );
+
+  await act(async () => { renderer.unmount(); });
+  harness.cleanup();
+  resetMockHost();
 });

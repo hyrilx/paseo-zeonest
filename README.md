@@ -20,7 +20,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 | [文件活动](features/file-activity/README.md)<br><code>file-activity</code> | 按轮查看当前会话的文件增删改查记录与差异 | 0.1.3 | <code>files</code> <code>conversation</code> | hyrilx |
 | [Pi 设置](features/pi-settings/README.md)<br><code>pi-settings</code> | 对标 pi-web 管理全局与项目的 Pi 常规、模型、技能、插件和 MCP 配置，支持内置供应商认证与 diff 审阅 | 0.2.1 | <code>pi</code> <code>configuration</code> | hyrilx |
 | [Pi 状态桥接](features/pi-status-bridge/README.md)<br><code>pi-status-bridge</code> | 按会话汇总 Pi 插件状态，查看全文并调用映射的展开命令 | 0.2.1 | <code>pi</code> <code>status</code> | hyrilx |
-| [Prompt 管理器](features/prompt-manager/README.md)<br><code>prompt-manager</code> | 在侧边栏管理带占位符的 Prompt 模板，通过命令中心弹窗引导填充并复制到剪贴板。 | 0.2.1 | <code>效率</code> <code>Prompt</code> | hyrilx |
+| [Prompt 管理器](features/prompt-manager/README.md)<br><code>prompt-manager</code> | 在侧边栏管理带占位符的 Prompt 模板，通过命令中心弹窗引导填充并直接插入当前对话框（无聚焦输入框时自动回退复制到剪贴板）。 | 0.3.0 | <code>效率</code> <code>Prompt</code> | hyrilx |
 | [会话统计](features/session-stats/README.md)<br><code>session-stats</code> | 通过聊天胶囊查看会话轮次、工具用时与估算输出速度。 | 0.2.1 | <code>效率</code> <code>统计</code> | hyrilx |
 
 <!-- zeonest:features:end -->

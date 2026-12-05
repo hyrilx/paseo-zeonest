@@ -1,5 +1,10 @@
 import { useEffect } from "react";
-import type { PluginClientContext, PluginScreenProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import type {
+  PluginClientContext,
+  PluginComposer,
+  PluginScreenProps,
+  PluginSidebarItemProps,
+} from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { PromptApplyModal } from "./apply-modal";
 import { PromptManagerHub } from "./hub";
@@ -78,7 +83,13 @@ export function startPromptManager(client: PromptClient) {
         keywords: ["prompt", "提示词", "模板", "插入", "insert", "template"],
         context: "global",
         onSelect(context) {
-          const openedInPlace = library.openApplyModal();
+          let capturedComposer: PluginComposer | null = null;
+          try {
+            capturedComposer = context.composers?.({ focused: true })[0] ?? null;
+          } catch {
+            capturedComposer = null;
+          }
+          const openedInPlace = library.openApplyModal({ composer: capturedComposer });
           if (!openedInPlace) {
             context.openScreen({
               screenId: PROMPT_MANAGER_SCREEN_ID,

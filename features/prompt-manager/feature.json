@@ -1,8 +1,8 @@
 {
   "id": "prompt-manager",
   "name": "Prompt 管理器",
-  "description": "在侧边栏管理带占位符的 Prompt 模板，通过命令中心弹窗引导填充并复制到剪贴板。",
-  "version": "0.2.1",
+  "description": "在侧边栏管理带占位符的 Prompt 模板，通过命令中心弹窗引导填充并直接插入当前对话框（无聚焦输入框时自动回退复制到剪贴板）。",
+  "version": "0.3.0",
   "tags": [
     "效率",
     "Prompt"
