@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { request } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import { createBridge, LEASE_MS } from "../server/bridge";
 import { preferences, preferencesSchema } from "../shared/settings";
 import { plainStatus, pillLabel } from "../shared/text";
@@ -80,4 +81,48 @@ test("leases hide stale content, reconnect restores it, warnings never look like
 test("closing during lazy listen cannot leak a listener or create a late session", async () => {
   const bridge = createBridge(); const pending = bridge.open("a", "w"); const closed = bridge.close();
   await assert.rejects(pending, /停止/); await closed;
+});
+
+test("bridge subscription notifies on mutations, lease expiration/recovery, removal and close without redundant heartbeats", async (t) => {
+  const bridge = createBridge(Date.now, 40);
+  t.after(() => bridge.close());
+  let changes = 0;
+  let closes = 0;
+  const unsubscribe = bridge.subscribe(() => { changes++; }, () => { closes++; });
+  const env = await bridge.open("a", "w");
+  assert.equal(changes, 0);
+  assert.equal(await post(env, packet([{ key: "lens", text: "Ready" }], 0)), 204);
+  assert.equal(changes, 1);
+  // Identical fresh heartbeat should not emit a redundant change notification.
+  assert.equal(await post(env, packet([{ key: "lens", text: "Ready" }], 1)), 204);
+  assert.equal(changes, 1);
+  // Updating text emits a change notification.
+  assert.equal(await post(env, packet([{ key: "lens", text: "Updated" }], 2)), 204);
+  assert.equal(changes, 2);
+  // Lease expiry emits a change notification automatically.
+  await delay(65);
+  assert.equal(changes, 3);
+  assert.equal(bridge.snapshot(preferencesSchema.parse({})).statuses.length, 0);
+  assert.match(bridge.snapshot(preferencesSchema.parse({})).warnings[0]!.message, /断开/);
+  // Recovering from stale lease emits even when status text matches previous value.
+  assert.equal(await post(env, packet([{ key: "lens", text: "Updated" }], 3)), 204);
+  assert.equal(changes, 4);
+  assert.equal(bridge.snapshot(preferencesSchema.parse({})).statuses.length, 1);
+  // Reopening replaces session and notifies; removing notifies.
+  await bridge.open("a", "w");
+  assert.equal(changes, 5);
+  bridge.remove("a");
+  assert.equal(changes, 6);
+  // Unsubscribing prevents further change or close callbacks.
+  unsubscribe();
+  await bridge.open("b", "w");
+  bridge.remove("b");
+  assert.equal(changes, 6);
+  // A fresh subscriber receives onClose when bridge closes.
+  let secondClose = 0;
+  bridge.subscribe(() => {}, () => { secondClose++; });
+  await bridge.close();
+  assert.equal(closes, 0);
+  assert.equal(secondClose, 1);
+  assert.throws(() => bridge.subscribe(() => {}), /停止/);
 });

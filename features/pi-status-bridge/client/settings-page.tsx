@@ -63,7 +63,7 @@ export function StatusBridgeSettings({ theme, layout }: PluginSurfaceProps) {
     toDraft,
     parseDraft,
     isEqual: sameDraft,
-    savedMessage: "配置已保存，将在下一次状态轮询时生效。",
+    savedMessage: "配置已保存，将通过状态订阅实时推送生效。",
   });
   const disabled = controller.busy || controller.stale;
   const hint = { color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 };
@@ -95,7 +95,7 @@ export function StatusBridgeSettings({ theme, layout }: PluginSurfaceProps) {
   return (
     <View style={{ gap: layout.compact ? 14 : 18, backgroundColor: theme.colors.surface0 }}>
       <Text style={hint}>
-        每个 Pi 会话默认只显示一个「Pi 状态」胶囊，入口显示数量和桥接异常。点击后逐项查看全文、复制或执行已配置的展开命令。需要随时查看的 key 可设为单独常驻。设置保存后约 1 秒内生效；功能开关仍需整体重载 Zeonest。
+        每个 Pi 会话默认只显示一个「Pi 状态」胶囊，入口显示数量和桥接异常。点击后逐项查看全文、复制或执行已配置的展开命令。需要随时查看的 key 可设为单独常驻。设置保存后实时生效，无需重载插件；功能开关仍需整体重载 Zeonest。
       </Text>
 
       <SettingsSection title="自动接入">
@@ -191,11 +191,11 @@ export function StatusBridgeSettings({ theme, layout }: PluginSurfaceProps) {
         controller={controller}
         theme={theme}
         layout={layout}
-        hint="设置保存后约 1 秒内生效，无需重载插件。"
+        hint="设置保存后实时推送生效，无需重载插件。"
       />
 
       <Text style={hint}>
-        状态仅保存在插件进程内存，经本机带会话令牌的回环 HTTP 通道转发，再由 Paseo RPC 交给已授权客户端；不写入聊天历史，不向外部服务发送。最多 128 项、单项 65,536 字符，超限会明确告警；全文不静默截断。观察器仅从本功能 bundle 自动写入宿主私有目录，不安装依赖，不修改 daemon 配置。
+        状态仅保存在插件进程内存，经本机带会话令牌的回环 HTTP 通道转发，再由 Paseo 订阅与 RPC 交给已授权客户端；不写入聊天历史，不向外部服务发送。最多 128 项、单项 65,536 字符，超限会明确告警；全文不静默截断。观察器仅从本功能 bundle 自动写入宿主私有目录，不安装依赖，不修改 daemon 配置。
       </Text>
     </View>
   );

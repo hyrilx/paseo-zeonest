@@ -24,7 +24,7 @@ const compiled = await build({
         export const copyText = text => globalThis.__statusHost.copy(text);` }));
   } }],
 });
-const module = { exports: {} as { StatusDetails: React.ComponentType<any>; StatusBridgeSettings: React.ComponentType<any>; startStatusClient(client: PluginClientContext, intervalMs?: number): () => void } };
+const module = { exports: {} as { StatusDetails: React.ComponentType<any>; StatusBridgeSettings: React.ComponentType<any>; startStatusClient(client: PluginClientContext, options?: { reconnectBaseMs?: number; reconnectMaxMs?: number; maxReconnectAttempts?: number }): () => void } };
 new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, module, module.exports);
 const { StatusDetails, StatusBridgeSettings, startStatusClient } = module.exports;
 const globals = globalThis as typeof globalThis & { __statusHost: { rpc: Record<string, (input: any) => Promise<any>>; settings: any; copy(text: string): Promise<void> }; IS_REACT_ACT_ENVIRONMENT: boolean };
@@ -44,13 +44,62 @@ async function until(predicate: () => boolean) {
   for (let i = 0; i < 200; i++) { if (predicate()) return; await delay(5); }
   assert.ok(predicate(), "client did not settle");
 }
-function nativeHost(read: () => Promise<BridgeSnapshot>) {
+interface MockSubscriptionRecord {
+  contractName: string;
+  input: unknown;
+  signal?: AbortSignal;
+  released: number;
+  emit(snapshot: BridgeSnapshot): void;
+  close(error?: Error): void;
+  resolveReady(): void;
+  rejectReady(error: Error): void;
+}
+function nativeHost(onSubscribe?: (record: MockSubscriptionRecord, index: number) => void) {
   const registrations: { pill: any; removed: number; updates: number }[] = [];
-  const client = { rpc: read, addComposerPill: (pill: any) => {
-    const registration = { pill, removed: 0, updates: 0 }; registrations.push(registration);
-    return { update(patch: any) { Object.assign(pill.button, patch); registration.updates++; }, remove() { registration.removed++; } };
-  } } as unknown as PluginClientContext;
-  return { client, registrations };
+  const subscriptions: MockSubscriptionRecord[] = [];
+  const client = {
+    rpc: async () => ({ message: "ok" }),
+    subscribe: (contract: { name: string }, input: unknown, onEvent: (event: BridgeSnapshot) => void, options: { signal?: AbortSignal; onClosed?: (closed: { error?: Error }) => void } = {}) => {
+      let resolveReady!: () => void;
+      let rejectReady!: (error: Error) => void;
+      const ready = new Promise<void>((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+      let closed = false;
+      const record: MockSubscriptionRecord = {
+        contractName: contract.name,
+        input,
+        signal: options.signal,
+        released: 0,
+        emit(event) { onEvent(event); },
+        close(error) {
+          if (closed) return;
+          closed = true;
+          options.onClosed?.(error ? { error } : {});
+        },
+        resolveReady() { resolveReady(); },
+        rejectReady(error) { rejectReady(error); },
+      };
+      const release = () => {
+        record.released++;
+        closed = true;
+      };
+      if (options.signal) {
+        if (options.signal.aborted) release();
+        else options.signal.addEventListener("abort", release, { once: true });
+      }
+      const handle = Object.assign(() => { release(); }, {
+        ready,
+        async release() { release(); },
+      });
+      subscriptions.push(record);
+      onSubscribe?.(record, subscriptions.length - 1);
+      return handle;
+    },
+    addComposerPill: (pill: any) => {
+      const registration = { pill, removed: 0, updates: 0 }; registrations.push(registration);
+      return { update(patch: any) { Object.assign(pill.button, patch); registration.updates++; }, remove() { registration.removed++; } };
+    },
+  } as unknown as PluginClientContext;
+  return { client, registrations, subscriptions };
 }
 test("full text is selectable and untruncated, copy uses full content, live updates and removal stay truthful", async (t) => {
   let copied = ""; globals.__statusHost = { rpc: {}, settings: {}, copy: async (value) => { copied = value; } };
@@ -72,52 +121,96 @@ test("expansion is explicit, sends the mapped entry, and errors remain visible",
   assert.equal(calls, 1); assert.match(JSON.stringify(root.toJSON()), /agent busy/);
   assert.match(JSON.stringify(root.toJSON()), /#00bb00/);
 });
-test("client keeps one registration and open content across body and count updates, cleans up late results", async (t) => {
-  let state = snapshot("long detail ".repeat(20));
-  const { client, registrations } = nativeHost(async () => state);
-  const stop = startStatusClient(client, 5); t.after(async () => { await act(async () => stop()); });
-  await until(() => registrations.length > 0);
+test("client subscribes once, keeps registration and open content across updates, and cleans up abort/release/late events", async (t) => {
+  const { client, registrations, subscriptions } = nativeHost((sub) => { sub.resolveReady(); });
+  const stop = startStatusClient(client, { reconnectBaseMs: 10 }); t.after(async () => { await act(async () => stop()); });
+  assert.equal(subscriptions.length, 1);
+  const sub = subscriptions[0]!;
+  assert.equal(sub.contractName, "zeonest.pi-status-bridge.watch");
+  assert.equal(sub.signal?.aborted, false);
+  sub.emit(snapshot("long detail ".repeat(20)));
+  assert.equal(registrations.length, 1);
   const registration = registrations[0]!; const pill = registration.pill;
   assert.equal(pill.workspaceId, "w"); assert.equal(pill.agentId, "a"); assert.equal(pill.button.label, "Pi 状态 · 1");
   const Content = pill.button.behavior.Content;
   const root = await mount(t, <Content {...props} context="agent" workspaceId="w" agentId="a" close={() => {}} />);
-  await act(async () => { state = snapshot("changed"); await delay(20); });
+  await act(async () => { sub.emit(snapshot("changed")); });
   assert.equal(registrations.length, 1); assert.equal(registration.updates, 0);
   assert.match(JSON.stringify(root.toJSON()), /changed/);
-  await act(async () => { state = { statuses: [...state.statuses, { ...state.statuses[0]!, key: "second", text: "second content" }], warnings: [] }; await until(() => pill.button.label === "Pi 状态 · 2"); });
+  await act(async () => { sub.emit({ statuses: [...snapshot("changed").statuses, { ...snapshot().statuses[0]!, key: "second", text: "second content" }], warnings: [] }); });
+  assert.equal(pill.button.label, "Pi 状态 · 2");
   assert.equal(registrations.length, 1); assert.equal(registration.updates, 1); assert.equal(pill.button.behavior.Content, Content);
   assert.deepEqual(rowTitles(root), ["lens", "second"]);
-  await act(async () => { state = { statuses: [], warnings: [] }; await until(() => registration.removed > 0); });
-  await act(async () => { stop(); stop(); }); assert.equal(registration.removed, 1);
-  let resolve!: (value: BridgeSnapshot) => void;
-  const late = { ...client, rpc: () => new Promise<BridgeSnapshot>((yes) => { resolve = yes; }) } as unknown as PluginClientContext;
-  const stopLate = startStatusClient(late, 5); stopLate(); resolve(snapshot()); await delay(5); assert.equal(registrations.length, 1);
+  await act(async () => { sub.emit({ statuses: [], warnings: [] }); });
+  assert.equal(registration.removed, 1);
+  await act(async () => { stop(); stop(); });
+  assert.equal(registration.removed, 1);
+  assert.equal(sub.signal?.aborted, true);
+  assert.ok(sub.released >= 1);
+  // Late events after cleanup cannot recreate pills.
+  sub.emit(snapshot("late after stop"));
+  assert.equal(registrations.length, 1);
 });
 test("warnings and recovery update the session entry and icon in place, without an extra pill", async (t) => {
-  let state = snapshot(); const { client, registrations } = nativeHost(async () => state);
-  const stop = startStatusClient(client, 5); t.after(stop); await until(() => registrations.length > 0);
+  const { client, registrations, subscriptions } = nativeHost((sub) => { sub.resolveReady(); });
+  const stop = startStatusClient(client, { reconnectBaseMs: 10 }); t.after(stop);
+  const sub = subscriptions[0]!;
+  sub.emit(snapshot());
+  assert.equal(registrations.length, 1);
   const registration = registrations[0]!; const Content = registration.pill.button.behavior.Content;
-  state = { ...snapshot(), warnings: [{ agentId: "a", workspaceId: "w", message: "Status exceeds 65536 characters" }] };
-  await until(() => registration.updates === 1);
+  sub.emit({ ...snapshot(), warnings: [{ agentId: "a", workspaceId: "w", message: "Status exceeds 65536 characters" }] });
+  assert.equal(registration.updates, 1);
   assert.equal(registrations.length, 1); assert.equal(registration.pill.button.label, "Pi 状态 · 1 · 1 异常");
   assert.equal(registration.pill.button.icon, "TriangleAlert");
-  state = snapshot(); await until(() => registration.updates === 2);
+  sub.emit(snapshot());
+  assert.equal(registration.updates, 2);
   assert.equal(registration.removed, 0); assert.equal(registration.pill.button.label, "Pi 状态 · 1");
   assert.equal(registration.pill.button.icon, "Activity"); assert.equal(registration.pill.button.behavior.Content, Content);
 });
-test("RPC failure replaces stale content with a warning on the same entry and recovers", async (t) => {
-  let fail = false;
-  const { client, registrations } = nativeHost(async () => { if (fail) throw new Error("offline"); return snapshot(); });
-  const stop = startStatusClient(client, 5); t.after(async () => { await act(async () => stop()); }); await until(() => registrations.length > 0);
+test("subscription close replaces stale content with a warning on the same entry and recovers via controlled backoff", async (t) => {
+  const { client, registrations, subscriptions } = nativeHost((sub) => { sub.resolveReady(); });
+  const stop = startStatusClient(client, { reconnectBaseMs: 15, reconnectMaxMs: 60 }); t.after(async () => { await act(async () => stop()); });
+  subscriptions[0]!.emit(snapshot());
+  assert.equal(registrations.length, 1);
   const registration = registrations[0]!;
-  fail = true; await until(() => registration.updates === 1);
+  subscriptions[0]!.close(new Error("offline"));
+  assert.equal(registration.updates, 1);
   assert.equal(registration.pill.button.label, "Pi 状态 · 1 异常");
   const Content = registration.pill.button.behavior.Content;
   const root = await mount(t, <Content {...props} context="agent" workspaceId="w" agentId="a" close={() => {}} />);
   assert.match(JSON.stringify(root.toJSON()), /offline/); assert.doesNotMatch(JSON.stringify(root.toJSON()), /full content/);
-  await act(async () => { fail = false; await until(() => registration.updates === 2); });
+  await until(() => subscriptions.length === 2);
+  await act(async () => { subscriptions[1]!.emit(snapshot()); });
   assert.equal(registrations.length, 1); assert.equal(registration.removed, 0);
   assert.equal(registration.pill.button.label, "Pi 状态 · 1"); assert.match(JSON.stringify(root.toJSON()), /full content/);
+});
+test("terminal stop error hides stale statuses without reconnecting and bounded backoff stops at max attempts", async (t) => {
+  const terminalHost = nativeHost((sub) => { sub.resolveReady(); });
+  const stopTerminal = startStatusClient(terminalHost.client, { reconnectBaseMs: 10, maxReconnectAttempts: 3 });
+  t.after(stopTerminal);
+  terminalHost.subscriptions[0]!.emit(snapshot());
+  terminalHost.subscriptions[0]!.close(new Error("Pi 状态桥接已停止"));
+  assert.equal(terminalHost.registrations[0]!.pill.button.label, "Pi 状态 · 1 异常");
+  await delay(40);
+  assert.equal(terminalHost.subscriptions.length, 1, "stopped feature must not trigger reconnect loop");
+
+  // Transient ready rejections use bounded backoff and stop after maxReconnectAttempts.
+  const boundedHost = nativeHost((sub) => { sub.rejectReady(new Error("temporary disconnect")); });
+  const stopBounded = startStatusClient(boundedHost.client, { reconnectBaseMs: 5, reconnectMaxMs: 10, maxReconnectAttempts: 2 });
+  t.after(stopBounded);
+  await until(() => boundedHost.subscriptions.length === 3);
+  await delay(40);
+  assert.equal(boundedHost.subscriptions.length, 3);
+
+  // Cleanup during backoff cancels scheduled reconnect and clears pills.
+  const cancelHost = nativeHost((sub) => { sub.resolveReady(); });
+  const stopCancel = startStatusClient(cancelHost.client, { reconnectBaseMs: 30, maxReconnectAttempts: 3 });
+  cancelHost.subscriptions[0]!.emit(snapshot());
+  cancelHost.subscriptions[0]!.close(new Error("network blip"));
+  stopCancel();
+  assert.equal(cancelHost.registrations[0]!.removed, 1);
+  await delay(60);
+  assert.equal(cancelHost.subscriptions.length, 1);
 });
 test("row updates preserve first-seen order, new rows append and returning rows get a new position", () => {
   const source = createStatusStore(); const first = snapshot().statuses[0]!;
@@ -170,15 +263,20 @@ test("copy waits for clipboard completion and the shared action lock prevents cr
 });
 test("pinning opts only selected rows out of the summary and never merges sessions", async (t) => {
   const first = snapshot().statuses[0]!; const second = { ...first, key: "other" }; const foreign = { ...first, agentId: "b", workspaceId: "wb" };
-  let state: BridgeSnapshot = { statuses: [first, second, foreign], warnings: [] };
-  const { client, registrations } = nativeHost(async () => state);
-  const stop = startStatusClient(client, 5); t.after(stop); await until(() => registrations.length === 2);
+  const { client, registrations, subscriptions } = nativeHost((sub) => { sub.resolveReady(); });
+  const stop = startStatusClient(client, { reconnectBaseMs: 10 }); t.after(stop);
+  const sub = subscriptions[0]!;
+  sub.emit({ statuses: [first, second, foreign], warnings: [] });
+  assert.equal(registrations.length, 2);
   assert.deepEqual(registrations.map((r) => [r.pill.agentId, r.pill.workspaceId, r.pill.button.label]), [["a", "w", "Pi 状态 · 2"], ["b", "wb", "Pi 状态 · 1"]]);
-  state = { statuses: [{ ...first, pinned: true }, second, foreign], warnings: [] }; await until(() => registrations.length === 3);
+  sub.emit({ statuses: [{ ...first, pinned: true }, second, foreign], warnings: [] });
+  assert.equal(registrations.length, 3);
   assert.equal(registrations[0]!.pill.button.label, "Pi 状态 · 1"); assert.equal(registrations[2]!.pill.button.label, first.text);
-  state = { statuses: [first, second, foreign], warnings: [] }; await until(() => registrations[2]!.removed === 1);
+  sub.emit({ statuses: [first, second, foreign], warnings: [] });
+  assert.equal(registrations[2]!.removed, 1);
   assert.equal(registrations[0]!.pill.button.label, "Pi 状态 · 2"); assert.equal(registrations[1]!.updates, 0);
-  state = { statuses: [{ ...first, pinned: true }, { ...second, pinned: true }, foreign], warnings: [] }; await until(() => registrations[0]!.removed === 1);
+  sub.emit({ statuses: [{ ...first, pinned: true }, { ...second, pinned: true }, foreign], warnings: [] });
+  assert.equal(registrations[0]!.removed, 1);
   assert.equal(registrations.filter((r) => !r.removed).length, 3);
 });
 test("popover inherits its surface and scroll from Paseo in compact/wide and alternate palettes", async (t) => {
