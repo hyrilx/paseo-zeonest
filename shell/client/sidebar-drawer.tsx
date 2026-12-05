@@ -12,7 +12,10 @@ export const HOVER_CLICK_GUARD_MS = 500;
 
 const TRIGGER_HEIGHT_DESKTOP = 26;
 const TRIGGER_HEIGHT_COMPACT = 38;
-const TRIGGER_HORIZONTAL_INSET = 8;
+// Align icon (5 + 1 border + 10 padding = 16px) and label (+ 14 icon + 8 gap = 38px)
+// with native Paseo SidebarRow items (8 inset + 8 padding = 16px, + 14 icon + 8 gap = 38px)
+// while keeping a comfortable 10px inner gap from the pill border.
+const TRIGGER_HORIZONTAL_INSET = 5;
 const DROPDOWN_GAP = 4;
 const VIEWPORT_MARGIN = 12;
 const MIN_MENU_HEIGHT = 120;
@@ -49,7 +52,7 @@ const styles = StyleSheet.create({
   triggerLead: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 8,
     flexShrink: 1,
     minWidth: 0,
   },
