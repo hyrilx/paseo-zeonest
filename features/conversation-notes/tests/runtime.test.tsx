@@ -272,7 +272,7 @@ test("native pills show todo counts, inline recovery banner, composer insert, si
     options: { placement: { type: "beside" } },
   }]);
 
-  // Format bold + preview checkbox toggle + verify pill updates to reflect unfinished tasks.
+  // Format bold + preview checkbox toggle + undo/redo buttons & keyboard shortcuts + verify pill updates.
   await act(async () => { textbox().props.onChangeText("# A\n\n记录\n- [ ] 查资料"); });
   await act(async () => {
     const position = textbox().props.value.indexOf("记录");
@@ -282,11 +282,34 @@ test("native pills show todo counts, inline recovery banner, composer insert, si
   assert.equal(textbox().props.value, "# A\n\n**记录**\n- [ ] 查资料");
   assert.equal(registered.get("a")?.button.label, "笔记 · 1 待办");
 
+  // Keyboard Cmd+Z undoes bold; Cmd+Shift+Z redoes bold; IME composing is ignored.
+  let prevented = 0;
+  await act(async () => {
+    textbox().props.onKeyPress({ nativeEvent: { key: "z", metaKey: true, isComposing: true }, preventDefault() { prevented++; } });
+  });
+  assert.equal(prevented, 0);
+  assert.equal(textbox().props.value, "# A\n\n**记录**\n- [ ] 查资料");
+  await act(async () => {
+    textbox().props.onKeyPress({ nativeEvent: { key: "z", metaKey: true }, preventDefault() { prevented++; } });
+  });
+  assert.equal(prevented, 1);
+  assert.equal(textbox().props.value, "# A\n\n记录\n- [ ] 查资料");
+  await act(async () => {
+    textbox().props.onKeyPress({ nativeEvent: { key: "z", metaKey: true, shiftKey: true }, preventDefault() { prevented++; } });
+  });
+  assert.equal(prevented, 2);
+  assert.equal(textbox().props.value, "# A\n\n**记录**\n- [ ] 查资料");
+
   const tab = (label: string) => press((button) => button.accessibilityRole === "tab" && button.accessibilityLabel === label);
   await act(async () => { tab("预览"); });
   const checkbox = () => root.root.findAll((node) => node.type === ("Pressable" as never) && node.props.accessibilityRole === "checkbox")[0]!;
   assert.equal(checkbox().props["aria-checked"], false);
   await act(async () => { checkbox().props.onPress(); });
+  assert.equal(checkbox().props["aria-checked"], true);
+  // Undo button works right from Preview mode to revert checkbox toggle, and Redo restores it.
+  await act(async () => { press((button) => button.accessibilityLabel === "撤销 (⌘Z)"); });
+  assert.equal(checkbox().props["aria-checked"], false);
+  await act(async () => { press((button) => button.accessibilityLabel === "重做 (⌘⇧Z)"); });
   assert.equal(checkbox().props["aria-checked"], true);
   await act(async () => { tab("编辑"); });
   assert.equal(textbox().props.value, "# A\n\n**记录**\n- [x] 查资料");

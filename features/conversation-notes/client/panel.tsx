@@ -208,7 +208,7 @@ export function NotesPanel({
   title,
   placeholder,
 }: NotesPanelProps) {
-  const { status, markdown, conflict, timestamps, todoTotal, todoDone } = useSyncExternalStore(note.subscribe, note.get, note.get);
+  const { status, markdown, conflict, timestamps, todoTotal, todoDone, canUndo, canRedo } = useSyncExternalStore(note.subscribe, note.get, note.get);
   const { colors } = theme;
   const toast = useToast();
   const livePreferences = useSafeSettings();
@@ -254,17 +254,37 @@ export function NotesPanel({
     setRequested(undefined);
   }, [requested]);
 
-  function applyEdit(nextMarkdown: string, nextSelection: Selection, focus = true) {
+  function applyEdit(nextMarkdown: string, nextSelection: Selection, focus = true, selectionBefore?: Selection | null) {
+    const before = selectionBefore !== undefined ? selectionBefore : selection.current;
     selection.current = nextSelection;
-    note.edit(nextMarkdown);
+    note.edit(nextMarkdown, { selectionBefore: before, selectionAfter: nextSelection, coalesce: false });
     setRequested({ selection: nextSelection, focus });
+  }
+
+  function handleUndo() {
+    const result = note.undo(selection.current);
+    if (!result) return;
+    if (result.selection) {
+      selection.current = result.selection;
+      if (showEditor) setRequested({ selection: result.selection, focus: true });
+    }
+  }
+
+  function handleRedo() {
+    const result = note.redo(selection.current);
+    if (!result) return;
+    if (result.selection) {
+      selection.current = result.selection;
+      if (showEditor) setRequested({ selection: result.selection, focus: true });
+    }
   }
 
   function format(kind: Format) {
     const current = note.get().markdown;
-    const next = formatMarkdown(current, selection.current ?? { start: current.length, end: current.length }, kind);
+    const range = selection.current ?? { start: current.length, end: current.length };
+    const next = formatMarkdown(current, range, kind);
     if (next.markdown === current) return;
-    applyEdit(next.markdown, next.selection, true);
+    applyEdit(next.markdown, next.selection, true, range);
   }
 
   function handleKeyPress(event: WebKeyEventLike) {
@@ -277,6 +297,21 @@ export function NotesPanel({
 
     if (mod && !alt) {
       const lower = key.toLowerCase();
+      if (lower === "z" && !shift) {
+        event.preventDefault?.();
+        handleUndo();
+        return;
+      }
+      if (lower === "z" && shift) {
+        event.preventDefault?.();
+        handleRedo();
+        return;
+      }
+      if (lower === "y" && !shift && Boolean(native.ctrlKey) && !native.metaKey) {
+        event.preventDefault?.();
+        handleRedo();
+        return;
+      }
       if (lower === "b" && !shift) {
         event.preventDefault?.();
         format("bold");
@@ -309,7 +344,7 @@ export function NotesPanel({
       const current = note.get().markdown;
       const range = selection.current ?? { start: current.length, end: current.length };
       const next = indentLines(current, range, shift);
-      if (next.markdown !== current) applyEdit(next.markdown, next.selection, true);
+      if (next.markdown !== current) applyEdit(next.markdown, next.selection, true, range);
       return;
     }
 
@@ -319,7 +354,7 @@ export function NotesPanel({
       const continued = continueListOnEnter(current, range);
       if (continued) {
         event.preventDefault?.();
-        applyEdit(continued.markdown, continued.selection, true);
+        applyEdit(continued.markdown, continued.selection, true, range);
       }
     }
   }
@@ -367,16 +402,19 @@ export function NotesPanel({
 
   function confirmAndClear() {
     setConfirmClear(false);
-    note.edit("");
+    const before = selection.current;
+    selection.current = { start: 0, end: 0 };
+    note.edit("", { selectionBefore: before, selectionAfter: { start: 0, end: 0 }, coalesce: false });
     void note.flush();
-    toast?.show?.("已清空笔记", { variant: "info" });
+    toast?.show?.("已清空笔记，可按 ⌘Z 或点击撤销恢复", { variant: "info" });
   }
 
-  const iconButton = (label: string, icon: string, onPress: () => void, key?: string, tint?: string) => (
+  const iconButton = (label: string, icon: string, onPress: () => void, key?: string, tint?: string, disabled = false) => (
     <Pressable
       key={key}
       accessibilityRole="button"
       accessibilityLabel={label}
+      disabled={disabled}
       onPress={onPress}
       style={({ pressed }) => [
         styles.button,
@@ -384,7 +422,8 @@ export function NotesPanel({
           minWidth: layout.compact ? 36 : 28,
           minHeight: layout.compact ? 34 : 28,
           paddingHorizontal: 0,
-          backgroundColor: pressed ? colors.surface2 : undefined,
+          opacity: disabled ? 0.35 : 1,
+          backgroundColor: pressed && !disabled ? colors.surface2 : undefined,
         },
       ]}
     >
@@ -523,6 +562,15 @@ export function NotesPanel({
         )}
         <View style={{ flex: 1 }} />
         <View style={styles.headerActions}>
+          {!blocked && preferences && (
+            <>
+              {iconButton("撤销 (⌘Z)", "Undo2", handleUndo, "undo-note", undefined, !canUndo)}
+              {iconButton("重做 (⌘⇧Z)", "Redo2", handleRedo, "redo-note", undefined, !canRedo)}
+              {(hasText || (onPopOut && !layout.compact) || (!layout.compact && close)) && (
+                <View style={[styles.toolbarDivider, { backgroundColor: colors.border }]} />
+              )}
+            </>
+          )}
           {!blocked && hasText && agentComposer && iconButton(
             "插入笔记到当前对话框",
             "CornerDownLeft",
@@ -649,7 +697,7 @@ export function NotesPanel({
                       selection={requested?.selection}
                       onSelectionChange={({ nativeEvent }) => { selection.current = nativeEvent.selection; }}
                       onKeyPress={handleKeyPress as unknown as React.ComponentProps<typeof TextInput>["onKeyPress"]}
-                      onChangeText={note.edit}
+                      onChangeText={(nextText) => note.edit(nextText, { selectionBefore: selection.current, coalesce: true })}
                       placeholder={placeholder ?? "写 Markdown 笔记… 支持列表自动续行、待办清单与快捷格式"}
                       placeholderTextColor={colors.foregroundMuted}
                       style={[
@@ -675,7 +723,7 @@ export function NotesPanel({
                           parts={preview}
                           colors={colors}
                           toggle={(marker) => {
-                            if (note.get().markdown === markdown) note.edit(toggleTaskMarker(markdown, marker));
+                            if (note.get().markdown === markdown) note.edit(toggleTaskMarker(markdown, marker), { coalesce: false });
                           }}
                         />
                       ) : (
