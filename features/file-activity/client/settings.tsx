@@ -141,7 +141,7 @@ export function FileActivitySettings({ theme, layout }: PluginSurfaceProps) {
             />
             <SettingsRow
               label="最新轮跟随新消息"
-              hint="SDK 0.15.4 未提供随对话滚动联动或反向定位消息的接口。"
+              hint="SDK 0.19.0 仍未提供随对话滚动联动或反向定位消息的接口。"
             />
           </>
         ) : null}
