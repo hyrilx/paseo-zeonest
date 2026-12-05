@@ -11,8 +11,8 @@ import type { Colors } from "./panel-ui.tsx";
 import { isScrollingAway, outputGroups, pausedRows } from "./output-state";
 import type { OutputView, PausedOutput } from "./output-state";
 
-export function RunOutput({ colors, run, rows, failure, trimmed, height, tight, view }: {
-  colors: Colors; run: Run; rows: Log[]; failure: string; trimmed: boolean; height: number; tight: boolean; view: OutputView;
+export function RunOutput({ colors, run, rows, failure, disconnected, connecting, onReconnect, trimmed, height, tight, view }: {
+  colors: Colors; run: Run; rows: Log[]; failure: string; disconnected?: boolean; connecting?: boolean; onReconnect?: () => void; trimmed: boolean; height: number; tight: boolean; view: OutputView;
 }) {
   const [open, setOpen] = useState(view.open);
   const [paused, setPaused] = useState<PausedOutput | undefined>(view.paused);
@@ -79,12 +79,18 @@ export function RunOutput({ colors, run, rows, failure, trimmed, height, tight, 
       {(paused?.trimmed ?? trimmed) ? <Caption colors={colors} tone="warning">较早的输出已截断。</Caption> : null}
       {groups.length ? groups.map((group) => <OutputLine key={group.cursor} {...{ colors, tight }} label={group.stream}>
         <Code colors={colors}>{group.text}</Code>
-      </OutputLine>) : <Caption colors={colors}>{live(run.status) ? "等待输出" : "没有输出"}</Caption>}
+      </OutputLine>) : <Caption colors={colors}>{connecting ? "正在连接实时输出…" : live(run.status) ? "等待输出" : "没有输出"}</Caption>}
       {run.confirmedTargets?.length ? <Caption colors={colors}>{run.confirmedTargetsLimited ? "已确认（部分）" : "已确认"}：{run.confirmedTargets.join("、")}</Caption> : null}
       {run.result ? <OutputLine {...{ colors, tight }} label={run.status === "failed" ? "失败" : run.status === "success" ? "完成" : "结果"}>
         <Caption colors={colors} tone={run.status === "failed" ? "danger" : run.status === "success" ? "success" : undefined}>{run.result}</Caption>
       </OutputLine> : null}
-      {failure ? <Caption colors={colors} tone="warning">详情刷新失败，保留上次结果：{failure}</Caption> : null}
+      {failure ? <View style={styles.actions}>
+        <Caption colors={colors} tone="warning">实时输出连接失败，保留上次结果：{failure}</Caption>
+        {onReconnect ? <Button colors={colors} small icon="RefreshCw" label="重新连接" onPress={onReconnect} /> : null}
+      </View> : disconnected ? <View style={styles.actions}>
+        <Caption colors={colors} tone="warning">实时输出连接已关闭，保留上次结果。</Caption>
+        {onReconnect ? <Button colors={colors} small icon="RefreshCw" label="重新连接" onPress={onReconnect} /> : null}
+      </View> : null}
     </ScrollView>
   </View>;
 }

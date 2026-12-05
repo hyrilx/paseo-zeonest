@@ -1,8 +1,11 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import * as rpc from "../shared/contracts";
+import type { Run, RunEvent } from "../shared/contracts";
 import { activeWorkbench } from "./index";
 import { workspaceRoot } from "./paths";
 import { ConfigurationFieldError } from "./options";
+
+const toError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
 
 export async function resolveWorkspace(paseo: PluginHandlerContext["paseo"], id: string) {
   const snapshot = await paseo.workspaces.ref(id).refresh();
@@ -12,6 +15,8 @@ export async function resolveWorkspace(paseo: PluginHandlerContext["paseo"], id:
 
 export default function contribute(server: PluginServerContext) {
   let stopped = false;
+  const activeSubscriptions = new Set<() => void>();
+
   async function access(paseo: Parameters<typeof resolveWorkspace>[0], id: string) {
     if (stopped) throw new Error("构建工作台已停止");
     const store = activeWorkbench();
@@ -72,5 +77,185 @@ export default function contribute(server: PluginServerContext) {
     const { store, workspace } = await access(paseo, workspaceId);
     return store.detail(workspace, id, cursor);
   });
-  return () => { stopped = true; };
+  server.handle(rpc.watchRuns, async ({ workspaceId }, context) => {
+    if (stopped) throw new Error("构建工作台已停止");
+    if (context.signal.aborted) return;
+    const { store, workspace } = await access(context.paseo, workspaceId);
+    if (context.signal.aborted) return;
+
+    let closed = false;
+    let pushing = true;
+    let pendingRuns: Run[] | undefined;
+    let unsubscribe: (() => void) | undefined;
+    let resolveDone!: (error?: Error) => void;
+    const done = new Promise<Error | undefined>((resolve) => { resolveDone = resolve; });
+
+    const onAbort = () => finish();
+    const closeOnStop = () => finish(new Error("构建工作台已停止"));
+    const finish = (error?: Error) => {
+      if (closed) return;
+      closed = true;
+      pendingRuns = undefined;
+      activeSubscriptions.delete(closeOnStop);
+      context.signal.removeEventListener("abort", onAbort);
+      unsubscribe?.();
+      resolveDone(error);
+    };
+    const drain = () => {
+      if (pushing || closed || context.signal.aborted) return;
+      pushing = true;
+      void (async () => {
+        try {
+          while (!closed && !context.signal.aborted && pendingRuns !== undefined) {
+            const runs = pendingRuns;
+            pendingRuns = undefined;
+            await context.push({ kind: "snapshot", runs });
+          }
+        } catch (error) {
+          if (!closed && !context.signal.aborted) finish(toError(error));
+        } finally {
+          pushing = false;
+          if (!closed && !context.signal.aborted && pendingRuns !== undefined) drain();
+        }
+      })();
+    };
+
+    const sub = store.subscribeRuns(
+      workspace,
+      (runs) => {
+        if (closed || context.signal.aborted) return;
+        pendingRuns = runs;
+        drain();
+      },
+      () => {
+        if (context.signal.aborted) finish();
+        else finish(new Error("构建工作台已停止"));
+      },
+    );
+    unsubscribe = sub.unsubscribe;
+    activeSubscriptions.add(closeOnStop);
+    context.signal.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      await context.push({ kind: "snapshot", runs: sub.initial });
+    } catch (error) {
+      finish(context.signal.aborted ? undefined : toError(error));
+    }
+    pushing = false;
+    if (!closed && !context.signal.aborted && pendingRuns !== undefined) drain();
+
+    const error = await done;
+    if (error) throw error;
+  });
+  server.handle(rpc.watchRun, async ({ workspaceId, id }, context) => {
+    if (stopped) throw new Error("构建工作台已停止");
+    if (context.signal.aborted) return;
+    const { store, workspace } = await access(context.paseo, workspaceId);
+    if (context.signal.aborted) return;
+
+    let closed = false;
+    let pushing = true;
+    let reachedTerminal = false;
+    const queue: RunEvent[] = [];
+    let unsubscribe: (() => void) | undefined;
+    let resolveDone!: (error?: Error) => void;
+    const done = new Promise<Error | undefined>((resolve) => { resolveDone = resolve; });
+
+    const onAbort = () => finish();
+    const closeOnStop = () => finish(new Error("构建工作台已停止"));
+    const finish = (error?: Error) => {
+      if (closed) return;
+      closed = true;
+      queue.length = 0;
+      activeSubscriptions.delete(closeOnStop);
+      context.signal.removeEventListener("abort", onAbort);
+      unsubscribe?.();
+      resolveDone(error);
+    };
+    const drain = () => {
+      if (pushing || closed || context.signal.aborted) return;
+      pushing = true;
+      void (async () => {
+        try {
+          while (!closed && !context.signal.aborted && queue.length > 0) {
+            const next = queue.shift()!;
+            await context.push(next);
+          }
+        } catch (error) {
+          if (!closed && !context.signal.aborted) finish(toError(error));
+        } finally {
+          pushing = false;
+          if (!closed && !context.signal.aborted) {
+            if (queue.length > 0) drain();
+            else if (reachedTerminal) finish();
+          }
+        }
+      })();
+    };
+
+    const sub = store.subscribeRun(
+      workspace,
+      id,
+      (event) => {
+        if (closed || context.signal.aborted) return;
+        if (event.kind === "append") {
+          const last = queue.at(-1);
+          if (last?.kind === "append") {
+            queue[queue.length - 1] = event.truncated
+              ? event
+              : {
+                  kind: "append",
+                  rows: [...last.rows, ...event.rows].slice(-512),
+                  cursor: event.cursor,
+                  truncated: last.truncated || event.truncated,
+                };
+          } else {
+            queue.push(event);
+          }
+        } else {
+          queue.push(event);
+          if (rpc.terminal(event.run)) {
+            reachedTerminal = true;
+            unsubscribe?.();
+          }
+        }
+        drain();
+      },
+      () => {
+        if (context.signal.aborted) finish();
+        else finish(new Error("构建工作台已停止"));
+      },
+    );
+    if (sub.terminal) {
+      sub.unsubscribe();
+      if (!context.signal.aborted) {
+        await context.push({ kind: "snapshot", ...sub.initial });
+      }
+      return;
+    }
+
+    unsubscribe = sub.unsubscribe;
+    activeSubscriptions.add(closeOnStop);
+    context.signal.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      await context.push({ kind: "snapshot", ...sub.initial });
+    } catch (error) {
+      finish(context.signal.aborted ? undefined : toError(error));
+    }
+    pushing = false;
+    if (!closed && !context.signal.aborted) {
+      if (queue.length > 0) drain();
+      else if (reachedTerminal) finish();
+    }
+
+    const error = await done;
+    if (error) throw error;
+  });
+
+  return () => {
+    stopped = true;
+    for (const close of [...activeSubscriptions]) close();
+    activeSubscriptions.clear();
+  };
 }

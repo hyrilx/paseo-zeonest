@@ -1,0 +1,482 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import test, { type TestContext } from "node:test";
+import { build } from "esbuild";
+import React from "react";
+import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import type {
+  PluginClientContext,
+  PluginNotificationOpenContext,
+  PluginNotificationOpenHandler,
+  PluginSubscriptionHandle,
+  PluginWorkspacePanelContribution,
+  PluginWorkspacePanelProps,
+} from "@getpaseo/plugin/client";
+import type { PluginSubscribe, PluginSubscriptionObserver } from "@getpaseo/plugin/client/host";
+import * as rpc from "../shared/contracts";
+import type { Run, RunEvent, RunsEvent } from "../shared/contracts";
+
+const require = createRequire(import.meta.url);
+const compiled = await build({
+  stdin: {
+    contents: `
+      export { default as contribute } from "./index";
+      export { BuildPanel } from "./panel.tsx";
+      export { PluginRpcProvider } from "@getpaseo/plugin/client/host";
+    `,
+    resolveDir: new URL("../client", import.meta.url).pathname,
+    loader: "tsx",
+  },
+  bundle: true,
+  write: false,
+  platform: "node",
+  format: "cjs",
+  jsx: "automatic",
+  external: ["react", "react/jsx-runtime", "zod"],
+  plugins: [
+    {
+      name: "rn-ui-stub",
+      setup(builder) {
+        builder.onResolve({ filter: /^(react-native|@getpaseo\/plugin\/client\/ui)$/ }, (args) => ({
+          path: args.path,
+          namespace: "rn-stub",
+        }));
+        builder.onLoad({ filter: /.*/, namespace: "rn-stub" }, (args) => {
+          if (args.path === "react-native") {
+            return {
+              loader: "js",
+              contents: `
+                import React from "react";
+                const component = (name) => React.forwardRef((props, ref) => React.createElement(name, { ...props, ref }, props.children));
+                export const View = component("View");
+                export const Text = component("Text");
+                export const Pressable = component("Pressable");
+                export const TextInput = component("TextInput");
+                export const Platform = { OS: "ios" };
+                export const StyleSheet = { create: (s) => s, absoluteFillObject: {} };
+                export const PanResponder = { create: () => ({ panHandlers: {} }) };
+              `,
+            };
+          }
+          return {
+            loader: "js",
+            contents: `
+              import React from "react";
+              const component = (name) => React.forwardRef((props, ref) => React.createElement(name, { ...props, ref }, props.children));
+              export const Icon = component("Icon");
+              export const Loading = component("Loading");
+              export const Modal = component("Modal");
+              export const ScrollView = component("ScrollView");
+              export const TextInput = component("TextInput");
+            `,
+          };
+        });
+      },
+    },
+  ],
+});
+
+const loaded = {
+  exports: {} as {
+    contribute(client: PluginClientContext): () => void;
+    BuildPanel: React.ComponentType<PluginWorkspacePanelProps>;
+    PluginRpcProvider: React.ComponentType<{
+      children: React.ReactNode;
+      invoke(method: string, input: unknown): Promise<unknown>;
+      subscribe: PluginSubscribe;
+    }>;
+  },
+};
+new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, loaded, loaded.exports);
+const { contribute, BuildPanel, PluginRpcProvider } = loaded.exports;
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const theme: PluginWorkspacePanelProps["theme"] = {
+  colors: {
+    surface0: "s0",
+    surface1: "s1",
+    surface2: "s2",
+    border: "b0",
+    foreground: "fg",
+    foregroundMuted: "fgm",
+    accent: "ac",
+    accentForeground: "acf",
+    statusSuccess: "ok",
+    statusWarning: "warn",
+    statusDanger: "err",
+  },
+};
+
+function panelProps(workspaceId: string): PluginWorkspacePanelProps {
+  return {
+    workspaceId,
+    params: {},
+    revision: 1,
+    context: "workspace",
+    host: { id: "host-1", label: "Host" },
+    layout: { compact: false, platform: "web" },
+    theme,
+    tab: { id: `tab-${workspaceId}`, setModified() {}, state: undefined, setState() {} },
+  };
+}
+
+function makeRun(overrides: Partial<Run> = {}): Run {
+  const target = { adapter: "npm" as const, project: ".", name: "build" };
+  return {
+    id: overrides.id ?? randomUUID(),
+    sequence: overrides.sequence ?? 1,
+    status: overrides.status ?? "running",
+    configuration: { target, tool: "npm-1", options: [], artifacts: ["dist/app.js"] },
+    command: {
+      cwd: ".",
+      argv: ["npm", "run", "build"],
+      source: "package.json",
+      tool: { id: "npm-1", label: "npm", paths: ["/usr/bin/npm"], requirement: "npm", version: "11.0.0" },
+    },
+    fingerprint: "a".repeat(64),
+    createdAt: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+type ActiveSub = {
+  method: string;
+  input: unknown;
+  observer: PluginSubscriptionObserver;
+  released: boolean;
+  resolveReady(): void;
+  rejectReady(error: Error): void;
+  emit(event: unknown): void;
+  close(error?: Error): void;
+};
+
+function createRpcHarness() {
+  const invoked: Array<{ method: string; input: unknown }> = [];
+  const subs: ActiveSub[] = [];
+
+  const invoke = async (method: string, input: unknown) => {
+    invoked.push({ method, input });
+    if (method === rpc.discover.name) {
+      return { targets: [], notices: [], configurations: [] };
+    }
+    throw new Error(`unexpected rpc call: ${method}`);
+  };
+
+  const subscribe: PluginSubscribe = (method, input, observer) => {
+    let resolveReady!: () => void;
+    let rejectReady!: (error: Error) => void;
+    const ready = new Promise<void>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    const entry: ActiveSub = {
+      method,
+      input,
+      observer,
+      released: false,
+      resolveReady,
+      rejectReady,
+      emit(event) {
+        if (!entry.released) observer.event(event);
+      },
+      close(error) {
+        if (!entry.released) observer.closed(error);
+      },
+    };
+    subs.push(entry);
+    const release = () => {
+      entry.released = true;
+    };
+    return Object.assign(release, {
+      ready,
+      release: async () => {
+        entry.released = true;
+      },
+    }) as PluginSubscriptionHandle;
+  };
+
+  return { invoked, subs, invoke, subscribe };
+}
+
+function allText(root: ReactTestRenderer) {
+  return JSON.stringify(root.toJSON());
+}
+
+function findButton(root: ReactTestRenderer, label: string) {
+  return root.root.findAll(
+    (node) => typeof node.type === "string" && (node.type as string) === "Pressable" && node.props.accessibilityLabel === label,
+  )[0];
+}
+
+function findTab(root: ReactTestRenderer, label: string) {
+  return root.root.findAll(
+    (node) =>
+      typeof node.type === "string" &&
+      (node.type as string) === "Pressable" &&
+      node.props.accessibilityRole === "tab" &&
+      node.findAll((child) => child.children.some((c) => c === label)).length > 0,
+  )[0];
+}
+
+async function mount(t: TestContext, element: React.ReactElement) {
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(element);
+  });
+  t.after(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+  });
+  return root;
+}
+
+test("client/index.ts registers onNotificationOpen, navigates on matching payloads, handles layout errors, and cleans up", async () => {
+  const panels: PluginWorkspacePanelContribution[] = [];
+  const handlers: PluginNotificationOpenHandler[] = [];
+  const removed: string[] = [];
+  const layoutOpens: Array<{ workspaceId: string; target: unknown; options: unknown }> = [];
+  const workspaceNavs: Array<{ workspaceId: string }> = [];
+  let layoutShouldThrow = false;
+
+  const client = {
+    addWorkspacePanel(contribution: PluginWorkspacePanelContribution) {
+      panels.push(contribution);
+      return () => {
+        removed.push("panel");
+      };
+    },
+    onNotificationOpen(handler: PluginNotificationOpenHandler) {
+      handlers.push(handler);
+      return () => {
+        removed.push("notification");
+      };
+    },
+    workspaceLayout(workspaceId: string) {
+      return {
+        open(target: unknown, options: unknown) {
+          if (layoutShouldThrow) throw new Error("workspace unavailable");
+          layoutOpens.push({ workspaceId, target, options });
+          return { tabId: "tab-1", paneId: "pane-1" };
+        },
+      };
+    },
+  } as unknown as PluginClientContext;
+
+  const stop = contribute(client);
+  assert.equal(panels.length, 1);
+  assert.equal(panels[0]?.id, "build-workbench");
+  assert.equal(handlers.length, 1);
+
+  const runId = randomUUID();
+  const makeContext = (data: Record<string, unknown> | undefined): PluginNotificationOpenContext =>
+    ({
+      event: { type: "opened", notificationId: "n-1", data },
+      navigation: {
+        openAgent() {},
+        openWorkspace(input: { workspaceId: string }) {
+          workspaceNavs.push(input);
+        },
+      },
+    }) as unknown as PluginNotificationOpenContext;
+
+  // Unrelated notifications are ignored.
+  await handlers[0]!(makeContext(undefined));
+  await handlers[0]!(makeContext({ kind: "other-feature", workspaceId: "ws-1", runId }));
+  await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-1", runId: "not-a-uuid" }));
+  assert.deepEqual(layoutOpens, []);
+  assert.deepEqual(workspaceNavs, []);
+
+  // Matching notification opens panel and workspace.
+  await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-1", runId }));
+  assert.deepEqual(layoutOpens, [
+    { workspaceId: "ws-1", target: { panelId: "build-workbench" }, options: { intent: "reveal" } },
+  ]);
+  assert.deepEqual(workspaceNavs, [{ workspaceId: "ws-1" }]);
+
+  // Layout error still falls through to navigation.openWorkspace.
+  layoutShouldThrow = true;
+  await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-2", runId }));
+  assert.deepEqual(workspaceNavs, [{ workspaceId: "ws-1" }, { workspaceId: "ws-2" }]);
+
+  // Cleanup runs in reverse order, is idempotent, and blocks post-cleanup events.
+  stop();
+  stop();
+  assert.deepEqual(removed, ["notification", "panel"]);
+  layoutShouldThrow = false;
+  await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-3", runId }));
+  assert.equal(layoutOpens.length, 1);
+  assert.equal(workspaceNavs.length, 2);
+
+  // Partial registration failure rolls back previously registered panel.
+  assert.throws(() =>
+    contribute({
+      ...client,
+      onNotificationOpen() {
+        throw new Error("notification registration failed");
+      },
+    } as unknown as PluginClientContext),
+  );
+  assert.deepEqual(removed, ["notification", "panel", "panel"]);
+});
+
+test("BuildPanel and RunDock use useSubscription for real-time runs, incremental logs, state badges, reconnect, and resets", async (t) => {
+  const harness = createRpcHarness();
+  const run1 = makeRun({ sequence: 1, status: "running" });
+  const run2 = makeRun({ sequence: 2, status: "failed", endedAt: 1_700_000_005_000, result: "退出码 2" });
+
+  // Simulate notification open before mounting BuildPanel so run1 is auto-focused on mount.
+  let notificationHandler!: PluginNotificationOpenHandler;
+  const stopClient = contribute({
+    addWorkspacePanel: () => () => {},
+    onNotificationOpen: (handler: PluginNotificationOpenHandler) => {
+      notificationHandler = handler;
+      return () => {};
+    },
+    workspaceLayout: () => ({ open: () => ({ tabId: "t", paneId: "p" }) }),
+  } as unknown as PluginClientContext);
+  t.after(() => stopClient());
+
+  await notificationHandler({
+    event: { type: "opened", notificationId: "n-1", data: { kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-a", runId: run1.id } },
+    navigation: { openAgent() {}, openWorkspace() {} },
+  } as unknown as PluginNotificationOpenContext);
+
+  const root = await mount(
+    t,
+    <PluginRpcProvider invoke={harness.invoke} subscribe={harness.subscribe}>
+      <BuildPanel {...panelProps("ws-a")} />
+    </PluginRpcProvider>,
+  );
+
+  // Must not poll rpc.list; must open watchRuns in connecting state.
+  assert.ok(!harness.invoked.some((c) => c.method === rpc.list.name), "must not poll rpc.list");
+  assert.equal(harness.subs.length, 1);
+  assert.equal(harness.subs[0]?.method, rpc.watchRuns.name);
+  assert.deepEqual(harness.subs[0]?.input, { workspaceId: "ws-a" });
+  assert.match(allText(root), /连接中/u);
+
+  // Transition watchRuns to live and push snapshot containing run1 & run2.
+  await act(async () => {
+    harness.subs[0]!.resolveReady();
+    harness.subs[0]!.emit({ kind: "snapshot", runs: [run2, run1] } satisfies RunsEvent);
+  });
+  assert.match(allText(root), /实时/u);
+
+  // Notification focus should have selected run1 and subscribed to watchRun(ws-a, run1.id).
+  const runSub1 = harness.subs.find((s) => s.method === rpc.watchRun.name);
+  assert.ok(runSub1, "focused run must open watchRun subscription");
+  assert.deepEqual(runSub1.input, { workspaceId: "ws-a", id: run1.id });
+
+  // Stream initial snapshot, incremental append (including duplicate cursor guard), and final terminal state + close.
+  await act(async () => {
+    runSub1.resolveReady();
+    runSub1.emit({
+      kind: "snapshot",
+      run: run1,
+      rows: [{ cursor: 1, stream: "stdout", text: "hello " }],
+      cursor: 1,
+      truncated: false,
+      artifacts: [],
+      artifactsLimited: false,
+    } satisfies RunEvent);
+  });
+  assert.match(allText(root), /hello /u);
+
+  await act(async () => {
+    runSub1.emit({
+      kind: "append",
+      rows: [
+        { cursor: 1, stream: "stdout", text: "dup-ignored" },
+        { cursor: 2, stream: "stdout", text: "world\n" },
+        { cursor: 3, stream: "stderr", text: "note\n" },
+      ],
+      cursor: 3,
+      truncated: false,
+    } satisfies RunEvent);
+  });
+  assert.match(allText(root), /hello world\\n/u);
+  assert.doesNotMatch(allText(root), /dup-ignored/u);
+
+  const run1Done: Run = { ...run1, status: "success", endedAt: 1_700_000_002_000, result: "退出码 0" };
+  await act(async () => {
+    runSub1.emit({
+      kind: "state",
+      run: run1Done,
+      artifacts: [{ path: "dist/app.js", state: "new" }],
+      artifactsLimited: false,
+    } satisfies RunEvent);
+    runSub1.close();
+  });
+  // Terminal close must NOT display a disconnect warning.
+  assert.doesNotMatch(allText(root), /实时输出连接已关闭/u);
+  assert.match(allText(root), /退出码 0/u);
+
+  // Switch to artifacts tab and verify streamed artifact is visible.
+  await act(async () => {
+    findTab(root, "产物")!.props.onPress();
+  });
+  assert.match(allText(root), /dist\/app\.js/u);
+
+  // Switch back to output tab and test watchRuns error + manual reconnect recovery.
+  await act(async () => {
+    findTab(root, "输出")!.props.onPress();
+    harness.subs[0]!.close(new Error("daemon disconnected"));
+  });
+  assert.match(allText(root), /实时记录连接失败/u);
+  assert.match(allText(root), /daemon disconnected/u);
+
+  await act(async () => {
+    findButton(root, "重新连接")!.props.onPress();
+  });
+  const runsSub2 = harness.subs.filter((s) => s.method === rpc.watchRuns.name).at(-1)!;
+  assert.notEqual(runsSub2, harness.subs[0]);
+  await act(async () => {
+    runsSub2.resolveReady();
+    runsSub2.emit({ kind: "snapshot", runs: [run2, run1Done] } satisfies RunsEvent);
+  });
+  assert.doesNotMatch(allText(root), /daemon disconnected/u);
+
+  // Test unexpected close on an active run shows warning and reconnects cleanly.
+  const liveRun = makeRun({ sequence: 3, status: "running" });
+  await act(async () => {
+    runsSub2.emit({ kind: "snapshot", runs: [liveRun, run2, run1Done] } satisfies RunsEvent);
+  });
+  await act(async () => {
+    await notificationHandler({
+      event: { type: "opened", notificationId: "n-2", data: { kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-a", runId: liveRun.id } },
+      navigation: { openAgent() {}, openWorkspace() {} },
+    } as unknown as PluginNotificationOpenContext);
+  });
+  const liveSub = harness.subs.filter((s) => s.method === rpc.watchRun.name).at(-1)!;
+  assert.deepEqual(liveSub.input, { workspaceId: "ws-a", id: liveRun.id });
+  assert.equal(runSub1.released, true, "previous run subscription must be released on run switch");
+  assert.doesNotMatch(allText(root), /hello world/u, "switching runs must reset old output");
+
+  await act(async () => {
+    liveSub.resolveReady();
+    liveSub.close();
+  });
+  assert.match(allText(root), /实时输出连接已关闭/u);
+  await act(async () => {
+    findButton(root, "重新连接")!.props.onPress();
+  });
+  const liveSubReconnected = harness.subs.filter((s) => s.method === rpc.watchRun.name).at(-1)!;
+  assert.notEqual(liveSubReconnected, liveSub);
+
+  // Switching workspaceId must release old subscriptions, reset runs, and open ws-b subscription.
+  await act(async () => {
+    root.update(
+      <PluginRpcProvider invoke={harness.invoke} subscribe={harness.subscribe}>
+        <BuildPanel {...panelProps("ws-b")} />
+      </PluginRpcProvider>,
+    );
+  });
+  assert.equal(runsSub2.released, true, "old workspace watchRuns must be released");
+  assert.equal(liveSubReconnected.released, true, "old workspace watchRun must be released");
+  const wsBSub = harness.subs.filter((s) => s.method === rpc.watchRuns.name).at(-1)!;
+  assert.deepEqual(wsBSub.input, { workspaceId: "ws-b" });
+  assert.match(allText(root), /正在连接运行记录/u);
+  assert.ok(!harness.invoked.some((c) => c.method === rpc.detail.name), "must not poll rpc.detail");
+});
