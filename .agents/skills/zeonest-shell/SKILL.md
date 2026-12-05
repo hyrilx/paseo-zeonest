@@ -15,7 +15,7 @@ description: 维护 Zeonest 的最小 Paseo 容器外壳、原生功能管理页
 
 ## 修改流程
 
-1. 探索与读取 `shell/{client,server,shared}`、`kit/client`、`tools/` 与根 `tests/` 中受影响源码（当前上下文具备 CodeGraph 相关技能与工具时优先按需使用，工作目录缺少索引时允许自行初始化），确认属于壳/积木/工具职责。`features/<id>` 内业务不搬进壳；不得要求新功能维护根清单。
+1. 探索 `shell/{client,server,shared}`、`kit/client`、`tools/` 与根 `tests/` 中受影响源码与引用关系时，若当前上下文提供 CodeGraph 相关技能或工具，应先确认索引就绪（缺索引则主动初始化）并优先通过其定位调用链与影响面，再按需读取待修改文件；确认属于壳/积木/工具职责，`features/<id>` 内业务不搬进壳，不得要求新功能维护根清单。
 2. 配置界面只通过 Paseo 原生 `addSettingsScreen` 注册单一「功能集」（`zeonest-features`）。子功能配置在该页内部按 `feature.id` 切换，原样传递宿主 `PluginSurfaceProps`，顶部提供「返回功能集」与只读运行状态/版本徽标；透明拦截子功能的 `openSettings(<子功能配置ID>)` 直达对应配置页。
 3. 区分保存的期望开关和本次服务端运行快照。新客户端跟随运行快照，不能提前启用待重载功能；客户端支持在快照拉取失败时手动重试。
 4. 保持**单功能错误隔离与归因**：服务端 `settings`/`rpc`/`index` 与客户端 `index` 均按功能独立 `try/catch` 并归因到 `featureErrors`，单功能故障不得击穿壳或其他健康功能。

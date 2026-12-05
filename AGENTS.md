@@ -8,7 +8,7 @@
 2. 新增或修改子功能时读 [子功能规范](docs/features.md) 和 `.agents/skills/zeonest-feature/SKILL.md`。
 3. 修改壳时读 `.agents/skills/zeonest-shell/SKILL.md`。
 4. Paseo API 以本仓库锁定的 `@getpaseo/plugin@0.19.0` 类型和对应宿主版本为准。在线文档可能比已发布 SDK 更新；使用新 API 必须同步更新依赖、manifest 最低版本和验证记录。
-5. 探索代码时，优先按需使用当前上下文中可用的 CodeGraph 相关技能与工具；若当前工作目录尚无索引（常见于新建 worktree），允许直接自行初始化，保持受版本控制的 `.codegraph/.gitignore` 不变，且不提交本地索引数据。
+5. **代码探索与依赖分析**：从阅读文档转入探索源码、定位符号/调用链、排查引用或评估改动影响面之前，若当前上下文提供 CodeGraph 相关技能或工具，**应先使用它们而不是直接大范围 `grep` 或逐文件通读**；若当前工作目录尚无本地索引（如非 Paseo 创建的 worktree 或初始化未完成），应主动自行初始化（保持受版本控制的 `.codegraph/.gitignore` 不变，不提交本地索引数据）。仅在当前上下文无相关设施、工具不可用，或已定位到待编辑文件需要核对完整实现时，再直接读取源码文件。
 
 ## 边界
 
