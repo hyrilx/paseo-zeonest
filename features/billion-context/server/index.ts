@@ -1,5 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import process from "node:process";
+import { serviceAlertNotificationKey, serviceAlertNotificationKind } from "../shared/managed-contracts";
 import { activate } from "./activation";
 import { readPreferences } from "./configuration";
 import { serviceManager } from "./managed-context";
@@ -26,7 +27,25 @@ export default function contribute(server: PluginServerContext) {
       return { ...request, env: { ...request.env, BILI_PI_INLINE: "0", BILLION_CONTEXT_ATTACH: target.origin } };
     });
   } catch (error) { stopped = true; stopActivation(); throw error; }
-  startup = manager.enable(readPreferences().then((settings) => settings.biliCommand), async () => (await readPreferences()).biliCommand).catch(() => {});
+  startup = manager.enable(
+    readPreferences().then((settings) => settings.biliCommand),
+    async () => (await readPreferences()).biliCommand,
+    {
+      onAlert: async (alert) => {
+        if (stopped) return;
+        try {
+          await server.notifications?.send({
+            title: alert.title,
+            body: alert.body,
+            key: serviceAlertNotificationKey,
+            data: { kind: serviceAlertNotificationKind },
+          });
+        } catch {
+          // Notification failures must never disrupt managed service control or monitoring.
+        }
+      },
+    },
+  ).catch(() => {});
   return async () => {
     if (stopped) return;
     stopped = true; removeHook(); stopActivation();

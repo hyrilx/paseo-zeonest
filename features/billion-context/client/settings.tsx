@@ -8,6 +8,7 @@ import {
   type DraftParseResult,
 } from "../../../kit/client";
 import { preferences, preferencesSchema, type Preferences } from "../shared/settings";
+import { settingsScreenId } from "../shared/managed-contracts";
 import { ServiceControls } from "./service-controls";
 
 function toDraft(values: Preferences): Preferences {
@@ -97,7 +98,7 @@ export function DashboardSettings(props: PluginSurfaceProps) {
 }
 
 export default {
-  id: "billion-context-settings",
+  id: settingsScreenId,
   title: "Billion Context",
   icon: "ChartPie",
   Component: DashboardSettings,

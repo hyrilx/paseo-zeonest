@@ -2,7 +2,7 @@
   "id": "billion-context",
   "name": "Billion Context",
   "description": "托管 Bili 服务，让 Pi 与 dashboard 使用同一固定实例",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "tags": [
     "context",
     "dashboard"

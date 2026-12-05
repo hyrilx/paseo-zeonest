@@ -268,11 +268,11 @@ test("settings register while disabled; business handlers guard cleanup", async 
     handle: (contract: { name: string }, callback: Function) => handlers.set(contract.name, callback),
     addHook: () => () => {} } as unknown as PluginServerContext;
   const stopSettings = contributeSettings(context, fakeManager().manager);
-  assert.ok(definition); assert.equal(handlers.size, 2);
+  assert.ok(definition); assert.equal(handlers.size, 3);
   assert.equal((await readPreferences()).serverOrigin, "");
   const stopRpc = contributeRpc(context);
   const published = new Set(handlers.keys());
-  assert.equal(published.size, 5);
+  assert.equal(published.size, 6);
   const businessHandlers = () => [...handlers].filter(([name]) => !name.includes(".service.")).map(([, handler]) => handler);
   const unavailable = { paseo: new Proxy({}, { get() { assert.fail("disabled RPC performed business IO"); } }) };
   for (const handler of businessHandlers()) await assert.rejects(async () => handler({ workspaceId: "w" }, unavailable), /未启用或已停止/);
