@@ -87,7 +87,7 @@ export default function contribute(client: PluginClientContext) {
 
 ### 服务端业务 RPC
 
-Paseo 0.15.4 在插件同步贡献返回后发布 RPC 名称快照，后续 `server.handle` 不会更新宿主目录。壳读取开关是异步的，因此业务 RPC 必须放在可选的 `server/rpc.ts(x)`，不能等到 `server/index.ts(x)` 启动后再声明。
+Paseo 0.19.0 仍在插件同步贡献返回后发布 RPC 与订阅名称快照，后续 `server.handle` 不会更新宿主目录。壳读取开关是异步的，因此业务 RPC 及 `defineSubscription` 订阅必须放在可选的 `server/rpc.ts(x)`，不能等到 `server/index.ts(x)` 启动后再声明。
 
 `rpc` 入口直接接收原生 `PluginServerContext`，同步调用 `server.handle` 并返回原生 cleanup。它只声明处理函数，不读取业务设置、启动监听、注册业务 hooks 或执行请求。功能在自己的 `server/` 内保存启用状态：`index` 启动后才允许 RPC 执行业务；未启用、启动失败、关闭及 cleanup 后均先拒绝调用，任何异步操作也须检查该次运行是否仍有效。脚手架 `npm run feature:new -- ... --rpc` 可直接生成该守卫模板。
 
@@ -153,7 +153,7 @@ export default {
   - 侧边栏容器：`zeonest-sidebar`
   - 服务端 RPC：`zeonest.shell.runtime`、`zeonest.shell.reload`
 - 每个功能内不跨 `client/` 和 `server/` 导入，`shared/` 不引入 Node、React 或端专用 API/类型。客户端可按需导入 `kit/client`，不得依赖壳内部 helper 或其他功能。
-- 新增可静态打包的第三方库置于根 `devDependencies` 并同步 lockfile，构建时随本端 bundle 内联分发。宿主库只使用 0.15.4 支持的模块路径，不导入 `zod/v4` 等未提供的宿主子路径。
+- 新增可静态打包的第三方库置于根 `devDependencies` 并同步 lockfile，构建时随本端 bundle 内联分发。宿主库只使用 0.19.0 支持的模块路径，不导入 `zod/v4` 等未提供的宿主子路径。
 - 不在模块顶层产生业务副作用。所有子功能会静态导入，关闭时不执行 `index` 业务贡献；`rpc` 仅声明拒绝关闭状态的处理函数。
 - 关闭后不应继续注册 hooks、观察 agent、启动进程或发送业务请求；把这些行为放在业务入口，而非始终运行的配置入口。
 - 释放自己的计时器、watcher、订阅、句柄、进程和原生注册。不要假设另一个子功能一定启用。

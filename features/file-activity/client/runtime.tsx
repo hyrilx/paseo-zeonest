@@ -40,7 +40,14 @@ export function registerFileActivity(client: PluginClientContext) {
     removals.push(client.addWorkspacePanel({ id: "file-activity", title: "文件活动", icon: "Files", locations: ["explorer"], Component: WorkspacePanel }));
     removals.push(client.addAgentPanel({ id: "file-activity-agent", title: "文件活动", icon: "Files", locations: ["explorer"], Component: AgentPanel }));
     removals.push(client.addCommandCenterItem({ id: "file-activity-current", title: "查看当前会话文件活动", icon: "Files", context: "agent", keywords: ["文件", "活动", "diff", "files"],
-      onSelect(context) { if (!stopped) context.openPanel("file-activity-agent", { location: "explorer" }); },
+      onSelect(context) {
+        if (!stopped) {
+          context.workspaceLayout.open(
+            { panelId: "file-activity-agent", params: { agentId: context.agent.id } },
+            { placement: { type: "explorer" } },
+          );
+        }
+      },
     }));
   } catch (error) { void stop(); throw error; }
   return stop;

@@ -476,10 +476,10 @@ async function integratedServer(root: string, enabled: Record<string, boolean>) 
       return { read: async () => ({ status: "ready", revision: "1", values: { enabled } }), subscribe: () => () => {} };
     },
     handle: (contract: { name: string }, handler: () => unknown) => { handlers.set(contract.name, handler); },
-    on: () => () => { cleanups++; },
+    addHook: () => () => { cleanups++; },
   } as unknown as PluginServerContext;
   const cleanup = contribute(fake);
-  // Match Paseo 0.15.4: the published method catalog never sees late handles.
+  // Match Paseo 0.19.0: the published method catalog never sees late handles.
   const published = new Set(handlers.keys());
   const snapshot = await handlers.get("zeonest.shell.runtime")!();
   const invoke = (name: string) => {
@@ -494,7 +494,7 @@ function serverEntry() {
 import { state } from "./state";
 export default function contribute(server: PluginServerContext) {
   state.enabled = true;
-  const remove = server.on("agent.turn_ended", () => {});
+  const remove = server.addHook("agent.turn.after", () => {});
   return () => { state.enabled = false; remove(); };
 }
 `;

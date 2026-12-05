@@ -50,8 +50,8 @@ test("native session hook result launches a Node observer that connects and forw
   const cleanup = contribute(server, createPreload(home)); t.after(async () => { await cleanup(); });
   const request: PluginSessionOpenRequest = {
     agentId: "hook-agent", workspaceId: "w", provider: "pi", cwd: home,
-    reason: "create", purpose: "interactive", title: null, labels: {}, tools: [], mcpServers: {},
-    env: { NODE_OPTIONS: "--trace-warnings", KEEP: "yes" },
+    reason: "create", purpose: "interactive", title: null, background: false, labels: {}, metadata: {},
+    tools: [], mcpServers: {}, env: { NODE_OPTIONS: "--trace-warnings", KEEP: "yes" },
   };
   // Match the host boundary: only the returned request survives the cloned hook input.
   const result = await hooks.get("agent.open.before")!({ request: structuredClone(request) }, { signal: new AbortController().signal });

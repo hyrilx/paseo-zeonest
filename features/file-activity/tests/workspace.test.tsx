@@ -63,9 +63,15 @@ test("host + launcher includes the workspace contribution; current-agent command
   const opened: unknown[] = [];
   const command = host.command;
   assert.ok(command.context === "agent");
-  const context = { openPanel: (...args: unknown[]) => opened.push(args) } as unknown as Parameters<typeof command.onSelect>[0];
+  const context = {
+    agent: { id: "agent-1" },
+    workspaceLayout: { open: (...args: unknown[]) => opened.push(args) },
+  } as unknown as Parameters<typeof command.onSelect>[0];
   await command.onSelect(context);
-  assert.deepEqual(opened, [["file-activity-agent", { location: "explorer" }]]);
+  assert.deepEqual(opened, [[
+    { panelId: "file-activity-agent", params: { agentId: "agent-1" } },
+    { placement: { type: "explorer" } },
+  ]]);
   await stop(); await stop(); await command.onSelect(context);
   assert.equal(opened.length, 1);
   assert.deepEqual(host.removed.sort(), ["file-activity", "file-activity-agent", "file-activity-current"]);

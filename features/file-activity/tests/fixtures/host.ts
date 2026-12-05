@@ -44,7 +44,7 @@ export function panelProps(): PluginAgentPanelProps {
   return {
     host: { id: "host", label: "host" }, layout: { compact: false, platform: "web" },
     workspaceId: "w", context: "agent", agentId: "a", params: { agentId: "a" }, revision: 1,
-    tab: { state: null, setState() {}, setModified() {} },
+    tab: { id: "tab-1", state: null, setState() {}, setModified() {} },
     theme: { colors: { surface0: "#101010", surface1: "#202020", surface2: "#303030", border: "#404040", foreground: "#eeeeee", foregroundMuted: "#aaaaaa",
       accent: "#7777ff", accentForeground: "#ffffff", statusSuccess: "#11aa11", statusWarning: "#ffbb00", statusDanger: "#ff1111" } },
   };
