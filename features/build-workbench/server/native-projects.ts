@@ -4,6 +4,7 @@ import { PROBE_TARGET_LIMIT } from "../shared/contracts";
 import type { ProjectTarget } from "./projects";
 import { misePin } from "./mise";
 import { wrapperVersion } from "./gradle-runtime.ts";
+import { inspectAndroidProject, parseGradleSettings } from "./android";
 import { at, digest, projectDirs, readText, resolveWithin } from "./paths";
 
 export type Gradle = { wrapper?: string; jar?: string; distributionVersion?: string; volatile?: boolean };
@@ -35,9 +36,9 @@ function scanInputs(root: string, project: string, extension: RegExp, hidden = f
 }
 
 function gradleInputs(root: string, project: string, settings: string) {
-  // Gradle scripts are executable. Persistent reuse is limited to a closed
-  // grammar; a successful regexp search for a few known inputs is not proof.
-  // Only literal module paths and built-in plugins without configuration fit it.
+  // Determine whether this Gradle build fits a strictly deterministic subset
+  // (eligible for cross-workspace shared caching) while ALWAYS collecting
+  // build-file stamps for workspace-scoped persistent caching & staleness detection.
   const quoted = (s: string) => `(?:"${s}"|'${s}')`;
   const literal = quoted("[\\w.-]+");
   const module = quoted(":?[\\w-]+(?::[\\w-]+)*");
@@ -46,14 +47,19 @@ function gradleInputs(root: string, project: string, settings: string) {
   const row = new RegExp(`^(?:${name}|include\\s*\\(\\s*${list}\\s*\\)|include\\s+${list})\\s*;?$`, "u");
   const significant = (text: string) => text.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line && !line.startsWith("//"));
   let volatile = !significant(settings).every((line) => row.test(line));
+
+  const parsedSettings = parseGradleSettings(settings);
   const dirs = new Set([project]);
-  for (const line of significant(settings)) {
-    if (!line.startsWith("include") || !row.test(line)) continue;
-    for (const [, value] of line.matchAll(/["'](:?[\w-]+(?::[\w-]+)*)["']/gu)) {
-      const parts = value!.replace(/^:/u, "").split(":");
-      for (let length = 1; length <= parts.length; length++) dirs.add(at(project, parts.slice(0, length).join("/")));
+  for (const mod of parsedSettings.modules) {
+    const parts = mod.dir.split("/").filter(Boolean);
+    for (let length = 1; length <= parts.length; length++) {
+      dirs.add(at(project, parts.slice(0, length).join("/")));
     }
   }
+  for (const inc of parsedSettings.includedBuilds) {
+    dirs.add(at(project, inc));
+  }
+
   const files: [string, string][] = [];
   const directory = resolveWithin(root, project);
   const exists = (path: string) => {
@@ -61,38 +67,44 @@ function gradleInputs(root: string, project: string, settings: string) {
     catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return false; throw e; }
   };
   try {
-    for (const extra of ["buildSrc", "gradle/libs.versions.toml", "gradle/gradle-daemon-jvm.properties"]) if (exists(at(project, extra))) volatile = true;
+    for (const extra of ["buildSrc", "gradle/libs.versions.toml", "gradle/gradle-daemon-jvm.properties"]) {
+      if (exists(at(project, extra))) volatile = true;
+    }
+    const catalog = readText(root, at(project, "gradle/libs.versions.toml"), 256 * 1024);
+    if (catalog !== undefined) files.push(["gradle/libs.versions.toml", digest(catalog)]);
+
     for (const dir of [...dirs].slice(0, 128)) {
       if (!exists(dir)) { volatile = true; continue; }
-      for (const name of ["build.gradle", "build.gradle.kts", "gradle.properties"]) {
-        const path = at(dir, name);
-        const text = readText(root, path, 128 * 1024);
+      for (const fileName of ["build.gradle", "build.gradle.kts", "gradle.properties"]) {
+        const path = at(dir, fileName);
+        const text = readText(root, path, 256 * 1024);
         if (text === undefined) continue;
         files.push([relative(directory, resolveWithin(root, path)), digest(text)]);
         const script = significant(text).join(" ");
         const plugin = `(?:base|java|java-library|application)`;
-        if (script && (name === "gradle.properties" || !new RegExp(`^plugins\\s*\\{\\s*(?:(?:${plugin}|id\\s*\\(\\s*["']${plugin}["']\\s*\\)|id\\s+["']${plugin}["'])\\s*;?\\s*)*\\}$`, "u").test(script))) volatile = true;
+        if (script && (fileName === "gradle.properties" || !new RegExp(`^plugins\\s*\\{\\s*(?:(?:${plugin}|id\\s*\\(\\s*["']${plugin}["']\\s*\\)|id\\s+["']${plugin}["'])\\s*;?\\s*)*\\}$`, "u").test(script))) volatile = true;
       }
     }
   } catch { volatile = true; }
   if (dirs.size > 128) volatile = true;
-  // Keep detecting ordinary file changes within one session even for dynamic builds.
   if (volatile) {
     const fallback = scanInputs(root, project, /(?:\.gradle(?:\.kts)?|\.properties|\.toml)$/u);
     for (const [file, stamp] of fallback.files) files.push([relative(directory, resolveWithin(root, file)), stamp]);
   }
-  return { files: [...new Map(files)].sort(([a], [b]) => a.localeCompare(b)), volatile };
+  return { files: [...new Map(files)].sort(([a], [b]) => a.localeCompare(b)), volatile, includedBuilds: parsedSettings.includedBuilds };
 }
 
 export function discoverGradle(root: string, dirs: string[], notices: string[], targets: ProjectTarget[]) {
+  const includedBuildRoots = new Set<string>();
   for (const project of dirs) {
+    if (includedBuildRoots.has(project)) continue;
     try {
       const names = ["settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"];
       const inputs = names.map((name) => readText(root, at(project, name)));
       const index = inputs.findIndex((value) => value !== undefined);
       if (index < 0) continue;
       // A module build file is not a separate invocation root when it lives beneath settings.
-      if (index >= 2 && targets.some((t) => t.gradle && (t.project === "." || project.startsWith(t.project + "/")))) continue;
+      if (index >= 2 && targets.some((t) => (t.gradle || t.adapter === "android") && (t.project === "." || project.startsWith(t.project + "/")))) continue;
       const source = at(project, names[index]!);
       const wrapper = at(project, "gradlew");
       const jar = at(project, "gradle/wrapper/gradle-wrapper.jar");
@@ -103,13 +115,55 @@ export function discoverGradle(root: string, dirs: string[], notices: string[], 
         if (!properties || !statSync(resolveWithin(root, jar)).isFile()) throw new Error("Gradle Wrapper 缺少配置或 JAR");
         gradle = { wrapper, jar, distributionVersion: wrapperVersion(properties) };
       }
-      const input = gradleInputs(root, project, inputs[0] ?? inputs[1] ?? "");
+      const settingsText = inputs[0] ?? inputs[1] ?? "";
+      const input = gradleInputs(root, project, settingsText);
+      for (const inc of input.includedBuilds) {
+        includedBuildRoots.add(at(project, inc));
+      }
       const competingScripts = (inputs[0] !== undefined && inputs[1] !== undefined) || (inputs[2] !== undefined && inputs[3] !== undefined);
       gradle.volatile = input.volatile || competingScripts || index >= 2;
-      if (gradle.volatile) notices.push(`${source}：无法完整追踪构建逻辑；每次执行目标前需要新探测。`);
       const miseJava = misePin(project, "java", (path) => readText(root, path));
       const stamp = digest(JSON.stringify([inputs, properties, input.files, miseJava]));
-      targets.push({ adapter: "gradle", project, source, cwd: project, requirements: { miseJava }, stamp, gradle, name: "tasks --all", operation: "probe", outputs: [] });
+
+      // Inspect for Android modules — if found, expose a first-class Android target
+      const androidInfo = inspectAndroidProject(root, project, settingsText);
+      if (androidInfo.modules.length > 0) {
+        targets.push({
+          adapter: "android",
+          project,
+          source,
+          cwd: project,
+          requirements: { miseJava },
+          stamp,
+          gradle,
+          name: "Android",
+          confirmed: true,
+          outputs: [],
+          supportsClean: true,
+          supportsSync: true,
+          android: {
+            modules: androidInfo.modules,
+            defaultModule: androidInfo.defaultModule,
+            compileSdk: androidInfo.compileSdk,
+            agpVersion: androidInfo.agpVersion,
+          },
+        });
+      }
+
+      targets.push({
+        adapter: "gradle",
+        project,
+        source,
+        cwd: project,
+        requirements: { miseJava },
+        stamp,
+        gradle,
+        name: "tasks --all",
+        operation: "probe",
+        outputs: [],
+        supportsClean: true,
+        supportsSync: true,
+      });
     } catch (error) { notices.push(`${project}：${(error as Error).message}`); }
   }
 }
@@ -131,8 +185,20 @@ export function discoverXcode(root: string, notices: string[], targets: ProjectT
       const volatile = scans.some(({ limited }) => limited) || (kind === "workspace" && (contents.match(/\.xcodeproj["']/gu)?.length ?? 0) !== referenced.length);
       const declarations = scans.flatMap((scan) => scan.files);
       const derived = `.zeonest-build/xcode/${digest(project).slice(0, 20)}`;
-      targets.push({ adapter: "xcode", project, source, cwd: parent, requirements: {}, stamp: digest(JSON.stringify([contents, referenced, declarations])),
-        xcode: { kind, derived, volatile }, name: "list schemes", operation: "probe", outputs: [] });
+      targets.push({
+        adapter: "xcode",
+        project,
+        source,
+        cwd: parent,
+        requirements: {},
+        stamp: digest(JSON.stringify([contents, referenced, declarations])),
+        xcode: { kind, derived, volatile },
+        name: "list schemes",
+        operation: "probe",
+        outputs: [],
+        supportsClean: true,
+        supportsSync: true,
+      });
     } catch (error) { notices.push(`${source}：${(error as Error).message}`); }
   }
 }
@@ -140,9 +206,10 @@ export function discoverXcode(root: string, notices: string[], targets: ProjectT
 const gradleTask = (name: string) => {
   const task = name.split(":").at(-1) ?? "";
   if (!/^:?(?:[\w-][\w.-]*:)*[\w-][\w.-]*$/u.test(name) || task.startsWith("-") || name.length > 192 || name.split(":").some((part) => part === "." || part === "..")) return false;
+  if (task === "clean") return true;
   const words = task.replace(/([A-Z])([A-Z][a-z])/gu, "$1 $2").replace(/([a-z0-9])([A-Z])/gu, "$1 $2").toLowerCase().split(/[ ._-]+/u);
   // Release can be a variant of a local build or unit test; it isn't a publishing verb.
-  return !words.some((word) => /^(?:push\w*|publish\w*|deploy\w*|upload\w*|sign|signing|connected\w*|devices?|install\w*|uninstall\w*|archive|run|clean|release)$/u.test(word) && !(word === "release" && words[0] !== "release")) && !/^(?:init|wrapper)$/iu.test(task);
+  return !words.some((word) => /^(?:push\w*|publish\w*|deploy\w*|upload\w*|sign|signing|connected\w*|devices?|install\w*|uninstall\w*|archive|run|release)$/u.test(word) && !(word === "release" && words[0] !== "release")) && !/^(?:init|wrapper)$/iu.test(task);
 };
 const schemeName = (name: string) => name.length <= 128 && !!name.trim() && !/^\s*-/u.test(name) && !/[\u0000-\u001f\u007f]/u.test(name);
 
@@ -150,13 +217,12 @@ export function gradleTaskPriority(name: string) {
   const pieces = name.split(":");
   const qualified = pieces.length > 2;
   const task = pieces.at(-1) ?? "";
-  // In a large multi-module listing Gradle can list hundreds of metadata JARs,
-  // aggregates, and intermediate bundle/resource tasks before the variant entries.
   const variantOutput = /^(?:assemble|bundle)[A-Z0-9]/u.test(task) &&
     !/(?:Classes|Resources|Metadata|Test|ToDir|Lint|Aar|Jar)/u.test(task);
   const distribution = /^(?:create.*Distributable|distZip|distTar)$/u.test(task);
   if (qualified && (variantOutput || distribution)) return 4;
   if (/^(?:build|assemble|bundle|package)(?:$|[A-Z0-9_.-])|^(?:jar|war|distZip|distTar)$|(?:Jar|War|Distributable)$/u.test(task)) return qualified ? 3 : 2;
+  if (task === "clean") return qualified ? 2 : 1;
   return qualified ? 1 : 0;
 }
 
@@ -221,14 +287,12 @@ export function gradleProbe(filter?: string) {
     finish(): ProbeTargets {
       if (!skippingLine && line) acceptLine(line);
       if (!sawListing) throw new Error("Gradle 没有返回可识别的任务列表");
-      // Map order is source order, including after an eviction.
       return { names: [...retained.keys()], limited };
     },
   };
 }
 
 export function parseXcodeProbe(output: string): ProbeTargets {
-  // xcodebuild may print a preamble before the JSON document.
   const start = output.indexOf("{");
   const end = output.lastIndexOf("}");
   if (start < 0 || end < start) throw new Error("xcodebuild 没有返回 scheme JSON");
@@ -243,7 +307,7 @@ export function parseXcodeProbe(output: string): ProbeTargets {
 
 export function nativeTarget(probe: ProjectTarget, name: string): ProjectTarget | undefined {
   if (!probe.operation) return;
-  if (probe.xcode && schemeName(name)) return { ...probe, name, operation: undefined, confirmed: true, outputs: [] };
+  if (probe.xcode && schemeName(name)) return { ...probe, name, operation: undefined, confirmed: true, outputs: [], supportsClean: true };
   if (!probe.gradle || !gradleTask(name)) return;
-  return { ...probe, name, operation: undefined, confirmed: true, outputs: [] };
+  return { ...probe, name, operation: undefined, confirmed: true, outputs: [], supportsClean: true };
 }

@@ -156,7 +156,7 @@ export function discoverProjects(root: string): Discovery {
   }
   const scan = projectDirs(root);
   const dirs = scan.dirs;
-  if (scan.limited) notices.push("目录扫描范围有限（深度 4、目录 256、条目 4096，跳过依赖、隐藏和输出目录）。");
+  if (scan.limited) notices.push("目录扫描范围有限（深度 6、目录 512、条目 8192，跳过源码、依赖、隐藏和输出目录）。");
   const jsRoots = new Map<string, JsOwner>();
   const packages = new Map<string, { text: string; data: Record<string, unknown> }>();
   const readPackage = (dir: string) => {
@@ -242,7 +242,7 @@ export function discoverProjects(root: string): Discovery {
   discoverCmake(root, notices, targets);
   discoverGradle(root, dirs, notices, targets);
   discoverXcode(root, notices, targets);
-  if (!targets.length) notices.push("未找到任务。已检查 npm/pnpm、Cargo、CMake、Tauri、Gradle 与 Xcode 清单；修改清单后可刷新。");
+  if (!targets.length) notices.push("未找到任务。已检查 Android、npm/pnpm、Cargo、CMake、Tauri、Gradle 与 Xcode 清单；修改清单后可刷新。");
   if (targets.length > WORKSPACE_TARGET_LIMIT) {
     targets.sort((a, b) => Number(!!b.operation) - Number(!!a.operation));
     notices.unshift(`目标发现达到上限（${WORKSPACE_TARGET_LIMIT} 项），优先保留探测入口。`);
@@ -351,7 +351,7 @@ function discoverCargo(root: string, dirs: string[], read: Read, notices: string
     const pin = rustPin(root, cwd);
     const rust = table(pkg["rust-version"]).workspace === true ? str(table(ws.package)["rust-version"]) : str(pkg["rust-version"]);
     const stamp = digest(JSON.stringify([text, projects.get(cwd)?.text, pin]));
-    const base = { adapter: "cargo" as const, project, source, cwd, stamp, requirements: { rust, ...pin }, outputs: [] };
+    const base = { adapter: "cargo" as const, project, source, cwd, stamp, requirements: { rust, ...pin }, outputs: [], supportsClean: true };
     if (name) targets.push({ ...base, name, cargo: { name, workspace: cwd } });
     if (data.workspace) targets.push({ ...base, name: "build (workspace)", cargo: { workspace: cwd } });
   }

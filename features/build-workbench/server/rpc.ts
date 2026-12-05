@@ -77,6 +77,38 @@ export default function contribute(server: PluginServerContext) {
     const { store, workspace } = await access(paseo, workspaceId);
     return store.detail(workspace, id, cursor);
   });
+  server.handle(rpc.androidDevices, async ({ workspaceId }, { paseo }) => {
+    const { store, workspace } = await access(paseo, workspaceId);
+    return store.androidDevices(workspace);
+  });
+  server.handle(rpc.androidLaunchEmulator, async ({ workspaceId, avd }, { paseo }) => {
+    const { store, workspace } = await access(paseo, workspaceId);
+    return store.androidLaunchEmulator(workspace, avd);
+  });
+  server.handle(rpc.androidStopApp, async ({ workspaceId, deviceSerial, applicationId }, { paseo }) => {
+    const { store, workspace } = await access(paseo, workspaceId);
+    return store.androidStopApp(workspace, deviceSerial, applicationId);
+  });
+  server.handle(rpc.artifactsList, async ({ workspaceId }, { paseo }) => {
+    const { store, workspace } = await access(paseo, workspaceId);
+    return store.artifactsList(workspace);
+  });
+  server.handle(rpc.artifactUpdate, async ({ workspaceId, id, pinned, note }, { paseo }) => {
+    const { store, workspace } = await access(paseo, workspaceId);
+    return store.artifactUpdate(workspace, id, { pinned, note });
+  });
+  server.handle(rpc.artifactDelete, async ({ workspaceId, id }, { paseo }) => {
+    const { store, workspace } = await access(paseo, workspaceId);
+    return store.artifactDelete(workspace, id);
+  });
+  server.handle(rpc.artifactReveal, async ({ workspaceId, id }, { paseo }) => {
+    const { store, workspace } = await access(paseo, workspaceId);
+    return store.artifactReveal(workspace, id);
+  });
+  server.handle(rpc.artifactInstall, async ({ workspaceId, id, deviceSerial, launch }, { paseo }) => {
+    const { store, workspace } = await access(paseo, workspaceId);
+    return store.artifactInstall(workspace, id, deviceSerial, launch);
+  });
   server.handle(rpc.watchRuns, async ({ workspaceId }, context) => {
     if (stopped) throw new Error("构建工作台已停止");
     if (context.signal.aborted) return;
@@ -205,7 +237,7 @@ export default function contribute(server: PluginServerContext) {
               ? event
               : {
                   kind: "append",
-                  rows: [...last.rows, ...event.rows].slice(-512),
+                  rows: [...last.rows, ...event.rows].slice(-2000),
                   cursor: event.cursor,
                   truncated: last.truncated || event.truncated,
                 };

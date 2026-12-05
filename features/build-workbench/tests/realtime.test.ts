@@ -45,7 +45,7 @@ if (process.argv[2] === "--versions") {
     }
   }, 20);
 } else if (script === "burst") {
-  console.log("b".repeat(110_000) + "\\nTAIL-MARKER");
+  console.log("b".repeat(280_000) + "\\nTAIL-MARKER");
 } else if (script === "fail") {
   process.stderr.write("boom\\n");
   process.exit(9);

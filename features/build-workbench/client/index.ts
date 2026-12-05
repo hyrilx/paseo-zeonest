@@ -18,6 +18,16 @@ export default function contribute(client: PluginClientContext) {
       locations: ["workspace"],
       Component: BuildPanel,
     }));
+    track(client.addCommandCenterItem({
+      id: "build-workbench-open",
+      title: "工作台：构建",
+      icon: "Hammer",
+      keywords: ["build", "android", "gradle", "cargo", "cmake", "apk", "构建", "编译"],
+      context: "workspace",
+      onSelect({ workspaceLayout }) {
+        workspaceLayout.open({ panelId: "build-workbench" }, { intent: "reveal" });
+      },
+    }));
     track(client.onNotificationOpen(({ event, navigation }) => {
       if (stopped) return;
       const parsed = notificationData.safeParse(event.data);

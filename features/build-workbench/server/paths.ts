@@ -77,19 +77,22 @@ export function readText(root: string, rel: string, max = 512 * 1024): string | 
   }
 }
 
-const skipped = new Set(["node_modules", "target", "dist", "build", "vendor", "Pods", "DerivedData"]);
+const skipped = new Set([
+  "node_modules", "target", "dist", "build", "vendor", "Pods", "DerivedData",
+  "src", "res", "assets", "docs", "tests", "__tests__", "fixtures", "generated", "out",
+]);
 export function projectDirs(root: string) {
   let limited = false;
   let count = 0;
   const dirs = ["."];
-  for (let i = 0; i < dirs.length && count < 4096 && dirs.length < 256; i++) {
+  for (let i = 0; i < dirs.length && count < 8192 && dirs.length < 512; i++) {
     const rel = dirs[i]!;
-    if (rel.split("/").length >= 4) { limited = true; continue; }
+    if (rel !== "." && rel.split("/").length >= 6) { limited = true; continue; }
     try {
       const dir = opendirSync(resolveWithin(root, rel));
       try {
         for (let item; (item = dir.readSync()) !== null;) {
-          if (++count > 4096 || dirs.length >= 256) { limited = true; break; }
+          if (++count > 8192 || dirs.length >= 512) { limited = true; break; }
           if (item.isDirectory() && !item.name.startsWith(".") && !skipped.has(item.name)) dirs.push(at(rel, item.name));
         }
       } finally { dir.closeSync(); }

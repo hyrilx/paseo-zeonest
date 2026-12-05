@@ -35,7 +35,7 @@ export function discoverCmake(root: string, notices: string[], targets: ProjectT
       for (const preset of [undefined, ...presets.names]) {
         const dir = dirFor(project, preset);
         const stamp = digest(JSON.stringify([entry.hash, inputs, presets.inputs, preset]));
-        const base = { adapter: "cmake" as const, project, source, cwd: project, requirements: { miseCmake }, stamp };
+        const base = { adapter: "cmake" as const, project, source, cwd: project, requirements: { miseCmake }, stamp, supportsClean: true, supportsSync: true };
         const label = (name: string) => preset ? `${preset} › ${name}` : name;
         targets.push({ ...base, name: preset ? `configure (${preset})` : "configure", operation: "probe", cmake: { dir, stamp, preset }, outputs: [] });
         try {

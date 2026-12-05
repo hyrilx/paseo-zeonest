@@ -66,9 +66,13 @@ const compiled = await build({
               const component = (name) => React.forwardRef((props, ref) => React.createElement(name, { ...props, ref }, props.children));
               export const Icon = component("Icon");
               export const Loading = component("Loading");
-              export const Modal = component("Modal");
+              const ModalBase = component("Modal");
+              ModalBase.Content = component("ModalContent");
+              export const Modal = ModalBase;
               export const ScrollView = component("ScrollView");
               export const TextInput = component("TextInput");
+              export const copyText = async () => {};
+              export const useToast = () => ({ show() {}, error() {} });
             `,
           };
         });
@@ -160,6 +164,9 @@ function createRpcHarness() {
     if (method === rpc.discover.name) {
       return { targets: [], notices: [], configurations: [] };
     }
+    if (method === rpc.artifactsList.name) {
+      return [];
+    }
     throw new Error(`unexpected rpc call: ${method}`);
   };
 
@@ -247,6 +254,11 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
         removed.push("panel");
       };
     },
+    addCommandCenterItem() {
+      return () => {
+        removed.push("command");
+      };
+    },
     onNotificationOpen(handler: PluginNotificationOpenHandler) {
       handlers.push(handler);
       return () => {
@@ -303,7 +315,7 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
   // Cleanup runs in reverse order, is idempotent, and blocks post-cleanup events.
   stop();
   stop();
-  assert.deepEqual(removed, ["notification", "panel"]);
+  assert.deepEqual(removed, ["notification", "command", "panel"]);
   layoutShouldThrow = false;
   await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-3", runId }));
   assert.equal(layoutOpens.length, 1);
@@ -318,7 +330,7 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
       },
     } as unknown as PluginClientContext),
   );
-  assert.deepEqual(removed, ["notification", "panel", "panel"]);
+  assert.deepEqual(removed, ["notification", "command", "panel", "command", "panel"]);
 });
 
 test("BuildPanel and RunDock use useSubscription for real-time runs, incremental logs, state badges, reconnect, and resets", async (t) => {
@@ -330,6 +342,7 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
   let notificationHandler!: PluginNotificationOpenHandler;
   const stopClient = contribute({
     addWorkspacePanel: () => () => {},
+    addCommandCenterItem: () => () => {},
     onNotificationOpen: (handler: PluginNotificationOpenHandler) => {
       notificationHandler = handler;
       return () => {};
@@ -413,9 +426,16 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
   assert.doesNotMatch(allText(root), /实时输出连接已关闭/u);
   assert.match(allText(root), /退出码 0/u);
 
-  // Switch to artifacts tab and verify streamed artifact is visible.
+  // Switch to artifacts tab in RunDock (the second "产物" tab; first is the left nav tab).
   await act(async () => {
-    findTab(root, "产物")!.props.onPress();
+    const artifactTabs = root.root.findAll(
+      (node) =>
+        typeof node.type === "string" &&
+        (node.type as string) === "Pressable" &&
+        node.props.accessibilityRole === "tab" &&
+        node.findAll((child) => child.children.some((c) => c === "产物")).length > 0,
+    );
+    artifactTabs.at(-1)!.props.onPress();
   });
   assert.match(allText(root), /dist\/app\.js/u);
 
