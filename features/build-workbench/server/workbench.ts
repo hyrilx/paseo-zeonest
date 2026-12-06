@@ -53,7 +53,7 @@ const document = z.object({
 });
 const checksDocument = z.object({
   version: z.literal(1),
-  entries: z.array(z.tuple([z.string(), z.object({ version: z.string(), pnpmMajor: z.number().optional() })])).max(256),
+  entries: z.array(z.tuple([z.string(), z.object({ version: z.string().optional(), error: z.string().optional(), pnpmMajor: z.number().optional() })])).max(256),
 });
 
 type State = z.infer<typeof document>;
@@ -469,15 +469,23 @@ export class Workbench {
     const tool = toolchains(t, this.environment, this.#cache(w, t), w.root).find(({ candidate }) => candidate.id === c.tool);
     if (!tool) throw new Error(toolIssues(t, this.environment, w.root).join("；") || "工具不存在或路径已变更，请刷新后重新选择");
     this.#verificationRoot = w.root;
+    const cacheKey = JSON.stringify([w.id, w.root, t.adapter, t.project]) + ":" + tool.signature;
     try {
       const found = await verifyTool(t, tool, this.#probes, this.accept, w.root);
       const updated = this.#lookup(w, c.target);
       const refreshed = toolchains(updated, this.environment, new Map(), w.root).find(({ candidate }) => candidate.id === c.tool);
       if (refreshed?.signature !== tool.signature || updated.stamp !== t.stamp) throw new Error("检查期间工具或项目声明发生变化，请重试");
       if (this.#checks.size >= 256) { const oldest = this.#checks.keys().next(); if (!oldest.done) this.#checks.delete(oldest.value); }
-      this.#checks.set(JSON.stringify([w.id, w.root, t.adapter, t.project]) + ":" + tool.signature, found);
+      this.#checks.set(cacheKey, found);
       this.#persistChecks();
-      return { ...tool.candidate, version: found.version };
+      return { ...tool.candidate, version: found.version, checkError: undefined };
+    } catch (error) {
+      if (this.#active && error instanceof Error && !/检查期间工具或项目声明发生变化|未启用或已停止/u.test(error.message)) {
+        if (this.#checks.size >= 256) { const oldest = this.#checks.keys().next(); if (!oldest.done) this.#checks.delete(oldest.value); }
+        this.#checks.set(cacheKey, { error: error.message });
+        this.#persistChecks();
+      }
+      throw error;
     } finally { this.#verificationRoot = undefined; this.#pump(); }
   }
 
@@ -1260,7 +1268,14 @@ export class Workbench {
     if (job.flush) { clearTimeout(job.flush); job.flush = undefined; }
     if (job.stopTimer) { clearTimeout(job.stopTimer); job.stopTimer = undefined; }
     if (job.before && !this.#sameRoot(job.workspace.root)) job.entry.artifactsLimited = true;
-    else if (job.before && !job.plan.androidBuild) {
+    else if (job.before && job.plan.androidBuild && job.plan.outputs.length) {
+      const found = changes(job.before, observe(job.workspace.root, job.plan.outputs));
+      const existing = new Set(job.entry.artifacts.map((a) => a.path));
+      for (const item of found.artifacts) {
+        if (!existing.has(item.path)) job.entry.artifacts.push(item);
+      }
+      job.entry.artifactsLimited = job.entry.artifactsLimited || found.artifactsLimited;
+    } else if (job.before && !job.plan.androidBuild) {
       const found = changes(job.before, observe(job.workspace.root, job.plan.outputs));
       for (const item of found.artifacts) if (job.plan.hints.some((hint) => item.path === hint || item.path.startsWith(hint + "/")) &&
           !job.entry.run.configuration.artifacts.some((path) => item.path === path || item.path.startsWith(path + "/"))) item.origin = "hint";

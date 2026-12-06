@@ -27,7 +27,13 @@ export const actionLabels: Record<ActionKind, string> = {
   probe: "探测",
 };
 
-export const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+export const errorMessage = (error: unknown) => {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw
+    .replace(/^Request failed:\s*/u, "")
+    .replace(/\s*requestType=\S+(?:\s+code=\S+)?\s*$/u, "")
+    .trim();
+};
 const control = 32;
 type PressState = { pressed: boolean; hovered?: boolean };
 

@@ -589,9 +589,10 @@ test("BuildPanel avoids transient warning flashes on target switch/refresh, keep
   // Single toolchain entry: top toolbar pill exists, NO duplicate action-bar "工具链" button
   assert.ok(findButton(root, "管理工作区工具链"), "top toolbar toolchain pill must exist");
   assert.equal(findButton(root, "工具链"), undefined, "must not render duplicate 工具链 button in action bar");
-  // npm/pnpm must not show --mode staging or empty 常用选项 button
+  // npm/pnpm must not show --mode staging or any option picker entry
   assert.doesNotMatch(initialText, /--mode staging/u);
-  assert.equal(findButton(root, "常用选项"), undefined, "npm target with no universal options must hide 常用选项 button");
+  assert.equal(findButton(root, "常用选项"), undefined, "must not show redundant 常用选项 button");
+  assert.equal(findButton(root, "更多 (+2)"), undefined, "npm target with no universal options must not show 更多 chip");
 
   // Switch to Cargo target whose rpc.tools is still pending — must NOT flash warning banner!
   const cargoChoice = findButton(root, "my-cli");
@@ -605,7 +606,7 @@ test("BuildPanel avoids transient warning flashes on target switch/refresh, keep
   assert.doesNotMatch(pendingText, /当前不可执行/u, "switching targets must not flash 当前不可执行 banner");
   assert.doesNotMatch(pendingText, /正在查找工具链/u, "switching targets must not flash 正在查找工具链 banner");
 
-  // Resolve Cargo tools and verify clean transition
+  // Resolve Cargo tools and verify clean transition (4 quick chips + single 更多 (+2) overflow chip, no duplicate 常用选项 button)
   await act(async () => {
     resolveTools({
       candidates: [{ id: "cargo-1", label: "Cargo", paths: ["/usr/bin/cargo"], requirement: "Cargo", version: "1.85.0" }],
@@ -615,6 +616,99 @@ test("BuildPanel avoids transient warning flashes on target switch/refresh, keep
     });
     await Promise.resolve();
   });
-  assert.ok(findButton(root, "常用选项"), "cargo target must show 常用选项 button");
+  assert.equal(findButton(root, "常用选项"), undefined, "must not duplicate 常用选项 button beside input");
+  assert.ok(findButton(root, "更多 (+2)"), "cargo target with >4 options must expose inline 更多 (+2) chip");
   assert.equal(findButton(root, "工具链"), undefined, "cargo target must not duplicate 工具链 button");
+});
+
+test("ToolchainModal preserves failed check status across refresh and replaces 版本待检查 with 检查失败", async (t) => {
+  const pnpmTarget: rpc.Target = {
+    adapter: "pnpm",
+    project: ".",
+    name: "build",
+    source: "package.json",
+    outputs: ["dist"],
+  };
+  let storedCheckError: string | undefined;
+  let toolsCalls = 0;
+
+  const invoke = async (method: string) => {
+    if (method === rpc.discover.name) return { targets: [pnpmTarget], notices: [], configurations: [] };
+    if (method === rpc.artifactsList.name) return [];
+    if (method === rpc.tools.name) {
+      toolsCalls++;
+      return {
+        candidates: [{
+          id: "pnpm-bad",
+          label: "pnpm · /node → /pnpm",
+          paths: ["/node", "/pnpm"],
+          requirement: "Node · pnpm 11.3.0",
+          checkError: storedCheckError,
+        }],
+        requirement: "Node · pnpm 11.3.0",
+        issues: [],
+        selected: "pnpm-bad",
+      };
+    }
+    if (method === rpc.verify.name) {
+      storedCheckError = "版本不符合要求或声明无法验证：pnpm 12.26.0；需要 pnpm 11.3.0";
+      throw new Error(`Request failed: ${storedCheckError}\nrequestType=plugin.rpc.invoke.request code=handler_error`);
+    }
+    if (method === rpc.preview.name) {
+      return {
+        kind: "ready",
+        command: {
+          cwd: ".",
+          argv: ["pnpm", "run", "build"],
+          source: "package.json",
+          tool: { id: "pnpm-bad", label: "pnpm", paths: ["/pnpm"], requirement: "pnpm" },
+        },
+        fingerprint: "c".repeat(64),
+      };
+    }
+    throw new Error(`unexpected rpc call: ${method}`);
+  };
+
+  const subscribe: PluginSubscribe = (_method, _input, _observer) => {
+    const release = () => {};
+    return Object.assign(release, { ready: Promise.resolve(), release: async () => {} }) as PluginSubscriptionHandle;
+  };
+
+  const root = await mount(
+    t,
+    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+      <BuildPanel {...panelProps("ws-tool-fail")} />
+    </PluginRpcProvider>,
+  );
+
+  // Let initial discover + tools + auto-verify failure + reloadTools settle
+  for (let i = 0; i < 6; i++) {
+    await act(async () => { await Promise.resolve(); });
+  }
+
+  // Open Toolchain Modal
+  await act(async () => {
+    findButton(root, "管理工作区工具链")!.props.onPress();
+  });
+
+  const beforeRefresh = allText(root);
+  assert.match(beforeRefresh, /工具检查失败/u);
+  assert.match(beforeRefresh, /版本不符合要求或声明无法验证：pnpm 12\.26\.0/u);
+  assert.doesNotMatch(beforeRefresh, /requestType=plugin\.rpc/u, "RPC transport boilerplate must be stripped");
+  assert.doesNotMatch(beforeRefresh, /版本待检查/u, "failed candidate must not display 版本待检查");
+  assert.match(beforeRefresh, /检查失败/u, "failed candidate must display 检查失败");
+
+  // Click 刷新 in Toolchain Modal — error banner and candidate failure state must persist!
+  const callsBeforeRefresh = toolsCalls;
+  await act(async () => {
+    findButton(root, "刷新")!.props.onPress();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.ok(toolsCalls > callsBeforeRefresh, "refresh must reload tools from server");
+
+  const afterRefresh = allText(root);
+  assert.match(afterRefresh, /工具检查失败/u, "error banner must stay visible after refresh");
+  assert.match(afterRefresh, /版本不符合要求或声明无法验证：pnpm 12\.26\.0/u);
+  assert.doesNotMatch(afterRefresh, /版本待检查/u, "failed candidate must still not revert to 版本待检查 after refresh");
 });

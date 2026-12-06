@@ -66,6 +66,7 @@ export const candidate = z.object({
   paths: z.array(path),
   requirement: z.string(),
   version: z.string().optional(),
+  checkError: z.string().optional(),
   gradleRuntime: gradleRuntime.optional(),
   androidSdk: androidSdkSummary.optional(),
   probeOptions: z.array(token).max(64).optional(),

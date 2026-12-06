@@ -1,13 +1,10 @@
 import { useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import type { TextInput } from "react-native";
-import type { RefObject } from "react";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import type { ActionKind, AndroidDeviceSnapshot, AndroidSelection, Command, RememberedArtifact, Run, Target } from "../shared/contracts";
-import { Badge, Button, Caption, Chip, CommandPreview, Field, Heading, Notice, formatElapsed, formatRelativeTime, styles } from "./panel-ui.tsx";
+import type { ActionKind, AndroidDeviceSnapshot, AndroidSelection, RememberedArtifact, Run, Target } from "../shared/contracts";
+import { Badge, Button, Caption, Chip, Heading, Notice, formatElapsed, formatRelativeTime, styles } from "./panel-ui.tsx";
 import type { Colors } from "./panel-ui.tsx";
 import { ArtifactCard } from "./artifacts-pane.tsx";
-import { commonOptions, hasFlagToken, toggleFlagToken } from "./common-options";
 
 export function AndroidDeck({
   colors,
@@ -23,17 +20,6 @@ export function AndroidDeck({
   elapsedMs,
   busy,
   blocked,
-  options,
-  optionsError,
-  onChangeOptions,
-  argsInput,
-  onOpenOptionPicker,
-  presetName,
-  presetNameError,
-  onChangePresetName,
-  onSavePreset,
-  canSavePreset,
-  planCommand,
   onRunAction,
   onStopRun,
   rememberedArtifacts,
@@ -57,17 +43,6 @@ export function AndroidDeck({
   elapsedMs: number;
   busy: boolean;
   blocked: string;
-  options: string;
-  optionsError?: string;
-  onChangeOptions(value: string): void;
-  argsInput: RefObject<TextInput | null>;
-  onOpenOptionPicker(): void;
-  presetName: string;
-  presetNameError?: string;
-  onChangePresetName(value: string): void;
-  onSavePreset(): void;
-  canSavePreset: boolean;
-  planCommand?: Command;
   onRunAction(action: ActionKind): void;
   onStopRun(runId: string): void;
   rememberedArtifacts: RememberedArtifact[];
@@ -80,8 +55,6 @@ export function AndroidDeck({
 }) {
   const android = target.android!;
   const [showLibraries, setShowLibraries] = useState(false);
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [showPreview, setShowPreview] = useState(false);
 
   const appModules = useMemo(() => android.modules.filter((m) => m.kind === "application" || m.kind === "dynamic-feature"), [android.modules]);
   const libModules = useMemo(() => android.modules.filter((m) => m.kind === "library"), [android.modules]);
@@ -97,7 +70,6 @@ export function AndroidDeck({
     () => rememberedArtifacts.filter((a) => a.adapter === "android" && a.project === target.project && a.module === activeModule.path && a.variant === selection.variant).slice(0, 3),
     [rememberedArtifacts, target.project, activeModule.path, selection.variant],
   );
-  const quickFlags = useMemo(() => commonOptions(target).slice(0, 4), [target]);
   const isLibrary = activeModule.kind === "library";
   const isDynamicFeature = activeModule.kind === "dynamic-feature";
   const resolvedAppId = matchingArtifacts.find((a) => a.applicationId)?.applicationId ?? activeModule.applicationId;
@@ -332,70 +304,6 @@ export function AndroidDeck({
           </View>
         </View>
       ) : null}
-
-      {/* Quick Gradle Flags + Collapsible Custom Options & Preset */}
-      <View style={[styles.tile, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
-        <View style={local.cardHead}>
-          <View style={styles.actions}>
-            {quickFlags.map(([flag]) => (
-              <Chip
-                key={flag}
-                colors={colors}
-                mono
-                label={flag}
-                active={hasFlagToken(options, flag)}
-                disabled={busy}
-                onPress={() => onChangeOptions(toggleFlagToken(options, flag))}
-              />
-            ))}
-          </View>
-          <Pressable accessibilityRole="button" onPress={() => setShowAdvanced((v) => !v)}>
-            <Caption colors={colors} tone="accent">{showAdvanced ? "收起高级选项" : "高级选项 / 保存配置"}</Caption>
-          </Pressable>
-        </View>
-
-        {showAdvanced || optionsError ? (
-          <View style={local.advancedBody}>
-            <Field
-              colors={colors}
-              sideLabel
-              mono
-              label="Gradle 选项"
-              placeholder="如：-Pchannel=staging --max-workers 4"
-              value={options}
-              set={onChangeOptions}
-              inputRef={argsInput}
-              error={optionsError}
-              maxLength={65536}
-              action={<Button colors={colors} label="常用选项" disabled={busy} onPress={onOpenOptionPicker} />}
-            />
-            <Field
-              colors={colors}
-              sideLabel
-              label="配置名称"
-              placeholder="如：App Debug 离线"
-              value={presetName}
-              set={onChangePresetName}
-              error={presetNameError}
-              action={<Button colors={colors} icon={tight ? undefined : "Save"} label="保存" disabled={!canSavePreset} onPress={onSavePreset} />}
-            />
-          </View>
-        ) : null}
-      </View>
-
-      {/* Collapsible Command Preview */}
-      {planCommand ? (
-        <View style={[local.expander, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
-          <Pressable accessibilityRole="button" accessibilityState={{ expanded: showPreview }} onPress={() => setShowPreview((v) => !v)} style={local.expanderHead}>
-            <Icon name={showPreview ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
-            <Text style={[styles.label, { color: colors.foreground, fontWeight: "600" }]}>命令预览</Text>
-            <Text numberOfLines={1} style={[styles.mono, { flex: 1, color: colors.foregroundMuted, fontSize: 11 }]}>
-              {planCommand.argv.slice(-3).join(" ")}
-            </Text>
-          </Pressable>
-          {showPreview ? <View style={local.expanderBody}><CommandPreview colors={colors} plan={planCommand} /></View> : null}
-        </View>
-      ) : null}
     </View>
   );
 }
@@ -410,8 +318,4 @@ const local = StyleSheet.create({
   card: { flex: 1, minWidth: 0 },
   cardHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 },
   artifactsList: { gap: 6 },
-  advancedBody: { gap: 8, paddingTop: 4 },
-  expander: { borderRadius: 6, borderWidth: 1 },
-  expanderHead: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 9, minHeight: 32 },
-  expanderBody: { padding: 8, paddingTop: 0 },
 });

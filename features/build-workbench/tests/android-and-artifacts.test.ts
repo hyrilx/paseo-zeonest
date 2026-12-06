@@ -616,9 +616,58 @@ test("review regressions: self-closing activities, KMP AAR, mergeSyncedVariants,
       }
       const symlinkSdkman = join(fakeHome, ".sdkman/candidates/java/linked-17");
       symlinkSync(join(fakeHome, ".jdks/temurin-17"), symlinkSdkman);
-      assert.ok(discoverStandardJdks({ HOME: fakeHome }, [brewOpt]).includes(join(symlinkSdkman, "bin/java")), "must follow symlinked SDKMAN JDK");
+    assert.ok(discoverStandardJdks({ HOME: fakeHome }, [brewOpt]).includes(join(symlinkSdkman, "bin/java")), "must follow symlinked SDKMAN JDK");
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Workbench persists failed tool checkError across restarts and clears it on success", { skip: process.platform === "win32" }, async (t: TestContext) => {
+  const root = workspaceRoot(mkdtempSync(join(tmpdir(), "zeonest-tool-check-err-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = join(root, "data");
+  const repo = join(root, "repo");
+  const binDir = join(root, "bin");
+  put(join(binDir, "node"), `console.log("v22.0.0");`, true);
+  put(join(binDir, "pnpm"), `console.log("12.26.0");`, true);
+  put(join(repo, "package.json"), JSON.stringify({
+    name: "demo",
+    packageManager: "pnpm@11.3.0",
+    scripts: { build: "echo ok" },
+  }));
+  const env = { HOME: root, PATH: `${binDir}${delimiter}${dirname(process.execPath)}` };
+  const ws: Workspace = { id: "ws-err", root: repo };
+  const key: TargetKey = { adapter: "pnpm", project: ".", name: "build" };
+
+  const w1 = new Workbench(store, env);
+  t.after(() => w1.close());
+  const list1 = w1.tools(ws, key);
+  const cand = list1.candidates[0]!;
+  assert.equal(cand.checkError, undefined);
+  await assert.rejects(() => w1.verify(ws, { target: key, tool: cand.id, options: [], artifacts: [] }), /12\.26\.0/u);
+
+  const list2 = w1.tools(ws, key);
+  assert.match(list2.candidates[0]?.checkError ?? "", /12\.26\.0/u, "failed verify must record checkError on candidate");
+  assert.equal(list2.candidates[0]?.version, undefined);
+
+  // Persisted across Workbench restart
+  await w1.close();
+  const w2 = new Workbench(store, env);
+  t.after(() => w2.close());
+  const list3 = w2.tools(ws, key);
+  assert.match(list3.candidates[0]?.checkError ?? "", /12\.26\.0/u, "checkError must survive restart");
+
+  // Once project packageManager matches installed pnpm, signature changes and verify succeeds without stale checkError
+  put(join(repo, "package.json"), JSON.stringify({
+    name: "demo",
+    packageManager: "pnpm@12.26.0",
+    scripts: { build: "echo ok" },
+  }));
+  const list4 = w2.tools(ws, key);
+  assert.equal(list4.candidates[0]?.checkError, undefined, "changed requirement invalidates old checkError");
+  const verified = await w2.verify(ws, { target: key, tool: list4.candidates[0]!.id, options: [], artifacts: [] });
+  assert.ok(verified.version);
+  assert.equal(verified.checkError, undefined);
+  assert.equal(w2.tools(ws, key).candidates[0]?.checkError, undefined);
 });

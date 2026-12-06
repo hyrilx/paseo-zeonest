@@ -13,11 +13,12 @@ import { ResizeHandle, RunDock } from "./run-dock.tsx";
 import type { DetailTab } from "./run-dock.tsx";
 import { defaultTool, limitDock, ProbeCompletions } from "./workbench-state";
 import { useDiscovery } from "./use-discovery";
-import { commonOptions, hasFlagToken, toggleFlagToken } from "./common-options";
+import { commonOptions } from "./common-options";
 import { OptionPicker } from "./option-picker.tsx";
 import { ToolchainModal, type ToolList } from "./toolchain-modal.tsx";
 import { ArtifactsPane, ArtifactCard } from "./artifacts-pane.tsx";
 import { AndroidDeck } from "./android-deck.tsx";
+import { BuildOptionsSection } from "./build-options-section.tsx";
 
 type Plan = { command: Command; fingerprint: string };
 type NavTab = "targets" | "artifacts" | "saved";
@@ -71,6 +72,7 @@ function shortToolPill(candidate?: rpc.Candidate, loading?: boolean, verifying?:
   if (!candidate) return loading ? "读取工具链…" : "选择工具链";
   if (verifying) return "检查工具中…";
   if (candidate.gradleRuntime?.status === "incompatible") return "JDK 不兼容";
+  if (candidate.checkError) return "工具检查失败";
   if (candidate.androidSdk) {
     const jdkRaw = /(?:openjdk|java) version "([^"+]+)/iu.exec(candidate.version ?? "")?.[1];
     const jdkMajor = jdkRaw ? /^(?:1\.)?(\d+)/u.exec(jdkRaw)?.[1] : undefined;
@@ -152,7 +154,6 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
   const [draft, setDraft] = useState(blank);
   const [androidSel, setAndroidSel] = useState<AndroidSelection | undefined>(initialTabState.android);
   const [expandedArtifacts, setExpandedArtifacts] = useState(false);
-  const [showGenericPreview, setShowGenericPreview] = useState(false);
   const [picker, setPicker] = useState("");
   const [toolchainOpen, setToolchainOpen] = useState(false);
   const argsInput = useRef<TextInput>(null);
@@ -342,6 +343,9 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
     if (actual?.gradleRuntime?.status === "incompatible") {
       return { title: "JDK 版本不兼容", message: actual.gradleRuntime.reason, toolAction: true };
     }
+    if (actual?.checkError) {
+      return { title: "工具链检查失败", message: actual.checkError, toolAction: true };
+    }
     if (previewError) return { title: "当前不可执行", message: previewError, toolAction: false };
     return undefined;
   }, [selected, actionError, confirm, connection, currentTools?.error, exactTools?.value, actual, tool, previewError]);
@@ -401,7 +405,7 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
 
   // Seamless auto-verify: verify compatible tool automatically in background so user never hits manual verify wall
   useEffect(() => {
-    if (!selected || !actual || actual.version || actual.gradleRuntime?.status === "incompatible" || verifyingRef.current || hasLiveRun || lock.current) return;
+    if (!selected || !actual || actual.version || actual.checkError || actual.gradleRuntime?.status === "incompatible" || verifyingRef.current || hasLiveRun || lock.current) return;
     const autoKey = `${workspaceId}:${selection}:${actual.id}`;
     if (autoVerifiedKeys.current.has(autoKey)) return;
     autoVerifiedKeys.current.add(autoKey);
@@ -413,7 +417,10 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
       .then(() => {
         if (aliveWorkspace.current === targetWorkspace) reloadTools((n) => n + 1);
       }, (error) => {
-        if (aliveWorkspace.current === targetWorkspace) setCheckError(errorMessage(error));
+        if (aliveWorkspace.current === targetWorkspace) {
+          setCheckError(errorMessage(error));
+          reloadTools((n) => n + 1);
+        }
       })
       .finally(() => {
         verifyingRef.current = false;
@@ -617,7 +624,7 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
     ? `${effectiveAndroidSel.module} · ${effectiveAndroidSel.variant}`
     : selected?.name;
 
-  const toolTone = currentTools?.error || actual?.gradleRuntime?.status === "incompatible"
+  const toolTone = currentTools?.error || actual?.checkError || actual?.gradleRuntime?.status === "incompatible"
     ? "danger"
     : (exactTools?.value && !actual) || (tools?.issues.length ?? 0) > 0
       ? "warning"
@@ -626,7 +633,6 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
         : undefined;
 
   const allCommonOptions = useMemo(() => (selected ? commonOptions(selected) : []), [selected]);
-  const genericQuickOptions = useMemo(() => allCommonOptions.slice(0, 4), [allCommonOptions]);
   const targetArtifacts = useMemo(() => {
     if (!selected) return [];
     return rememberedArtifacts.filter((a) => a.adapter === selected.adapter && a.project === selected.project && (selected.adapter === "android" || a.targetName === selected.name)).slice(0, 3);
@@ -883,23 +889,6 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
                 elapsedMs={activeElapsedMs}
                 busy={!action}
                 blocked={blocked}
-                options={options}
-                optionsError={parsed.error ?? (currentPreview?.field === "options" ? currentPreview.error : undefined)}
-                onChangeOptions={setOptions}
-                argsInput={argsInput}
-                onOpenOptionPicker={() => setPicker(selection)}
-                presetName={draft.name}
-                presetNameError={nameError}
-                onChangePresetName={(value) => changeDraft({ name: value })}
-                canSavePreset={action && !!plan && !!configuration && !!draft.name.trim() && !nameError}
-                onSavePreset={() => perform(async () => {
-                  if (!configuration) return;
-                  const name = draft.name.trim();
-                  discovery.replaceSaved(await save({ workspaceId, configuration: { ...configuration, name } }));
-                  setDraft((old) => ({ ...old, named: name, name }));
-                  toast.show(`已保存配置「${name}」`, { variant: "success" });
-                })}
-                planCommand={displayPlan?.command}
                 onRunAction={(act) => perform(() => executeAction(act))}
                 onStopRun={handleStopRun}
                 rememberedArtifacts={rememberedArtifacts}
@@ -954,69 +943,6 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
                   ) : null}
                 </View>
 
-                {/* Inline Quick Option Toggle Chips */}
-                {genericQuickOptions.length > 0 ? (
-                  <View style={styles.actions}>
-                    {genericQuickOptions.map(([flag]) => (
-                      <Chip
-                        key={flag}
-                        colors={colors}
-                        mono
-                        label={flag}
-                        active={hasFlagToken(options, flag)}
-                        disabled={busy}
-                        onPress={() => setOptions(toggleFlagToken(options, flag))}
-                      />
-                    ))}
-                  </View>
-                ) : null}
-
-                {/* Options + Preset Save */}
-                <Field
-                  colors={colors}
-                  sideLabel
-                  mono
-                  label="命令选项"
-                  placeholder="留空使用项目默认值"
-                  value={options}
-                  set={setOptions}
-                  inputRef={argsInput}
-                  error={parsed.error ?? (currentPreview?.field === "options" ? currentPreview.error : undefined)}
-                  hint={suggestedOptions && options === suggestedOptions ? "已带入匹配的同步选项，可自由编辑。" : undefined}
-                  maxLength={65536}
-                  action={allCommonOptions.length > 0 ? <Button colors={colors} label="常用选项" disabled={busy} onPress={() => setPicker(selection)} /> : undefined}
-                />
-                {suggestedOptions && options !== suggestedOptions ? (
-                  <View style={[styles.actions, local.fieldInset]}>
-                    <Button colors={colors} small label="带入同步选项" onPress={() => setOptions(suggestedOptions)} />
-                  </View>
-                ) : null}
-
-                <Field
-                  colors={colors}
-                  sideLabel
-                  label="配置名称"
-                  placeholder="如：本地 Release"
-                  value={draft.name}
-                  set={(value) => changeDraft({ name: value })}
-                  error={nameError}
-                  action={
-                    <Button
-                      colors={colors}
-                      icon={tight ? undefined : "Save"}
-                      label="保存"
-                      disabled={!action || !plan || !configuration || !draft.name.trim() || !!nameError}
-                      onPress={() => perform(async () => {
-                        if (!configuration) return;
-                        const name = draft.name.trim();
-                        discovery.replaceSaved(await save({ workspaceId, configuration: { ...configuration, name } }));
-                        setDraft((old) => ({ ...old, named: name, name }));
-                        toast.show(`已保存配置「${name}」`, { variant: "success" });
-                      })}
-                    />
-                  }
-                />
-
                 {/* Recent Remembered Artifacts for this target */}
                 {targetArtifacts.length > 0 ? (
                   <View style={[styles.tile, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
@@ -1041,59 +967,57 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
                     ))}
                   </View>
                 ) : null}
-
-                {/* Collapsible Extra Artifact Paths */}
-                <View style={[local.expander, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
-                  <Pressable accessibilityRole="button" accessibilityState={{ expanded: expandedArtifacts }} onPress={() => setExpandedArtifacts((open) => !open)} style={local.expanderHead}>
-                    <Icon name={expandedArtifacts ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
-                    <Text style={[styles.label, { color: colors.foreground }]}>附加产物路径</Text>
-                    <Caption colors={colors}>{artifacts.length ? `可选 · ${artifacts.length} 条` : "可选"}</Caption>
-                  </Pressable>
-                  {expandedArtifacts ? (
-                    <View style={local.expanderBody}>
-                      <Field colors={colors} label="每行一个工作区相对路径" placeholder="dist" multiline mono value={draft.artifacts} set={(value) => changeDraft({ artifacts: value })} error={pathError} maxLength={8200} />
-                    </View>
-                  ) : null}
-                </View>
-
-                {/* Collapsible Command Preview */}
-                {displayPlan ? (
-                  <View style={[local.expander, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
-                    <Pressable accessibilityRole="button" accessibilityState={{ expanded: showGenericPreview }} onPress={() => setShowGenericPreview((v) => !v)} style={local.expanderHead}>
-                      <Icon name={showGenericPreview ? "ChevronDown" : "ChevronRight"} size={14} color={colors.foregroundMuted} />
-                      <Text style={[styles.label, { color: colors.foreground, fontWeight: "600" }]}>命令预览</Text>
-                      <Text numberOfLines={1} style={[styles.mono, { flex: 1, color: colors.foregroundMuted, fontSize: 11 }]}>
-                        {formatArguments(displayPlan.command.argv)}
-                      </Text>
-                    </Pressable>
-                    {showGenericPreview ? <View style={local.expanderBody}><CommandPreview plan={displayPlan.command} colors={colors} /></View> : null}
-                  </View>
-                ) : null}
-
-                {draft.named ? (
-                  <View style={styles.actions}>
-                    <Button
-                      colors={colors}
-                      small
-                      label="删除已保存配置"
-                      disabled={!action}
-                      onPress={() => perform(async () => {
-                        discovery.replaceSaved(await remove({ workspaceId, name: draft.named }));
-                        setDraft((old) => ({ ...old, named: "" }));
-                      })}
-                    />
-                  </View>
-                ) : null}
               </View>
             ) : (
               <Caption colors={colors}>{discovery.busy ? "正在扫描工作区项目…" : selection ? "原目标已失效，请从左侧重新选择。" : "从目标列表选择要构建的项目或任务。"}</Caption>
             )}
+
+            {/* Shared Options, Extra Artifact Paths & Command Preview across Android and all adapters */}
+            {selected ? (
+              <BuildOptionsSection
+                colors={colors}
+                allCommonOptions={allCommonOptions}
+                options={options}
+                optionsPlaceholder={selected.adapter === "android" ? "如：-Pchannel=staging --max-workers 4" : "留空使用项目默认值"}
+                optionsError={parsed.error ?? (currentPreview?.field === "options" ? currentPreview.error : undefined)}
+                suggestedOptions={selected.adapter === "android" ? undefined : suggestedOptions}
+                onChangeOptions={setOptions}
+                argsInput={argsInput}
+                onOpenOptionPicker={() => setPicker(selection)}
+                presetName={draft.name}
+                presetPlaceholder={selected.adapter === "android" ? "如：App Debug 离线" : "如：本地 Release"}
+                presetNameError={nameError}
+                onChangePresetName={(value) => changeDraft({ name: value })}
+                canSavePreset={action && !!plan && !!configuration && !!draft.name.trim() && !nameError}
+                onSavePreset={() => perform(async () => {
+                  if (!configuration) return;
+                  const name = draft.name.trim();
+                  discovery.replaceSaved(await save({ workspaceId, configuration: { ...configuration, name } }));
+                  setDraft((old) => ({ ...old, named: name, name }));
+                  toast.show(`已保存配置「${name}」`, { variant: "success" });
+                })}
+                savedPresetName={draft.named}
+                onDeletePreset={draft.named ? () => perform(async () => {
+                  discovery.replaceSaved(await remove({ workspaceId, name: draft.named }));
+                  setDraft((old) => ({ ...old, named: "" }));
+                }) : undefined}
+                artifactsDraft={draft.artifacts}
+                artifactsCount={artifacts.length}
+                artifactsError={pathError}
+                expandedArtifacts={expandedArtifacts}
+                onToggleArtifacts={() => setExpandedArtifacts((open) => !open)}
+                onChangeArtifacts={(value) => changeDraft({ artifacts: value })}
+                planCommand={displayPlan?.command}
+                busy={!action}
+                tight={tight}
+              />
+            ) : null}
           </Region>
         </View>
       </View>
 
       {/* Modals */}
-      {selected && picker === selection && allCommonOptions.length > 0 ? (
+      {selected && picker === selection && allCommonOptions.length > 4 ? (
         <OptionPicker
           key={selection}
           colors={colors}
@@ -1120,7 +1044,11 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
         checkError={checkError}
         busy={busy}
         verifying={verifying}
-        onRefresh={() => { setCheckError(""); reloadTools((n) => n + 1); }}
+        onRefresh={() => {
+          setCheckError("");
+          if (actual) autoVerifiedKeys.current.delete(`${workspaceId}:${selection}:${actual.id}`);
+          reloadTools((n) => n + 1);
+        }}
         onVerify={checkToolManually}
         onSelect={(id) => {
           if (!selected || id === tool) return;
@@ -1187,8 +1115,4 @@ const local = StyleSheet.create({
   actionBar: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, padding: 8, borderRadius: 6, borderWidth: 1 },
   targetHeading: { flexDirection: "row", alignItems: "flex-start", gap: 7 },
   targetName: { fontSize: 15, lineHeight: 20, fontWeight: "700" },
-  fieldInset: { marginLeft: 73 },
-  expander: { borderRadius: 6, borderWidth: 1 },
-  expanderHead: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 8, minHeight: 32 },
-  expanderBody: { paddingHorizontal: 8, paddingBottom: 8 },
 });

@@ -41,6 +41,7 @@ export function ToolchainModal({
   onVerify(): void;
 }) {
   const sdk = actual?.androidSdk ?? tools?.candidates.find((c) => c.androidSdk)?.androidSdk;
+  const effectiveError = checkError || actual?.checkError || "";
   return (
     <Modal open={open} title="工作区工具链" onOpenChange={(next) => { if (!next) close(); }}>
       <Modal.Content style={{ backgroundColor: colors.surface1 }} contentContainerStyle={local.content}>
@@ -54,7 +55,7 @@ export function ToolchainModal({
           </View>
 
           {error ? <Notice colors={colors} tone="danger" title="无法读取工具链">{error}</Notice> : null}
-          {checkError ? <Notice colors={colors} tone="danger" title="工具检查失败">{checkError}</Notice> : null}
+          {effectiveError ? <Notice colors={colors} tone="danger" title="工具检查失败">{effectiveError}</Notice> : null}
           {tools?.issues.map((issue, idx) => (
             <Notice key={idx} colors={colors} tone="warning" title="环境提示">{issue}</Notice>
           ))}
@@ -90,15 +91,19 @@ export function ToolchainModal({
             <View style={styles.fieldBody}>
               <Caption
                 colors={colors}
-                tone={checkError ? "danger" : actual?.gradleRuntime?.status === "incompatible" ? "warning" : actual?.version ? "success" : undefined}
+                tone={effectiveError ? "danger" : actual?.gradleRuntime?.status === "incompatible" ? "warning" : actual?.version ? "success" : undefined}
               >
-                {actual?.gradleRuntime?.status === "incompatible"
-                  ? "请选择兼容的 JDK 版本。"
-                  : actual?.version
-                    ? actual.version
-                    : actual
-                      ? "将自动检查工具版本。"
-                      : "尚未选择工具。"}
+                {verifying
+                  ? "正在检查所选工具版本…"
+                  : actual?.gradleRuntime?.status === "incompatible"
+                    ? "请选择兼容的 JDK 版本。"
+                    : effectiveError
+                      ? "所选工具检查未通过，请切换版本或修复环境后重试。"
+                      : actual?.version
+                        ? actual.version
+                        : actual
+                          ? "将自动检查工具版本。"
+                          : "尚未选择工具。"}
               </Caption>
             </View>
           </View>
@@ -140,17 +145,23 @@ function ToolCard({ colors, candidate, active, disabled, choose }: {
       <View style={styles.fieldBody}>
         <Text style={[styles.wrapText, styles.label, local.title, { color: colors.foreground }]}>{name}</Text>
         {context ? <Caption colors={colors}>{context}</Caption> : null}
-        <Caption colors={colors}>{candidate.version ?? (runtime ? "启动 Java 待检查" : "版本待检查")}</Caption>
+        {candidate.checkError ? (
+          <Caption colors={colors} tone="danger">检查失败：{candidate.checkError}</Caption>
+        ) : (
+          <Caption colors={colors}>{candidate.version ?? (runtime ? "启动 Java 待检查" : "版本待检查")}</Caption>
+        )}
         <Code colors={colors} muted>{candidate.paths.join("\n")}</Code>
         {runtime ? <Caption colors={colors} tone={runtime.status === "compatible" ? "success" : "warning"}>{runtime.reason}</Caption> : null}
       </View>
       {runtime?.status === "incompatible"
         ? <Badge colors={colors} tone="danger" top>不兼容</Badge>
-        : candidate.version
-          ? <Badge colors={colors} tone="success" top>已验证</Badge>
-          : runtime?.status === "compatible"
-            ? <Badge colors={colors} tone="success" top>兼容</Badge>
-            : null}
+        : candidate.checkError
+          ? <Badge colors={colors} tone="danger" top>检查失败</Badge>
+          : candidate.version
+            ? <Badge colors={colors} tone="success" top>已验证</Badge>
+            : runtime?.status === "compatible"
+              ? <Badge colors={colors} tone="success" top>兼容</Badge>
+              : null}
     </Choice>
   );
 }

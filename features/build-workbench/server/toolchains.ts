@@ -18,7 +18,7 @@ import { androidGradleTask } from "./android";
 import { assertValidDeviceSerial, detectAndroidSdk } from "./android-sdk";
 
 export type Tool = { candidate: Candidate; signature: string; executable: string; env: NodeJS.ProcessEnv; bindings?: Bindings; overrides?: string[]; tauriCargoCli?: string; gradlePersistent?: boolean; pnpmMajor?: number };
-type VerifiedTool = { version: string; pnpmMajor?: number };
+type VerifiedTool = { version?: string; error?: string; pnpmMajor?: number };
 export type Checks = Map<string, VerifiedTool>;
 
 export function identity(path: string) {
@@ -47,7 +47,7 @@ function makeTool(t: ProjectTarget, checked: Checks, paths: string[], executable
     ...[...new Set([...paths, ...Object.values(bindings ?? {})])].map(identity)]));
   const check = checked.get(signature);
   const runEnv = check?.pnpmMajor === undefined ? env : fixedPnpmEnvironment(env, check.pnpmMajor);
-  return { candidate: { id, paths, label, requirement: requirement(t), version: check?.version }, executable, env: runEnv, signature, bindings, overrides, pnpmMajor: check?.pnpmMajor };
+  return { candidate: { id, paths, label, requirement: requirement(t), version: check?.version, checkError: check?.error }, executable, env: runEnv, signature, bindings, overrides, pnpmMajor: check?.pnpmMajor };
 }
 
 function rustPairs(t: ProjectTarget, env: NodeJS.ProcessEnv) {
