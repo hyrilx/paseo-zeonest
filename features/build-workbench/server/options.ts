@@ -109,7 +109,16 @@ export function cmakeOptions(args: string[], probe: boolean) {
 
 export function xcodeOptions(args: string[], probe: boolean) {
   if (probe) return parse(args, flags("-quiet", "-verbose"));
-  return parse(args, { ...flags("-parallelizeTargets", "-showBuildTimingSummary", "-quiet", "-verbose"), "-configuration": mode, "-arch": identifier, "-jobs": integer }, (arg) => {
+  const safeSdk = (s: string) => /^(?:iphonesimulator|macosx|appletvsimulator|watchsimulator|xrsimulator)$/u.test(s);
+  const safeDestination = (s: string) => /^[\w =,.:/+()-]{1,160}$/u.test(s);
+  return parse(args, {
+    ...flags("-parallelizeTargets", "-showBuildTimingSummary", "-quiet", "-verbose"),
+    "-configuration": mode,
+    "-arch": identifier,
+    "-jobs": integer,
+    "-sdk": safeSdk,
+    "-destination": safeDestination,
+  }, (arg) => {
     const setting = /^([A-Z_][A-Z_0-9]*)=.*$/u.exec(arg)?.[1];
     return !!setting && !/^(?:CODE_SIGN|EXPANDED_CODE_SIGN|PROVISIONING|DEVELOPMENT_TEAM$|SDKROOT$|CONFIGURATION$|ACTION$|PLATFORM_NAME$|SYMROOT$|OBJROOT$|BUILD_DIR$|TARGET_BUILD_DIR$)/u.test(setting);
   });

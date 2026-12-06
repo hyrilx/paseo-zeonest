@@ -338,8 +338,11 @@ test("mise TOML versions constrain both Node and the manager; unsupported declar
   await assert.rejects(() => w.verify(ws, select()), /需要 Node 22/u);
   pin('node=[{version="26"}, "22"]\nnpm="10"');
   await assert.rejects(() => w.verify(ws, select()), /npm 10/u);
+  // Non-mise hosts are not locked out by floating channel aliases like "lts" / "lts/jod" / "latest"
   pin('node="lts"');
-  await assert.rejects(() => w.verify(ws, select()), /需要 Node lts/u);
+  assert.match((await w.verify(ws, select())).version ?? "", /Node v26\.1\.0/u);
+  pin('node="lts/jod"');
+  assert.match((await w.verify(ws, select())).version ?? "", /Node v26\.1\.0/u);
   pin('node={other="22"}');
   assert.ok(!w.discover(ws).targets.some(({ name }) => name === "build"));
   assert.ok(w.discover(ws).notices.some((note) => /无法确认 mise 的 node 声明/u.test(note)));

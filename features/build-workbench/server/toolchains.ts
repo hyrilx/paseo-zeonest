@@ -5,7 +5,7 @@ import { satisfies, valid, validRange } from "semver";
 import { parse as yaml } from "yaml";
 import type { ActionKind, AndroidSelection, Candidate, Configuration } from "../shared/contracts";
 import { at, digest, inside, missing, readBounded, readText, resolveWithin } from "./paths";
-import { autoInstallRisk, directories, executable, executables, installedExecutables, matchesInstalledAlias } from "./mise";
+import { autoInstallRisk, blockedOnlyByShims, directories, executable, executables, installedExecutables, isInsideMiseInstalls, matchesInstalledAlias } from "./mise";
 import { cargoOptions, cmakeOptions, gradleOptions, tauriOptions, validateOptions, xcodeOptions } from "./options";
 import { launch } from "./process";
 import type { Bindings, Invocation, OwnedProcess } from "./process";
@@ -17,8 +17,8 @@ import { gradleJvmOverride, gradleRuntime, javaMajorVersion, javaRelease } from 
 import { androidGradleTask } from "./android";
 import { assertValidDeviceSerial, detectAndroidSdk } from "./android-sdk";
 
-export type Tool = { candidate: Candidate; signature: string; executable: string; env: NodeJS.ProcessEnv; bindings?: Bindings; overrides?: string[]; tauriCargoCli?: string; gradlePersistent?: boolean; pnpmMajor?: number };
-type VerifiedTool = { version?: string; error?: string; pnpmMajor?: number };
+export type Tool = { candidate: Candidate; signature: string; executable: string; env: NodeJS.ProcessEnv; bindings?: Bindings; overrides?: string[]; tauriCargoCli?: string; gradlePersistent?: boolean; pnpmMajor?: number; tauriCliMajor?: number };
+type VerifiedTool = { version?: string; error?: string; pnpmMajor?: number; tauriCliMajor?: number };
 export type Checks = Map<string, VerifiedTool>;
 
 export function identity(path: string) {
@@ -27,7 +27,11 @@ export function identity(path: string) {
 }
 
 export function requirement(t: ProjectTarget) {
-  if (t.xcode) return "完整 Xcode · iPhone Simulator SDK";
+  if (t.xcode) {
+    if (t.xcode.platform === "macos") return "完整 Xcode · macOS SDK";
+    if (t.xcode.platform === "multiplatform") return "完整 Xcode · macOS / iOS Simulator SDK";
+    return "完整 Xcode · iPhone Simulator SDK";
+  }
   if (t.adapter === "android") return `${t.gradle?.wrapper ? "Gradle Wrapper" : "Gradle"} · JDK${t.android?.compileSdk ? ` · Android SDK ${t.android.compileSdk}` : " · Android SDK"}`;
   if (t.gradle) return `${t.gradle.wrapper ? "项目 Gradle Wrapper" : "Gradle"} · 启动 Java 与运行 Gradle 的 JVM 可能不同`;
   if (t.cmake) return "CMake ≥ 3.14 · 生成器和编译器由配置检查";
@@ -47,14 +51,29 @@ function makeTool(t: ProjectTarget, checked: Checks, paths: string[], executable
     ...[...new Set([...paths, ...Object.values(bindings ?? {})])].map(identity)]));
   const check = checked.get(signature);
   const runEnv = check?.pnpmMajor === undefined ? env : fixedPnpmEnvironment(env, check.pnpmMajor);
-  return { candidate: { id, paths, label, requirement: requirement(t), version: check?.version, checkError: check?.error }, executable, env: runEnv, signature, bindings, overrides, pnpmMajor: check?.pnpmMajor };
+  return { candidate: { id, paths, label, requirement: requirement(t), version: check?.version, checkError: check?.error }, executable, env: runEnv, signature, bindings, overrides, pnpmMajor: check?.pnpmMajor, tauriCliMajor: check?.tauriCliMajor };
+}
+
+function defaultRustupToolchain(rustupHome: string): string | undefined {
+  try {
+    const text = readBounded(join(rustupHome, "settings.toml"), 64 * 1024);
+    return /^\s*default_toolchain\s*=\s*["']([^"'\n]+)["']/mu.exec(text)?.[1];
+  } catch { return undefined; }
 }
 
 function rustPairs(t: ProjectTarget, env: NodeJS.ProcessEnv) {
   const rust = env.RUSTUP_HOME ?? join(env.HOME ?? homedir(), ".rustup");
   if (t.requirements.rustIssue) return [];
+  const defaultChannel = defaultRustupToolchain(rust);
+  const toolchainDirs = directories(join(rust, "toolchains")).sort((a, b) => {
+    const aName = a.split("/").at(-1) ?? "";
+    const bName = b.split("/").at(-1) ?? "";
+    const aDefault = defaultChannel && (aName === defaultChannel || aName.startsWith(defaultChannel + "-")) ? 0 : 1;
+    const bDefault = defaultChannel && (bName === defaultChannel || bName.startsWith(defaultChannel + "-")) ? 0 : 1;
+    return aDefault - bDefault || aName.localeCompare(bName);
+  });
   const dirs = t.requirements.rustPath ? [join(t.requirements.rustPath, "bin")] :
-    [...directories(join(rust, "toolchains")).map((p) => join(p, "bin")), ...installedExecutables("cargo", env).map(dirname)];
+    [...toolchainDirs.map((p) => join(p, "bin")), ...installedExecutables("cargo", env).map(dirname)];
   return executables("cargo", { PATH: dirs.join(delimiter) }).flatMap((cargo) => {
     const bin = dirname(cargo);
     const rustc = executables("rustc", { PATH: bin })[0];
@@ -93,8 +112,21 @@ export function toolIssues(t: ProjectTarget, env: NodeJS.ProcessEnv, root?: stri
   if (t.requirements.rustIssue) issues.push(t.requirements.rustIssue);
   if (t.requirements.rustPath && !rustPairs(t, env).length) issues.push(`Rust 路径固定到 ${t.requirements.rustPath}，其中未找到 Cargo 和 rustc。`);
   if (t.requirements.rustChannel && !rustPairs(t, env).length) issues.push(`未安装项目固定的 Rust 工具链：${t.requirements.rustChannel}。`);
-  if (t.xcode && !xcodeExecutables(env).length) issues.push("没有找到完整 Xcode；仅安装 Command Line Tools 无法构建 iPhone Simulator 产物。");
+  if (t.xcode && !xcodeExecutables(env).length) issues.push("没有找到完整 Xcode；仅安装 Command Line Tools 无法执行 xcodebuild 构建。");
   if (t.gradle && !t.gradle.wrapper && !installedExecutables("gradle", env).length) issues.push("未找到 Gradle Wrapper 或已安装的 Gradle。");
+  if (t.tauri && !t.tauri.manager) {
+    const rustCli = executables("cargo-tauri", { PATH: join(env.CARGO_HOME ?? join(env.HOME ?? homedir(), ".cargo"), "bin") })[0] ?? installedExecutables("cargo-tauri", env)[0];
+    if (!rustCli) issues.push("未找到 cargo-tauri CLI（请安装 cargo install tauri-cli 或在前端项目中声明 @tauri-apps/cli）。");
+  }
+  const jsManager = t.tauri?.manager ?? (t.adapter === "npm" || t.adapter === "pnpm" ? t.adapter : undefined);
+  if (jsManager) {
+    if (!installedExecutables("node", env, t.requirements.miseNode).length && blockedOnlyByShims("node", env)) {
+      issues.push("仅在 PATH 中发现通过 shims 代理的 node；请安装独立版本或使用 nvm/fnm/Volta/Homebrew/mise 的真实安装目录。");
+    }
+    if (!installedExecutables(jsManager, env, t.requirements.miseManager ?? t.requirements.manager).length && blockedOnlyByShims(jsManager, env)) {
+      issues.push(`仅在 PATH 中发现通过 shims/corepack 代理的 ${jsManager}；请安装独立的 ${jsManager}（如 Homebrew、pnpm standalone 或版本管理器真实安装）。`);
+    }
+  }
   if (t.adapter === "android" && !detectAndroidSdk(env, root, t.project)) {
     const defaultSdkHint = process.platform === "darwin" ? "~/Library/Android/sdk" : "~/Android/Sdk";
     issues.push(`未检测到 Android SDK（请设置 ANDROID_HOME、配置 local.properties 或安装至 ${defaultSdkHint}）。`);
@@ -588,7 +620,20 @@ export function matchesVersion(found: string, range: string | undefined): boolea
 
 function matchesMiseVersion(found: string, pin: string | undefined, name: string, binary: string, env: NodeJS.ProcessEnv) {
   if (!pin) return true;
-  return validRange(pin) === null ? matchesInstalledAlias(name, pin, binary, env) : matchesVersion(found, pin);
+  if (validRange(pin) !== null) return matchesVersion(found, pin);
+  const inMise = isInsideMiseInstalls(binary, env);
+  if (inMise) {
+    if (matchesInstalledAlias(name, pin, binary, env)) return true;
+    const embedded = /^[a-z][\w-]*?-(\d+(?:\.\d+){0,2})$/iu.exec(pin)?.[1];
+    if (embedded && validRange(embedded) !== null) return matchesVersion(found, embedded);
+    return false;
+  }
+  // Non-mise hosts (Homebrew, nvm, fnm, SDKMAN, official installers):
+  // Floating channels ("lts", "lts/jod", "latest", "stable") and ref specs should not lock out non-mise developers.
+  if (/^(?:latest|stable|lts(?:\/[\w.-]+)?|ref:[\w.+-]+)$/iu.test(pin)) return true;
+  const embedded = /^(?:prefix:|[\w-]+-)(\d+(?:\.\d+){0,2})$/iu.exec(pin)?.[1];
+  if (embedded && validRange(embedded) !== null) return matchesVersion(found, embedded);
+  return false;
 }
 
 function rustContext(root: string, cwd: string, owner: string, tool: Tool) {
@@ -609,12 +654,36 @@ export function buildArguments(
 ) {
   const effectiveAction: ActionKind = action ?? (t.operation === "probe" ? "probe" : "build");
   if (t.xcode) {
-    validateOptions(() => xcodeOptions(opts, effectiveAction === "probe" || effectiveAction === "sync"));
+    const parsedXcode = validateOptions(() => xcodeOptions(opts, effectiveAction === "probe" || effectiveAction === "sync"));
     const container = [`-${t.xcode.kind}`, resolveWithin(root, t.project)];
     if (effectiveAction === "probe" || effectiveAction === "sync") return { args: ["-list", "-json", ...container, ...opts], outputs: [] };
     const xcodeVerb = effectiveAction === "clean" ? "clean" : "build";
-    return { args: [...container, "-scheme", t.name, "-sdk", "iphonesimulator", "-destination", "generic/platform=iOS Simulator",
-      "-derivedDataPath", resolveWithin(root, t.xcode.derived), ...opts, "CODE_SIGNING_ALLOWED=NO", "CODE_SIGNING_REQUIRED=NO", xcodeVerb], outputs: [] };
+    const userSdk = parsedXcode.get("-sdk");
+    const userDestination = parsedXcode.get("-destination");
+    const defaultSdk = t.xcode.platform === "ios" ? "iphonesimulator" : "macosx";
+    const effectiveSdk = userSdk ?? defaultSdk;
+    const destinationBySdk: Record<string, string> = {
+      iphonesimulator: "generic/platform=iOS Simulator",
+      macosx: "generic/platform=macOS",
+      appletvsimulator: "generic/platform=tvOS Simulator",
+      watchsimulator: "generic/platform=watchOS Simulator",
+      xrsimulator: "generic/platform=visionOS Simulator",
+    };
+    const defaultDestination = destinationBySdk[effectiveSdk] ?? "generic/platform=macOS";
+    return {
+      args: [
+        ...container,
+        "-scheme", t.name,
+        ...(userSdk ? [] : ["-sdk", effectiveSdk]),
+        ...(userDestination ? [] : ["-destination", defaultDestination]),
+        "-derivedDataPath", resolveWithin(root, t.xcode.derived),
+        ...opts,
+        "CODE_SIGNING_ALLOWED=NO",
+        "CODE_SIGNING_REQUIRED=NO",
+        xcodeVerb,
+      ],
+      outputs: [],
+    };
   }
   if (t.adapter === "android" && t.android) {
     const isSync = effectiveAction === "sync" || effectiveAction === "probe";
@@ -714,7 +783,11 @@ export function buildArguments(
     if (tauriCli && !node) throw new Error("缺少 Tauri CLI 使用的所选 Node");
     const invoke = tauriCli ? [installedCli?.path ?? "<依赖准备后确认项目 Tauri CLI>"] : ["tauri"];
     const scriptBins = tauriCli && tauriScriptBins(root, cwd, tauriCli, tool.executable);
-    return { args: [...invoke, "build", ...(selected.debug ? ["--debug"] : []), "--no-bundle", ...selected.args], outputs: t.outputs,
+    const cliMajor = installedCli?.version
+      ? Number(installedCli.version.split(".")[0])
+      : tool.tauriCliMajor ?? t.tauri.versionHint;
+    const noBundleArgs = cliMajor === 1 ? ["--bundles", "none"] : ["--no-bundle"];
+    return { args: [...invoke, "build", ...(selected.debug ? ["--debug"] : []), ...noBundleArgs, ...selected.args], outputs: t.outputs,
       executable: node, scriptBins, tauriCli: tauriCli && { request: tauriCli, installed: installedCli },
       cargo: rustContext(root, t.project, t.tauri.workspace, tool), environment: bindings, planInputs: inputs };
   }
@@ -762,9 +835,29 @@ export async function verifyTool(t: ProjectTarget, tool: Tool, owned: Set<OwnedP
   if (t.xcode) {
     const common = { cwd: tmpdir(), env: tool.env, executable: tool.executable };
     const version = await checkedCommand({ ...common, args: ["-version"] }, owned, accept);
-    const sdk = await checkedCommand({ ...common, args: ["-version", "-sdk", "iphonesimulator", "SDKVersion"] }, owned, accept);
-    if (!/^Xcode \d/u.test(version) || !matchesVersion(sdk, undefined)) throw new Error("未确认完整 Xcode 与 iPhone Simulator SDK");
-    return { version: [version.split("\n")[0], "iPhone Simulator SDK " + sdk].join(" · ") };
+    if (!/^Xcode \d/u.test(version)) throw new Error("未确认完整 Xcode 安装");
+    const checkSdk = async (sdkName: string) => {
+      try {
+        const sdk = await checkedCommand({ ...common, args: ["-version", "-sdk", sdkName, "SDKVersion"] }, owned, accept);
+        return matchesVersion(sdk, undefined) ? sdk : undefined;
+      } catch { return undefined; }
+    };
+    const xcodeHeader = version.split("\n")[0]!;
+    if (t.xcode.platform === "macos") {
+      const macSdk = await checkSdk("macosx");
+      if (!macSdk) throw new Error("未确认完整 Xcode 与 macOS SDK");
+      return { version: `${xcodeHeader} · macOS SDK ${macSdk}` };
+    }
+    if (t.xcode.platform === "multiplatform") {
+      const macSdk = await checkSdk("macosx");
+      const iosSdk = await checkSdk("iphonesimulator");
+      const sdks = [macSdk ? `macOS SDK ${macSdk}` : undefined, iosSdk ? `iPhone Simulator SDK ${iosSdk}` : undefined].filter(Boolean);
+      if (!sdks.length) throw new Error("未确认可用的 macOS 或 iPhone Simulator SDK");
+      return { version: [xcodeHeader, ...sdks].join(" · ") };
+    }
+    const iosSdk = await checkSdk("iphonesimulator");
+    if (!iosSdk) throw new Error("未确认完整 Xcode 与 iPhone Simulator SDK（请在 Xcode Settings → Components 下载 iOS 平台组件）");
+    return { version: `${xcodeHeader} · iPhone Simulator SDK ${iosSdk}` };
   }
   if (t.gradle) {
     const java = tool.candidate.paths[0];
@@ -802,7 +895,9 @@ export async function verifyTool(t: ProjectTarget, tool: Tool, owned: Set<OwnedP
     if (!t.tauri) return { version: rust };
     const js = t.tauri.manager ? await verifyJs(t, tool, owned, accept, t.tauri.manager, root) : undefined;
     const cliVersion = tool.tauriCargoCli && await checkedCommand({ ...common, executable: cargo, args: ["tauri", "--version"] }, owned, accept);
-    return { ...js, version: [js?.version, rust, cliVersion || "Tauri CLI 由项目依赖提供", "目标 SDK 由构建检查"].filter(Boolean).join(" · ") };
+    const parsedTauriMajor = cliVersion ? Number(/(\d+)\.\d+/u.exec(cliVersion)?.[1]) : undefined;
+    const tauriCliMajor = Number.isFinite(parsedTauriMajor) && parsedTauriMajor ? parsedTauriMajor : undefined;
+    return { ...js, tauriCliMajor, version: [js?.version, rust, cliVersion || "Tauri CLI 由项目依赖提供", "目标 SDK 由构建检查"].filter(Boolean).join(" · ") };
   }
   if (t.adapter === "npm" || t.adapter === "pnpm") return verifyJs(t, tool, owned, accept, t.adapter, root);
   throw new Error("该目标没有可验证的工具链");

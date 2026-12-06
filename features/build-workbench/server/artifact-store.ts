@@ -243,12 +243,14 @@ export class ArtifactStore {
     const { absolutePath } = this.resolveItem(workspaceId, workspaceRoot, id);
     if (process.platform === "darwin") {
       const child = spawn("open", ["-R", absolutePath], { detached: true, shell: false, stdio: "ignore" });
+      child.on("error", () => {});
       child.unref();
       return { revealed: true, path: absolutePath };
     }
     if (process.platform === "linux") {
       const dir = statSync(absolutePath).isDirectory() ? absolutePath : dirname(absolutePath);
       const child = spawn("xdg-open", [dir], { detached: true, shell: false, stdio: "ignore" });
+      child.on("error", () => {});
       child.unref();
       return { revealed: true, path: absolutePath };
     }

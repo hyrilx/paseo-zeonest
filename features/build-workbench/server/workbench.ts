@@ -53,7 +53,7 @@ const document = z.object({
 });
 const checksDocument = z.object({
   version: z.literal(1),
-  entries: z.array(z.tuple([z.string(), z.object({ version: z.string().optional(), error: z.string().optional(), pnpmMajor: z.number().optional() })])).max(256),
+  entries: z.array(z.tuple([z.string(), z.object({ version: z.string().optional(), error: z.string().optional(), pnpmMajor: z.number().optional(), tauriCliMajor: z.number().optional() })])).max(256),
 });
 
 type State = z.infer<typeof document>;

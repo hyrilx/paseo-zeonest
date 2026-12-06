@@ -45,7 +45,7 @@ export function commonOptions({ adapter, operation }: Pick<Target, "adapter" | "
       // Package scripts are arbitrary project commands without universal CLI flags.
       return [];
     case "tauri": return [
-      ["--release", "使用 Release 配置构建（保持 --no-bundle）"],
+      ["--release", "使用 Release 配置构建（不打包系统安装包）"],
       ["--verbose", "显示详细构建日志"],
       ["--ci", "以非交互 CI 模式运行"],
     ];

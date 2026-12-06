@@ -8,7 +8,8 @@ import { inspectAndroidProject, parseGradleSettings } from "./android";
 import { at, digest, projectDirs, readText, resolveWithin } from "./paths";
 
 export type Gradle = { wrapper?: string; jar?: string; distributionVersion?: string; volatile?: boolean; androidProject?: boolean; agpVersion?: string };
-export type Xcode = { kind: "workspace" | "project"; derived: string; volatile?: boolean };
+export type XcodePlatform = "ios" | "macos" | "multiplatform";
+export type Xcode = { kind: "workspace" | "project"; derived: string; platform: XcodePlatform; volatile?: boolean };
 
 function scanInputs(root: string, project: string, extension: RegExp, hidden = false) {
   const files: [string, string][] = [];
@@ -171,21 +172,57 @@ export function discoverGradle(root: string, dirs: string[], notices: string[], 
   }
 }
 
+function detectXcodePlatform(pbxContents: readonly string[]): XcodePlatform {
+  let hasMac = false;
+  let hasIos = false;
+  for (const text of pbxContents) {
+    if (/\bSDKROOT\s*=\s*"?macosx"?\s*;/u.test(text) || /\bSUPPORTED_PLATFORMS\s*=\s*[^;]*\bmacosx\b/u.test(text)) hasMac = true;
+    if (/\bSDKROOT\s*=\s*"?iphone(?:os|simulator)"?\s*;/u.test(text) || /\bSUPPORTED_PLATFORMS\s*=\s*[^;]*\biphone(?:os|simulator)\b/u.test(text)) hasIos = true;
+  }
+  if (hasMac && hasIos) return "multiplatform";
+  if (hasMac) return "macos";
+  return "ios";
+}
+
+function readPbxprojSummary(root: string, rel: string): { stamp: string; text?: string; oversized?: boolean } | undefined {
+  try {
+    const abs = resolveWithin(root, rel);
+    const st = statSync(abs, { bigint: true });
+    if (!st.isFile()) return undefined;
+    if (st.size <= 16n * 1024n * 1024n) {
+      const text = readText(root, rel, 16 * 1024 * 1024);
+      if (text !== undefined) return { stamp: digest(text), text };
+    }
+    return { stamp: [st.ino, st.size, st.mtimeNs, st.ctimeNs].join(":"), oversized: true };
+  } catch {
+    return undefined;
+  }
+}
+
 export function discoverXcode(root: string, notices: string[], targets: ProjectTarget[]) {
   for (const project of projectDirs(root).dirs.filter((s) => /\.(?:xcworkspace|xcodeproj)$/u.test(s) && !s.includes(".xcodeproj/"))) {
     const kind = project.endsWith(".xcworkspace") ? "workspace" : "project";
     const source = at(project, kind === "workspace" ? "contents.xcworkspacedata" : "project.pbxproj");
     const parent = project.split("/").slice(0, -1).join("/") || ".";
     try {
-      const contents = readText(root, source, 2 * 1024 * 1024);
+      const rootSummary = kind === "project" ? readPbxprojSummary(root, source) : undefined;
+      const contents = kind === "workspace" ? readText(root, source, 2 * 1024 * 1024) : rootSummary?.stamp;
       if (!contents) continue;
       const referenced = kind === "workspace" ? [...contents.matchAll(/location\s*=\s*"(?:group|container):([^"<>]+\.xcodeproj)"/gu)].slice(0, 48).flatMap(([, path]) => {
-        try { return [[path, readText(root, at(parent, `${path}/project.pbxproj`), 2 * 1024 * 1024)]]; }
-        catch { return []; }
+        const summary = readPbxprojSummary(root, at(parent, `${path}/project.pbxproj`));
+        return summary ? [{ path: path!, summary }] : [];
       }) : [];
-      const schemeDirs = [project, ...referenced.map(([path]) => at(parent, path!))];
+      const pbxTexts = [
+        ...(rootSummary?.text ? [rootSummary.text] : []),
+        ...referenced.flatMap(({ summary }) => (summary.text ? [summary.text] : [])),
+      ];
+      const platform = detectXcodePlatform(pbxTexts);
+      const schemeDirs = [project, ...referenced.map(({ path }) => at(parent, path))];
       const scans = schemeDirs.map((dir) => scanInputs(root, dir, /(?:\.xcscheme|Package\.resolved|\.xcconfig)$/u, true));
-      const volatile = scans.some(({ limited }) => limited) || (kind === "workspace" && (contents.match(/\.xcodeproj["']/gu)?.length ?? 0) !== referenced.length);
+      const volatile = scans.some(({ limited }) => limited)
+        || !!rootSummary?.oversized
+        || referenced.some(({ summary }) => !!summary.oversized)
+        || (kind === "workspace" && (contents.match(/\.xcodeproj["']/gu)?.length ?? 0) !== referenced.length);
       const declarations = scans.flatMap((scan) => scan.files);
       const derived = `.zeonest-build/xcode/${digest(project).slice(0, 20)}`;
       targets.push({
@@ -194,8 +231,8 @@ export function discoverXcode(root: string, notices: string[], targets: ProjectT
         source,
         cwd: parent,
         requirements: {},
-        stamp: digest(JSON.stringify([contents, referenced, declarations])),
-        xcode: { kind, derived, volatile },
+        stamp: digest(JSON.stringify([contents, referenced.map(({ path, summary }) => [path, summary.stamp]), declarations])),
+        xcode: { kind, derived, platform, volatile },
         name: "list schemes",
         operation: "probe",
         outputs: [],
