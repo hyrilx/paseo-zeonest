@@ -77,22 +77,49 @@ export function readText(root: string, rel: string, max = 512 * 1024): string | 
   }
 }
 
-const skipped = new Set(["node_modules", "target", "dist", "build", "vendor", "Pods", "DerivedData"]);
+const alwaysSkipped = new Set([
+  "node_modules", "target", "dist", "build", "vendor", "Pods", "DerivedData",
+  "res", "assets", "generated", "out", "fixtures", "__tests__",
+]);
+const moduleManifests = new Set([
+  "package.json", "Cargo.toml", "build.gradle", "build.gradle.kts", "CMakeLists.txt",
+]);
+const moduleSourceDirs = new Set(["src", "test", "tests"]);
+
+function hasSubdir(root: string, rel: string, child: string): boolean {
+  try {
+    return lstatSync(resolveWithin(root, at(rel, child))).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 export function projectDirs(root: string) {
   let limited = false;
   let count = 0;
   const dirs = ["."];
-  for (let i = 0; i < dirs.length && count < 4096 && dirs.length < 256; i++) {
+  for (let i = 0; i < dirs.length && count < 8192 && dirs.length < 512; i++) {
     const rel = dirs[i]!;
-    if (rel.split("/").length >= 4) { limited = true; continue; }
+    if (rel !== "." && rel.split("/").length >= 6) { limited = true; continue; }
     try {
       const dir = opendirSync(resolveWithin(root, rel));
+      const subdirs: string[] = [];
+      let hasManifest = false;
       try {
         for (let item; (item = dir.readSync()) !== null;) {
-          if (++count > 4096 || dirs.length >= 256) { limited = true; break; }
-          if (item.isDirectory() && !item.name.startsWith(".") && !skipped.has(item.name)) dirs.push(at(rel, item.name));
+          if (++count > 8192) { limited = true; break; }
+          if (item.isFile() && moduleManifests.has(item.name)) hasManifest = true;
+          else if (item.isDirectory() && !item.name.startsWith(".") && !alwaysSkipped.has(item.name)) subdirs.push(item.name);
         }
       } finally { dir.closeSync(); }
+      for (const name of subdirs) {
+        if (dirs.length >= 512) { limited = true; break; }
+        // Inside an already-discovered subproject module, src/ and test(s)/ are source trees, not nested projects.
+        if (rel !== "." && hasManifest && moduleSourceDirs.has(name)) continue;
+        // At root, only skip src/ when it follows the standard JVM/Android src/main layout.
+        if (rel === "." && hasManifest && name === "src" && hasSubdir(root, "src", "main")) continue;
+        dirs.push(at(rel, name));
+      }
     } catch { limited = true; }
   }
   return { dirs, limited };

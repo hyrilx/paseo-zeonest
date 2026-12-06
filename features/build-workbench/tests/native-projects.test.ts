@@ -90,15 +90,19 @@ if (args.includes('tasks')) {
   assert.ok((await run(w, workspace, { ...c, options: buildConfig.options })).run.confirmedTargets?.includes(variant));
   const variantTarget = { ...build, name: variant };
   assert.throws(() => w.preview(workspace, { ...buildConfig, target: variantTarget, options: [] }), /未确认此目标/u);
-  assert.deepEqual(w.discover(workspace).targets.find((item) => item.name === variant)?.probeOptions, buildConfig.options);
+  assert.deepEqual(w.discover(workspace).targets.find((item) => item.name === variant)?.probeOptions, [property]);
   assert.throws(() => w.preview(workspace, { ...buildConfig, options: [":renderer:publish"] }), /不支持选项/u);
   const detail = await run(w, workspace, buildConfig);
   assert.ok(detail.artifacts.some((a) => a.path.endsWith("fixture.jar") && a.state === "new"));
   const reopened = new Workbench(store, env);
   t.after(() => reopened.close());
-  assert.ok(!reopened.discover(workspace).targets.some((item) => item.name === build.name));
+  // Persistent workspace cache survives restarts without requiring re-probe
+  assert.ok(reopened.discover(workspace).targets.some((item) => item.name === build.name && item.confirmed));
+  // Build-file changes mark cached tasks stale instead of silently wiping them
   put(workspaceFile("settings.gradle"), settings + "// changed\n");
-  assert.ok(!reopened.discover(workspace).targets.find((item) => item.name === build.name));
+  const afterEdit = reopened.discover(workspace).targets.find((item) => item.name === build.name);
+  assert.ok(afterEdit?.confirmed);
+  assert.equal(afterEdit?.gradleSync?.stale, true);
 });
 
 test("Gradle parser reads split headings, CRLF, split task paths and the final unterminated line", () => {
@@ -135,7 +139,7 @@ else if (mode === 'large') {
   fs.writeSync(1, 'Build tasks\\r\\n-----------\\r\\n');
   for (let i = 0; i < 600; i++) {
     const task = i % 2 ? 'bundleDebugResources' : 'allMetadataJar';
-    fs.writeSync(1, 'module' + i + ':' + task + ' - ' + 'x'.repeat(700) + '\\r\\n');
+    fs.writeSync(1, 'module' + i + ':' + task + ' - ' + 'x'.repeat(1200) + '\\r\\n');
   }
   fs.writeSync(1, 'Compose desktop tasks\\r\\n---------------------\\r\\ndesktop-app:createDistributable\\r\\n');
   fs.writeSync(1, 'Other tasks\\r\\n-----------\\r\\napp:assembleDebug\\r\\napp:publishDebug\\r\\napp:installDebug\\r\\napp:signDebug\\r\\n');

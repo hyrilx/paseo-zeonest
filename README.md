@@ -14,7 +14,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 | --- | --- | --- | --- | --- |
 | [问答选项回顾](features/ask-user-question/README.md)<br><code>ask-user-question</code> | 在 Paseo 中回顾 rpiv 和 pi-goal-x 的问题、原始选项和用户答案。 | 0.1.3 | <code>界面</code> <code>Pi</code> | hyrilx |
 | [Billion Context](features/billion-context/README.md)<br><code>billion-context</code> | 托管 Bili 服务，让 Pi 与 dashboard 使用同一固定实例 | 0.5.0 | <code>context</code> <code>dashboard</code> | hyrilx |
-| [工作台：构建](features/build-workbench/README.md)<br><code>build-workbench</code> | 在工作区发现构建目标、选择工具链，并查看独立的运行输出和产物。 | 0.3.0 | <code>workspace</code> <code>build</code> | hyrilx |
+| [工作台：构建](features/build-workbench/README.md)<br><code>build-workbench</code> | 在工作区发现并构建 Android、Gradle、Cargo、CMake、Tauri、npm/pnpm 与 Xcode 项目，支持模块/变体直选、持久同步、产物记忆与一键复用。 | 0.4.0 | <code>workspace</code> <code>build</code> <code>android</code> | hyrilx |
 | [历史对话展开](features/chat-history/README.md)<br><code>chat-history</code> | 将消息中的 Chat history 摘要展开为可折叠的历史对话 | 0.1.3 | <code>chat</code> <code>history</code> | hyrilx |
 | [会话笔记](features/conversation-notes/README.md)<br><code>conversation-notes</code> | 在对话旁浮窗或侧栏随手记录 Markdown 与待办，在笔记中心集中管理全局与会话笔记，支持全文搜索、置顶、分栏预览与跨端实时同步。 | 0.3.0 | <code>效率</code> <code>笔记</code> | hyrilx |
 | [文件活动](features/file-activity/README.md)<br><code>file-activity</code> | 自动跟随当前会话，按时间线或按文件汇总查看增删改查、差异统计并一键打开文件 | 0.2.0 | <code>files</code> <code>conversation</code> | hyrilx |

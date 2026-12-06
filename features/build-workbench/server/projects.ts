@@ -18,7 +18,7 @@ export type ProjectTarget = Target & {
   requirements: JsRequirements & { install?: JsRequirements; rust?: string; rustChannel?: string; rustPath?: string; rustIssue?: string; miseCmake?: string; miseJava?: string };
   cargo?: { name?: string; workspace: string };
   cmake?: { dir: string; stamp: string; preset?: string; target?: string; configurations?: Record<string, string[]>; writePaths?: Record<string, string[]>; defaultConfig?: string; tool?: string };
-  tauri?: { cli?: { owner: string; spec: string }; workspace: string; frontend: string; manager?: "npm" | "pnpm"; declaration: string };
+  tauri?: { cli?: { owner: string; spec: string }; workspace: string; frontend: string; manager?: "npm" | "pnpm"; declaration: string; versionHint?: 1 | 2 };
   install?: { cwd: string; lock?: string; workspace?: boolean; required: { from: string; name: string; version: string }[] };
   gradle?: Gradle;
   xcode?: Xcode;
@@ -156,7 +156,7 @@ export function discoverProjects(root: string): Discovery {
   }
   const scan = projectDirs(root);
   const dirs = scan.dirs;
-  if (scan.limited) notices.push("目录扫描范围有限（深度 4、目录 256、条目 4096，跳过依赖、隐藏和输出目录）。");
+  if (scan.limited) notices.push("目录扫描范围有限（深度 6、目录 512、条目 8192，跳过源码、依赖、隐藏和输出目录）。");
   const jsRoots = new Map<string, JsOwner>();
   const packages = new Map<string, { text: string; data: Record<string, unknown> }>();
   const readPackage = (dir: string) => {
@@ -242,7 +242,7 @@ export function discoverProjects(root: string): Discovery {
   discoverCmake(root, notices, targets);
   discoverGradle(root, dirs, notices, targets);
   discoverXcode(root, notices, targets);
-  if (!targets.length) notices.push("未找到任务。已检查 npm/pnpm、Cargo、CMake、Tauri、Gradle 与 Xcode 清单；修改清单后可刷新。");
+  if (!targets.length) notices.push("未找到任务。已检查 Android、npm/pnpm、Cargo、CMake、Tauri、Gradle 与 Xcode 清单；修改清单后可刷新。");
   if (targets.length > WORKSPACE_TARGET_LIMIT) {
     targets.sort((a, b) => Number(!!b.operation) - Number(!!a.operation));
     notices.unshift(`目标发现达到上限（${WORKSPACE_TARGET_LIMIT} 项），优先保留探测入口。`);
@@ -351,7 +351,7 @@ function discoverCargo(root: string, dirs: string[], read: Read, notices: string
     const pin = rustPin(root, cwd);
     const rust = table(pkg["rust-version"]).workspace === true ? str(table(ws.package)["rust-version"]) : str(pkg["rust-version"]);
     const stamp = digest(JSON.stringify([text, projects.get(cwd)?.text, pin]));
-    const base = { adapter: "cargo" as const, project, source, cwd, stamp, requirements: { rust, ...pin }, outputs: [] };
+    const base = { adapter: "cargo" as const, project, source, cwd, stamp, requirements: { rust, ...pin }, outputs: [], supportsClean: true };
     if (name) targets.push({ ...base, name, cargo: { name, workspace: cwd } });
     if (data.workspace) targets.push({ ...base, name: "build (workspace)", cargo: { workspace: cwd } });
   }
@@ -378,7 +378,8 @@ function discoverTauri(root: string, dirs: string[], jsRoots: Map<string, JsOwne
       const pkgText = frontend === project ? parentPackage : read(at(frontend, "package.json"));
       const pkg = pkgText === undefined ? {} : json(pkgText);
       const confData = tauriConfig(source, conf);
-      const frontendOutput = observePath(root, native, str(table(confData.build).frontendDist));
+      const buildSection = table(confData.build);
+      const frontendOutput = observePath(root, native, str(buildSection.frontendDist) ?? str(buildSection.distDir));
       const cargo = table(toml(manifest).package);
       const owner = jsRoots.get(frontend);
       const installRoot = owner && "cwd" in owner ? owner.cwd : frontend;
@@ -388,6 +389,15 @@ function discoverTauri(root: string, dirs: string[], jsRoots: Map<string, JsOwne
       const inheritedCli = localCli === undefined ? tauriCliSpec(parent) : undefined;
       const cli = localCli !== undefined ? { owner: frontend, spec: localCli } :
         inheritedCli !== undefined ? { owner: installRoot, spec: inheritedCli } : undefined;
+      const versionHint: 1 | 2 | undefined = cli && /^[\^~]?1(?:\.|$)/u.test(cli.spec.trim())
+        ? 1
+        : cli && /^[\^~]?2(?:\.|$)/u.test(cli.spec.trim())
+          ? 2
+          : (confData.tauri !== undefined || buildSection.distDir !== undefined)
+            ? 1
+            : (confData.app !== undefined || buildSection.frontendDist !== undefined)
+              ? 2
+              : undefined;
       const js = cli ? packageTools(root, frontend, installRoot, pkg, parent, read, owner) : undefined;
       if (cli && !js) throw new Error("无法确认所声明的 Tauri JS CLI 使用 npm 或 pnpm");
       const ownership = cargoWorkspaces.get(native);
@@ -401,7 +411,7 @@ function discoverTauri(root: string, dirs: string[], jsRoots: Map<string, JsOwne
       const declaration = digest(JSON.stringify([conf, manifest, wsText, frontend, pkgText, parentText, js?.declaration, pin]));
       targets.push({ adapter: "tauri", project: native, source, cwd: frontend, name: "build (Debug, no bundle)",
         stamp: digest(JSON.stringify([declaration, js?.stamp])),
-        tauri: { cli, manager: js?.manager, workspace, frontend, declaration }, install: js?.install, requirements: { ...js?.requirements, ...rust }, outputs });
+        tauri: { cli, manager: js?.manager, workspace, frontend, declaration, versionHint }, install: js?.install, requirements: { ...js?.requirements, ...rust }, outputs });
     } catch (error) { notices.push(`${source}：${(error as Error).message}`); }
   }
 }
@@ -465,7 +475,7 @@ export function declaredDirs(root: string, raw: unknown, notices: string[], mana
   if (!Array.isArray(raw)) return [];
   const series = workspacePatterns(raw.slice(0, 64).filter(supportedPattern), manager);
   const { dirs, limited } = scanDeclared(root, series, manager);
-  if (limited) notices.push("项目声明扫描达到上限（深度 4、目录 256、条目 4096）");
+  if (limited) notices.push("项目声明扫描达到上限（深度 6、目录 512、条目 8192）");
   return dirs;
 }
 

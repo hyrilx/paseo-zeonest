@@ -48,17 +48,54 @@ export function javaRelease(home: string) {
 // Limit conclusions to stable Wrapper releases covered by this table.
 const recent = [["9.4.0", 26], ["9.1.0", 25], ["8.14.0", 24], ["8.10.0", 23], ["8.8.0", 22], ["8.5.0", 21], ["8.3.0", 20], ["7.6.0", 19], ["7.5.0", 18], ["7.3.0", 17]] as const;
 
-export function gradleRuntime(distribution: string | undefined, java: string | undefined, override?: string): Runtime {
+export function javaMajorVersion(java: string | undefined): number | undefined {
+  if (!java || /(?:ea|internal)/iu.test(java)) return undefined;
+  const major = Number(/^(?:1\.)?(\d+)(?:[._+]|$)/u.exec(java)?.[1]);
+  return Number.isFinite(major) && major > 0 ? major : undefined;
+}
+
+function androidMinJava(distribution: string | undefined, agpVersion: string | undefined): number {
+  const agpMajor = Number(/^(\d+)\./u.exec(agpVersion ?? "")?.[1]);
+  if (agpMajor >= 8) return 17;
+  if (agpMajor === 7) return 11;
+  if (distribution) {
+    const normalized = distribution.split(".").length === 2 ? `${distribution}.0` : distribution;
+    if (valid(normalized)) {
+      if (gte(normalized, "8.0.0")) return 17;
+      if (gte(normalized, "7.0.0")) return 11;
+    }
+  }
+  return 8;
+}
+
+export function gradleRuntime(
+  distribution: string | undefined,
+  java: string | undefined,
+  override?: string,
+  androidContext?: { agpVersion?: string },
+): Runtime {
   const unknown = (reason: string): Runtime => ({ status: "unknown", reason: `兼容性未确认：${reason}。` });
   if (override) return unknown(override);
-  const major = Number(/^(?:1\.)?(\d+)(?:[._+]|$)/u.exec(java ?? "")?.[1]);
-  if (!major || !java || /(?:ea|internal)/iu.test(java)) return unknown("无法确认启动 Java 的正式版本");
-  if (!distribution) return unknown("无法确认 Gradle 分发版本");
+  const major = javaMajorVersion(java);
+  if (!major || !java) return unknown("无法确认启动 Java 的正式版本");
+  if (!distribution) {
+    if (androidContext) {
+      const agpMin = androidMinJava(undefined, androidContext.agpVersion);
+      if (major < agpMin) {
+        return { status: "incompatible", reason: `Android Gradle Plugin ${androidContext.agpVersion ?? ""} 要求 Java ${agpMin}+；启动 Java ${java} 不在范围内。` };
+      }
+    }
+    return unknown("无法确认 Gradle 分发版本");
+  }
   const version = distribution.split(".").length === 2 ? `${distribution}.0` : distribution;
   const max = valid(version) && lte(version, "9.5.1") && recent.find(([start]) => gte(version, start))?.[1];
   if (!max) return unknown(`Gradle ${distribution} 不在已核对的版本范围内`);
-  const min = gte(version, "9.0.0") ? 17 : 8;
-  const range = `Gradle ${distribution} 的运行 JVM 要求 Java ${min}–${max}`;
+  const gradleMin = gte(version, "9.0.0") ? 17 : 8;
+  const agpMin = androidContext ? androidMinJava(distribution, androidContext.agpVersion) : 8;
+  const min = Math.max(gradleMin, agpMin);
+  const range = agpMin > gradleMin
+    ? `Android Gradle 项目（Gradle ${distribution}${androidContext?.agpVersion ? ` / AGP ${androidContext.agpVersion}` : ""}）要求 Java ${min}–${max}`
+    : `Gradle ${distribution} 的运行 JVM 要求 Java ${min}–${max}`;
   if (major < min || major > max) return { status: "incompatible", reason: `${range}；启动 Java ${java} 不在范围内。` };
   return { status: "compatible", reason: `${range}；启动 Java ${java} 符合此范围。项目构建仍需单独验证。` };
 }

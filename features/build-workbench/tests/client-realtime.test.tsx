@@ -66,9 +66,13 @@ const compiled = await build({
               const component = (name) => React.forwardRef((props, ref) => React.createElement(name, { ...props, ref }, props.children));
               export const Icon = component("Icon");
               export const Loading = component("Loading");
-              export const Modal = component("Modal");
+              const ModalBase = component("Modal");
+              ModalBase.Content = component("ModalContent");
+              export const Modal = ModalBase;
               export const ScrollView = component("ScrollView");
               export const TextInput = component("TextInput");
+              export const copyText = async () => {};
+              export const useToast = () => ({ show() {}, error() {} });
             `,
           };
         });
@@ -160,6 +164,9 @@ function createRpcHarness() {
     if (method === rpc.discover.name) {
       return { targets: [], notices: [], configurations: [] };
     }
+    if (method === rpc.artifactsList.name) {
+      return [];
+    }
     throw new Error(`unexpected rpc call: ${method}`);
   };
 
@@ -247,6 +254,11 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
         removed.push("panel");
       };
     },
+    addCommandCenterItem() {
+      return () => {
+        removed.push("command");
+      };
+    },
     onNotificationOpen(handler: PluginNotificationOpenHandler) {
       handlers.push(handler);
       return () => {
@@ -303,7 +315,7 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
   // Cleanup runs in reverse order, is idempotent, and blocks post-cleanup events.
   stop();
   stop();
-  assert.deepEqual(removed, ["notification", "panel"]);
+  assert.deepEqual(removed, ["notification", "command", "panel"]);
   layoutShouldThrow = false;
   await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-3", runId }));
   assert.equal(layoutOpens.length, 1);
@@ -318,7 +330,7 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
       },
     } as unknown as PluginClientContext),
   );
-  assert.deepEqual(removed, ["notification", "panel", "panel"]);
+  assert.deepEqual(removed, ["notification", "command", "panel", "command", "panel"]);
 });
 
 test("BuildPanel and RunDock use useSubscription for real-time runs, incremental logs, state badges, reconnect, and resets", async (t) => {
@@ -330,6 +342,7 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
   let notificationHandler!: PluginNotificationOpenHandler;
   const stopClient = contribute({
     addWorkspacePanel: () => () => {},
+    addCommandCenterItem: () => () => {},
     onNotificationOpen: (handler: PluginNotificationOpenHandler) => {
       notificationHandler = handler;
       return () => {};
@@ -413,9 +426,16 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
   assert.doesNotMatch(allText(root), /实时输出连接已关闭/u);
   assert.match(allText(root), /退出码 0/u);
 
-  // Switch to artifacts tab and verify streamed artifact is visible.
+  // Switch to artifacts tab in RunDock (the second "产物" tab; first is the left nav tab).
   await act(async () => {
-    findTab(root, "产物")!.props.onPress();
+    const artifactTabs = root.root.findAll(
+      (node) =>
+        typeof node.type === "string" &&
+        (node.type as string) === "Pressable" &&
+        node.props.accessibilityRole === "tab" &&
+        node.findAll((child) => child.children.some((c) => c === "产物")).length > 0,
+    );
+    artifactTabs.at(-1)!.props.onPress();
   });
   assert.match(allText(root), /dist\/app\.js/u);
 
@@ -479,4 +499,216 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
   assert.deepEqual(wsBSub.input, { workspaceId: "ws-b" });
   assert.match(allText(root), /正在连接运行记录/u);
   assert.ok(!harness.invoked.some((c) => c.method === rpc.detail.name), "must not poll rpc.detail");
+});
+
+test("BuildPanel avoids transient warning flashes on target switch/refresh, keeps single toolchain entry, and hides empty common options for npm", async (t) => {
+  const npmTarget: rpc.Target = {
+    adapter: "npm",
+    project: ".",
+    name: "build",
+    source: "package.json",
+    outputs: ["dist"],
+  };
+  const cargoTarget: rpc.Target = {
+    adapter: "cargo",
+    project: "cli",
+    name: "my-cli",
+    source: "cli/Cargo.toml",
+    outputs: [],
+    supportsClean: true,
+  };
+  let resolveTools!: (value: unknown) => void;
+  const subs: ActiveSub[] = [];
+
+  const invoke = async (method: string, input: unknown) => {
+    if (method === rpc.discover.name) {
+      return { targets: [npmTarget, cargoTarget], notices: [], configurations: [] };
+    }
+    if (method === rpc.artifactsList.name) {
+      return [];
+    }
+    if (method === rpc.tools.name) {
+      const target = (input as { target: rpc.TargetKey }).target;
+      if (target.adapter === "cargo") {
+        return new Promise((resolve) => {
+          resolveTools = resolve;
+        });
+      }
+      return {
+        candidates: [{ id: "npm-1", label: "npm", paths: ["/usr/bin/npm"], requirement: "npm", version: "11.0.0" }],
+        requirement: "npm",
+        issues: [],
+        selected: "npm-1",
+      };
+    }
+    if (method === rpc.preview.name) {
+      return {
+        kind: "ready",
+        command: {
+          cwd: ".",
+          argv: ["npm", "run", "build"],
+          source: "package.json",
+          tool: { id: "npm-1", label: "npm", paths: ["/usr/bin/npm"], requirement: "npm", version: "11.0.0" },
+        },
+        fingerprint: "b".repeat(64),
+      };
+    }
+    throw new Error(`unexpected rpc call: ${method}`);
+  };
+
+  const subscribe: PluginSubscribe = (method, input, observer) => {
+    const entry: ActiveSub = {
+      method,
+      input,
+      observer,
+      released: false,
+      resolveReady() {},
+      rejectReady() {},
+      emit(event) { if (!entry.released) observer.event(event); },
+      close(error) { if (!entry.released) observer.closed(error); },
+    };
+    subs.push(entry);
+    const release = () => { entry.released = true; };
+    return Object.assign(release, { ready: Promise.resolve(), release: async () => { entry.released = true; } }) as PluginSubscriptionHandle;
+  };
+
+  const root = await mount(
+    t,
+    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+      <BuildPanel {...panelProps("ws-ui")} />
+    </PluginRpcProvider>,
+  );
+
+  // Flush microtasks for initial discover + tools
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  const initialText = allText(root);
+  // Single toolchain entry: top toolbar pill exists, NO duplicate action-bar "工具链" button
+  assert.ok(findButton(root, "管理工作区工具链"), "top toolbar toolchain pill must exist");
+  assert.equal(findButton(root, "工具链"), undefined, "must not render duplicate 工具链 button in action bar");
+  // npm/pnpm must not show --mode staging or any option picker entry
+  assert.doesNotMatch(initialText, /--mode staging/u);
+  assert.equal(findButton(root, "常用选项"), undefined, "must not show redundant 常用选项 button");
+  assert.equal(findButton(root, "更多 (+2)"), undefined, "npm target with no universal options must not show 更多 chip");
+
+  // Switch to Cargo target whose rpc.tools is still pending — must NOT flash warning banner!
+  const cargoChoice = findButton(root, "my-cli");
+  assert.ok(cargoChoice, "cargo target choice must exist");
+  await act(async () => {
+    cargoChoice.props.onPress();
+    await Promise.resolve();
+  });
+
+  const pendingText = allText(root);
+  assert.doesNotMatch(pendingText, /当前不可执行/u, "switching targets must not flash 当前不可执行 banner");
+  assert.doesNotMatch(pendingText, /正在查找工具链/u, "switching targets must not flash 正在查找工具链 banner");
+
+  // Resolve Cargo tools and verify clean transition (4 quick chips + single 更多 (+2) overflow chip, no duplicate 常用选项 button)
+  await act(async () => {
+    resolveTools({
+      candidates: [{ id: "cargo-1", label: "Cargo", paths: ["/usr/bin/cargo"], requirement: "Cargo", version: "1.85.0" }],
+      requirement: "Cargo",
+      issues: [],
+      selected: "cargo-1",
+    });
+    await Promise.resolve();
+  });
+  assert.equal(findButton(root, "常用选项"), undefined, "must not duplicate 常用选项 button beside input");
+  assert.ok(findButton(root, "更多 (+2)"), "cargo target with >4 options must expose inline 更多 (+2) chip");
+  assert.equal(findButton(root, "工具链"), undefined, "cargo target must not duplicate 工具链 button");
+});
+
+test("ToolchainModal preserves failed check status across refresh and replaces 版本待检查 with 检查失败", async (t) => {
+  const pnpmTarget: rpc.Target = {
+    adapter: "pnpm",
+    project: ".",
+    name: "build",
+    source: "package.json",
+    outputs: ["dist"],
+  };
+  let storedCheckError: string | undefined;
+  let toolsCalls = 0;
+
+  const invoke = async (method: string) => {
+    if (method === rpc.discover.name) return { targets: [pnpmTarget], notices: [], configurations: [] };
+    if (method === rpc.artifactsList.name) return [];
+    if (method === rpc.tools.name) {
+      toolsCalls++;
+      return {
+        candidates: [{
+          id: "pnpm-bad",
+          label: "pnpm · /node → /pnpm",
+          paths: ["/node", "/pnpm"],
+          requirement: "Node · pnpm 11.3.0",
+          checkError: storedCheckError,
+        }],
+        requirement: "Node · pnpm 11.3.0",
+        issues: [],
+        selected: "pnpm-bad",
+      };
+    }
+    if (method === rpc.verify.name) {
+      storedCheckError = "版本不符合要求或声明无法验证：pnpm 12.26.0；需要 pnpm 11.3.0";
+      throw new Error(`Request failed: ${storedCheckError}\nrequestType=plugin.rpc.invoke.request code=handler_error`);
+    }
+    if (method === rpc.preview.name) {
+      return {
+        kind: "ready",
+        command: {
+          cwd: ".",
+          argv: ["pnpm", "run", "build"],
+          source: "package.json",
+          tool: { id: "pnpm-bad", label: "pnpm", paths: ["/pnpm"], requirement: "pnpm" },
+        },
+        fingerprint: "c".repeat(64),
+      };
+    }
+    throw new Error(`unexpected rpc call: ${method}`);
+  };
+
+  const subscribe: PluginSubscribe = (_method, _input, _observer) => {
+    const release = () => {};
+    return Object.assign(release, { ready: Promise.resolve(), release: async () => {} }) as PluginSubscriptionHandle;
+  };
+
+  const root = await mount(
+    t,
+    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+      <BuildPanel {...panelProps("ws-tool-fail")} />
+    </PluginRpcProvider>,
+  );
+
+  // Let initial discover + tools + auto-verify failure + reloadTools settle
+  for (let i = 0; i < 6; i++) {
+    await act(async () => { await Promise.resolve(); });
+  }
+
+  // Open Toolchain Modal
+  await act(async () => {
+    findButton(root, "管理工作区工具链")!.props.onPress();
+  });
+
+  const beforeRefresh = allText(root);
+  assert.match(beforeRefresh, /工具检查失败/u);
+  assert.match(beforeRefresh, /版本不符合要求或声明无法验证：pnpm 12\.26\.0/u);
+  assert.doesNotMatch(beforeRefresh, /requestType=plugin\.rpc/u, "RPC transport boilerplate must be stripped");
+  assert.doesNotMatch(beforeRefresh, /版本待检查/u, "failed candidate must not display 版本待检查");
+  assert.match(beforeRefresh, /检查失败/u, "failed candidate must display 检查失败");
+
+  // Click 刷新 in Toolchain Modal — error banner and candidate failure state must persist!
+  const callsBeforeRefresh = toolsCalls;
+  await act(async () => {
+    findButton(root, "刷新")!.props.onPress();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.ok(toolsCalls > callsBeforeRefresh, "refresh must reload tools from server");
+
+  const afterRefresh = allText(root);
+  assert.match(afterRefresh, /工具检查失败/u, "error banner must stay visible after refresh");
+  assert.match(afterRefresh, /版本不符合要求或声明无法验证：pnpm 12\.26\.0/u);
+  assert.doesNotMatch(afterRefresh, /版本待检查/u, "failed candidate must still not revert to 版本待检查 after refresh");
 });

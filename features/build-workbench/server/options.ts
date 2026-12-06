@@ -77,6 +77,13 @@ export function gradleOptions(args: string[], probe: boolean) {
   });
   const reserved = /^(?:org\.gradle\.(?:daemon|native)(?:\.|$)|org\.gradle\.java\.home$|gradle\.user\.home$)/u;
   const flagsByPhase: Record<string, Rule> = probe ? {} : { "--tests": value, "--args": value, "--rerun": true };
+  // Diagnostic & execution flags do not alter which tasks exist; keep them out of probe context matching.
+  const nonStructural = new Set([
+    "--offline", "--refresh-dependencies", "--parallel", "--no-parallel", "--build-cache", "--no-build-cache",
+    "--configuration-cache", "--no-configuration-cache", "--continue", "--rerun-tasks",
+    "--stacktrace", "--full-stacktrace", "--info", "--debug", "--warn", "--quiet", "-s", "-i", "-q",
+    "--warning-mode", "--max-workers", "--exclude-task", "-x", "--tests", "--args", "--rerun",
+  ]);
   const context: string[] = [];
   parse(forwarded, {
     ...flags("--offline", "--refresh-dependencies", "--parallel", "--no-parallel", "--build-cache", "--no-build-cache",
@@ -88,7 +95,7 @@ export function gradleOptions(args: string[], probe: boolean) {
     const name = /^-[PD]([\w][\w.-]*)(?:=.*)?$/su.exec(arg)?.[1];
     return !!name && !reserved.test(name);
   }, (name, tokens) => {
-    if (!Object.hasOwn(flagsByPhase, name)) context.push(...tokens);
+    if (!nonStructural.has(name) && !Object.hasOwn(flagsByPhase, name)) context.push(...tokens);
   });
   return { forwarded, filter, context };
 }
@@ -102,7 +109,16 @@ export function cmakeOptions(args: string[], probe: boolean) {
 
 export function xcodeOptions(args: string[], probe: boolean) {
   if (probe) return parse(args, flags("-quiet", "-verbose"));
-  return parse(args, { ...flags("-parallelizeTargets", "-showBuildTimingSummary", "-quiet", "-verbose"), "-configuration": mode, "-arch": identifier, "-jobs": integer }, (arg) => {
+  const safeSdk = (s: string) => /^(?:iphonesimulator|macosx|appletvsimulator|watchsimulator|xrsimulator)$/u.test(s);
+  const safeDestination = (s: string) => /^[\w =,.:/+()-]{1,160}$/u.test(s);
+  return parse(args, {
+    ...flags("-parallelizeTargets", "-showBuildTimingSummary", "-quiet", "-verbose"),
+    "-configuration": mode,
+    "-arch": identifier,
+    "-jobs": integer,
+    "-sdk": safeSdk,
+    "-destination": safeDestination,
+  }, (arg) => {
     const setting = /^([A-Z_][A-Z_0-9]*)=.*$/u.exec(arg)?.[1];
     return !!setting && !/^(?:CODE_SIGN|EXPANDED_CODE_SIGN|PROVISIONING|DEVELOPMENT_TEAM$|SDKROOT$|CONFIGURATION$|ACTION$|PLATFORM_NAME$|SYMROOT$|OBJROOT$|BUILD_DIR$|TARGET_BUILD_DIR$)/u.test(setting);
   });

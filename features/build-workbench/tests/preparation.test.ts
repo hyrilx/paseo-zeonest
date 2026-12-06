@@ -104,7 +104,7 @@ else if (args[0] === 'ci' || args[0] === 'install') {
     [failure, fail.value.run.id, "fail"], [stall, halted.value.run.id, "stall"],
   ] as const) {
     assert.ok(reopened.preview(workspace, config).command.preparation, "ordinary Run also rechecks the partial install");
-    const changed = reopened.retry(workspace, id);
+    const changed = reopened.retry(workspace, id, undefined, true);
     assert.equal(changed.kind, "changed");
     assert.ok(changed.command.preparation?.length);
     rmSync(join(workspace.root, "projects/group", marker));

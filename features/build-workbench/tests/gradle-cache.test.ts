@@ -45,7 +45,7 @@ if (process.argv.includes('tasks')) {
   if (process.argv.includes('--parallel')) console.log('module:assembleParallel');
 } else {
   if (process.argv.includes(':module:assembleParallel') && !process.argv.includes('--parallel')) process.exit(90);
-  if (process.argv.includes(':module:assembleParallel')) setTimeout(() => {}, 250);
+  if (process.argv.includes(':module:assembleProd') || process.argv.includes(':module:assembleParallel')) setTimeout(() => {}, 250);
   console.log('built');
 }
 `, true);
@@ -118,13 +118,14 @@ test("Gradle shares canonical project results independently of workspace history
   assert.throws(() => w.preview(peer, { ...matched, tool: configuration(w, peer, key(name), [property], 1).tool }), /未确认此目标/u);
   assert.throws(() => w.start(peer, matched, w.preview(peer, matched).fingerprint), /请先检查/u);
   const build = { ...c, target: key(name, "java") };
-  for (let i = 0; i < 24; i++) await execute(w, author, build);
-  assert.equal(w.list(author).length, 24);
+  for (let i = 0; i < 40; i++) await execute(w, author, build);
+  assert.equal(w.list(author).length, 40);
   assert.throws(() => w.detail(author, first.id, 0), /当前工作区没有/u);
   assert.equal(count(), ".");
-  const [cacheFile] = readdirSync(join(store, "gradle-tasks"));
-  assert.ok(cacheFile && cacheFile.endsWith(".json"));
-  const data = readFileSync(join(store, "gradle-tasks", cacheFile), "utf8");
+  const cacheFiles = readdirSync(join(store, "gradle-tasks")).filter((f) => f.endsWith(".json"));
+  assert.ok(cacheFiles.length >= 1);
+  const sharedFile = cacheFiles.find((f) => f.startsWith("shared-")) ?? cacheFiles[0]!;
+  const data = readFileSync(join(store, "gradle-tasks", sharedFile), "utf8");
   assert.ok(data.includes(name));
   assert.ok(!data.includes(first.id) && !data.includes("仅原工作区") && !data.includes(property));
   await w.close();
@@ -203,8 +204,8 @@ test("Gradle cache revalidates declarations, distribution, Java, and effective G
   }
 });
 
-test("untrackable Gradle declarations keep a one-use result scoped to the workspace session", { skip: process.platform === "win32" }, async (t) => {
-  const { root, store, project, put, open } = fixture(t);
+test("complex Gradle declarations persist across builds and restarts for the owning workspace and flag staleness on edits", { skip: process.platform === "win32" }, async (t) => {
+  const { root, project, put, open } = fixture(t);
   const directory = join(root, "checkout");
   project(directory, 'dependencyResolutionManagement { versionCatalogs { create("variants") { from(files("variants.toml")) } } }\n');
   put(join(directory, "variants.toml"), '[versions]\nflavor="Blue"\n');
@@ -216,17 +217,23 @@ test("untrackable Gradle declarations keep a one-use result scoped to the worksp
   await w.verify(workspace, c);
   await execute(w, workspace, c);
   assert.ok(found(w, workspace, name));
-  assert.equal(found(w, peer, name), undefined);
-  assert.equal(existsSync(join(store, "gradle-tasks")), false);
+  assert.equal(found(w, peer, name), undefined, "untrackable builds stay isolated to the owning workspace");
+  // Multiple consecutive builds keep the persisted sync result without forcing re-probe
   await execute(w, workspace, { ...c, target: key(name) });
-  assert.equal(found(w, workspace, name), undefined);
-  await execute(w, workspace, c);
-  put(join(directory, "variants.toml"), '[versions]\nflavor="Green"\n');
+  assert.ok(found(w, workspace, name));
+  await execute(w, workspace, { ...c, target: key(name) });
+  assert.ok(found(w, workspace, name));
+  // Survives restart and marks stale when build inputs change
   await w.close();
-  assert.equal(found(open(), workspace, name), undefined);
+  const reopened = open();
+  assert.ok(found(reopened, workspace, name));
+  assert.equal(found(reopened, workspace, name)?.gradleSync?.stale, false);
+  put(join(directory, "variants.toml"), '[versions]\nflavor="Green"\n');
+  assert.equal(found(reopened, workspace, name)?.gradleSync?.stale, true);
+  assert.equal(found(reopened, peer, name), undefined);
 });
 
-test("coexisting Groovy and Kotlin settings invalidate a shared result and produce only a one-use result", { skip: process.platform === "win32" }, async (t) => {
+test("coexisting Groovy and Kotlin settings invalidate shared cache while preserving workspace-owned persistence", { skip: process.platform === "win32" }, async (t) => {
   const { root, project, put, open } = fixture(t);
   const directory = join(root, "checkout");
   project(directory);
@@ -245,26 +252,27 @@ test("coexisting Groovy and Kotlin settings invalidate a shared result and produ
   assert.ok(found(w, author, name));
   assert.equal(found(w, peer, name), undefined);
   await execute(w, author, { ...c, target: key(name) });
-  assert.equal(found(w, author, name), undefined);
+  assert.ok(found(w, author, name), "owning workspace retains synced tasks across builds");
 });
 
-test("Gradle uses ordered global args at submit and dequeue; old cache does not export raw options", { skip: process.platform === "win32" }, async (t) => {
+test("Gradle allows diagnostic flags without re-probe while keeping structural context and ignoring legacy cache files", { skip: process.platform === "win32" }, async (t) => {
   const { root, store, project, open, put } = fixture(t);
   const directory = join(root, "checkout");
   project(directory);
   const author = { id: "writer", root: directory };
   const peer = { ...author, id: "reader" };
-  const name = ":module:assembleParallel";
-  const options = ["--offline", "--parallel", "--max-workers", "2"];
+  const name = ":module:assembleProd";
+  const options = ["--offline", "-Pchannel=staging", "--max-workers", "2"];
   const w = open();
-  const c = configuration(w, author, probe(), [...options, "--workbench-task-filter=Parallel"]);
+  const c = configuration(w, author, probe(), [...options, "--workbench-task-filter=Prod"]);
   await w.verify(author, c);
   await execute(w, author, c);
   const peerConfig = configuration(w, peer, key(name), options);
   await w.verify(peer, peerConfig);
   assert.ok(found(w, peer, name));
+  // Missing structural -Pchannel=staging is still rejected, while non-structural --parallel/-x/--stacktrace/--offline are freely allowed
   assert.throws(() => w.preview(peer, { ...peerConfig, options: ["--offline", "--max-workers", "2"] }), /未确认此目标/u);
-  assert.throws(() => w.preview(peer, { ...peerConfig, options: ["--parallel", "--offline", "--max-workers", "2"] }), /未确认此目标/u);
+  assert.ok(w.preview(peer, { ...peerConfig, options: ["-Pchannel=staging", "--parallel", "-x", "test", "--stacktrace", "--info"] }).command.argv.includes(name));
   const withTaskOption = { ...peerConfig, options: [...options, "--rerun"] };
   const start = (config: Configuration) => {
     const reply = w.start(peer, config, w.preview(peer, config).fingerprint);
@@ -279,7 +287,7 @@ test("Gradle uses ordered global args at submit and dequeue; old cache does not 
   assert.notEqual(w.detail(peer, queued.id, 0).run.status, "success");
   assert.ok(!w.detail(peer, queued.id, 0).rows.some(({ text }) => text === "built"));
   await w.close();
-  const file = join(store, "gradle-tasks", digest(directory) + ".json");
+  const file = join(store, "gradle-tasks", `shared-${digest(directory)}.json`);
   const old = JSON.parse(readFileSync(file, "utf8")) as { version: number; results: Array<Record<string, unknown>> };
   old.version = 1;
   old.results[0]!.options = ["-Pkey=legacy-private-value", "-Dsecret=legacy-private-value"];

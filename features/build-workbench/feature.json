@@ -1,11 +1,12 @@
 {
   "id": "build-workbench",
   "name": "工作台：构建",
-  "description": "在工作区发现构建目标、选择工具链，并查看独立的运行输出和产物。",
-  "version": "0.3.0",
+  "description": "在工作区发现并构建 Android、Gradle、Cargo、CMake、Tauri、npm/pnpm 与 Xcode 项目，支持模块/变体直选、持久同步、产物记忆与一键复用。",
+  "version": "0.4.0",
   "tags": [
     "workspace",
-    "build"
+    "build",
+    "android"
   ],
   "author": "hyrilx"
 }
