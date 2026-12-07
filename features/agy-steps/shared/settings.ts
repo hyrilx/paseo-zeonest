@@ -7,9 +7,9 @@ export const pillStyleOptions = [
 ] as const;
 
 export const timelineModeOptions = [
-  { value: "compact", label: "折叠为步骤摘要行（可展开查看，推荐）" },
+  { value: "raw", label: "保留原生工具调用展示（默认）" },
+  { value: "compact", label: "折叠为步骤摘要行（可展开查看）" },
   { value: "hide", label: "在时间线中隐藏（仅保留输入框上方列表）" },
-  { value: "raw", label: "保留原生工具调用展示" },
 ] as const;
 
 export const providerScopeOptions = [
@@ -20,7 +20,7 @@ export const providerScopeOptions = [
 export const preferencesSchema = z.object({
   pillStyle: z.enum(["progress-and-current", "compact"]).default("compact"),
   hideWhenAllDone: z.boolean().default(false),
-  timelineMode: z.enum(["compact", "hide", "raw"]).default("compact"),
+  timelineMode: z.enum(["compact", "hide", "raw"]).default("raw"),
   providerScope: z.enum(["antigravity", "all"]).default("antigravity"),
 });
 

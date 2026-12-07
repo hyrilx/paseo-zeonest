@@ -19,7 +19,7 @@ test("settings schema parses empty object with sensible defaults", () => {
   assert.deepEqual(defaults, {
     pillStyle: "compact",
     hideWhenAllDone: false,
-    timelineMode: "compact",
+    timelineMode: "raw",
     providerScope: "antigravity",
   });
   assert.equal(preferences.id, "agy-steps-preferences");

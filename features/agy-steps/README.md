@@ -8,7 +8,7 @@
 - **实时原位更新**：点击胶囊打开 Paseo 原生浮层（compact 布局自动呈现为底部面板），展示总体状态、分段进度条、各状态统计与完整步骤清单。保持浮层打开期间，新的 `update_steps` 调用会原位刷新胶囊与清单，不会关闭浮层或重建胶囊。
 - **完整支持五种步骤状态**：支持 Antigravity `update_steps` 的 `pending`（待处理）、`in_progress`（进行中，支持多步骤并行进行中）、`done`（已完成）、`skipped`（已跳过）和 `failed`（失败）；也兼容将 `completed` 规范化为 `done`。失败或取消的工具调用不会覆盖已有有效清单。
 - **一键复制 Markdown**：浮层底部提供「复制清单」，按当前状态导出 Markdown 任务清单到剪贴板。
-- **时间线步骤摘要整理**：默认通过 Paseo 原生 `addTimelineTransformer` / `addTimelineRenderer` 将聊天时间线中原始的 `update_steps` 工具调用折叠为与原生 `tool-call-badge` 左边缘、字号、图标尺寸和展开卡片一致的单行「步骤清单」摘要；可在配置中切换为「在时间线中隐藏」或「保留原生工具调用」。失败/取消的工具调用始终保留原生错误展示。
+- **时间线步骤摘要整理（默认关闭）**：默认保留 Paseo 原生 `update_steps` 工具调用展示（不注册时间线转换器），以保持原生连续工具行的紧凑行距；也可在配置中按需切换为折叠摘要行（对齐原生左边缘、12px 图标与展开卡片样式）或在时间线中隐藏。失败/取消的工具调用始终保留原生错误展示。
 - **历史回填与回退同步**：连接会话时从 canonical 时间线尾部向前查找最近一次有效 `update_steps` 快照并合并缓冲的实时事件；处理重连（`subscription_restored`）、历史替换（`replacement`）与对话回退（`rewind`），确保回退后不会残留已撤销步骤。
 
 ## 开关与配置
@@ -21,7 +21,7 @@
 | --- | --- | --- |
 | `pillStyle` | `compact` | 胶囊显示格式：`compact`（仅显示进度，如 `任务 2/5`）或 `progress-and-current`（进度 + 当前步骤） |
 | `hideWhenAllDone` | `false` | 所有步骤均为已完成/已跳过且无失败时自动隐藏胶囊；默认保留便于随时回顾 |
-| `timelineMode` | `compact` | 时间线展示模式：`compact`（折叠摘要行，默认）、`hide`（隐藏）或 `raw`（保留原生工具调用） |
+| `timelineMode` | `raw` | 时间线展示模式：`raw`（保留原生工具调用，默认）、`compact`（折叠摘要行）或 `hide`（隐藏） |
 | `providerScope` | `antigravity` | 会话匹配范围：`antigravity`（匹配 `antigravity`、`agy` 及其派生命名）或 `all`（所有调用 `update_steps` 的会话） |
 
 配置页复用 `kit/client` 的草稿与冲突保护能力，支持保存、放弃修改、草稿恢复默认、重新读取及损坏文档重置；并发修改冲突时保留本地草稿，不静默覆盖远端较新版本。

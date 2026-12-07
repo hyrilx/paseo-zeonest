@@ -59,7 +59,7 @@ test("only watches antigravity/agy agents by default, backfills latest steps, an
   assert.equal(host.pills[0]!.removed, 1);
   assert.equal(host.directoryReleases, 1);
   assert.equal(host.unobserves, 1);
-  assert.equal(host.transformers.at(-1)!.removed, 1);
+  assert.equal(host.transformers.length, 0);
   assert.equal(host.renderers[0]!.removed, 1);
 });
 
@@ -196,7 +196,19 @@ test("preferences control hideWhenAllDone, pillStyle, providerScope, and timelin
   assert.equal(host.pills.length, 1);
   assert.equal(host.pills[0]!.label, "任务 3/3");
 
-  // Default timelineMode === "compact" registers transformer producing plugin item.
+  // Default timelineMode === "raw" does not register any timeline transformer.
+  assert.equal(host.transformers.length, 0);
+
+  // Switch preferences to compact timeline mode -> registers transformer producing plugin item.
+  currentPrefs = preferencesSchema.parse({
+    pillStyle: "compact",
+    hideWhenAllDone: false,
+    timelineMode: "compact",
+    providerScope: "antigravity",
+  });
+  host.pills[0]!.reloadPreferences();
+  await flush();
+
   assert.equal(host.transformers.length, 1);
   const compactResult = host.transformers[0]!.contribution.transform({
     item: stepsToolItem(sampleSteps) as never,
@@ -236,7 +248,7 @@ test("preferences control hideWhenAllDone, pillStyle, providerScope, and timelin
   });
   assert.equal(failedResult, undefined);
 
-  // Switching to "raw" removes the active transformer cleanly.
+  // Switching back to "raw" removes the active transformer cleanly.
   currentPrefs = preferencesSchema.parse({
     pillStyle: "compact",
     hideWhenAllDone: false,
