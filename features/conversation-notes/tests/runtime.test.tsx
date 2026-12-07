@@ -146,7 +146,9 @@ test("native pills show todo counts, inline recovery banner, composer insert, si
   type Observer = Parameters<NonNullable<Directory["subscription"]>["subscribe"]>[0];
   insertedTexts.length = 0;
   const registered = new Map<string, Pill>();
-  const commands: PluginCommandCenterItemContribution[] = [];
+  const actions: Array<{ id: string; context: string; title: unknown; icon?: unknown; run?: (ctx: any) => void | Promise<void> }> = [];
+  const keybindings: Array<{ action: string; combo: string }> = [];
+  const commands: Array<PluginCommandCenterItemContribution | { id: string; action: string; keywords?: readonly string[] }> = [];
   let registeredPanel: PluginAgentPanelContribution | undefined;
   const openedLayouts: unknown[] = [];
   const reads: string[] = [];
@@ -194,7 +196,9 @@ test("native pills show todo counts, inline recovery banner, composer insert, si
     addScreen: () => () => {},
     addSidebarHeaderItem: () => () => {},
     addAgentPanel: (panel: PluginAgentPanelContribution) => { registeredPanel = panel; return () => {}; },
-    addCommandCenterItem: (item: PluginCommandCenterItemContribution) => { commands.push(item); return () => {}; },
+    addAction: (action: { id: string; context: string; title: unknown; icon?: unknown; run?: (ctx: any) => void | Promise<void> }) => { actions.push(action); return () => {}; },
+    addKeybinding: (binding: { action: string; combo: string }) => { keybindings.push(binding); return () => {}; },
+    addCommandCenterItem: (item: PluginCommandCenterItemContribution | { id: string; action: string; keywords?: readonly string[] }) => { commands.push(item); return () => {}; },
     workspaceLayout: (workspaceId: string) => ({
       open: (target: unknown, options: unknown) => {
         openedLayouts.push({ workspaceId, target, options });
@@ -213,6 +217,8 @@ test("native pills show todo counts, inline recovery banner, composer insert, si
   assert.deepEqual([...registered.keys()], ["a", "b"]);
   assert.equal(registeredPanel?.id, agentPanelId);
   assert.equal(commands.length, 4);
+  assert.ok(actions.some((action) => action.id === "notes.panel" && action.context === "agent"));
+  assert.ok(keybindings.some((binding) => binding.action === "notes.panel" && binding.combo === "Mod+Alt+N"));
   assert.deepEqual(reads, [], "presence does not read note bodies into the client");
   assert.equal(preferencesReads, 0, "closed pills do not fetch settings");
 
@@ -329,27 +335,43 @@ test("native pills show todo counts, inline recovery banner, composer insert, si
   assert.equal(textbox().props.style[2].fontSize, 16.5);
   assert.equal(root.root.findAll((node) => node.props.accessibilityRole === "toolbar").length, 0);
 
-  // Agent Side Panel reports clean state initially, then unsaved draft state to tab.setModified on edit.
+  // Agent Side Panel reports clean state initially, then unsaved draft state to tab.setModified on edit,
+  // and reflects open todos in tab.setTitle.
   const modifiedStates: boolean[] = [];
+  const panelTitles: Array<string | null> = [];
   let sidePanel!: ReactTestRenderer;
   const SideComponent = registeredPanel!.Component;
+  assert.equal(registeredPanel?.minWidth, 320);
   await act(async () => {
     sidePanel = create(createElement(SideComponent, {
       ...wideProps,
       context: "agent",
       params: { agentId: "a" },
       revision: 1,
-      tab: { id: "tab-1", state: undefined, setState() {}, setModified: (v: boolean) => modifiedStates.push(v) },
+      openScreen() {},
+      tab: {
+        id: "tab-1",
+        state: undefined,
+        setState() {},
+        setModified: (v: boolean) => modifiedStates.push(v),
+        setTitle: (title: string | null) => panelTitles.push(title),
+      },
     }));
   });
   assert.equal(modifiedStates.at(-1), false);
+  assert.equal(panelTitles.at(-1), null);
   await act(async () => {
     sidePanel.root.find((node) => node.type === ("Pressable" as never) && node.props.accessibilityRole === "tab" && node.props.accessibilityLabel === "编辑").props.onPress();
   });
   await act(async () => {
+    sidePanel.root.findByType("TextInput" as never).props.onChangeText("# A\n\n**记录**\n- [ ] 新待办");
+  });
+  assert.equal(panelTitles.at(-1), "会话笔记 (1 待办)");
+  await act(async () => {
     sidePanel.root.findByType("TextInput" as never).props.onChangeText("# A\n\n**记录**\n- [x] 查资料\n补充");
   });
   assert.equal(modifiedStates.at(-1), true);
+  assert.equal(panelTitles.at(-1), null);
   await act(async () => { sidePanel.unmount(); });
 
   await act(async () => { mounted = false; root.unmount(); observer.snapshot(entries("b") as Parameters<Observer["snapshot"]>[0]); });
@@ -448,7 +470,7 @@ test("hub provides wide master-detail workspace with split preview, filters, ful
 
     const navigation = { openAgent: (input: unknown) => routes.push(input), openWorkspace() {} };
     await act(async () => {
-      page = create(createElement(screen.Component, { ...wideProps, params: {}, navigation }));
+      page = create(createElement(screen.Component, { ...wideProps, params: {}, navigation, openScreen(input) { routes.push(input); } }));
     });
 
     const button = (label: string) => page.root.find((node) => node.type === ("Pressable" as never) && node.props.accessibilityLabel === label);
@@ -487,7 +509,7 @@ test("hub provides wide master-detail workspace with split preview, filters, ful
 
     // Compact layout renders segmented Global / Sessions tabs and transitions to full detail.
     await act(async () => {
-      page.update(createElement(screen.Component, { ...compactProps, params: {}, navigation }));
+      page.update(createElement(screen.Component, { ...compactProps, params: {}, navigation, openScreen(input) { routes.push(input); } }));
     });
     await act(async () => { button("会话笔记").props.onPress(); });
     assert.ok(button("笔记：设计讨论"));

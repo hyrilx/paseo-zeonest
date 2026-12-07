@@ -22,9 +22,11 @@ for (const compact of [false, true]) for (const light of [false, true]) {
     const content = strings(root);
     for (const expected of ["4 轮 9 步", "模型用时", "≈ 1.5 秒", "工具调用用时", "≈ 2.3 秒", "首 token 平均（TTFT）", "≈ 0.6 秒", "输出平均速度（TPS）", "≈ 208 tok/s", "工具调用次数", "12 次", theme.colors.foreground, theme.colors.foregroundMuted]) assert.ok(content.includes(expected), expected);
     const style = root.root.findAll((node) => String(node.type) === "View")[0]!.props.style;
-    assert.equal(style.width, compact ? undefined : 300);
-    for (const key of ["padding", "paddingHorizontal", "paddingVertical", "backgroundColor", "borderRadius", "borderWidth"]) assert.equal(style[key], undefined, key);
-    for (const unwanted of ["统计口径", "本次连接", "—", "ScrollView", "Pressable", "首块", "token 仅估算"]) assert.ok(!content.includes(unwanted), unwanted);
+    assert.equal(style.width, compact ? undefined : 320);
+    assert.equal(style.flex, 1);
+    for (const key of ["backgroundColor", "borderRadius", "borderWidth"]) assert.equal(style[key], undefined, key);
+    assert.ok(content.includes("ScrollView"), "popover body must render inside ScrollView");
+    for (const unwanted of ["统计口径", "本次连接", "—", "Pressable", "首块", "token 仅估算"]) assert.ok(!content.includes(unwanted), unwanted);
     await act(async () => source.set({ ...source.get(), tools: 13 }));
     assert.match(strings(root), /13 次/);
   });

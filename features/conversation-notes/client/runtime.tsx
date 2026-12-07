@@ -9,9 +9,11 @@ import type { SessionNote } from "./note";
 import { NotesPanel } from "./panel";
 
 export const agentPanelId = "conversation-notes-agent-panel";
+export const openPanelActionId = "notes.panel";
+export const openPanelKeybinding = "Mod+Alt+N";
 
 type Client = Pick<PluginClientContext, "paseo" | "addComposerPill" | "rpc" | "addScreen" | "addSidebarHeaderItem"> &
-  Partial<Pick<PluginClientContext, "addAgentPanel" | "addCommandCenterItem" | "openScreen" | "openSettings" | "workspaceLayout" | "subscribe">>;
+  Partial<Pick<PluginClientContext, "addAction" | "addKeybinding" | "addAgentPanel" | "addCommandCenterItem" | "openScreen" | "openSettings" | "workspaceLayout" | "subscribe">>;
 type Registration = ReturnType<Client["addComposerPill"]>;
 type Directory = Awaited<ReturnType<Client["paseo"]["agents"]["list"]>>;
 type Session = Directory["entries"][number]["agent"];
@@ -29,41 +31,47 @@ function AgentNotesSidePanel({
   theme,
   layout,
   tab,
+  openScreen,
   library,
   onOpenHub,
 }: PluginAgentPanelProps & { library: NoteLibrary; onOpenHub?: (sessionId: string) => void }) {
   const sessionId = params.agentId;
   const [note] = useState(() => library.get(sessionId));
   const state = useSyncExternalStore(note.subscribe, note.get, note.get);
+  const { setModified, setTitle } = tab;
+  const openTodos = Math.max(0, state.todoTotal - state.todoDone);
+  const openHub = onOpenHub ?? ((id: string) => openScreen({ screenId: hubScreenId, params: { sessionId: id } }));
 
   useEffect(() => {
-    tab.setModified(state.hasDraft);
-  }, [tab, state.hasDraft]);
+    setModified(state.hasDraft);
+  }, [setModified, state.hasDraft]);
+
+  useEffect(() => {
+    setTitle(openTodos > 0 ? `会话笔记 (${openTodos} 待办)` : null);
+  }, [setTitle, openTodos]);
 
   return (
     <View testID="conversation-notes-side-panel" style={[panelStyles.root, { backgroundColor: theme.colors.surface0 }]}>
-      {onOpenHub && (
-        <View style={panelStyles.bar}>
-          <Text style={[panelStyles.caption, { color: theme.colors.foregroundMuted }]}>
-            与对话框「笔记」实时同步
-          </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="在笔记中心打开"
-            onPress={() => onOpenHub(sessionId)}
-            style={({ pressed }) => [
-              panelStyles.link,
-              {
-                borderColor: theme.colors.border,
-                backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-              },
-            ]}
-          >
-            <Icon name="NotebookPen" size={13} color={theme.colors.foregroundMuted} />
-            <Text style={[panelStyles.caption, { color: theme.colors.foreground }]}>笔记中心</Text>
-          </Pressable>
-        </View>
-      )}
+      <View style={panelStyles.bar}>
+        <Text style={[panelStyles.caption, { color: theme.colors.foregroundMuted }]}>
+          与对话框「笔记」实时同步
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="在笔记中心打开"
+          onPress={() => openHub(sessionId)}
+          style={({ pressed }) => [
+            panelStyles.link,
+            {
+              borderColor: theme.colors.border,
+              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+            },
+          ]}
+        >
+          <Icon name="NotebookPen" size={13} color={theme.colors.foregroundMuted} />
+          <Text style={[panelStyles.caption, { color: theme.colors.foreground }]}>笔记中心</Text>
+        </Pressable>
+      </View>
       <NotesPanel
         key={sessionId}
         theme={theme}
@@ -112,11 +120,11 @@ export function startNotes(client: Client) {
         title: "会话笔记",
         icon: "NotebookPen",
         locations: ["workspace", "explorer"],
+        minWidth: 320,
         Component: (props) => (
           <AgentNotesSidePanel
             {...props}
             library={library}
-            onOpenHub={client.openScreen ? (sessionId) => client.openScreen!({ screenId: hubScreenId, params: { sessionId } }) : undefined}
           />
         ),
       }),
@@ -161,28 +169,63 @@ export function startNotes(client: Client) {
       }),
     );
     if (client.addAgentPanel) {
-      cleanups.push(
-        client.addCommandCenterItem({
-          id: "conversation-notes-open-panel",
-          title: "会话笔记：在侧栏打开当前会话笔记",
-          icon: "PanelRightOpen",
-          context: "agent",
-          keywords: ["notes", "panel", "侧栏", "会话笔记"],
-          onSelect({ agent, workspaceLayout }) {
-            try {
-              workspaceLayout.open(
-                { panelId: agentPanelId, params: { agentId: agent.id } },
-                { placement: { type: "beside" } },
-              );
-            } catch {
-              workspaceLayout.open(
-                { panelId: agentPanelId, params: { agentId: agent.id } },
-                { placement: { type: "explorer" } },
-              );
-            }
-          },
-        }),
-      );
+      const openAgentNotesPanel = ({
+        agent,
+        workspaceLayout,
+      }: {
+        agent: { id: string };
+        workspaceLayout: ReturnType<PluginClientContext["workspaceLayout"]>;
+      }) => {
+        try {
+          workspaceLayout.open(
+            { panelId: agentPanelId, params: { agentId: agent.id } },
+            { placement: { type: "beside" } },
+          );
+        } catch {
+          workspaceLayout.open(
+            { panelId: agentPanelId, params: { agentId: agent.id } },
+            { placement: { type: "explorer" } },
+          );
+        }
+      };
+
+      if (client.addAction) {
+        cleanups.push(
+          client.addAction({
+            id: openPanelActionId,
+            title: "会话笔记：在侧栏打开当前会话笔记",
+            icon: "PanelRightOpen",
+            context: "agent",
+            run: openAgentNotesPanel,
+          }),
+        );
+        if (client.addKeybinding) {
+          cleanups.push(
+            client.addKeybinding({
+              action: openPanelActionId,
+              combo: openPanelKeybinding,
+            }),
+          );
+        }
+        cleanups.push(
+          client.addCommandCenterItem({
+            id: "conversation-notes-open-panel",
+            action: openPanelActionId,
+            keywords: ["notes", "panel", "侧栏", "会话笔记"],
+          }),
+        );
+      } else {
+        cleanups.push(
+          client.addCommandCenterItem({
+            id: "conversation-notes-open-panel",
+            title: "会话笔记：在侧栏打开当前会话笔记",
+            icon: "PanelRightOpen",
+            context: "agent",
+            keywords: ["notes", "panel", "侧栏", "会话笔记"],
+            onSelect: openAgentNotesPanel,
+          }),
+        );
+      }
     }
   }
 

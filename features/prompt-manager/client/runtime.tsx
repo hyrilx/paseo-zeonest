@@ -12,6 +12,8 @@ import { createPromptLibrary, type PromptLibrary } from "./library";
 
 export const PROMPT_MANAGER_SCREEN_ID = "prompt-manager-hub";
 export const PROMPT_MANAGER_SIDEBAR_ID = "prompt-manager-sidebar";
+export const PROMPT_MANAGER_INSERT_ACTION_ID = "prompt.insert";
+export const PROMPT_MANAGER_INSERT_KEYBINDING = "Mod+Alt+P";
 export const PROMPT_MANAGER_INSERT_COMMAND_ID = "prompt-manager-insert";
 export const PROMPT_MANAGER_OPEN_COMMAND_ID = "prompt-manager-open";
 
@@ -48,7 +50,8 @@ function PromptSidebarItem({
 type PromptClient = Pick<
   PluginClientContext,
   "rpc" | "addScreen" | "addSidebarHeaderItem" | "addCommandCenterItem" | "openScreen"
->;
+> &
+  Partial<Pick<PluginClientContext, "addAction" | "addKeybinding">>;
 
 export function startPromptManager(client: PromptClient) {
   const library = createPromptLibrary(client);
@@ -75,30 +78,62 @@ export function startPromptManager(client: PromptClient) {
       }),
     );
 
-    cleanups.push(
-      client.addCommandCenterItem({
-        id: PROMPT_MANAGER_INSERT_COMMAND_ID,
-        title: "Prompt：插入 Prompt",
-        icon: "Sparkles",
-        keywords: ["prompt", "提示词", "模板", "插入", "insert", "template"],
-        context: "global",
-        onSelect(context) {
-          let capturedComposer: PluginComposer | null = null;
-          try {
-            capturedComposer = context.composers?.({ focused: true })[0] ?? null;
-          } catch {
-            capturedComposer = null;
-          }
-          const openedInPlace = library.openApplyModal({ composer: capturedComposer });
-          if (!openedInPlace) {
-            context.openScreen({
-              screenId: PROMPT_MANAGER_SCREEN_ID,
-              params: { modal: "apply", ts: String(Date.now()) },
-            });
-          }
-        },
-      }),
-    );
+    const runInsert = (context: {
+      composers?: PluginClientContext extends never ? never : (selector: { focused: true }) => readonly PluginComposer[];
+      openScreen: PluginClientContext["openScreen"];
+    }) => {
+      let capturedComposer: PluginComposer | null = null;
+      try {
+        capturedComposer = context.composers?.({ focused: true })[0] ?? null;
+      } catch {
+        capturedComposer = null;
+      }
+      const openedInPlace = library.openApplyModal({ composer: capturedComposer });
+      if (!openedInPlace) {
+        context.openScreen({
+          screenId: PROMPT_MANAGER_SCREEN_ID,
+          params: { modal: "apply", ts: String(Date.now()) },
+        });
+      }
+    };
+
+    if (client.addAction) {
+      cleanups.push(
+        client.addAction({
+          id: PROMPT_MANAGER_INSERT_ACTION_ID,
+          title: "Prompt：插入 Prompt",
+          icon: "Sparkles",
+          context: "global",
+          run: runInsert,
+        }),
+      );
+      if (client.addKeybinding) {
+        cleanups.push(
+          client.addKeybinding({
+            action: PROMPT_MANAGER_INSERT_ACTION_ID,
+            combo: PROMPT_MANAGER_INSERT_KEYBINDING,
+          }),
+        );
+      }
+      cleanups.push(
+        client.addCommandCenterItem({
+          id: PROMPT_MANAGER_INSERT_COMMAND_ID,
+          action: PROMPT_MANAGER_INSERT_ACTION_ID,
+          keywords: ["prompt", "提示词", "模板", "插入", "insert", "template"],
+        }),
+      );
+    } else {
+      cleanups.push(
+        client.addCommandCenterItem({
+          id: PROMPT_MANAGER_INSERT_COMMAND_ID,
+          title: "Prompt：插入 Prompt",
+          icon: "Sparkles",
+          keywords: ["prompt", "提示词", "模板", "插入", "insert", "template"],
+          context: "global",
+          onSelect: runInsert,
+        }),
+      );
+    }
 
     cleanups.push(
       client.addCommandCenterItem({

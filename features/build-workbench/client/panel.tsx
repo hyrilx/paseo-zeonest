@@ -4,10 +4,10 @@ import type { TextInput } from "react-native";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import type { PluginSubscriptionState, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Icon, Loading, useToast } from "@getpaseo/plugin/client/ui";
+import { z } from "zod";
 import { formatArguments, parseArguments } from "../shared/arguments";
 import * as rpc from "../shared/contracts";
 import type { ActionKind, AndroidDeviceSnapshot, AndroidSelection, Command, Configuration, RememberedArtifact, Run, Saved, Target } from "../shared/contracts";
-import { subscribeRunFocus } from "./focus-store";
 import { Badge, Button, Caption, Chip, Choice, CommandPreview, Field, Heading, Notice, PaneHead, Region, Tab, Tabs, errorMessage, formatElapsed, formatRelativeTime, styles } from "./panel-ui.tsx";
 import { ResizeHandle, RunDock } from "./run-dock.tsx";
 import type { DetailTab } from "./run-dock.tsx";
@@ -100,11 +100,16 @@ function RunsSubscription({ workspaceId, onSnapshot, onStateChange }: {
   return null;
 }
 
-export function BuildPanel(props: PluginWorkspacePanelProps) {
+export const buildPanelParams = z.object({
+  runId: z.string().optional(),
+});
+export type BuildPanelParams = z.infer<typeof buildPanelParams>;
+
+export function BuildPanel(props: PluginWorkspacePanelProps<BuildPanelParams>) {
   return <Workbench key={JSON.stringify([props.host.id, props.workspaceId])} {...props} />;
 }
 
-function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorkspacePanelProps) {
+function Workbench({ workspaceId, params, revision, layout, theme: { colors }, tab }: PluginWorkspacePanelProps<BuildPanelParams>) {
   const toast = useToast();
   const initialTabState = useRef<PersistedTabState>(readTabState(tab?.state)).current;
   const tabRef = useRef(tab);
@@ -241,6 +246,14 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
 
   // Live 1s elapsed timer only when at least one run is active
   const hasLiveRun = useMemo(() => runs.some((r) => rpc.live(r.status)), [runs]);
+  const latestRunStatus = runs[0]?.status;
+  const setTabTitle = tab?.setTitle;
+  useEffect(() => {
+    if (!setTabTitle) return;
+    if (hasLiveRun) setTabTitle("工作台：构建中");
+    else if (latestRunStatus === "failed") setTabTitle("工作台：构建失败");
+    else setTabTitle(null);
+  }, [setTabTitle, hasLiveRun, latestRunStatus]);
   useEffect(() => {
     if (!hasLiveRun) return;
     setNowMs(Date.now());
@@ -382,11 +395,13 @@ function Workbench({ workspaceId, layout, theme: { colors }, tab }: PluginWorksp
     setRunsState({ status: "connecting" });
   }, [workspaceId]);
 
-  useEffect(() => subscribeRunFocus(workspaceId, (targetRunId) => {
-    setRunId(targetRunId);
+  const requestedRunId = params?.runId;
+  useEffect(() => {
+    if (!requestedRunId) return;
+    setRunId(requestedRunId);
     setDetailTab("output");
     setConfirmation(undefined);
-  }), [workspaceId]);
+  }, [requestedRunId, revision]);
 
   useEffect(() => { if (pathError) setExpandedArtifacts(true); }, [pathError]);
 

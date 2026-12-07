@@ -9,6 +9,7 @@ import type {
   PluginClientContext,
   PluginNotificationOpenContext,
   PluginNotificationOpenHandler,
+  PluginPanelParamsSchema,
   PluginSubscriptionHandle,
   PluginWorkspacePanelContribution,
   PluginWorkspacePanelProps,
@@ -112,16 +113,27 @@ const theme: PluginWorkspacePanelProps["theme"] = {
   },
 };
 
-function panelProps(workspaceId: string): PluginWorkspacePanelProps {
+function panelProps(
+  workspaceId: string,
+  params: { runId?: string } = {},
+  onSetTitle?: (title: string | null) => void,
+): PluginWorkspacePanelProps<{ runId?: string }> {
   return {
     workspaceId,
-    params: {},
+    params,
     revision: 1,
     context: "workspace",
     host: { id: "host-1", label: "Host" },
     layout: { compact: false, platform: "web" },
     theme,
-    tab: { id: `tab-${workspaceId}`, setModified() {}, state: undefined, setState() {} },
+    openScreen() {},
+    tab: {
+      id: `tab-${workspaceId}`,
+      setModified() {},
+      setTitle(title) { onSetTitle?.(title); },
+      state: undefined,
+      setState() {},
+    },
   };
 }
 
@@ -240,7 +252,7 @@ async function mount(t: TestContext, element: React.ReactElement) {
 }
 
 test("client/index.ts registers onNotificationOpen, navigates on matching payloads, handles layout errors, and cleans up", async () => {
-  const panels: PluginWorkspacePanelContribution[] = [];
+  const panels: Array<PluginWorkspacePanelContribution | PluginWorkspacePanelContribution<string, PluginPanelParamsSchema>> = [];
   const handlers: PluginNotificationOpenHandler[] = [];
   const removed: string[] = [];
   const layoutOpens: Array<{ workspaceId: string; target: unknown; options: unknown }> = [];
@@ -248,7 +260,7 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
   let layoutShouldThrow = false;
 
   const client = {
-    addWorkspacePanel(contribution: PluginWorkspacePanelContribution) {
+    addWorkspacePanel(contribution: PluginWorkspacePanelContribution | PluginWorkspacePanelContribution<string, PluginPanelParamsSchema>) {
       panels.push(contribution);
       return () => {
         removed.push("panel");
@@ -279,6 +291,8 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
   const stop = contribute(client);
   assert.equal(panels.length, 1);
   assert.equal(panels[0]?.id, "build-workbench");
+  assert.ok(panels[0]?.params, "build-workbench panel must declare Zod params schema");
+  assert.equal(panels[0]?.params?.safeParse({}).success, true, "params schema must accept {} for parameterless launchers");
   assert.equal(handlers.length, 1);
 
   const runId = randomUUID();
@@ -300,10 +314,10 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
   assert.deepEqual(layoutOpens, []);
   assert.deepEqual(workspaceNavs, []);
 
-  // Matching notification opens panel and workspace.
+  // Matching notification opens panel with params.runId and workspace.
   await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-1", runId }));
   assert.deepEqual(layoutOpens, [
-    { workspaceId: "ws-1", target: { panelId: "build-workbench" }, options: { intent: "reveal" } },
+    { workspaceId: "ws-1", target: { panelId: "build-workbench", params: { runId } }, options: { intent: "reveal" } },
   ]);
   assert.deepEqual(workspaceNavs, [{ workspaceId: "ws-1" }]);
 
@@ -338,8 +352,10 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
   const run1 = makeRun({ sequence: 1, status: "running" });
   const run2 = makeRun({ sequence: 2, status: "failed", endedAt: 1_700_000_005_000, result: "退出码 2" });
 
-  // Simulate notification open before mounting BuildPanel so run1 is auto-focused on mount.
+  // Simulate notification open delivering params.runId to BuildPanel via workspaceLayout.open.
   let notificationHandler!: PluginNotificationOpenHandler;
+  let openedParams: { runId?: string } = {};
+  const titles: Array<string | null> = [];
   const stopClient = contribute({
     addWorkspacePanel: () => () => {},
     addCommandCenterItem: () => () => {},
@@ -347,7 +363,12 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
       notificationHandler = handler;
       return () => {};
     },
-    workspaceLayout: () => ({ open: () => ({ tabId: "t", paneId: "p" }) }),
+    workspaceLayout: () => ({
+      open: (target: { params?: { runId?: string } }) => {
+        openedParams = target.params ?? {};
+        return { tabId: "t", paneId: "p" };
+      },
+    }),
   } as unknown as PluginClientContext);
   t.after(() => stopClient());
 
@@ -355,11 +376,12 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
     event: { type: "opened", notificationId: "n-1", data: { kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-a", runId: run1.id } },
     navigation: { openAgent() {}, openWorkspace() {} },
   } as unknown as PluginNotificationOpenContext);
+  assert.deepEqual(openedParams, { runId: run1.id });
 
   const root = await mount(
     t,
     <PluginRpcProvider invoke={harness.invoke} subscribe={harness.subscribe}>
-      <BuildPanel {...panelProps("ws-a")} />
+      <BuildPanel {...panelProps("ws-a", openedParams, (title) => titles.push(title))} />
     </PluginRpcProvider>,
   );
 
@@ -376,6 +398,7 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
     harness.subs[0]!.emit({ kind: "snapshot", runs: [run2, run1] } satisfies RunsEvent);
   });
   assert.match(allText(root), /实时/u);
+  assert.equal(titles.at(-1), "工作台：构建中");
 
   // Notification focus should have selected run1 and subscribed to watchRun(ws-a, run1.id).
   const runSub1 = harness.subs.find((s) => s.method === rpc.watchRun.name);
@@ -468,6 +491,14 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
       event: { type: "opened", notificationId: "n-2", data: { kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-a", runId: liveRun.id } },
       navigation: { openAgent() {}, openWorkspace() {} },
     } as unknown as PluginNotificationOpenContext);
+  });
+  assert.deepEqual(openedParams, { runId: liveRun.id });
+  await act(async () => {
+    root.update(
+      <PluginRpcProvider invoke={harness.invoke} subscribe={harness.subscribe}>
+        <BuildPanel {...panelProps("ws-a", openedParams, (title) => titles.push(title))} revision={2} />
+      </PluginRpcProvider>,
+    );
   });
   const liveSub = harness.subs.filter((s) => s.method === rpc.watchRun.name).at(-1)!;
   assert.deepEqual(liveSub.input, { workspaceId: "ws-a", id: liveRun.id });

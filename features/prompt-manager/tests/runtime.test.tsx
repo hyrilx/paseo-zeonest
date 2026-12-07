@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
 import type {
+  PluginActionContribution,
   PluginClientContext,
+  PluginCommandCenterActionItem,
   PluginCommandCenterItemContribution,
   PluginComposer,
+  PluginKeybindingContribution,
   PluginScreenContribution,
   PluginScreenProps,
   PluginSidebarItemContribution,
@@ -195,6 +198,8 @@ function createHarness(initialPrompts: PromptRecord[] = [makeSampleRecord()]) {
   let prompts = [...initialPrompts];
   let screen: PluginScreenContribution | undefined;
   let sidebar: PluginSidebarItemContribution | undefined;
+  const actions = new Map<string, PluginActionContribution>();
+  const keybindings: PluginKeybindingContribution[] = [];
   const commands = new Map<string, PluginCommandCenterItemContribution>();
   const openedScreens: Array<{ screenId: string; params?: Record<string, string> }> = [];
   let removed = 0;
@@ -236,8 +241,29 @@ function createHarness(initialPrompts: PromptRecord[] = [makeSampleRecord()]) {
       sidebar = contribution;
       return () => { removed++; };
     },
-    addCommandCenterItem(contribution: PluginCommandCenterItemContribution) {
-      commands.set(contribution.id, contribution);
+    addAction(contribution: PluginActionContribution) {
+      actions.set(contribution.id, contribution);
+      return () => { removed++; };
+    },
+    addKeybinding(contribution: PluginKeybindingContribution) {
+      keybindings.push(contribution);
+      return () => { removed++; };
+    },
+    addCommandCenterItem(contribution: PluginCommandCenterItemContribution | PluginCommandCenterActionItem) {
+      if ("action" in contribution) {
+        const linked = actions.get(contribution.action);
+        assert.ok(linked, `Expected action "${contribution.action}" to be registered before Command Center item`);
+        commands.set(contribution.id, {
+          id: contribution.id,
+          title: linked.title,
+          icon: linked.icon ?? "Sparkles",
+          keywords: contribution.keywords,
+          context: linked.context,
+          onSelect: linked.run ?? (() => {}),
+        } as PluginCommandCenterItemContribution);
+      } else {
+        commands.set(contribution.id, contribution);
+      }
       return () => { removed++; };
     },
     openScreen(input: { screenId: string; params?: Record<string, string> }) {
@@ -249,6 +275,8 @@ function createHarness(initialPrompts: PromptRecord[] = [makeSampleRecord()]) {
   return {
     get screen() { return screen!; },
     get sidebar() { return sidebar!; },
+    actions,
+    keybindings,
     commands,
     openedScreens,
     getPrompts: () => prompts,
@@ -287,7 +315,9 @@ test("Command Center inserts prompt in-place via Sidebar Modal, guides placehold
     renderer = create(createElement(harness.sidebar.Component, sidebarProps));
   });
 
-  // Invoke Command Center "Prompt：插入 Prompt" with no focused composer
+  // Invoke Command Center "Prompt：插入 Prompt" with no focused composer (wired via action + keybinding)
+  assert.ok(harness.actions.has("prompt.insert"));
+  assert.ok(harness.keybindings.some((binding) => binding.action === "prompt.insert" && binding.combo === "Mod+Alt+P"));
   const insertCmd = harness.commands.get("prompt-manager-insert");
   assert.ok(insertCmd);
   assert.equal(insertCmd.context, "global");
@@ -356,7 +386,7 @@ test("Command Center inserts prompt in-place via Sidebar Modal, guides placehold
 
   await act(async () => { renderer.unmount(); });
   harness.cleanup();
-  assert.equal(harness.getRemoved(), 4);
+  assert.equal(harness.getRemoved(), 6);
 });
 
 test("Command Center falls back to openScreen when Sidebar is not mounted, and surfaces clipboard failure", async () => {
@@ -382,6 +412,7 @@ test("Command Center falls back to openScreen when Sidebar is not mounted, and s
     host: { id: "local", label: "Local" },
     layout: { compact: true, platform: "ios" },
     params: harness.openedScreens[0]!.params ?? {},
+    openScreen: (input) => { harness.openedScreens.push(input); },
   };
 
   let renderer!: ReactTestRenderer;
@@ -417,6 +448,7 @@ test("Sidebar Management Screen supports creating, inserting placeholder tokens,
     host: { id: "local", label: "Local" },
     layout: { compact: false, platform: "web" },
     params: {},
+    openScreen: (input) => { harness.openedScreens.push(input); },
   };
 
   let renderer!: ReactTestRenderer;
@@ -477,6 +509,7 @@ test("Wide editor supports collapsible list, cursor-position insert, cursor-to-c
     host: { id: "local", label: "Local" },
     layout: { compact: false, platform: "web" },
     params: {},
+    openScreen: (input) => { harness.openedScreens.push(input); },
   };
 
   let renderer!: ReactTestRenderer;
@@ -554,6 +587,7 @@ test("Compact editor provides Edit/Annotate mode toggle and opens focused placeh
     host: { id: "local", label: "Local" },
     layout: { compact: true, platform: "ios" },
     params: {},
+    openScreen: (input) => { harness.openedScreens.push(input); },
   };
 
   let renderer!: ReactTestRenderer;
@@ -634,6 +668,7 @@ test("Interactive UX features respect live host preferences toggles on both wide
       host: { id: "local", label: "Local" },
       layout: { compact: false, platform: "web" },
       params: {},
+      openScreen: (input) => { harness.openedScreens.push(input); },
     };
 
     let renderer!: ReactTestRenderer;
@@ -1015,6 +1050,7 @@ test("Compact fallback navigation preserves composer captured by Command Center 
     host: { id: "local", label: "Local" },
     layout: { compact: true, platform: "ios" },
     params: harness.openedScreens[0]!.params ?? {},
+    openScreen: (input) => { harness.openedScreens.push(input); },
   };
 
   let renderer!: ReactTestRenderer;

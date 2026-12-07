@@ -192,6 +192,11 @@ export function ActivityView({
     return { additions, deletions, fileCount: files.size };
   }, [activities]);
 
+  const { setTitle } = props.tab;
+  useEffect(() => {
+    setTitle(totals.fileCount > 0 ? `文件活动 (${totals.fileCount})` : null);
+  }, [setTitle, totals.fileCount]);
+
   const scopeActivityCount = counts.create + counts.delete + counts.edit + counts.read;
   const selected = selectedTurn ? turnsById.get(selectedTurn) : undefined;
   const selectedIndex = projection.turns.findIndex((turn) => turn.id === selectedTurn);

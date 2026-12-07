@@ -414,6 +414,10 @@ export function WorkspaceFileActivityPanel(
     [agentRefs, effectiveAgentId],
   );
   const available = selectedRef !== undefined;
+  const { setTitle } = props.tab;
+  useEffect(() => {
+    if (!available) setTitle(null);
+  }, [available, setTitle]);
 
   const tab = {
     ...props.tab,

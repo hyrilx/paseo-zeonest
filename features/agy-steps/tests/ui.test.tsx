@@ -89,15 +89,14 @@ for (const compact of [false, true]) {
         assert.ok(content.includes(expected), `missing ${expected}`);
       }
 
-      // Popover provides its own inner padding on host's raw bounded canvas without nested ScrollView.
+      // Paseo 0.20+ popover provides a raw bounded canvas: root fills bounds with internal ScrollView.
       const rootView = root.root.findAll(
         (node) => String(node.type) === "View" && node.props.testID === "agy-steps-popover",
       )[0]!;
       assert.equal(rootView.props.style.width, compact ? undefined : 380);
-      assert.equal(rootView.props.style.paddingHorizontal, compact ? 16 : 14);
-      assert.equal(rootView.props.style.paddingVertical, compact ? 12 : 14);
+      assert.equal(rootView.props.style.flex, 1);
       assert.equal(rootView.props.style.backgroundColor, undefined);
-      assert.ok(!content.includes("ScrollView"));
+      assert.ok(content.includes("ScrollView"));
 
       // Live store updates reflect while popover stays open.
       await act(async () => {

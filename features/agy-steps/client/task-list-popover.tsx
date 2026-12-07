@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
-import { Icon, copyText } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, copyText } from "@getpaseo/plugin/client/ui";
 import { formatStepsMarkdown, summarizeSteps } from "../shared/steps";
 import type { PreferencesStore } from "./preferences";
 import { StepList } from "./step-list";
@@ -75,20 +75,31 @@ export function TaskListPopover({
         ? "进行中"
         : "待开始";
 
-  // Paseo's composer pill popover/sheet provides a raw canvas without outer padding.
+  // Paseo 0.20+ popovers provide a raw bounded canvas (maxWidth 420, maxHeight 440 on desktop; 80% sheet on compact).
+  // Keep header & copy footer pinned while long step lists scroll cleanly inside the bounds.
+  const padX = layout.compact ? 16 : 14;
   return (
     <View
       testID="agy-steps-popover"
       style={{
+        flex: 1,
+        minHeight: 0,
         width: layout.compact ? undefined : 380,
         maxWidth: "100%",
         minWidth: 0,
-        paddingHorizontal: layout.compact ? 16 : 14,
-        paddingVertical: layout.compact ? 12 : 14,
-        gap: 12,
       }}
     >
-      <View style={{ gap: 8, minWidth: 0 }}>
+      <View
+        style={{
+          gap: 8,
+          minWidth: 0,
+          paddingHorizontal: padX,
+          paddingTop: layout.compact ? 12 : 14,
+          paddingBottom: 10,
+          borderBottomWidth: 1,
+          borderBottomColor: colors.border,
+        }}
+      >
         <View
           style={{
             flexDirection: "row",
@@ -165,62 +176,67 @@ export function TaskListPopover({
         ) : null}
       </View>
 
-      {snapshot.removed ? (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
-          此会话已移除或不再属于当前监听范围，请关闭此弹窗。
-        </Text>
-      ) : snapshot.steps.length > 0 ? (
-        <StepList steps={snapshot.steps} theme={theme} />
-      ) : (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
-          {snapshot.status === "loading" ? "正在读取步骤清单…" : "当前会话暂无步骤清单。"}
-        </Text>
-      )}
-
-      {snapshot.status === "error" ? (
-        <View
-          style={{
-            paddingTop: 10,
-            borderTopWidth: 1,
-            borderTopColor: colors.border,
-            gap: 6,
-          }}
-        >
-          <Text style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 18 }}>
-            {snapshot.warning || "时间线同步失败，当前显示的可能不是最新步骤。"}
+      <ScrollView
+        style={{ flex: 1, minHeight: 0 }}
+        contentContainerStyle={{ paddingHorizontal: padX, paddingVertical: 12, gap: 10 }}
+      >
+        {snapshot.removed ? (
+          <Text style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
+            此会话已移除或不再属于当前监听范围，请关闭此弹窗。
           </Text>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="重新同步步骤清单"
-            onPress={retry}
+        ) : snapshot.steps.length > 0 ? (
+          <StepList steps={snapshot.steps} theme={theme} />
+        ) : (
+          <Text style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
+            {snapshot.status === "loading" ? "正在读取步骤清单…" : "当前会话暂无步骤清单。"}
+          </Text>
+        )}
+
+        {snapshot.status === "error" ? (
+          <View
             style={{
-              alignSelf: "flex-start",
-              minHeight: 44,
-              paddingHorizontal: 12,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: colors.border,
-              flexDirection: "row",
-              alignItems: "center",
+              paddingTop: 10,
+              borderTopWidth: 1,
+              borderTopColor: colors.border,
               gap: 6,
             }}
           >
-            <Icon name="RefreshCw" size={14} color={colors.accent} />
-            <Text style={{ color: colors.accent, fontSize: 13, fontWeight: "500" }}>重新同步</Text>
-          </Pressable>
-        </View>
-      ) : null}
+            <Text style={{ color: colors.statusWarning, fontSize: 12, lineHeight: 18 }}>
+              {snapshot.warning || "时间线同步失败，当前显示的可能不是最新步骤。"}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="重新同步步骤清单"
+              onPress={retry}
+              style={{
+                alignSelf: "flex-start",
+                minHeight: 44,
+                paddingHorizontal: 12,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: colors.border,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+              }}
+            >
+              <Icon name="RefreshCw" size={14} color={colors.accent} />
+              <Text style={{ color: colors.accent, fontSize: 13, fontWeight: "500" }}>重新同步</Text>
+            </Pressable>
+          </View>
+        ) : null}
 
-      {prefsError ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="重新读取步骤清单配置"
-          onPress={reloadPreferences}
-          style={{ minHeight: 44, justifyContent: "center" }}
-        >
-          <Text style={{ color: colors.accent, fontSize: 13 }}>配置读取失败，点此重试</Text>
-        </Pressable>
-      ) : null}
+        {prefsError ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="重新读取步骤清单配置"
+            onPress={reloadPreferences}
+            style={{ minHeight: 44, justifyContent: "center" }}
+          >
+            <Text style={{ color: colors.accent, fontSize: 13 }}>配置读取失败，点此重试</Text>
+          </Pressable>
+        ) : null}
+      </ScrollView>
 
       {snapshot.steps.length > 0 && !snapshot.removed ? (
         <View
@@ -229,7 +245,8 @@ export function TaskListPopover({
             alignItems: "center",
             justifyContent: "space-between",
             gap: 8,
-            paddingTop: 10,
+            paddingHorizontal: padX,
+            paddingVertical: 10,
             borderTopWidth: 1,
             borderTopColor: colors.border,
           }}

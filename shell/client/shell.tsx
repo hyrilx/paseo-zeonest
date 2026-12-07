@@ -1,7 +1,9 @@
 import {
   useSettings,
+  type PluginActionContribution,
   type PluginClientContext,
   type PluginClientContribution,
+  type PluginCommandCenterActionItem,
   type PluginCommandCenterItemContribution,
   type PluginClientSlashCommandContribution,
   type PluginNotificationOpenHandler,
@@ -55,6 +57,7 @@ function createFeatureClient(
     addSidebarHeaderItem: PluginClientContext["addSidebarHeaderItem"];
     addScreen: PluginClientContext["addScreen"];
     openSettings: PluginClientContext["openSettings"];
+    addAction: PluginClientContext["addAction"];
     addCommandCenterItem: PluginClientContext["addCommandCenterItem"];
     addSlashCommand: PluginClientContext["addSlashCommand"];
     onNotificationOpen: PluginClientContext["onNotificationOpen"];
@@ -65,6 +68,7 @@ function createFeatureClient(
       if (prop === "addSidebarHeaderItem") return overrides.addSidebarHeaderItem;
       if (prop === "addScreen") return overrides.addScreen;
       if (prop === "openSettings") return overrides.openSettings;
+      if (prop === "addAction") return overrides.addAction;
       if (prop === "addCommandCenterItem") return overrides.addCommandCenterItem;
       if (prop === "addSlashCommand") return overrides.addSlashCommand;
       if (prop === "onNotificationOpen") return overrides.onNotificationOpen;
@@ -126,7 +130,26 @@ export function contributeShell(
   }
   lifetime.add(releaseHostSidebar);
 
-  function wrapCommandCenterItem(contribution: PluginCommandCenterItemContribution<PluginText>) {
+  function wrapAction(contribution: PluginActionContribution<PluginText>) {
+    if (!contribution.run) return client.addAction(contribution);
+    const run = contribution.run as (ctx: Parameters<NonNullable<typeof contribution.run>>[0]) => void | Promise<void>;
+    return client.addAction({
+      ...contribution,
+      run(context: Parameters<NonNullable<typeof contribution.run>>[0]) {
+        return run({
+          ...context,
+          openSettings: openFeatureOrHostSettings,
+        });
+      },
+    } as PluginActionContribution<PluginText>);
+  }
+
+  function wrapCommandCenterItem(
+    contribution: PluginCommandCenterItemContribution<PluginText> | PluginCommandCenterActionItem,
+  ) {
+    if ("action" in contribution) {
+      return client.addCommandCenterItem(contribution);
+    }
     return client.addCommandCenterItem({
       ...contribution,
       onSelect(context: Parameters<typeof contribution.onSelect>[0]) {
@@ -204,6 +227,7 @@ export function contributeShell(
             };
           },
           openSettings: openFeatureOrHostSettings,
+          addAction: wrapAction,
           addCommandCenterItem: wrapCommandCenterItem,
           addSlashCommand: wrapSlashCommand,
           onNotificationOpen: wrapNotificationOpen,

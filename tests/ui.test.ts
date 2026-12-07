@@ -37,7 +37,7 @@ async function uiFixture(t: { after(fn: () => Promise<void>): void }, populated 
       }, "both", id === "alpha" || allSettings);
       await writeFile(
         path.join(root, "features", id, "client/index.ts"),
-        `import type { PluginClientContext } from "@getpaseo/plugin/client"; export default (client: PluginClientContext) => { const removeCommand = client.addCommandCenterItem({ id: "${id}-command", title: "${id}", icon: "Blocks", context: "global", onSelect({ openSettings }) { openSettings("${id}-settings"); } }); const removeNotification = client.onNotificationOpen(({ event, openSettings }) => { openSettings(typeof event.data?.settingsId === "string" ? event.data.settingsId : "${id}-settings"); }); return () => { removeNotification?.(); removeCommand?.(); }; };`,
+        `import type { PluginClientContext } from "@getpaseo/plugin/client"; export default (client: PluginClientContext) => { const removeCommand = client.addCommandCenterItem({ id: "${id}-command", title: "${id}", icon: "Blocks", context: "global", onSelect({ openSettings }) { openSettings("${id}-settings"); } }); const removeAction = client.addAction({ id: "${id}.open", title: "${id}", icon: "Blocks", context: "global", run({ openSettings }) { openSettings("${id}-settings"); } }); const removeActionCmd = client.addCommandCenterItem({ id: "${id}-action-command", action: "${id}.open" }); const removeNotification = client.onNotificationOpen(({ event, openSettings }) => { openSettings(typeof event.data?.settingsId === "string" ? event.data.settingsId : "${id}-settings"); }); return () => { removeNotification?.(); removeActionCmd?.(); removeAction?.(); removeCommand?.(); }; };`,
       );
     }
   }
@@ -396,7 +396,8 @@ test("conflict errors allow reload, per-feature errors show on card and startup 
 function fakeClient(onReload: () => Promise<{ error: string | null }> = async () => ({ error: null })) {
   const screens: string[] = [];
   const components = new Map<string, React.ComponentType<PluginSurfaceProps>>();
-  const commands: { id: string; onSelect?: (ctx: any) => void }[] = [];
+  const actions: { id: string; run?: (ctx: any) => void | Promise<void> }[] = [];
+  const commands: { id: string; action?: string; onSelect?: (ctx: any) => void }[] = [];
   const notificationHandlers: ((ctx: any) => void | Promise<void>)[] = [];
   const removed: string[] = [];
   const opened: string[] = [];
@@ -414,7 +415,11 @@ function fakeClient(onReload: () => Promise<{ error: string | null }> = async ()
       components.set(screen.id, screen.Component);
       return () => { removed.push(screen.id); };
     },
-    addCommandCenterItem: (command: { id: string; onSelect?: (ctx: any) => void }) => {
+    addAction: (action: { id: string; run?: (ctx: any) => void | Promise<void> }) => {
+      actions.push(action);
+      return () => { removed.push(action.id); };
+    },
+    addCommandCenterItem: (command: { id: string; action?: string; onSelect?: (ctx: any) => void }) => {
       commands.push(command);
       return () => { removed.push(command.id); };
     },
@@ -429,7 +434,7 @@ function fakeClient(onReload: () => Promise<{ error: string | null }> = async ()
     rpc: (contract: { name: string }) => contract.name === "zeonest.shell.reload" ? onReload() : rpcFactory!(),
   };
   return {
-    client, screens, commands, notificationHandlers, removed, opened, components,
+    client, screens, actions, commands, notificationHandlers, removed, opened, components,
     resolve: (v: { enabledIds: string[]; error: string | null; featureErrors?: Record<string, string> }) => resolve(v),
     reject: (e: Error) => reject(e),
     resetReady,
@@ -453,7 +458,10 @@ test("all child settings stay inside one menu entry, show feature status badge, 
     await act(async () => { root = create(React.createElement(Component, surfaceProps as unknown as PluginSurfaceProps)); });
     try {
       assert.deepEqual(fake.screens, ["zeonest-features"]);
-      assert.deepEqual(fake.commands.map((c) => c.id), ["zeonest-settings", "alpha-command"]);
+      assert.deepEqual(fake.commands.map((c) => c.id), ["zeonest-settings", "alpha-command", "alpha-action-command"]);
+      const actionCmd = fake.commands.find((c) => c.id === "alpha-action-command")!;
+      assert.equal(actionCmd.action, "alpha.open");
+      assert.equal(actionCmd.onSelect, undefined);
       for (const [featureId, screen] of Object.entries(ui.featureSettingsScreens) as [string, { id: string; title: string; Component: React.ComponentType<PluginSurfaceProps> }][]) {
         assert.equal(root.root.findAllByType(screen.Component).length, 0);
         const action = root.root.findByProps({ accessibilityLabel: `${screen.title}：打开配置` });
@@ -478,6 +486,16 @@ test("all child settings stay inside one menu entry, show feature status badge, 
       assert.equal(root.root.findAllByType(ui.featureSettingsScreens.alpha.Component).length, 1);
       assert.deepEqual(fake.screens, ["zeonest-features"]);
 
+      // Return to list, then verify transparent openSettings from addAction!
+      await act(async () => root.root.findByProps({ accessibilityLabel: "返回功能集" }).props.onPress());
+      assert.equal(root.root.findAllByType(ui.featureSettingsScreens.alpha.Component).length, 0);
+      const alphaAction = fake.actions.find((a) => a.id === "alpha.open")!;
+      await act(async () => {
+        await alphaAction.run!({ openSettings: fake.client.openSettings });
+      });
+      assert.deepEqual(fake.opened, ["zeonest-features", "zeonest-features"]);
+      assert.equal(root.root.findAllByType(ui.featureSettingsScreens.alpha.Component).length, 1);
+
       // Return to list, then verify transparent openSettings from onNotificationOpen (child + external passthrough).
       await act(async () => root.root.findByProps({ accessibilityLabel: "返回功能集" }).props.onPress());
       assert.equal(root.root.findAllByType(ui.featureSettingsScreens.alpha.Component).length, 0);
@@ -488,7 +506,7 @@ test("all child settings stay inside one menu entry, show feature status badge, 
           openSettings: fake.client.openSettings,
         });
       });
-      assert.deepEqual(fake.opened, ["zeonest-features", "zeonest-features"]);
+      assert.deepEqual(fake.opened, ["zeonest-features", "zeonest-features", "zeonest-features"]);
       assert.equal(root.root.findAllByType(ui.featureSettingsScreens.alpha.Component).length, 1);
       await act(async () => {
         await fake.notificationHandlers[0]!({
@@ -496,7 +514,7 @@ test("all child settings stay inside one menu entry, show feature status badge, 
           openSettings: fake.client.openSettings,
         });
       });
-      assert.deepEqual(fake.opened, ["zeonest-features", "zeonest-features", "other-host-settings"]);
+      assert.deepEqual(fake.opened, ["zeonest-features", "zeonest-features", "zeonest-features", "other-host-settings"]);
     } finally {
       await act(async () => root.unmount());
       await cleanup();
@@ -615,9 +633,9 @@ test("client starts only the server snapshot and registers a single settings scr
   assert.deepEqual(fake.commands.map((c) => c.id), ["zeonest-settings"]);
   fake.resolve({ enabledIds: ["alpha"], error: null });
   await new Promise((done) => setImmediate(done));
-  assert.deepEqual(fake.commands.map((c) => c.id), ["zeonest-settings", "alpha-command"]);
+  assert.deepEqual(fake.commands.map((c) => c.id), ["zeonest-settings", "alpha-command", "alpha-action-command"]);
   await cleanup(); await cleanup();
-  assert.deepEqual(fake.removed, ["notification-open", "alpha-command", "zeonest-settings", "zeonest-features"]);
+  assert.deepEqual(fake.removed, ["notification-open", "alpha-action-command", "alpha.open", "alpha-command", "zeonest-settings", "zeonest-features"]);
 });
 
 test("a late client snapshot after teardown cannot resurrect native contributions", async (t) => {
