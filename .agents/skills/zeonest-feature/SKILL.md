@@ -14,8 +14,9 @@ description: 在 Zeonest 仓库新增、修改或移除静态集成的 Paseo 子
 1. 确定实际需求、运行端、是否需要配置/业务 RPC 及数据访问。缺少影响行为的决定时先询问。
 2. 探索正在修改的子功能、调用关系及已有测试时，若当前上下文提供 CodeGraph 相关技能或工具，应先确认索引就绪（缺索引则主动初始化）并优先通过其定位源码与影响面，再按需读取待修改文件，避免直接逐文件通读或大范围 `grep`；不把原生配置注册误放入可关闭业务入口。
 3. 新功能使用脚手架：
-   `npm run feature:new -- <id> --name "名称" --description "说明" [--author "作者"] [--runtime client|server|both] [--settings] [--rpc] [--tag 标签]`。
+   `npm run feature:new -- <id> --name "名称" --description "说明。" [--author "作者"] [--runtime client|server|both] [--settings] [--rpc] --tag <领域> --tag <生态> [--tag <入口>]`。
    作者优先取仓库根目录 `.author`；文件不存在或为空时须传 `--author`。脚手架只在 `features/<id>/` 生成接入、README 与基础测试，不改壳或根入口。
+   - **元信息强校验**：`description` 须为单行中文陈述句（20～80 字，推荐 35～58 字，以 `。` 结尾，说明入口/用途/核心亮点，避免裸黑话）；`tags` 须从受控词表（见 `docs/features.md` 与 `tools/features.mjs`）按 `[领域, 生态, 入口?]` 顺序选 2～3 个。**若现有词表确实无法准确描述新功能，不得硬凑不贴切的标签，应主动向用户提出扩充/更新受控词表**，确认后再同步更新 `tools/features.mjs`、`docs/features.md` 与测试。
 4. 所有手写实现内聚于 `features/<id>/{client,server,shared}`，设计稿或原型放 `features/<id>/docs/`（不放在仓库根 `spec/`）。直接使用锁定 0.15.4 原生 SDK，不依赖壳内部 helper 或其他功能；遵守分端类型与源码边界（`shared` 禁用 Node/React，`client` 禁用 Node，`server` 禁用 React）。静态 SVG 使用本功能类型声明和既有文本打包。不要创建功能独立 package.json/构建/安装树。
 5. 配置由功能自行定义及渲染，壳只展示元信息、控制业务启停、路由原生设置页（并透明支持 `openSettings("<own-settings-id>")` 直达）。使用原生 `useSettings` 的配置页**推荐按需复用 `../../../kit/client`（`useDraftSettings`、`SettingsStateGate`、`SettingsActionBar`）**，统一保存/放弃修改/恢复默认/重新读取与冲突反馈；不重复渲染大标题或外层 `ScrollView`。不使用 `useSettings` 的配置页完全保持原生自由。
 6. 不做顶层业务副作用。业务 RPC 放在 `server/rpc.ts(x)` 同步 `handle`（可通过 `--rpc` 生成守卫模板），未启用/启动失败/cleanup 后均拒绝执行；业务 hooks/监听放在 `server/index.ts(x)`。

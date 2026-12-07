@@ -1,11 +1,12 @@
 {
   "id": "pi-settings",
   "name": "Pi 设置",
-  "description": "对标 pi-web 管理全局与项目的 Pi 常规、模型、技能、插件和 MCP 配置，支持内置供应商认证与 diff 审阅",
+  "description": "在侧边栏图形化管理全局与项目级 Pi 配置，覆盖模型、认证、技能、插件与 MCP 服务器，支持保存前 diff 审阅。",
   "version": "0.2.2",
   "tags": [
-    "pi",
-    "configuration"
+    "配置与服务",
+    "Pi",
+    "侧边栏"
   ],
   "author": "hyrilx"
 }

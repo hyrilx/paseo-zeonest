@@ -16,7 +16,12 @@ import { discoverTests } from "../tools/test.mjs";
 import { createSourceChecker } from "../tools/boundaries.mjs";
 
 const metadata = (id = "alpha") => ({
-  id, name: "Feature " + id, description: "Test feature", version: "0.1.0", tags: ["test"], author: "test",
+  id,
+  name: "Feature " + id,
+  description: "在侧边栏管理个人常用测试工作流与配置模板，支持快速检索与一键应用。",
+  version: "0.1.0",
+  tags: ["效率工具", "通用", "侧边栏"],
+  author: "test",
 });
 
 async function fixture(t: { after(fn: () => Promise<void>): void }) {
@@ -35,15 +40,41 @@ async function put(root: string, file: string, content: string) {
   await writeFile(path.join(root, file), content);
 }
 
-test("metadata validates all six fields, identifiers, SemVer, tags and rejects extras", () => {
+test("metadata validates all six fields, identifiers, SemVer, governed description and tags and rejects extras", () => {
   assert.deepEqual(validateMetadata(metadata(), "alpha"), metadata());
+  assert.deepEqual(
+    validateMetadata({ ...metadata(), tags: ["对话展示", "Pi"] }, "alpha").tags,
+    ["对话展示", "Pi"],
+  );
   for (const patch of [
     { id: "../escape" }, { id: "zeonest" }, { name: "" }, { description: "" }, { author: " " },
-    { version: "1.0" }, { version: "01.0.0" }, { tags: ["test", "test"] }, { tags: [3] }, { enabled: true },
+    { version: "1.0" }, { version: "01.0.0" }, { enabled: true },
+    { description: "过短说明。" },
+    { description: "测".repeat(80) + "。" },
+    { description: "在侧边栏管理个人常用测试工作流与配置模板，支持快速检索与一键应用" },
+    { description: "在侧边栏管理个人常用测试工作流。\n不支持换行内容。" },
+    { description: " 在侧边栏管理个人常用测试工作流与配置模板，支持快速检索。 " },
+    { tags: [] },
+    { tags: ["效率工具"] },
+    { tags: ["效率工具", "通用", "侧边栏", "时间线"] },
+    { tags: ["效率工具", "效率工具"] },
+    { tags: ["效率工具", "对话展示"] },
+    { tags: ["通用", "侧边栏"] },
+    { tags: ["通用", "效率工具"] },
+    { tags: ["效率工具", "侧边栏", "通用"] },
+    { tags: [3] },
   ]) {
     const value = { ...metadata(), ...patch };
     assert.throws(() => validateMetadata(value, value.id));
   }
+  assert.throws(
+    () => validateMetadata({ ...metadata(), tags: ["效率工具", "未知生态"] }, "alpha"),
+    /扩充词表/,
+  );
+  assert.throws(
+    () => validateMetadata({ ...metadata(), tags: ["通用", "效率工具"] }, "alpha"),
+    /expected/,
+  );
   for (const field of Object.keys(metadata())) {
     const value: Record<string, unknown> = { ...metadata() };
     delete value[field];

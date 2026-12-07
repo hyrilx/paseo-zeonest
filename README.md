@@ -12,17 +12,17 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 
 | 名称 / ID | 描述 | 版本 | 标签 | 作者 |
 | --- | --- | --- | --- | --- |
-| [Agy 步骤任务列表](features/agy-steps/README.md)<br><code>agy-steps</code> | 为 Antigravity 会话的 update&#95;steps 步骤更新提供输入框上方独立任务列表胶囊与进度浮层，并支持时间线步骤摘要整理。 | 0.1.0 | <code>antigravity</code> <code>steps</code> <code>tasks</code> | hyrilx |
-| [问答选项回顾](features/ask-user-question/README.md)<br><code>ask-user-question</code> | 在 Paseo 中回顾 rpiv 和 pi-goal-x 的问题、原始选项和用户答案。 | 0.1.3 | <code>界面</code> <code>Pi</code> | hyrilx |
-| [Billion Context](features/billion-context/README.md)<br><code>billion-context</code> | 托管 Bili 服务，让 Pi 与 dashboard 使用同一固定实例 | 0.5.0 | <code>context</code> <code>dashboard</code> | hyrilx |
-| [工作台：构建](features/build-workbench/README.md)<br><code>build-workbench</code> | 在工作区发现并构建 Android、Gradle、Cargo、CMake、Tauri、npm/pnpm 与 Xcode 项目，支持模块/变体直选、持久同步、产物记忆与一键复用。 | 0.4.0 | <code>workspace</code> <code>build</code> <code>android</code> | hyrilx |
-| [历史对话展开](features/chat-history/README.md)<br><code>chat-history</code> | 将消息中的 Chat history 摘要展开为可折叠的历史对话 | 0.1.3 | <code>chat</code> <code>history</code> | hyrilx |
-| [会话笔记](features/conversation-notes/README.md)<br><code>conversation-notes</code> | 在对话旁浮窗或侧栏随手记录 Markdown 与待办，在笔记中心集中管理全局与会话笔记，支持全文搜索、置顶、分栏预览与跨端实时同步。 | 0.3.0 | <code>效率</code> <code>笔记</code> | hyrilx |
-| [文件活动](features/file-activity/README.md)<br><code>file-activity</code> | 自动跟随当前会话，按时间线或按文件汇总查看增删改查、差异统计并一键打开文件 | 0.2.0 | <code>files</code> <code>conversation</code> | hyrilx |
-| [Pi 设置](features/pi-settings/README.md)<br><code>pi-settings</code> | 对标 pi-web 管理全局与项目的 Pi 常规、模型、技能、插件和 MCP 配置，支持内置供应商认证与 diff 审阅 | 0.2.2 | <code>pi</code> <code>configuration</code> | hyrilx |
-| [Pi 状态桥接](features/pi-status-bridge/README.md)<br><code>pi-status-bridge</code> | 按会话汇总 Pi 插件状态，查看全文并调用映射的展开命令 | 0.3.0 | <code>pi</code> <code>status</code> | hyrilx |
-| [Prompt 管理器](features/prompt-manager/README.md)<br><code>prompt-manager</code> | 在侧边栏管理带占位符的 Prompt 模板，通过命令中心弹窗引导填充并直接插入当前对话框（无聚焦输入框时自动回退复制到剪贴板）。 | 0.3.0 | <code>效率</code> <code>Prompt</code> | hyrilx |
-| [会话统计](features/session-stats/README.md)<br><code>session-stats</code> | 通过聊天胶囊查看会话轮次、工具用时与估算输出速度。 | 0.2.1 | <code>效率</code> <code>统计</code> | hyrilx |
+| [Agy 步骤任务列表](features/agy-steps/README.md)<br><code>agy-steps</code> | 在 Antigravity 会话输入框上方展示任务进度胶囊与步骤清单浮层，实时同步步骤状态并可选折叠时间线中的步骤更新。 | 0.1.0 | <code>对话展示</code> <code>Antigravity</code> <code>输入框胶囊</code> | hyrilx |
+| [问答选项回顾](features/ask-user-question/README.md)<br><code>ask-user-question</code> | 在聊天时间线中将 Pi 问答扩展（rpiv、pi-goal-x）的记录展开为完整题目、候选选项、预览说明与已选答案，便于随时回看。 | 0.1.3 | <code>对话展示</code> <code>Pi</code> <code>时间线</code> | hyrilx |
+| [Billion Context](features/billion-context/README.md)<br><code>billion-context</code> | 托管本地 Billion Context 上下文压缩服务并自动绑定 Pi 会话，通过侧边栏和命令中心直达压缩总览与当前会话详情。 | 0.5.0 | <code>配置与服务</code> <code>Pi</code> <code>侧边栏</code> | hyrilx |
+| [工作台：构建](features/build-workbench/README.md)<br><code>build-workbench</code> | 在工作区发现并构建 Android、Gradle、Cargo、CMake、Tauri、npm/pnpm 与 Xcode 项目，支持变体直选与产物复用。 | 0.4.0 | <code>开发构建</code> <code>通用</code> <code>工作区面板</code> | hyrilx |
+| [历史对话展开](features/chat-history/README.md)<br><code>chat-history</code> | 将分叉对话消息中的前序历史摘要解析为可折叠的对话视图，按角色区分排版并支持 Markdown 渲染与分页阅读。 | 0.1.3 | <code>对话展示</code> <code>通用</code> <code>时间线</code> | hyrilx |
+| [会话笔记](features/conversation-notes/README.md)<br><code>conversation-notes</code> | 在对话旁浮窗、工作区侧栏或笔记中心记录 Markdown 与待办，集中管理全局与会话笔记，支持全文搜索、置顶与实时同步。 | 0.3.0 | <code>效率工具</code> <code>通用</code> <code>侧边栏</code> | hyrilx |
+| [文件活动](features/file-activity/README.md)<br><code>file-activity</code> | 在工作区面板自动跟随当前会话，按时间线或按文件汇总 Agent 的文件增删改查与代码差异，并一键定位打开源文件。 | 0.2.0 | <code>观测分析</code> <code>通用</code> <code>工作区面板</code> | hyrilx |
+| [Pi 设置](features/pi-settings/README.md)<br><code>pi-settings</code> | 在侧边栏图形化管理全局与项目级 Pi 配置，覆盖模型、认证、技能、插件与 MCP 服务器，支持保存前 diff 审阅。 | 0.2.2 | <code>配置与服务</code> <code>Pi</code> <code>侧边栏</code> | hyrilx |
+| [Pi 状态桥接](features/pi-status-bridge/README.md)<br><code>pi-status-bridge</code> | 将 Pi 插件在会话中发布的状态汇总到输入框上方胶囊，支持查看全文、单条常驻固定及调用映射的展开命令。 | 0.3.0 | <code>对话展示</code> <code>Pi</code> <code>输入框胶囊</code> | hyrilx |
+| [Prompt 管理器](features/prompt-manager/README.md)<br><code>prompt-manager</code> | 在侧边栏管理带动态占位符的 Prompt 模板，通过命令中心弹窗交互式填充变量，一键插入当前对话框或复制到剪贴板。 | 0.3.0 | <code>效率工具</code> <code>通用</code> <code>侧边栏</code> | hyrilx |
+| [会话统计](features/session-stats/README.md)<br><code>session-stats</code> | 在聊天输入框上方实时显示估算输出速度胶囊，点击浮层查看会话轮次、步数、模型与工具用时、首字延迟及平均速度。 | 0.2.1 | <code>观测分析</code> <code>通用</code> <code>输入框胶囊</code> | hyrilx |
 
 <!-- zeonest:features:end -->
 
@@ -50,7 +50,7 @@ paseo plugin reload zeonest
 paseo plugin logs zeonest
 ```
 
-插件菜单只提供一个「功能集」配置入口。支持按名称、ID、说明、标签或作者搜索（带一键清除）、按运行状态筛选（全部 / 运行中 / 未启用 / 待生效 / 异常）以及点击卡片标签快速筛选。点击卡片中的「配置」从配置页顶开始并展示该功能的当前运行状态与版本；返回功能集时恢复搜索、筛选与列表滚动位置。功能关闭后仍可配置。各宿主设置独立，同一宿主的客户端共享设置。
+插件菜单只提供一个「功能集」配置入口。支持按名称、ID、说明、标签或作者搜索（带一键清除）、按运行状态筛选（全部 / 运行中 / 未启用 / 待生效 / 异常），以及通过顶部按「生态 / 领域 / 入口」分组的标签筛选条或卡片标签进行精确标签筛选（独立于搜索框，可与搜索词和运行状态叠加组合）。点击卡片中的「配置」从配置页顶开始并展示该功能的当前运行状态与版本；返回功能集时恢复搜索、状态与标签筛选及列表滚动位置。功能关闭后仍可配置。各宿主设置独立，同一宿主的客户端共享设置。
 
 所有已启用子功能通过 `addSidebarHeaderItem` 注册的侧边栏顶部入口，默认由壳统一收进侧边栏顶部底端的折叠卷轴区（带单色 Zeonest 图标，显示「Zeonest · N」或「Zeonest · 当前激活项」），鼠标悬停或点击即可在不推动工作区列表的前提下以浮层展开（悬停刚展开时点击会转为常驻展开而不误收回），支持 `Escape` 关闭与窗口尺寸自适应；在「功能集」页的「侧边栏折叠区」管理面板中，可随时调整展示顺序、勾选常驻外部项目以及切换悬停自动展开，改动立即生效，无需重载插件。
 
@@ -74,9 +74,10 @@ npm pack --dry-run --ignore-scripts
 ```bash
 npm run feature:new -- prompt-tools \
   --name "提示词工具" \
-  --description "管理个人常用提示词" \
+  --description "在侧边栏管理个人常用提示词模板，支持快速检索与一键插入当前对话框。" \
   --author "你的名字" \
-  --runtime both --settings --rpc --tag productivity
+  --runtime both --settings --rpc \
+  --tag 效率工具 --tag 通用 --tag 侧边栏
 ```
 
 在仓库根目录的 `.author` 中写一行作者名，即可省略 `--author`。脚手架优先使用 `.author` 去掉首尾空白后的内容；文件不存在或为空时才使用 `--author`。`.author` 不提交到 Git。

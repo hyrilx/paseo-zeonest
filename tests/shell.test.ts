@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeShell } from "../shell/server/shell";
+import { collectCatalogTagGroups } from "../shell/shared/catalog";
 import { createLifetime } from "../shell/shared/lifetime";
 import { enabledFeatureIds, pendingFeatureIds } from "../shell/shared/selection";
 import { shellSettings } from "../shell/shared/settings";
@@ -21,6 +22,21 @@ test("missing switches are off, unknown and removed features never activate", ()
 test("pending changes include both activation and deactivation", () => {
   assert.deepEqual(pendingFeatureIds(catalog, { two: true }, ["one"]), ["one", "two"]);
   assert.deepEqual(pendingFeatureIds(catalog, { one: true }, ["one"]), []);
+});
+
+test("catalog tag groups follow ecosystem, domain, surface slots and sort by count", () => {
+  assert.deepEqual(collectCatalogTagGroups([]), []);
+  assert.deepEqual(collectCatalogTagGroups(catalog), []);
+  const groups = collectCatalogTagGroups([
+    { id: "a", name: "A", description: "A", version: "0.1.0", tags: ["对话展示", "Pi", "时间线"], author: "t" },
+    { id: "b", name: "B", description: "B", version: "0.1.0", tags: ["对话展示", "通用", "侧边栏"], author: "t" },
+    { id: "c", name: "C", description: "C", version: "0.1.0", tags: ["效率工具", "通用", "侧边栏"], author: "t" },
+  ]);
+  assert.deepEqual(groups, [
+    { key: "ecosystem", label: "生态", tags: [{ tag: "通用", count: 2 }, { tag: "Pi", count: 1 }] },
+    { key: "domain", label: "领域", tags: [{ tag: "对话展示", count: 2 }, { tag: "效率工具", count: 1 }] },
+    { key: "surface", label: "入口", tags: [{ tag: "侧边栏", count: 2 }, { tag: "时间线", count: 1 }] },
+  ]);
 });
 
 test("settings defaults cover switches and sidebar preferences (including order), preserve backward compatibility, and reject invalid values", () => {

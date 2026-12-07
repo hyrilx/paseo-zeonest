@@ -2,7 +2,7 @@ import { mkdir, writeFile, lstat, rm, readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { projectRoot, validateMetadata } from "./features.mjs";
+import { FEATURE_DESCRIPTION_RULES, formatTagTaxonomyHint, projectRoot, validateMetadata } from "./features.mjs";
 
 export function featureFiles(metadata, runtime = "both", settings = false, options = {}) {
   validateMetadata(metadata, metadata.id);
@@ -174,9 +174,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       },
     });
     if (values.help) {
-      console.log('npm run feature:new -- <id> --name "名称" --description "说明" [--author "作者"] [--runtime client|server|both] [--settings] [--rpc] [--tag ui]\n'
+      console.log('npm run feature:new -- <id> --name "名称" --description "说明。" [--author "作者"] [--runtime client|server|both] [--settings] [--rpc] --tag <领域> --tag <生态> [--tag <入口>]\n'
         + "优先使用仓库根目录的 .author；文件不存在或为空时须提供 --author。\n"
-        + "--rpc 仅适用于 server/both 运行端，将生成同步 RPC 声明与未启用守卫模板。");
+        + "--rpc 仅适用于 server/both 运行端，将生成同步 RPC 声明与未启用守卫模板。\n"
+        + `简介要求：单行中文陈述句，${FEATURE_DESCRIPTION_RULES.minLength}~${FEATURE_DESCRIPTION_RULES.maxLength} 字（推荐 35~58 字），以中文句号「。」结尾。\n`
+        + `标签要求：按 [领域, 生态, 入口?] 顺序传入 2~3 个受控标签（${formatTagTaxonomyHint()}）。\n`
+        + "若现有词表确实无法表达新功能，请向维护者提出扩充受控词表后再使用。");
     } else {
       if (positionals.length !== 1) throw new Error("Provide exactly one feature ID; use --help for usage");
       const metadata = { id: positionals[0], name: values.name, description: values.description,
