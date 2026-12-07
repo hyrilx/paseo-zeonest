@@ -53,7 +53,7 @@ export function AgyStepsSettings({ theme, layout }: PluginSurfaceProps) {
               <SettingsCard>
                 <SettingsSelect
                   label="时间线中的 update_steps 展示"
-                  hint="可折叠为单行步骤摘要（点击展开该次快照）、隐藏仅保留输入框上方列表，或保留原生工具调用。"
+                  hint="对齐 Paseo 原生工具行视觉，默认折叠为单行步骤摘要（点击在原位卡片内展开）；也可选择在时间线中隐藏或保留原生工具调用。"
                   value={draft.timelineMode}
                   options={timelineModeOptions}
                   disabled={disabled}

@@ -66,12 +66,12 @@ export function startAgySteps(client: PluginClientContext) {
   let unobserve: (() => void) | undefined;
   let attempt: AbortController | undefined;
   let directoryRetry: ReturnType<typeof setTimeout> | undefined;
-  let currentTimelineMode: TimelineMode = "compact";
+  let currentTimelineMode: TimelineMode = "raw";
 
   const removeRenderer = client.addTimelineRenderer(stepsTimelineRenderer);
   let removeTransformer: (() => void | Promise<void>) | undefined;
 
-  function registerTransformer() {
+  function syncTransformer(mode: TimelineMode) {
     if (stopped) return;
     const prev = removeTransformer;
     removeTransformer = undefined;
@@ -82,6 +82,7 @@ export function startAgySteps(client: PluginClientContext) {
         // Ignore cleanup errors from previous registration.
       }
     }
+    if (mode === "raw") return;
     removeTransformer = client.addTimelineTransformer(
       createStepsTimelineTransformer(() => configuration.source.get().values.timelineMode),
     );
@@ -92,14 +93,14 @@ export function startAgySteps(client: PluginClientContext) {
     const nextPrefs = configuration.source.get().values;
     if (nextPrefs.timelineMode !== currentTimelineMode) {
       currentTimelineMode = nextPrefs.timelineMode;
-      registerTransformer();
+      syncTransformer(currentTimelineMode);
     }
     syncDirectoryScope();
     for (const watch of watches.values()) publish(watch);
   });
 
   currentTimelineMode = configuration.source.get().values.timelineMode;
-  registerTransformer();
+  syncTransformer(currentTimelineMode);
 
   const active = (watch: Watch) => !stopped && watches.get(watch.id) === watch;
 

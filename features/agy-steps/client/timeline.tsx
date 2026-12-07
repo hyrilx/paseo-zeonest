@@ -85,83 +85,97 @@ export function StepsTimelineCard({
         ? colors.foreground
         : colors.foregroundMuted;
 
+  // Match Paseo's native tool-call-badge box model (marginHorizontal: -13, 8px radius card, 12px icon in 22x22 slot).
   return (
-    <View testID="agy-steps-timeline-card" style={{ minWidth: 0, paddingBottom: 4 }}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`步骤清单：${summaryLine}`}
-        accessibilityState={{ expanded }}
-        onPress={() => setExpanded((value) => !value)}
-        onHoverIn={() => setHovered(true)}
-        onHoverOut={() => {
-          setHovered(false);
-          setPressed(false);
-        }}
-        onPressIn={() => setPressed(true)}
-        onPressOut={() => setPressed(false)}
+    <View testID="agy-steps-timeline-card" style={{ marginHorizontal: -13, minWidth: 0 }}>
+      <View
         style={{
-          paddingHorizontal: 8,
-          paddingVertical: 4,
-          minHeight: layout.platform === "web" ? 32 : 44,
           borderRadius: 8,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          backgroundColor: active ? colors.surface1 : undefined,
-          opacity: pressed ? 0.9 : 1,
+          borderWidth: 1,
+          borderColor: expanded ? colors.border : "transparent",
+          backgroundColor: active ? colors.surface1 : "transparent",
+          overflow: "hidden",
+          minWidth: 0,
         }}
       >
-        <View style={{ width: 22, height: 22, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-          <Icon name={leadingIcon} size={14} color={iconColor} />
-        </View>
-        <Text
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`步骤清单：${summaryLine}`}
+          accessibilityState={{ expanded }}
+          onPress={() => setExpanded((value) => !value)}
+          onHoverIn={() => setHovered(true)}
+          onHoverOut={() => {
+            setHovered(false);
+            setPressed(false);
+          }}
+          onPressIn={() => setPressed(true)}
+          onPressOut={() => setPressed(false)}
           style={{
-            color: active ? colors.foreground : colors.foregroundMuted,
-            fontSize: 14,
-            lineHeight: 20,
-            flexShrink: 0,
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            minHeight: layout.platform === "web" ? 30 : 44,
+            flexDirection: "row",
+            alignItems: "center",
+            opacity: pressed ? 0.9 : 1,
           }}
         >
-          步骤清单
-        </Text>
-        <Text
-          numberOfLines={1}
-          style={{
-            color: summary.hasFailure ? colors.statusDanger : colors.foregroundMuted,
-            fontSize: 12,
-            lineHeight: 18,
-            marginLeft: 4,
-            flexShrink: 1,
-            minWidth: 0,
-          }}
-        >
-          {summaryLine}
-        </Text>
-      </Pressable>
-      {expanded ? (
-        <View
-          testID="agy-steps-timeline-details"
-          style={{
-            marginLeft: 18,
-            marginTop: 4,
-            borderLeftWidth: 1,
-            borderColor: colors.border,
-            paddingLeft: layout.compact ? 8 : 12,
-            paddingRight: 4,
-            paddingTop: 6,
-            paddingBottom: 6,
-            minWidth: 0,
-          }}
-        >
-          {steps.length > 0 ? (
-            <StepList steps={steps} theme={theme} dense />
-          ) : (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-              本次调用已清空任务步骤清单。
-            </Text>
-          )}
-        </View>
-      ) : null}
+          <View
+            style={{
+              width: 22,
+              height: 22,
+              marginRight: 4,
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+            }}
+          >
+            <Icon name={leadingIcon} size={12} color={iconColor} />
+          </View>
+          <Text
+            style={{
+              color: active ? colors.foreground : colors.foregroundMuted,
+              fontSize: 13.5,
+              lineHeight: 18,
+              flexShrink: 0,
+            }}
+          >
+            步骤清单
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: summary.hasFailure ? colors.statusDanger : colors.foregroundMuted,
+              fontSize: 12,
+              lineHeight: 18,
+              marginLeft: 8,
+              flexShrink: 1,
+              minWidth: 0,
+            }}
+          >
+            {summaryLine}
+          </Text>
+        </Pressable>
+        {expanded ? (
+          <View
+            testID="agy-steps-timeline-details"
+            style={{
+              borderTopWidth: 1,
+              borderTopColor: colors.border,
+              paddingHorizontal: layout.compact ? 8 : 10,
+              paddingVertical: 8,
+              minWidth: 0,
+            }}
+          >
+            {steps.length > 0 ? (
+              <StepList steps={steps} theme={theme} dense />
+            ) : (
+              <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
+                本次调用已清空任务步骤清单。
+              </Text>
+            )}
+          </View>
+        ) : null}
+      </View>
     </View>
   );
 }

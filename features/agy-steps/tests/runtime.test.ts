@@ -196,9 +196,9 @@ test("preferences control hideWhenAllDone, pillStyle, providerScope, and timelin
   assert.equal(host.pills.length, 1);
   assert.equal(host.pills[0]!.label, "任务 3/3");
 
-  // Default timelineMode === "compact" produces plugin timeline item.
-  const firstTransformer = host.transformers.at(-1)!.contribution;
-  const compactResult = firstTransformer.transform({
+  // Default timelineMode === "compact" registers transformer producing plugin item.
+  assert.equal(host.transformers.length, 1);
+  const compactResult = host.transformers[0]!.contribution.transform({
     item: stepsToolItem(sampleSteps) as never,
     phase: "complete",
   });
@@ -235,6 +235,17 @@ test("preferences control hideWhenAllDone, pillStyle, providerScope, and timelin
     phase: "complete",
   });
   assert.equal(failedResult, undefined);
+
+  // Switching to "raw" removes the active transformer cleanly.
+  currentPrefs = preferencesSchema.parse({
+    pillStyle: "compact",
+    hideWhenAllDone: false,
+    timelineMode: "raw",
+    providerScope: "antigravity",
+  });
+  host.pills[0]!.reloadPreferences();
+  await flush();
+  assert.equal(host.transformers[1]!.removed, 1);
 
   await stop();
 });

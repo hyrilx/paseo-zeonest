@@ -7,7 +7,7 @@ export const pillStyleOptions = [
 ] as const;
 
 export const timelineModeOptions = [
-  { value: "compact", label: "折叠为步骤摘要行（可展开查看）" },
+  { value: "compact", label: "折叠为步骤摘要行（可展开查看，推荐）" },
   { value: "hide", label: "在时间线中隐藏（仅保留输入框上方列表）" },
   { value: "raw", label: "保留原生工具调用展示" },
 ] as const;
