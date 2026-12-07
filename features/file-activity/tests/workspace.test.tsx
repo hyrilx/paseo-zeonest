@@ -193,7 +193,9 @@ async function mount(component: React.ReactElement) {
 }
 
 function registry() {
-  const panels: { context: "workspace" | "agent"; id: string; locations: readonly string[] }[] = [];
+  const panels: { context: "workspace" | "agent"; id: string; locations: readonly string[]; minWidth?: number }[] = [];
+  const actions: Array<{ id: string; context: string; title: unknown; icon?: unknown; run?: (ctx: any) => void | Promise<void> }> = [];
+  const keybindings: Array<{ action: string; combo: string }> = [];
   const commands: PluginCommandCenterItemContribution[] = [];
   const slashCommands: PluginClientSlashCommandContribution[] = [];
   let workspace!: WorkspaceContribution;
@@ -212,8 +214,33 @@ function registry() {
         removed.push(value.id);
       };
     },
-    addCommandCenterItem(value: PluginCommandCenterItemContribution) {
-      commands.push(value);
+    addAction(value: { id: string; context: string; title: unknown; icon?: unknown; run?: (ctx: any) => void | Promise<void> }) {
+      actions.push(value);
+      return () => {
+        removed.push("action:" + value.id);
+      };
+    },
+    addKeybinding(value: { action: string; combo: string }) {
+      keybindings.push(value);
+      return () => {
+        removed.push("key:" + value.action);
+      };
+    },
+    addCommandCenterItem(value: PluginCommandCenterItemContribution | { id: string; action: string; keywords?: readonly string[] }) {
+      if ("action" in value) {
+        const linked = actions.find((a) => a.id === value.action);
+        assert.ok(linked, `Expected action "${value.action}" to be registered before Command Center item`);
+        commands.push({
+          id: value.id,
+          title: linked.title,
+          icon: linked.icon ?? "Files",
+          context: linked.context,
+          keywords: value.keywords,
+          onSelect: linked.run ?? (() => {}),
+        } as PluginCommandCenterItemContribution);
+      } else {
+        commands.push(value);
+      }
       return () => {
         removed.push(value.id);
       };
@@ -224,10 +251,12 @@ function registry() {
         removed.push("slash:" + value.name);
       };
     },
-  } as PluginClientContext;
+  } as unknown as PluginClientContext;
   return {
     client,
     panels,
+    actions,
+    keybindings,
     commands,
     slashCommands,
     removed,
@@ -246,6 +275,9 @@ test("host + launcher includes the workspace contribution; agent/workspace comma
     ["file-activity"],
   );
   assert.equal(new Set(host.panels.map((panel) => panel.id)).size, 2);
+  assert.ok(host.panels.every((panel) => panel.minWidth === 340), "file-activity panels should declare Explorer minWidth");
+  assert.ok(host.actions.some((action) => action.id === "files.activity" && action.context === "agent"));
+  assert.ok(host.keybindings.some((binding) => binding.action === "files.activity" && binding.combo === "Mod+Alt+F"));
 
   const opened: unknown[] = [];
   const agentCommand = host.commands.find((c) => c.id === "file-activity-current")!;
@@ -280,10 +312,12 @@ test("host + launcher includes the workspace contribution; agent/workspace comma
   await (agentCommand as Extract<PluginCommandCenterItemContribution, { context: "agent" }>).onSelect(agentCtx);
   assert.equal(opened.length, 3);
   assert.deepEqual(host.removed.sort(), [
+    "action:files.activity",
     "file-activity",
     "file-activity-agent",
     "file-activity-current",
     "file-activity-open",
+    "key:files.activity",
     "slash:file-activity",
   ]);
 });

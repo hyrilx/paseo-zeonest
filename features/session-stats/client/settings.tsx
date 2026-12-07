@@ -123,7 +123,7 @@ export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsRow
             label="≈ 表示客户端观测或估算"
-            hint="Paseo SDK 0.15.4 未提供逐模型请求的精确耗时与逐块 token。中日韩字符约 1 token，其余约 4 字符/token；文本与推理计入，工具参数不计入。数值包含传输和调度影响。"
+            hint="Paseo SDK 0.20.0 未提供逐模型请求的精确耗时与逐块 token。中日韩字符约 1 token，其余约 4 字符/token；文本与推理计入，工具参数不计入。数值包含传输和调度影响。"
           />
           <SettingsRow
             label="性能样本从本次连接开始"

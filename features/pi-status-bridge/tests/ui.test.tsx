@@ -279,16 +279,19 @@ test("pinning opts only selected rows out of the summary and never merges sessio
   assert.equal(registrations[0]!.removed, 1);
   assert.equal(registrations.filter((r) => !r.removed).length, 3);
 });
-test("popover inherits its surface and scroll from Paseo in compact/wide and alternate palettes", async (t) => {
+test("popover owns its padding and ScrollView on Paseo 0.20+ raw bounded canvas in compact/wide and alternate palettes", async (t) => {
   const source = createStatusStore(); source.apply(snapshot("first\n".repeat(100)));
   for (const compact of [false, true]) for (const foreground of ["#111111", "#eeeeee"]) {
     const themed = { ...props, layout: { ...props.layout, compact }, theme: { colors: { ...props.theme.colors, foreground } } };
     const root = await mount(t, <StatusDetails {...themed} source={source} scope={scope} expand={async () => ({ message: "sent" })} />);
     const body = root.root.findAll((node) => node.type === "View" as any)[0]!;
-    assert.equal(body.props.style.width, compact ? undefined : 420); assert.equal(body.props.style.padding, undefined);
+    assert.equal(body.props.style.width, compact ? undefined : 400);
+    assert.equal(body.props.style.flex, 1);
     const nodes = root.root.findAll((node) => typeof node.type === "string");
     assert.ok(nodes.every((node) => node.props.style?.backgroundColor === undefined));
-    assert.ok(nodes.every((node) => node.type !== "ScrollView" as any));
+    const scrollView = nodes.find((node) => node.type === "ScrollView" as any);
+    assert.ok(scrollView, "popover body must render inside ScrollView");
+    assert.equal(scrollView!.props.contentContainerStyle.paddingHorizontal, compact ? 16 : 14);
     assert.match(JSON.stringify(root.toJSON()), new RegExp(foreground));
     assert.equal(host(root, "Pressable", "复制 lens 完整内容").props.style.minHeight, 44);
   }

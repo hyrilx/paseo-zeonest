@@ -508,8 +508,11 @@ export function NotesPanel({
       style={[
         styles.panel,
         {
-          width: embedded || layout.compact ? undefined : 440,
-          flex: embedded && bodyHeight === undefined ? 1 : undefined,
+          width: embedded || layout.compact ? undefined : 420,
+          maxHeight: embedded || layout.compact ? undefined : 440,
+          paddingHorizontal: embedded ? undefined : layout.compact ? 16 : 12,
+          paddingVertical: embedded ? undefined : 12,
+          flex: embedded && bodyHeight === undefined ? 1 : !embedded ? 1 : undefined,
           minHeight: 0,
         },
       ]}
@@ -652,9 +655,10 @@ export function NotesPanel({
             {
               borderColor: colors.border,
               backgroundColor: colors.surface0,
-              height: embedded ? bodyHeight : layout.compact ? 290 : 340,
+              height: embedded ? bodyHeight : layout.compact ? 280 : 330,
               flex: embedded && bodyHeight === undefined ? 1 : undefined,
-              minHeight: 0,
+              flexShrink: embedded ? undefined : 1,
+              minHeight: embedded ? 0 : 160,
             },
           ]}
         >

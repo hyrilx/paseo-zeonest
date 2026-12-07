@@ -257,7 +257,8 @@ export function panelProps(): PluginAgentPanelProps {
     agentId: "a",
     params: { agentId: "a" },
     revision: 1,
-    tab: { id: "tab-1", state: null, setState() {}, setModified() {} },
+    openScreen() {},
+    tab: { id: "tab-1", state: null, setState() {}, setModified() {}, setTitle() {} },
     theme: {
       colors: {
         surface0: "#101010",

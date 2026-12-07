@@ -1,7 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { notificationData } from "../shared/contracts";
-import { clearRunFocus, requestRunFocus } from "./focus-store";
-import { BuildPanel } from "./panel.tsx";
+import { BuildPanel, buildPanelParams } from "./panel.tsx";
 
 export default function contribute(client: PluginClientContext) {
   let stopped = false;
@@ -16,6 +15,7 @@ export default function contribute(client: PluginClientContext) {
       title: "工作台：构建",
       icon: "Hammer",
       locations: ["workspace"],
+      params: buildPanelParams,
       Component: BuildPanel,
     }));
     track(client.addCommandCenterItem({
@@ -33,9 +33,11 @@ export default function contribute(client: PluginClientContext) {
       const parsed = notificationData.safeParse(event.data);
       if (!parsed.success) return;
       const { workspaceId, runId } = parsed.data;
-      requestRunFocus(workspaceId, runId);
       try {
-        client.workspaceLayout(workspaceId).open({ panelId: "build-workbench" }, { intent: "reveal" });
+        client.workspaceLayout(workspaceId).open(
+          { panelId: "build-workbench", params: { runId } },
+          { intent: "reveal" },
+        );
       } catch {
         // Still attempt workspace navigation even when the workspace layout handle is unavailable.
       }
@@ -43,7 +45,6 @@ export default function contribute(client: PluginClientContext) {
     }));
   } catch (error) {
     stopped = true;
-    clearRunFocus();
     for (const cleanup of cleanups.reverse()) {
       try { void cleanup(); } catch {}
     }
@@ -53,7 +54,6 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     if (stopped) return;
     stopped = true;
-    clearRunFocus();
     let firstError: unknown;
     for (const cleanup of cleanups.reverse()) {
       try { void cleanup(); }

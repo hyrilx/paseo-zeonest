@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 import { build } from "esbuild";
 import React, { StrictMode } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
-import type { PluginAgentCommandContext, PluginClientContext, PluginCommandCenterItemContribution, PluginNotificationOpenContext, PluginNotificationOpenHandler, PluginScreenProps } from "@getpaseo/plugin/client";
+import type { PluginAgentCommandContext, PluginClientContext, PluginCommandCenterActionItem, PluginCommandCenterItemContribution, PluginNotificationOpenContext, PluginNotificationOpenHandler, PluginScreenProps } from "@getpaseo/plugin/client";
 import { preferencesSchema } from "../shared/settings";
 import { listDashboardWorkspaces, resolveDashboard, screenId } from "../shared/contracts";
 import {
@@ -71,7 +71,7 @@ type SubscriptionObserver = { event(payload: unknown): void; closed(error?: Erro
 type SubscribeFn = (name: string, input: any, observer: SubscriptionObserver) => ((() => void) & { ready?: Promise<void> });
 const globals = globalThis as typeof globalThis & { __billionHost: { rpc: Record<string, (input: any) => Promise<any>>; subscribe?: SubscribeFn; settings: any; external(url: string): Promise<void> }; IS_REACT_ACT_ENVIRONMENT: boolean };
 globals.IS_REACT_ACT_ENVIRONMENT = true;
-const props: PluginScreenProps = { params: {}, host: { id: "remote-host", label: "Host" }, layout: { compact: true, platform: "web" }, theme: { colors: {
+const props: PluginScreenProps = { params: {}, openScreen() {}, host: { id: "remote-host", label: "Host" }, layout: { compact: true, platform: "web" }, theme: { colors: {
   surface0: "surface0", surface1: "surface1", surface2: "surface2", border: "border", foreground: "foreground", foregroundMuted: "muted", accent: "accent", accentForeground: "accentText", statusSuccess: "success", statusWarning: "warning", statusDanger: "danger",
 } } };
 const target = { url: "https://client.test/__bili/#/session/exact", workspaceId: "w" };
@@ -344,8 +344,9 @@ test("client contribution removes notification/command/sidebar/screen once and r
   assert.throws(() => contribute({ ...client, addSidebarHeaderItem() { throw new Error("registration failed"); } }));
   assert.deepEqual(removed, ["notification", "command", "sidebar", "screen", "screen"]);
   let partial!: PluginCommandCenterItemContribution;
-  assert.throws(() => contribute({ ...client, addCommandCenterItem(value: PluginCommandCenterItemContribution) {
-    partial = value; throw new Error("command registration failed");
+  assert.throws(() => contribute({ ...client, addCommandCenterItem(value: PluginCommandCenterItemContribution | PluginCommandCenterActionItem) {
+    if (!("action" in value)) partial = value;
+    throw new Error("command registration failed");
   } }));
   assert.deepEqual(removed.slice(-2), ["sidebar", "screen"]);
   assert.throws(() => contribute({ ...client, onNotificationOpen() { throw new Error("notification registration failed"); } }));

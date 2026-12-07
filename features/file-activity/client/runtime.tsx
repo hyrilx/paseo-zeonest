@@ -7,6 +7,9 @@ import { FileActivityPanel, type Observe } from "./panel";
 import { observeTimeline } from "./timeline";
 import { WorkspaceFileActivityPanel } from "./workspace";
 
+export const FILE_ACTIVITY_CURRENT_ACTION_ID = "files.activity";
+export const FILE_ACTIVITY_CURRENT_KEYBINDING = "Mod+Alt+F";
+
 export function registerFileActivity(client: PluginClientContext) {
   let stopped = false;
   let stopping: Promise<void> | undefined;
@@ -56,6 +59,7 @@ export function registerFileActivity(client: PluginClientContext) {
         title: "文件活动",
         icon: "Files",
         locations: ["explorer", "workspace"],
+        minWidth: 340,
         Component: WorkspacePanel,
       }),
     );
@@ -65,26 +69,58 @@ export function registerFileActivity(client: PluginClientContext) {
         title: "文件活动",
         icon: "Files",
         locations: ["explorer", "workspace"],
+        minWidth: 340,
         Component: AgentPanel,
       }),
     );
-    removals.push(
-      client.addCommandCenterItem({
-        id: "file-activity-current",
-        title: "查看当前会话文件活动",
-        icon: "Files",
-        context: "agent",
-        keywords: ["文件", "活动", "diff", "files", "activity"],
-        onSelect(context) {
-          if (!stopped) {
-            context.workspaceLayout.open(
-              { panelId: "file-activity-agent", params: { agentId: context.agent.id } },
-              { placement: { type: "explorer" } },
-            );
-          }
-        },
-      }),
-    );
+    const openCurrentActivity = (context: {
+      agent: { id: string };
+      workspaceLayout: ReturnType<PluginClientContext["workspaceLayout"]>;
+    }) => {
+      if (!stopped) {
+        context.workspaceLayout.open(
+          { panelId: "file-activity-agent", params: { agentId: context.agent.id } },
+          { placement: { type: "explorer" } },
+        );
+      }
+    };
+    if (typeof client.addAction === "function") {
+      removals.push(
+        client.addAction({
+          id: FILE_ACTIVITY_CURRENT_ACTION_ID,
+          title: "查看当前会话文件活动",
+          icon: "Files",
+          context: "agent",
+          run: openCurrentActivity,
+        }),
+      );
+      if (typeof client.addKeybinding === "function") {
+        removals.push(
+          client.addKeybinding({
+            action: FILE_ACTIVITY_CURRENT_ACTION_ID,
+            combo: FILE_ACTIVITY_CURRENT_KEYBINDING,
+          }),
+        );
+      }
+      removals.push(
+        client.addCommandCenterItem({
+          id: "file-activity-current",
+          action: FILE_ACTIVITY_CURRENT_ACTION_ID,
+          keywords: ["文件", "活动", "diff", "files", "activity"],
+        }),
+      );
+    } else {
+      removals.push(
+        client.addCommandCenterItem({
+          id: "file-activity-current",
+          title: "查看当前会话文件活动",
+          icon: "Files",
+          context: "agent",
+          keywords: ["文件", "活动", "diff", "files", "activity"],
+          onSelect: openCurrentActivity,
+        }),
+      );
+    }
     removals.push(
       client.addCommandCenterItem({
         id: "file-activity-open",
