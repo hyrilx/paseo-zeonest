@@ -1,0 +1,12 @@
+{
+  "id": "agy-steps",
+  "name": "Agy 步骤任务列表",
+  "description": "为 Antigravity 会话的 update_steps 步骤更新提供输入框上方独立任务列表胶囊与进度浮层，并支持时间线步骤摘要整理。",
+  "version": "0.1.0",
+  "tags": [
+    "antigravity",
+    "steps",
+    "tasks"
+  ],
+  "author": "hyrilx"
+}
