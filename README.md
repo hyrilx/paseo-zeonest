@@ -8,7 +8,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 
 <!-- zeonest:features:start -->
 
-当前包含 **11** 个子功能，默认均关闭；点击名称查看使用说明。
+当前包含 **12** 个子功能，默认均关闭；点击名称查看使用说明。
 
 | 名称 / ID | 描述 | 版本 | 标签 | 作者 |
 | --- | --- | --- | --- | --- |
@@ -19,6 +19,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 | [历史对话展开](features/chat-history/README.md)<br><code>chat-history</code> | 将分叉对话消息中的前序历史摘要解析为可折叠的对话视图，按角色区分排版并支持 Markdown 渲染与分页阅读。 | 0.1.3 | <code>对话展示</code> <code>通用</code> <code>时间线</code> | hyrilx |
 | [会话笔记](features/conversation-notes/README.md)<br><code>conversation-notes</code> | 在对话旁浮窗、工作区侧栏或笔记中心记录 Markdown 与待办，集中管理全局与会话笔记，支持全文搜索、置顶与实时同步。 | 0.3.0 | <code>效率工具</code> <code>通用</code> <code>侧边栏</code> | hyrilx |
 | [文件活动](features/file-activity/README.md)<br><code>file-activity</code> | 在工作区面板自动跟随当前会话，按时间线或按文件汇总 Agent 的文件增删改查与代码差异，并一键定位打开源文件。 | 0.2.0 | <code>观测分析</code> <code>通用</code> <code>工作区面板</code> | hyrilx |
+| [工作台：Git](features/git-workbench/README.md)<br><code>git-workbench</code> | 在工作区独立面板可视化管理 Git 变更、差异审阅、分支提交图与暂存，支持提交、拉取、推送、合并、回退、比较与检出。 | 0.1.0 | <code>开发构建</code> <code>通用</code> <code>工作区面板</code> | hyrilx |
 | [Pi 设置](features/pi-settings/README.md)<br><code>pi-settings</code> | 在侧边栏图形化管理全局与项目级 Pi 配置，覆盖模型、认证、技能、插件与 MCP 服务器，支持保存前 diff 审阅。 | 0.2.2 | <code>配置与服务</code> <code>Pi</code> <code>侧边栏</code> | hyrilx |
 | [Pi 状态桥接](features/pi-status-bridge/README.md)<br><code>pi-status-bridge</code> | 将 Pi 插件在会话中发布的状态汇总到输入框上方胶囊，支持查看全文、单条常驻固定及调用映射的展开命令。 | 0.3.0 | <code>对话展示</code> <code>Pi</code> <code>输入框胶囊</code> | hyrilx |
 | [Prompt 管理器](features/prompt-manager/README.md)<br><code>prompt-manager</code> | 在侧边栏管理带动态占位符的 Prompt 模板，通过命令中心弹窗交互式填充变量，一键插入当前对话框或复制到剪贴板。 | 0.3.0 | <code>效率工具</code> <code>通用</code> <code>侧边栏</code> | hyrilx |

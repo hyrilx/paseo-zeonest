@@ -1,0 +1,422 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import test from "node:test";
+import { build } from "esbuild";
+import React from "react";
+import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import type {
+  PluginClientContext,
+  PluginSubscriptionHandle,
+  PluginWorkspacePanelProps,
+} from "@getpaseo/plugin/client";
+import type { PluginSubscribe } from "@getpaseo/plugin/client/host";
+import * as rpc from "../shared/contracts";
+
+const require = createRequire(import.meta.url);
+const compiled = await build({
+  stdin: {
+    contents: `
+      export { default as contribute } from "./index";
+      export { GitPanel } from "./panel.tsx";
+      export { PluginRpcProvider, PluginWorkspaceLayoutProvider } from "@getpaseo/plugin/client/host";
+    `,
+    resolveDir: new URL("../client", import.meta.url).pathname,
+    loader: "tsx",
+  },
+  bundle: true,
+  write: false,
+  platform: "node",
+  format: "cjs",
+  jsx: "automatic",
+  external: ["react", "react/jsx-runtime", "zod"],
+  plugins: [
+    {
+      name: "rn-ui-stub",
+      setup(builder) {
+        builder.onResolve({ filter: /^(react-native|@getpaseo\/plugin\/client\/ui|@getpaseo\/plugin\/client)$/ }, (args) => {
+          if (args.importer && args.importer.includes("client-stub")) return null;
+          return {
+            path: args.path,
+            namespace: args.path === "@getpaseo/plugin/client" ? "client-stub" : "rn-stub",
+          };
+        });
+        builder.onLoad({ filter: /.*/, namespace: "client-stub" }, () => ({
+          loader: "js",
+          resolveDir: new URL("../../../node_modules/@getpaseo/plugin/dist/client", import.meta.url).pathname,
+          contents: `
+            export * from "./index.js";
+            export function useActionScope() { return { name: "git-workbench" }; }
+            export function useActionHandler() {}
+          `,
+        }));
+        builder.onLoad({ filter: /.*/, namespace: "rn-stub" }, (args) => {
+          if (args.path === "react-native") {
+            return {
+              loader: "js",
+              contents: `
+                import React from "react";
+                const component = (name) => React.forwardRef((props, ref) => React.createElement(name, { ...props, ref }, props.children));
+                export const View = component("View");
+                export const Text = component("Text");
+                export const Pressable = component("Pressable");
+                export const TextInput = component("TextInput");
+                export const Platform = { OS: "ios" };
+                export const StyleSheet = { create: (s) => s, absoluteFillObject: {}, hairlineWidth: 1 };
+                export const PanResponder = { create: () => ({ panHandlers: {} }) };
+              `,
+            };
+          }
+          return {
+            loader: "js",
+            contents: `
+              import React from "react";
+              const component = (name) => React.forwardRef((props, ref) => React.createElement(name, { ...props, ref }, props.children));
+              export const Icon = component("Icon");
+              export const Loading = component("Loading");
+              const ModalBase = component("Modal");
+              ModalBase.Content = component("ModalContent");
+              export const Modal = ModalBase;
+              export const ScrollView = component("ScrollView");
+              export const TextInput = component("TextInput");
+              export const copyText = async () => {};
+              export const useToast = () => ({ show() {}, error() {} });
+            `,
+          };
+        });
+      },
+    },
+  ],
+});
+
+const loaded = {
+  exports: {} as {
+    contribute(client: PluginClientContext): () => void;
+    GitPanel: React.ComponentType<PluginWorkspacePanelProps>;
+    PluginRpcProvider: React.ComponentType<{
+      children?: React.ReactNode;
+      invoke(method: string, input: unknown): Promise<unknown>;
+      subscribe: PluginSubscribe;
+    }>;
+    PluginWorkspaceLayoutProvider: React.ComponentType<{
+      children?: React.ReactNode;
+      source: { layout(id: string): unknown };
+    }>;
+  },
+};
+new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, loaded, loaded.exports);
+const { contribute, GitPanel, PluginRpcProvider, PluginWorkspaceLayoutProvider } = loaded.exports;
+
+const fakeLayoutSource = {
+  layout(workspaceId: string) {
+    return {
+      workspaceId,
+      open() { return { tabId: "t1", paneId: "p1" }; },
+      focus() {},
+      close() {},
+      move() { return { tabId: "t1", paneId: "p1" }; },
+      closePane() {},
+      explorer: { show() {}, hide() {}, toggle() {} },
+      get() { return { panes: [], tabs: [], focusedPaneId: null, focusedTabId: null, explorer: { visible: false } }; },
+      subscribe() { return () => {}; },
+    };
+  },
+};
+
+function renderWithProviders(
+  invoke: (method: string, input: unknown) => Promise<unknown>,
+  props: PluginWorkspacePanelProps,
+) {
+  return React.createElement(
+    PluginWorkspaceLayoutProvider,
+    { source: fakeLayoutSource },
+    React.createElement(
+      PluginRpcProvider,
+      { subscribe: noopSubscribe, invoke },
+      React.createElement(GitPanel, props),
+    ),
+  );
+}
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const theme: PluginWorkspacePanelProps["theme"] = {
+  colors: {
+    surface0: "#111",
+    surface1: "#181818",
+    surface2: "#222",
+    border: "#333",
+    foreground: "#fff",
+    foregroundMuted: "#999",
+    accent: "#3b82f6",
+    accentForeground: "#fff",
+    statusSuccess: "#10b981",
+    statusWarning: "#f59e0b",
+    statusDanger: "#ef4444",
+  },
+};
+
+function makeProps(compact = false, onSetTitle?: (t: string | null) => void): PluginWorkspacePanelProps {
+  return {
+    workspaceId: "ws-git-1",
+    params: {},
+    revision: 1,
+    context: "workspace",
+    host: { id: "host-1", label: "Local" },
+    layout: { compact, platform: "web" },
+    theme,
+    openScreen() {},
+    tab: {
+      id: "tab-git-1",
+      setModified() {},
+      setTitle(title) { onSetTitle?.(title); },
+      state: undefined,
+      setState() {},
+    },
+  };
+}
+
+function collectText(renderer: ReactTestRenderer): string {
+  return renderer.root
+    .findAllByType("Text" as unknown as React.ElementType)
+    .map((node) => node.children.map((c) => (typeof c === "string" ? c : "")).join(""))
+    .join(" ");
+}
+
+const noopSubscribe: PluginSubscribe = () =>
+  Object.assign(() => {}, { ready: Promise.resolve() }) as unknown as PluginSubscriptionHandle;
+
+const flush = () => new Promise((r) => setTimeout(r, 20));
+
+test("client/index.ts registers workspace panel, command center item, and cleans up", () => {
+  const registered: string[] = [];
+  const cleaned: string[] = [];
+  const client = {
+    addWorkspacePanel(spec: { id: string }) {
+      registered.push(`panel:${spec.id}`);
+      return () => cleaned.push(`panel:${spec.id}`);
+    },
+    addCommandCenterItem(spec: { id: string }) {
+      registered.push(`cmd:${spec.id}`);
+      return () => cleaned.push(`cmd:${spec.id}`);
+    },
+    addAction(spec: { id: string }) {
+      registered.push(`action:${spec.id}`);
+      return () => cleaned.push(`action:${spec.id}`);
+    },
+  } as unknown as PluginClientContext;
+
+  const stop = contribute(client);
+  assert.deepEqual(registered, ["panel:git-workbench", "cmd:git-workbench-open", "action:git-workbench-refresh"]);
+  stop();
+  assert.deepEqual(cleaned, ["action:git-workbench-refresh", "cmd:git-workbench-open", "panel:git-workbench"]);
+});
+
+test("GitPanel renders non-git initialization view cleanly", async () => {
+  const calls: string[] = [];
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      renderWithProviders(async (method) => {
+        calls.push(method);
+        if (method === rpc.statusRpc.name) {
+          return {
+            isGitRepo: false,
+            detached: false,
+            unborn: false,
+            ahead: 0,
+            behind: 0,
+            operationState: "none",
+            staged: [],
+            unstaged: [],
+            untracked: [],
+            conflicted: [],
+            remotes: [],
+          } satisfies rpc.RepoStatus;
+        }
+        return { message: "ok" };
+      }, makeProps(false)),
+    );
+    await flush();
+  });
+
+  const text = collectText(renderer);
+  assert.match(text, /尚未初始化 Git 仓库/);
+  assert.match(text, /初始化 Git 仓库/);
+  assert.ok(calls.includes(rpc.statusRpc.name));
+  act(() => renderer.unmount());
+});
+
+test("GitPanel renders changes, side-by-side diff, commit graph, and supports commit flow", async () => {
+  const titles: Array<string | null> = [];
+  const committed: unknown[] = [];
+
+  const sampleStatus: rpc.RepoStatus = {
+    isGitRepo: true,
+    repoRoot: "/tmp/demo",
+    branch: "feature/git-ui",
+    headOid: "abcdef123456",
+    detached: false,
+    unborn: false,
+    upstream: "origin/feature/git-ui",
+    ahead: 2,
+    behind: 1,
+    operationState: "none",
+    staged: [],
+    unstaged: [{ path: "src/app.ts", status: "modified", code: "M", additions: 2, deletions: 1 }],
+    untracked: [{ path: "notes.md", status: "untracked", code: "?" }],
+    conflicted: [],
+    remotes: ["origin"],
+    lastCommitSubject: "feat: previous",
+  };
+
+  const sampleDiff: rpc.DiffResult = {
+    path: "src/app.ts",
+    raw: [
+      "diff --git a/src/app.ts b/src/app.ts",
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -1,2 +1,3 @@",
+      "-const a = 1;",
+      "+const a = 2;",
+      "+const b = 3;",
+      " export default a;",
+    ].join("\n"),
+    binary: false,
+    truncated: false,
+    additions: 2,
+    deletions: 1,
+  };
+
+  const sampleCommit: rpc.CommitItem = {
+    hash: "abcdef1234567890",
+    shortHash: "abcdef1",
+    parents: [],
+    authorName: "hyrilx",
+    authorEmail: "hyrilx@example.com",
+    authorDate: Date.now() - 120_000,
+    subject: "feat: bootstrap git workbench",
+    body: "",
+    refs: [{ name: "feature/git-ui", kind: "head" }],
+  };
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      renderWithProviders(async (method, input) => {
+        if (method === rpc.statusRpc.name) return sampleStatus;
+        if (method === rpc.branchesRpc.name) {
+          return {
+            local: [
+              {
+                name: "feature/git-ui",
+                fullName: "refs/heads/feature/git-ui",
+                kind: "local",
+                current: true,
+                oid: sampleCommit.hash,
+                shortOid: sampleCommit.shortHash,
+                subject: sampleCommit.subject,
+                authorDate: sampleCommit.authorDate,
+              },
+            ],
+            remote: [],
+            tags: [],
+          } satisfies rpc.BranchList;
+        }
+        if (method === rpc.stashesRpc.name) return { stashes: [] };
+        if (method === rpc.logRpc.name) return { commits: [sampleCommit], hasMore: false };
+        if (method === rpc.diffRpc.name) return sampleDiff;
+        if (method === rpc.commitDetailRpc.name) {
+          return {
+            commit: sampleCommit,
+            files: [{ path: "src/app.ts", status: "added", code: "A", additions: 2, deletions: 0 }],
+            diff: sampleDiff,
+          } satisfies rpc.CommitDetailResult;
+        }
+        if (method === rpc.commitRpc.name) {
+          committed.push(input);
+          return { hash: "9999999", message: "已提交 9999999" };
+        }
+        return { message: "ok" };
+      }, makeProps(false, (t) => titles.push(t))),
+    );
+    await flush();
+  });
+
+  const text = collectText(renderer);
+  assert.match(text, /feature\/git-ui/);
+  assert.match(text, /app\.ts/);
+  assert.match(text, /暂存块/);
+  assert.match(text, /回退块/);
+  assert.match(text, /提交图/);
+  assert.match(text, /feat: bootstrap git workbench/);
+  assert.equal(titles.at(-1), "Git · feature/git-ui (2)");
+
+  // Type commit message and press Commit
+  const msgInput = renderer.root.find((node) => node.props?.accessibilityLabel === "提交说明");
+  await act(async () => {
+    msgInput.props.onChangeText("feat: ship git panel");
+    await flush();
+  });
+  const commitBtn = renderer.root.find((node) => node.props?.accessibilityLabel === "提交");
+  await act(async () => {
+    commitBtn.props.onPress();
+    await flush();
+  });
+  assert.equal(committed.length, 1);
+
+  // Click commit row to inspect commit details
+  const commitRow = renderer.root.find((node) =>
+    typeof node.props?.accessibilityLabel === "string" &&
+    node.props.accessibilityLabel.includes("提交 abcdef1"),
+  );
+  await act(async () => {
+    commitRow.props.onPress();
+    await flush();
+  });
+  const afterInspect = collectText(renderer);
+  assert.match(afterInspect, /Cherry-Pick/);
+  assert.match(afterInspect, /重置到此/);
+
+  act(() => renderer.unmount());
+});
+
+test("GitPanel compact layout exposes 5 area tabs", async () => {
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      renderWithProviders(async (method) => {
+        if (method === rpc.statusRpc.name) {
+          return {
+            isGitRepo: true,
+            repoRoot: "/tmp/demo",
+            branch: "main",
+            headOid: "1111111",
+            detached: false,
+            unborn: false,
+            ahead: 0,
+            behind: 0,
+            operationState: "none",
+            staged: [],
+            unstaged: [],
+            untracked: [],
+            conflicted: [],
+            remotes: [],
+          } satisfies rpc.RepoStatus;
+        }
+        if (method === rpc.branchesRpc.name) return { local: [], remote: [], tags: [] };
+        if (method === rpc.stashesRpc.name) return { stashes: [] };
+        if (method === rpc.logRpc.name) return { commits: [], hasMore: false };
+        return { message: "ok" };
+      }, makeProps(true)),
+    );
+    await flush();
+  });
+
+  const text = collectText(renderer);
+  assert.match(text, /变更/);
+  assert.match(text, /Diff/);
+  assert.match(text, /分支/);
+  assert.match(text, /暂存/);
+  assert.match(text, /提交图/);
+  assert.match(text, /工作区很干净/);
+  act(() => renderer.unmount());
+});
