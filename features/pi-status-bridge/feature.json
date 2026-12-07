@@ -1,11 +1,12 @@
 {
   "id": "pi-status-bridge",
   "name": "Pi 状态桥接",
-  "description": "按会话汇总 Pi 插件状态，查看全文并调用映射的展开命令",
+  "description": "将 Pi 插件在会话中发布的状态汇总到输入框上方胶囊，支持查看全文、单条常驻固定及调用映射的展开命令。",
   "version": "0.3.0",
   "tags": [
-    "pi",
-    "status"
+    "对话展示",
+    "Pi",
+    "输入框胶囊"
   ],
   "author": "hyrilx"
 }

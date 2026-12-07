@@ -12,7 +12,12 @@ const start = "<!-- zeonest:features:start -->";
 const end = "<!-- zeonest:features:end -->";
 const document = `# 手写标题\n\n${start}\n旧目录\n${end}\n\n保留手写说明。\n`;
 const metadata = (id: string) => ({
-  id, name: `功能 ${id}`, description: "功能说明", version: "0.1.0", tags: ["pi", "test"], author: "作者",
+  id,
+  name: `功能 ${id}`,
+  description: "在侧边栏管理个人常用功能与配置模板，支持快速检索与复用。",
+  version: "0.1.0",
+  tags: ["效率工具", "Pi", "侧边栏"],
+  author: "作者",
 });
 
 function git(root: string, ...args: string[]) {
@@ -47,8 +52,8 @@ async function feature(root: string, id: string, patch: Record<string, unknown> 
 test("README catalog includes all six metadata fields, documentation links and empty tags", () => {
   const output = renderFeatureCatalog([{ metadata: metadata("alpha") }, { metadata: { ...metadata("beta"), tags: [] } }]);
   assert.match(output, /当前包含 \*\*2\*\* 个子功能/);
-  assert.ok(output.includes("| [功能 alpha](features/alpha/README.md)<br><code>alpha</code> | 功能说明 | 0.1.0 | <code>pi</code> <code>test</code> | 作者 |"));
-  assert.ok(output.includes("| [功能 beta](features/beta/README.md)<br><code>beta</code> | 功能说明 | 0.1.0 | — | 作者 |"));
+  assert.ok(output.includes("| [功能 alpha](features/alpha/README.md)<br><code>alpha</code> | 在侧边栏管理个人常用功能与配置模板，支持快速检索与复用。 | 0.1.0 | <code>效率工具</code> <code>Pi</code> <code>侧边栏</code> | 作者 |"));
+  assert.ok(output.includes("| [功能 beta](features/beta/README.md)<br><code>beta</code> | 在侧边栏管理个人常用功能与配置模板，支持快速检索与复用。 | 0.1.0 | — | 作者 |"));
   assert.match(renderFeatureCatalog([]), /当前尚未包含子功能/);
 });
 
@@ -84,7 +89,7 @@ test("README generation discovers metadata additions, updates and removals in st
   await updateReadme(root);
   const initial = await readFile(path.join(root, "README.md"), "utf8");
   assert.ok(initial.indexOf("features/alpha/") < initial.indexOf("features/zeta/"));
-  await feature(root, "alpha", { name: "新名称", version: "1.2.3-beta.1+docs", tags: [] });
+  await feature(root, "alpha", { name: "新名称", version: "1.2.3-beta.1+docs", tags: ["对话展示", "通用"] });
   await assert.rejects(updateReadme(root, { check: true }), /out of date/);
   assert.equal(await readFile(path.join(root, "README.md"), "utf8"), initial);
   await rm(path.join(root, "features/zeta"), { recursive: true });
@@ -144,10 +149,10 @@ test("pre-commit supports initial commits, metadata-only updates and feature del
   git(root, "add", "features/alpha");
   await stageReadme(root);
   git(root, "commit", "--quiet", "-m", "Add feature");
-  await feature(root, "alpha", { description: "只修改元数据，无需构建" });
+  await feature(root, "alpha", { description: "只修改元数据即可自动同步文档目录，无需重新执行构建流程。" });
   git(root, "add", "features/alpha/feature.json");
   assert.equal(await stageReadme(root), true);
-  assert.match(git(root, "show", ":README.md"), /只修改元数据，无需构建/);
+  assert.match(git(root, "show", ":README.md"), /只修改元数据即可自动同步文档目录，无需重新执行构建流程。/);
   git(root, "commit", "--quiet", "-m", "Metadata only");
   git(root, "rm", "-r", "--quiet", "features/alpha");
   assert.equal(await stageReadme(root), true);

@@ -1,8 +1,8 @@
 import type { PluginSurfaceProps, PluginSettingsScreenContribution, SettingsState } from "@getpaseo/plugin/client";
 import { Icon, SettingsAction, SettingsCard, SettingsSection, TextInput } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { ActivityIndicator, Pressable, Switch, Text, View } from "react-native";
-import type { FeatureMetadata } from "../shared/catalog";
+import { collectCatalogTagGroups, type FeatureMetadata } from "../shared/catalog";
 import { pendingFeatureIds } from "../shared/selection";
 import { normalizeSidebarSettings, type shellSettings } from "../shared/settings";
 import type { RuntimeState } from "./runtime-store";
@@ -39,6 +39,8 @@ interface Props extends PluginSurfaceProps {
   setQuery(query: string): void;
   statusFilter?: FeatureStatusFilter;
   setStatusFilter?(filter: FeatureStatusFilter): void;
+  tagFilter?: string | null;
+  setTagFilter?(tag: string | null): void;
 }
 
 const CARD_GAP = 12;
@@ -63,12 +65,16 @@ export function FeatureManager({
   setQuery,
   statusFilter = "all",
   setStatusFilter,
+  tagFilter,
+  setTagFilter,
 }: Props) {
   const [sidebarToggle, setSidebarToggle] = useState<{ needle: string; expanded: boolean }>({
     needle: "",
     expanded: false,
   });
   const [searchFocused, setSearchFocused] = useState(false);
+  const [internalTagFilter, setInternalTagFilter] = useState<string | null>(null);
+  const [compactTagsExpanded, setCompactTagsExpanded] = useState(false);
   const colors = theme.colors;
   const reloading = reloadState.status === "running";
   const loadingStatus = settings.status === "loading" || runtime.status === "loading";
@@ -89,18 +95,31 @@ export function FeatureManager({
   const sidebarConfig = normalizeSidebarSettings(settings.status === "ready" ? settings.values.sidebar : null);
   const orderedSidebarItems = sortSidebarItems(sidebarItems, sidebarConfig.order);
   const needle = query.trim().toLowerCase();
+  const tagGroups = collectCatalogTagGroups(featureCatalog);
+  const allTagSet = new Set(tagGroups.flatMap((group) => group.tags.map((entry) => entry.tag)));
+  const rawTagFilter = setTagFilter ? (tagFilter ?? null) : internalTagFilter;
+  const effectiveTag = rawTagFilter && allTagSet.has(rawTagFilter) ? rawTagFilter : null;
+  const updateTagFilter = (next: string | null) => {
+    if (setTagFilter) setTagFilter(next);
+    else setInternalTagFilter(next);
+  };
+  const toggleTag = (tag: string) => {
+    updateTagFilter(effectiveTag === tag ? null : tag);
+  };
 
   const matchesSearch = (feature: FeatureMetadata) =>
     !needle || [feature.id, feature.name, feature.description, feature.author, ...feature.tags]
       .some((value) => value.toLowerCase().includes(needle));
 
-  const searchMatched = featureCatalog.filter(matchesSearch);
+  const searchAndTagMatched = featureCatalog.filter(
+    (feature) => matchesSearch(feature) && (!effectiveTag || feature.tags.includes(effectiveTag)),
+  );
   const effectiveFilter: FeatureStatusFilter =
     (statusFilter === "pending" && pendingIds.size === 0) || (statusFilter === "error" && errorIds.size === 0)
       ? "all"
       : statusFilter;
 
-  const visible = searchMatched.filter((feature) => {
+  const visible = searchAndTagMatched.filter((feature) => {
     if (effectiveFilter === "running") return runtime.status === "ready" && runningIds.has(feature.id);
     if (effectiveFilter === "disabled") return runtime.status === "ready" && !runningIds.has(feature.id);
     if (effectiveFilter === "pending") return pendingIds.has(feature.id);
@@ -183,7 +202,9 @@ export function FeatureManager({
       : []),
   ];
 
-  const hasFilter = Boolean(needle) || effectiveFilter !== "all";
+  const hasFilter = Boolean(needle) || effectiveFilter !== "all" || Boolean(effectiveTag);
+  const totalTagCount = tagGroups.reduce((sum, group) => sum + group.tags.length, 0);
+  const collapseTagBar = layout.compact && totalTagCount > 4;
 
   return (
     <View style={{ gap: 12, backgroundColor: colors.surface0 }}>
@@ -594,49 +615,270 @@ export function FeatureManager({
         </View>
       )}
 
-      {featureCatalog.length > 0 && setStatusFilter && (
-        <View testID="zeonest-status-filters" style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-          {filterChips.map((chip) => {
-            const active = effectiveFilter === chip.id;
-            const toneColor = chip.tone === "warning"
-              ? colors.statusWarning
-              : chip.tone === "danger"
-                ? colors.statusDanger
-                : colors.accent;
-            return (
-              <Pressable
-                key={chip.id}
-                testID={`zeonest-filter-${chip.id}`}
-                accessibilityRole="button"
-                accessibilityLabel={`筛选：${chip.label}（${chip.count}）`}
-                accessibilityState={{ selected: active }}
-                hitSlop={4}
-                onPress={() => setStatusFilter(chip.id)}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 5,
-                  minHeight: layout.compact ? 36 : 30,
-                  paddingHorizontal: 10,
-                  borderRadius: 999,
+      {featureCatalog.length > 0 && (setStatusFilter || tagGroups.length > 0) && (
+        <View style={{ gap: 8 }}>
+          {setStatusFilter && (
+            <View testID="zeonest-status-filters" style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {filterChips.map((chip) => {
+                const active = effectiveFilter === chip.id;
+                const toneColor = chip.tone === "warning"
+                  ? colors.statusWarning
+                  : chip.tone === "danger"
+                    ? colors.statusDanger
+                    : colors.accent;
+                return (
+                  <Pressable
+                    key={chip.id}
+                    testID={`zeonest-filter-${chip.id}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`筛选：${chip.label}（${chip.count}）`}
+                    accessibilityState={{ selected: active }}
+                    hitSlop={4}
+                    onPress={() => setStatusFilter(chip.id)}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      minHeight: layout.compact ? 36 : 30,
+                      paddingHorizontal: 10,
+                      borderRadius: 999,
+                      borderWidth: 1,
+                      borderColor: active ? toneColor : colors.border,
+                      backgroundColor: active
+                        ? toneColor
+                        : pressed ? colors.surface2 : colors.surface1,
+                    })}
+                  >
+                    <Text style={{
+                      color: active ? colors.accentForeground : colors.foreground,
+                      fontSize: 12,
+                      fontWeight: active ? "600" : "500",
+                      lineHeight: 16,
+                    }}>
+                      {`${chip.label} ${chip.count}`}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          )}
+
+          {tagGroups.length > 0 && (
+            <View testID="zeonest-tag-filters" style={{ gap: 8 }}>
+              {collapseTagBar ? (
+                <View style={{
                   borderWidth: 1,
-                  borderColor: active ? toneColor : colors.border,
-                  backgroundColor: active
-                    ? toneColor
-                    : pressed ? colors.surface2 : colors.surface1,
-                })}
-              >
-                <Text style={{
-                  color: active ? colors.accentForeground : colors.foreground,
-                  fontSize: 12,
-                  fontWeight: active ? "600" : "500",
-                  lineHeight: 16,
+                  borderColor: colors.border,
+                  borderRadius: 8,
+                  backgroundColor: colors.surface1,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  gap: 8,
                 }}>
-                  {`${chip.label} ${chip.count}`}
-                </Text>
-              </Pressable>
-            );
-          })}
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, minHeight: 32 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                      <Icon name="Tag" size={13} color={colors.foregroundMuted} />
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>标签</Text>
+                      {effectiveTag && (
+                        <Pressable
+                          testID="zeonest-tag-filter-clear"
+                          accessibilityRole="button"
+                          accessibilityLabel={`清除标签筛选：${effectiveTag}`}
+                          hitSlop={4}
+                          onPress={() => updateTagFilter(null)}
+                          style={({ pressed }) => ({
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 4,
+                            paddingHorizontal: 8,
+                            minHeight: 26,
+                            borderRadius: 6,
+                            backgroundColor: colors.accent,
+                            opacity: pressed ? 0.85 : 1,
+                          })}
+                        >
+                          <Text style={{ color: colors.accentForeground, fontSize: 12, fontWeight: "600", lineHeight: 16 }}>
+                            {effectiveTag}
+                          </Text>
+                          <Icon name="X" size={12} color={colors.accentForeground} />
+                        </Pressable>
+                      )}
+                    </View>
+                    <Pressable
+                      testID="zeonest-tag-filters-toggle"
+                      accessibilityRole="button"
+                      accessibilityLabel={compactTagsExpanded ? "收起标签筛选" : "展开标签筛选"}
+                      accessibilityState={{ expanded: compactTagsExpanded }}
+                      hitSlop={6}
+                      onPress={() => setCompactTagsExpanded((open) => !open)}
+                      style={({ pressed }) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 4,
+                        minHeight: 30,
+                        paddingHorizontal: 6,
+                        borderRadius: 6,
+                        backgroundColor: pressed ? colors.surface2 : "transparent",
+                      })}
+                    >
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500" }}>
+                        {compactTagsExpanded ? "收起" : `展开 (${totalTagCount})`}
+                      </Text>
+                      <Icon name={compactTagsExpanded ? "ChevronUp" : "ChevronDown"} size={14} color={colors.foregroundMuted} />
+                    </Pressable>
+                  </View>
+
+                  {compactTagsExpanded && (
+                    <View style={{ gap: 8, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
+                      {tagGroups.map((group) => (
+                        <View key={group.key} style={{ gap: 5 }}>
+                          <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "500", lineHeight: 15 }}>
+                            {group.label}
+                          </Text>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                            {group.tags.map(({ tag, count }) => {
+                              const selected = effectiveTag === tag;
+                              return (
+                                <Pressable
+                                  key={tag}
+                                  testID={`zeonest-tag-filter-${tag}`}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={`按标签 ${tag} 筛选（${count}）`}
+                                  accessibilityState={{ selected }}
+                                  hitSlop={4}
+                                  onPress={() => toggleTag(tag)}
+                                  style={({ pressed }) => ({
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    minHeight: 34,
+                                    paddingHorizontal: 9,
+                                    borderRadius: 6,
+                                    borderWidth: 1,
+                                    borderColor: selected ? colors.accent : colors.border,
+                                    backgroundColor: selected
+                                      ? colors.accent
+                                      : pressed ? colors.surface2 : colors.surface0,
+                                  })}
+                                >
+                                  <Text style={{
+                                    color: selected ? colors.accentForeground : colors.foreground,
+                                    fontSize: 12,
+                                    fontWeight: selected ? "600" : "500",
+                                    lineHeight: 16,
+                                  }}>
+                                    {tag}
+                                  </Text>
+                                  <Text style={{
+                                    color: selected ? colors.accentForeground : colors.foregroundMuted,
+                                    fontSize: 11,
+                                    lineHeight: 15,
+                                    opacity: selected ? 0.85 : 1,
+                                  }}>
+                                    {String(count)}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      ))}
+                    </View>
+                  )}
+                </View>
+              ) : (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginRight: 2 }}>
+                    <Icon name="Tag" size={13} color={colors.foregroundMuted} />
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 12, fontWeight: "500", lineHeight: 16 }}>
+                      标签
+                    </Text>
+                  </View>
+                  {tagGroups.map((group, groupIndex) => (
+                    <Fragment key={group.key}>
+                      {groupIndex > 0 && (
+                        <View
+                          style={{
+                            width: 1,
+                            height: 14,
+                            backgroundColor: colors.border,
+                            marginHorizontal: 2,
+                          }}
+                        />
+                      )}
+                      {group.tags.map(({ tag, count }) => {
+                        const selected = effectiveTag === tag;
+                        return (
+                          <Pressable
+                            key={tag}
+                            testID={`zeonest-tag-filter-${tag}`}
+                            accessibilityRole="button"
+                            accessibilityLabel={`按标签 ${tag} 筛选（${count}）`}
+                            accessibilityState={{ selected }}
+                            hitSlop={4}
+                            onPress={() => toggleTag(tag)}
+                            style={({ pressed }) => ({
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 4,
+                              minHeight: layout.compact ? 34 : 28,
+                              paddingHorizontal: 8,
+                              borderRadius: 6,
+                              borderWidth: 1,
+                              borderColor: selected ? colors.accent : colors.border,
+                              backgroundColor: selected
+                                ? colors.accent
+                                : pressed ? colors.surface2 : colors.surface0,
+                            })}
+                          >
+                            <Text style={{
+                              color: selected ? colors.accentForeground : colors.foreground,
+                              fontSize: 12,
+                              fontWeight: selected ? "600" : "500",
+                              lineHeight: 16,
+                            }}>
+                              {tag}
+                            </Text>
+                            <Text style={{
+                              color: selected ? colors.accentForeground : colors.foregroundMuted,
+                              fontSize: 11,
+                              lineHeight: 15,
+                              opacity: selected ? 0.85 : 1,
+                            }}>
+                              {String(count)}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </Fragment>
+                  ))}
+                  {effectiveTag && (
+                    <Pressable
+                      testID="zeonest-tag-filter-clear"
+                      accessibilityRole="button"
+                      accessibilityLabel={`清除标签筛选：${effectiveTag}`}
+                      hitSlop={4}
+                      onPress={() => updateTagFilter(null)}
+                      style={({ pressed }) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 3,
+                        minHeight: layout.compact ? 34 : 28,
+                        paddingHorizontal: 7,
+                        borderRadius: 6,
+                        backgroundColor: pressed ? colors.surface2 : "transparent",
+                      })}
+                    >
+                      <Icon name="X" size={12} color={colors.foregroundMuted} />
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>
+                        清除标签
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+              )}
+            </View>
+          )}
         </View>
       )}
 
@@ -654,6 +896,7 @@ export function FeatureManager({
                 onPress={() => {
                   setQuery("");
                   setStatusFilter?.("all");
+                  updateTagFilter(null);
                 }}
                 style={({ pressed }) => ({
                   alignSelf: "flex-start",
@@ -684,8 +927,8 @@ export function FeatureManager({
               featureError: featureErrors[feature.id],
               enabled: settings.status === "ready" && settings.values.enabled[feature.id] === true,
               disabled: toggleDisabled,
-              activeNeedle: needle,
-              onTagPress: (tag) => setQuery(needle === tag.toLowerCase() ? "" : tag),
+              activeTag: effectiveTag,
+              onTagPress: toggleTag,
               openSettings: screen ? () => openSettings(feature.id) : undefined,
               setEnabled: (value) => {
                 if (settings.status !== "ready") return;
@@ -740,7 +983,7 @@ function renderFeatureCard({
   featureError,
   enabled,
   disabled,
-  activeNeedle,
+  activeTag,
   onTagPress,
   setEnabled,
   openSettings,
@@ -753,7 +996,7 @@ function renderFeatureCard({
   featureError: string | undefined;
   enabled: boolean;
   disabled: boolean;
-  activeNeedle: string;
+  activeTag: string | null;
   onTagPress(tag: string): void;
   setEnabled(value: boolean): void;
   openSettings: (() => void) | undefined;
@@ -802,7 +1045,7 @@ function renderFeatureCard({
         {feature.tags.length > 0 && (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
             {feature.tags.map((tag) => {
-              const selected = activeNeedle === tag.toLowerCase();
+              const selected = activeTag === tag;
               return (
                 <Pressable
                   key={tag}

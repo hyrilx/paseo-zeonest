@@ -26,8 +26,14 @@ async function uiFixture(t: { after(fn: () => Promise<void>): void }, populated 
   if (populated) {
     for (const id of ["alpha", "beta"]) {
       await createFeature(root, {
-        id, name: id === "alpha" ? "功能甲" : "功能乙", description: id === "alpha" ? "第一项说明" : "第二项说明",
-        version: "1.2.3", tags: ["工具", id === "alpha" ? "甲签" : "乙签"], author: "测试作者",
+        id,
+        name: id === "alpha" ? "功能甲" : "功能乙",
+        description: id === "alpha"
+          ? "在侧边栏管理甲功能的全部 Pi 扩展配置，支持一键切换与校验。"
+          : "在时间线展示乙功能的 API 请求详情与响应摘要，支持分页回看。",
+        version: "1.2.3",
+        tags: id === "alpha" ? ["配置与服务", "Pi", "侧边栏"] : ["对话展示", "通用", "时间线"],
+        author: "测试作者",
       }, "both", id === "alpha" || allSettings);
       await writeFile(
         path.join(root, "features", id, "client/index.ts"),
@@ -166,7 +172,10 @@ test("feature names appear once as headings; the grid adapts to available width 
       const grid = root.root.findByProps({ testID: "zeonest-feature-grid" });
       const cards = grid.children.filter((c): c is any => typeof c === "object" && c !== null);
       assert.equal(cards.length, 2);
-      for (const [index, [name, description]] of ([["功能甲", "第一项说明"], ["功能乙", "第二项说明"]] as const).entries()) {
+      for (const [index, [name, description]] of ([
+        ["功能甲", "在侧边栏管理甲功能的全部 Pi 扩展配置，支持一键切换与校验。"],
+        ["功能乙", "在时间线展示乙功能的 API 请求详情与响应摘要，支持分页回看。"],
+      ] as const).entries()) {
         const card = cards[index];
         assert.equal(card.props.style.width, cardWidth);
         const headings = card.findAll((n: any) => n.props.accessibilityRole === "header");
@@ -179,37 +188,39 @@ test("feature names appear once as headings; the grid adapts to available width 
   }
 });
 
-test("search matches feature ID, tags, author and supports clear button, tag click and status filters", async (t) => {
+test("search matches feature ID, tags, author and supports clear button, exact tag filter bar and status filters", async (t) => {
   const ui = await uiFixture(t);
   ui.setSettingsState(readySettings({ values: { enabled: { alpha: true, beta: false } } }));
   const runtime = { status: "ready" as const, enabledIds: ["alpha"], error: null, featureErrors: {} };
+  const findCardIds = (root: ReactTestRenderer) =>
+    root.root.findAll((node) =>
+      typeof node.props.testID === "string" &&
+      node.props.testID.startsWith("zeonest-feature-") &&
+      node.props.testID !== "zeonest-feature-grid" &&
+      !node.props.testID.startsWith("zeonest-feature-error-"),
+    ).map((node) => node.props.testID);
 
   for (const [query, expected] of [
     [" ALPHA ", ["alpha"]],
     ["beta", ["beta"]],
-    ["甲签", ["alpha"]],
-    ["工具", ["alpha", "beta"]],
+    ["侧边栏", ["alpha"]],
+    ["时间线", ["beta"]],
     ["测试作者", ["alpha", "beta"]],
     ["未匹配", []],
   ] as const) {
     const root = await renderManager(ui.FeatureManager, { ...props, runtime, query });
     try {
-      const cards = root.root.findAll((node) =>
-        typeof node.props.testID === "string" &&
-        node.props.testID.startsWith("zeonest-feature-") &&
-        node.props.testID !== "zeonest-feature-grid" &&
-        !node.props.testID.startsWith("zeonest-feature-error-"),
-      );
-      assert.deepEqual(cards.map((node) => node.props.testID), expected.map((id) => `zeonest-feature-${id}`));
+      assert.deepEqual(findCardIds(root), expected.map((id) => `zeonest-feature-${id}`));
       if (!expected.length) assert.match(text(root.toJSON()), /没有匹配的功能/);
     } finally {
       await act(async () => root.unmount());
     }
   }
 
-  // Clear button & tag click & status filter pills
+  // Clear button, independent exact tag filter (card tag & top tag bar) & status filter pills
   let currentQuery = "alpha";
   let currentFilter = "all";
+  let currentTag: string | null = null;
   const root = await renderManager(ui.FeatureManager, {
     ...props,
     runtime,
@@ -217,26 +228,86 @@ test("search matches feature ID, tags, author and supports clear button, tag cli
     setQuery: (q: string) => { currentQuery = q; },
     statusFilter: currentFilter,
     setStatusFilter: (f: string) => { currentFilter = f; },
+    tagFilter: currentTag,
+    setTagFilter: (tag: string | null) => { currentTag = tag; },
   });
   try {
     root.root.findByProps({ testID: "zeonest-search-clear" }).props.onPress();
     assert.equal(currentQuery, "");
-    root.root.findByProps({ testID: "zeonest-tag-alpha-甲签" }).props.onPress();
-    assert.equal(currentQuery, "甲签");
+    root.root.findByProps({ testID: "zeonest-tag-alpha-Pi" }).props.onPress();
+    assert.equal(currentTag, "Pi");
+    assert.equal(currentQuery, "");
+    root.root.findByProps({ testID: "zeonest-tag-filter-通用" }).props.onPress();
+    assert.equal(currentTag, "通用");
     root.root.findByProps({ testID: "zeonest-filter-running" }).props.onPress();
     assert.equal(currentFilter, "running");
   } finally {
     await act(async () => root.unmount());
   }
 
+  // Exact tag filter "Pi" matches only alpha and does NOT false-match "API" in beta's description.
+  const piOnly = await renderManager(ui.FeatureManager, {
+    ...props,
+    runtime,
+    tagFilter: "Pi",
+    setTagFilter: (tag: string | null) => { currentTag = tag; },
+  });
+  try {
+    assert.deepEqual(findCardIds(piOnly), ["zeonest-feature-alpha"]);
+    piOnly.root.findByProps({ testID: "zeonest-tag-filter-clear" }).props.onPress();
+    assert.equal(currentTag, null);
+  } finally {
+    await act(async () => piOnly.unmount());
+  }
+
+  // Combining tagFilter + statusFilter + query yields empty state and reset clears all three.
+  let resetQuery = "配置";
+  let resetStatus = "disabled";
+  let resetTag: string | null = "Pi";
+  const combinedEmpty = await renderManager(ui.FeatureManager, {
+    ...props,
+    runtime,
+    query: resetQuery,
+    setQuery: (q: string) => { resetQuery = q; },
+    statusFilter: resetStatus,
+    setStatusFilter: (f: string) => { resetStatus = f; },
+    tagFilter: resetTag,
+    setTagFilter: (tag: string | null) => { resetTag = tag; },
+  });
+  try {
+    assert.deepEqual(findCardIds(combinedEmpty), []);
+    combinedEmpty.root.findByProps({ testID: "zeonest-reset-filters" }).props.onPress();
+    assert.equal(resetQuery, "");
+    assert.equal(resetStatus, "all");
+    assert.equal(resetTag, null);
+  } finally {
+    await act(async () => combinedEmpty.unmount());
+  }
+
+  // Compact layout collapses tag filter bar by default when > 4 tags, expands on tap, and surfaces active tag chip.
+  const compactView = await renderManager(ui.FeatureManager, {
+    ...props,
+    layout: { ...props.layout, compact: true },
+    width: 390,
+    runtime,
+    tagFilter: "Pi",
+    setTagFilter: (tag: string | null) => { currentTag = tag; },
+  });
+  try {
+    const toggle = compactView.root.findByProps({ testID: "zeonest-tag-filters-toggle" });
+    assert.equal(toggle.props.accessibilityState.expanded, false);
+    assert.equal(compactView.root.findAllByProps({ testID: "zeonest-tag-filter-Pi" }).length, 0);
+    assert.ok(compactView.root.findByProps({ testID: "zeonest-tag-filter-clear" }));
+    await act(async () => { toggle.props.onPress(); });
+    assert.equal(compactView.root.findByProps({ testID: "zeonest-tag-filters-toggle" }).props.accessibilityState.expanded, true);
+    assert.ok(compactView.root.findByProps({ testID: "zeonest-tag-filter-Pi" }));
+  } finally {
+    await act(async () => compactView.unmount());
+  }
+
   const runningOnly = await renderManager(ui.FeatureManager, { ...props, runtime, statusFilter: "running" });
   try {
-    const cards = runningOnly.root.findAll((node) =>
-      typeof node.props.testID === "string" &&
-      node.props.testID.startsWith("zeonest-feature-") &&
-      node.props.testID !== "zeonest-feature-grid",
-    );
-    assert.deepEqual(cards.map((n) => n.props.testID), ["zeonest-feature-alpha"]);
+    assert.deepEqual(findCardIds(runningOnly), ["zeonest-feature-alpha"]);
   } finally {
     await act(async () => runningOnly.unmount());
   }
@@ -453,6 +524,7 @@ test("web navigation resets the host scroller and restores both list scroll and 
   });
   try {
     await act(async () => root.root.findByProps({ accessibilityLabel: "搜索功能" }).props.onChangeText("alpha"));
+    await act(async () => root.root.findByProps({ testID: "zeonest-tag-filter-Pi" }).props.onPress());
     for (const offset of [216, 483]) {
       scroller.scrollTop = offset;
       await act(async () => root.root.findByProps({ accessibilityLabel: "功能甲：打开配置" }).props.onPress());
@@ -461,6 +533,7 @@ test("web navigation resets the host scroller and restores both list scroll and 
       await act(async () => root.root.findByProps({ accessibilityLabel: "返回功能集" }).props.onPress());
       assert.equal(scroller.scrollTop, offset);
       assert.equal(root.root.findByProps({ accessibilityLabel: "搜索功能" }).props.value, "alpha");
+      assert.equal(root.root.findByProps({ testID: "zeonest-tag-filter-Pi" }).props.accessibilityState.selected, true);
     }
   } finally {
     await act(async () => root.unmount());
@@ -702,7 +775,12 @@ async function sidebarFixture(t: { after(fn: () => Promise<void>): void }) {
   await mkdir(path.join(root, "features"));
   for (const [id, name, label] of [["alpha", "功能甲", "甲面板"], ["beta", "功能乙", "乙面板"]] as const) {
     await createFeature(root, {
-      id, name, description: "说明 " + id, version: "1.0.0", tags: ["侧边栏"], author: "测试作者",
+      id,
+      name,
+      description: `在侧边栏快速切换并管理 ${id} 的工作区视图与快捷操作入口。`,
+      version: "1.0.0",
+      tags: ["效率工具", "通用", "侧边栏"],
+      author: "测试作者",
     }, "client", false);
     await writeFile(
       path.join(root, "features", id, "client/index.ts"),

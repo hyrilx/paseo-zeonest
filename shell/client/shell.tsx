@@ -246,6 +246,7 @@ export function contributeShell(
     const [activeFeatureId, setActiveFeatureId] = useState<string | null>(() => pendingSettings.consume());
     const [query, setQuery] = useState("");
     const [statusFilter, setStatusFilter] = useState<FeatureStatusFilter>("all");
+    const [tagFilter, setTagFilter] = useState<string | null>(null);
     const viewport = useSettingsViewport(props.layout.platform, activeFeatureId);
     const reloading = useRef(false);
     const mounted = useRef(false);
@@ -286,6 +287,7 @@ export function contributeShell(
       setActiveFeatureId(null);
       setQuery("");
       setStatusFilter("all");
+      setTagFilter(null);
       setReloadState({ status: "idle", message: null });
     }, [props.host.id]);
 
@@ -415,6 +417,8 @@ export function contributeShell(
         setQuery={setQuery}
         statusFilter={statusFilter}
         setStatusFilter={setStatusFilter}
+        tagFilter={tagFilter}
+        setTagFilter={setTagFilter}
         openSettings={(featureId) => { viewport.rememberListOffset(); setActiveFeatureId(featureId); }}
       />,
     );

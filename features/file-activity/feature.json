@@ -1,11 +1,12 @@
 {
   "id": "file-activity",
   "name": "文件活动",
-  "description": "自动跟随当前会话，按时间线或按文件汇总查看增删改查、差异统计并一键打开文件",
+  "description": "在工作区面板自动跟随当前会话，按时间线或按文件汇总 Agent 的文件增删改查与代码差异，并一键定位打开源文件。",
   "version": "0.2.0",
   "tags": [
-    "files",
-    "conversation"
+    "观测分析",
+    "通用",
+    "工作区面板"
   ],
   "author": "hyrilx"
 }

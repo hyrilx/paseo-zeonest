@@ -1,11 +1,12 @@
 {
   "id": "ask-user-question",
   "name": "问答选项回顾",
-  "description": "在 Paseo 中回顾 rpiv 和 pi-goal-x 的问题、原始选项和用户答案。",
+  "description": "在聊天时间线中将 Pi 问答扩展（rpiv、pi-goal-x）的记录展开为完整题目、候选选项、预览说明与已选答案，便于随时回看。",
   "version": "0.1.3",
   "tags": [
-    "界面",
-    "Pi"
+    "对话展示",
+    "Pi",
+    "时间线"
   ],
   "author": "hyrilx"
 }
