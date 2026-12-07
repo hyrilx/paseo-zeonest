@@ -8,10 +8,11 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 
 <!-- zeonest:features:start -->
 
-当前包含 **10** 个子功能，默认均关闭；点击名称查看使用说明。
+当前包含 **11** 个子功能，默认均关闭；点击名称查看使用说明。
 
 | 名称 / ID | 描述 | 版本 | 标签 | 作者 |
 | --- | --- | --- | --- | --- |
+| [Agy 步骤任务列表](features/agy-steps/README.md)<br><code>agy-steps</code> | 为 Antigravity 会话的 update&#95;steps 步骤更新提供输入框上方独立任务列表胶囊与进度浮层，并支持时间线步骤摘要整理。 | 0.1.0 | <code>antigravity</code> <code>steps</code> <code>tasks</code> | hyrilx |
 | [问答选项回顾](features/ask-user-question/README.md)<br><code>ask-user-question</code> | 在 Paseo 中回顾 rpiv 和 pi-goal-x 的问题、原始选项和用户答案。 | 0.1.3 | <code>界面</code> <code>Pi</code> | hyrilx |
 | [Billion Context](features/billion-context/README.md)<br><code>billion-context</code> | 托管 Bili 服务，让 Pi 与 dashboard 使用同一固定实例 | 0.5.0 | <code>context</code> <code>dashboard</code> | hyrilx |
 | [工作台：构建](features/build-workbench/README.md)<br><code>build-workbench</code> | 在工作区发现并构建 Android、Gradle、Cargo、CMake、Tauri、npm/pnpm 与 Xcode 项目，支持模块/变体直选、持久同步、产物记忆与一键复用。 | 0.4.0 | <code>workspace</code> <code>build</code> <code>android</code> | hyrilx |
