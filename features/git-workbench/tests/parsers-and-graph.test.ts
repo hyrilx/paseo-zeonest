@@ -211,43 +211,68 @@ test("git-parsers parse porcelain v2 status, numstat, log, refs, and stash list"
   assert.equal(stashes[0]!.message, "save work");
 });
 
-test("buildNestedTree creates properly indented nested folders for files and branches", () => {
-  const files = [
-    { path: "README.md" },
-    { path: "src/services/auth.ts" },
-    { path: "src/services/token.ts" },
-    { path: "src/ui/panel.tsx" },
+test("buildNestedTree compacts single-child folder chains by default and preserves branch points", () => {
+  const kotlinFiles = [
+    { path: "config/filters/detekt.yml" },
+    { path: "shared/src/androidHostTest/kotlin/com/escodro/alkaa/AndroidNotificationFlowTest.kt" },
+    { path: "shared/src/commonTest/kotlin/com/escodro/alkaa/fake/DateTimeProviderFake.kt" },
+    { path: "shared/build.gradle.kts" },
   ];
-  const tree = buildNestedTree(files, (f) => f.path, "staged");
+  const tree = buildNestedTree(kotlinFiles, (f) => f.path, "commit");
   assert.equal(tree.length, 2);
-  const srcFolder = tree[0]!;
-  assert.equal(srcFolder.kind, "folder");
-  assert.equal(srcFolder.name, "src");
-  assert.equal(srcFolder.depth, 0);
-  assert.equal(srcFolder.count, 3);
-  assert.equal(collectTreeLeaves(srcFolder).length, 3);
 
-  const servicesFolder = srcFolder.children[0]!;
-  assert.equal(servicesFolder.kind, "folder");
-  assert.equal(servicesFolder.name, "services");
-  assert.equal(servicesFolder.depth, 1);
-  assert.equal(servicesFolder.count, 2);
-  assert.equal(servicesFolder.children[0]!.depth, 2);
+  // config/filters compacts into depth 0
+  const configFilters = tree[0]!;
+  assert.equal(configFilters.kind, "folder");
+  assert.equal(configFilters.name, "config/filters");
+  assert.deepEqual(configFilters.segments, ["config", "filters"]);
+  assert.equal(configFilters.depth, 0);
+  assert.equal(configFilters.children[0]!.depth, 1);
 
-  const rootReadme = tree[1]!;
-  assert.equal(rootReadme.kind, "leaf");
-  assert.equal(rootReadme.depth, 0);
-  assert.equal(rootReadme.name, "README.md");
+  // shared stays depth 0 because it has both src/ and build.gradle.kts
+  const shared = tree[1]!;
+  assert.equal(shared.kind, "folder");
+  assert.equal(shared.name, "shared");
+  assert.equal(shared.depth, 0);
+  assert.equal(shared.count, 3);
+  assert.equal(collectTreeLeaves(shared).length, 3);
 
-  // Nested branches
+  // src stays depth 1 because it branches into androidHostTest and commonTest
+  const src = shared.children[0]!;
+  assert.equal(src.kind, "folder");
+  assert.equal(src.name, "src");
+  assert.equal(src.depth, 1);
+
+  // Deep single-child chains compact cleanly into depth 2 (instead of depth 7!)
+  const androidChain = src.children[0]!;
+  assert.equal(androidChain.kind, "folder");
+  assert.equal(androidChain.name, "androidHostTest/kotlin/com/escodro/alkaa");
+  assert.deepEqual(androidChain.segments, ["androidHostTest", "kotlin", "com", "escodro", "alkaa"]);
+  assert.equal(androidChain.depth, 2);
+  assert.equal(androidChain.children[0]!.depth, 3);
+
+  const commonChain = src.children[1]!;
+  assert.equal(commonChain.kind, "folder");
+  assert.equal(commonChain.name, "commonTest/kotlin/com/escodro/alkaa/fake");
+  assert.equal(commonChain.depth, 2);
+  assert.equal(commonChain.children[0]!.depth, 3);
+
+  // Uncompacted mode still available when explicitly requested
+  const expanded = buildNestedTree(kotlinFiles, (f) => f.path, "raw", { compactFolders: false });
+  assert.equal(expanded[0]!.kind, "folder");
+  assert.equal(expanded[0]!.name, "config");
+
+  // Nested branches compact single-child prefixes cleanly too
   const branchTree = buildNestedTree(
-    ["main", "feature/auth/login", "feature/auth/logout", "feature/ui"],
+    ["main", "feature/auth/login", "feature/auth/logout", "feature/ui", "bugfix/net/retry"],
     (b) => b,
     "local",
   );
   assert.equal(branchTree[0]!.kind, "folder");
-  assert.equal(branchTree[0]!.name, "feature");
-  assert.equal(branchTree[0]!.count, 3);
-  assert.equal(branchTree[1]!.kind, "leaf");
-  assert.equal(branchTree[1]!.name, "main");
+  assert.equal(branchTree[0]!.name, "bugfix/net");
+  assert.equal(branchTree[1]!.kind, "folder");
+  assert.equal(branchTree[1]!.name, "feature");
+  assert.equal(branchTree[1]!.count, 3);
+  assert.equal(branchTree[2]!.kind, "leaf");
+  assert.equal(branchTree[2]!.name, "main");
 });

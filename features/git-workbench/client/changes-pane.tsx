@@ -3,7 +3,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { FileChange, OperationState, RepoStatus } from "../shared/contracts";
 import { buildNestedTree, collectTreeLeaves, type TreeNode } from "../shared/tree-utils";
-import { Badge, Button, Caption, Chip, Notice, SearchInput, splitFilePath, statusMeta, toneColor, uiStyles, type Colors } from "./ui.tsx";
+import { Badge, Button, Caption, Chip, CompactFolderLabel, Notice, SearchInput, splitFilePath, statusMeta, toneColor, treeIndent, uiStyles, type Colors } from "./ui.tsx";
 
 export type ChangeScope = "conflicted" | "staged" | "unstaged" | "untracked";
 
@@ -93,12 +93,14 @@ function FileRow({
   const badgeColor = toneColor(colors, meta.tone);
   const { name, dir } = splitFilePath(file.path);
 
+  const indent = treeIndent(depth);
+
   return (
-    <View style={[local.indentWrap, depth > 0 && { paddingLeft: depth * 14 }]}>
-      {depth > 0 ? (
+    <View style={[local.indentWrap, indent > 0 && { paddingLeft: indent }]}>
+      {indent > 0 ? (
         <View
           pointerEvents="none"
-          style={[local.treeGuide, { left: depth * 14 - 7, backgroundColor: colors.border }]}
+          style={[local.treeGuide, { left: indent - 6, backgroundColor: colors.border }]}
         />
       ) : null}
       <Pressable
@@ -248,13 +250,15 @@ function NestedChangeNodes({
           const checkState: "none" | "some" | "all" =
             checkedCount === 0 ? "none" : checkedCount === keys.length ? "all" : "some";
 
+          const indent = treeIndent(node.depth);
+
           return (
             <View key={node.key}>
-              <View style={[local.indentWrap, node.depth > 0 && { paddingLeft: node.depth * 14 }]}>
-                {node.depth > 0 ? (
+              <View style={[local.indentWrap, indent > 0 && { paddingLeft: indent }]}>
+                {indent > 0 ? (
                   <View
                     pointerEvents="none"
-                    style={[local.treeGuide, { left: node.depth * 14 - 7, backgroundColor: colors.border }]}
+                    style={[local.treeGuide, { left: indent - 6, backgroundColor: colors.border }]}
                   />
                 ) : null}
                 <Pressable
@@ -283,9 +287,7 @@ function NestedChangeNodes({
                     size={12}
                     color={colors.accent}
                   />
-                  <Text numberOfLines={1} style={[uiStyles.mono, local.folderName, { color: colors.foreground }]}>
-                    {node.name}
-                  </Text>
+                  <CompactFolderLabel colors={colors} segments={node.segments} fontSize={12} />
                   <Text style={[uiStyles.mono, local.folderCount, { color: colors.foregroundMuted }]}>
                     {node.count}
                   </Text>

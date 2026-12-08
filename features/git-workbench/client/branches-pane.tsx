@@ -3,7 +3,7 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { BranchInfo, BranchList } from "../shared/contracts";
 import { buildNestedTree, type TreeNode } from "../shared/tree-utils";
-import { Badge, Button, Caption, SearchInput, formatRelativeTime, uiStyles, type Colors } from "./ui.tsx";
+import { Badge, Button, Caption, CompactFolderLabel, SearchInput, formatRelativeTime, treeIndent, uiStyles, type Colors } from "./ui.tsx";
 
 function BranchRow({
   colors,
@@ -42,13 +42,14 @@ function BranchRow({
 }) {
   const icon = branch.kind === "tag" ? "Tag" : branch.kind === "remote" ? "Cloud" : "GitBranch";
   const iconColor = branch.current ? colors.accent : branch.kind === "tag" ? colors.statusWarning : colors.foregroundMuted;
+  const indent = treeIndent(depth);
 
   return (
-    <View style={[local.indentWrap, depth > 0 && { paddingLeft: depth * 14 }]}>
-      {depth > 0 ? (
+    <View style={[local.indentWrap, indent > 0 && { paddingLeft: indent }]}>
+      {indent > 0 ? (
         <View
           pointerEvents="none"
-          style={[local.treeGuide, { left: depth * 14 - 7, backgroundColor: colors.border }]}
+          style={[local.treeGuide, { left: indent - 6, backgroundColor: colors.border }]}
         />
       ) : null}
       <View
@@ -168,13 +169,14 @@ function NestedBranchNodes({
       {nodes.map((node) => {
         if (node.kind === "folder") {
           const isCollapsed = collapsedFolders.has(node.key);
+          const indent = treeIndent(node.depth);
           return (
             <View key={node.key}>
-              <View style={[local.indentWrap, node.depth > 0 && { paddingLeft: node.depth * 14 }]}>
-                {node.depth > 0 ? (
+              <View style={[local.indentWrap, indent > 0 && { paddingLeft: indent }]}>
+                {indent > 0 ? (
                   <View
                     pointerEvents="none"
-                    style={[local.treeGuide, { left: node.depth * 14 - 7, backgroundColor: colors.border }]}
+                    style={[local.treeGuide, { left: indent - 6, backgroundColor: colors.border }]}
                   />
                 ) : null}
                 <Pressable
@@ -188,9 +190,7 @@ function NestedBranchNodes({
                 >
                   <Icon name={isCollapsed ? "ChevronRight" : "ChevronDown"} size={12} color={colors.foregroundMuted} />
                   <Icon name={isCollapsed ? "Folder" : "FolderOpen"} size={12} color={colors.accent} />
-                  <Text numberOfLines={1} style={[uiStyles.mono, local.folderName, { color: colors.foreground }]}>
-                    {node.name}
-                  </Text>
+                  <CompactFolderLabel colors={colors} segments={node.segments} fontSize={12} />
                   <Badge colors={colors}>{node.count}</Badge>
                 </Pressable>
               </View>

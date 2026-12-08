@@ -71,6 +71,54 @@ export function clampNumber(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+export const TREE_INDENT_STEP = 11;
+export const TREE_INDENT_MAX = 66;
+
+export function treeIndent(depth: number): number {
+  if (depth <= 0) return 0;
+  return Math.min(depth * TREE_INDENT_STEP, TREE_INDENT_MAX);
+}
+
+/**
+ * Renders a compacted folder path (e.g. `androidHostTest/kotlin/com/escodro/alkaa`)
+ * so the prefix shrinks cleanly on narrow panes while the final folder segment stays readable.
+ */
+export function CompactFolderLabel({
+  colors,
+  segments,
+  fontSize = 12,
+}: {
+  colors: Colors;
+  segments: readonly string[];
+  fontSize?: number;
+}) {
+  if (segments.length <= 1) {
+    return (
+      <Text numberOfLines={1} style={[uiStyles.mono, uiStyles.folderLeaf, { fontSize, color: colors.foreground }]}>
+        {segments[0] ?? ""}
+      </Text>
+    );
+  }
+  const prefix = `${segments.slice(0, -1).join("/")}/`;
+  const leaf = segments[segments.length - 1] ?? "";
+  return (
+    <View style={uiStyles.folderLabelRow}>
+      <Text
+        numberOfLines={1}
+        style={[uiStyles.mono, uiStyles.folderPrefix, { fontSize, color: colors.foregroundMuted }]}
+      >
+        {prefix}
+      </Text>
+      <Text
+        numberOfLines={1}
+        style={[uiStyles.mono, uiStyles.folderTail, { fontSize, color: colors.foreground }]}
+      >
+        {leaf}
+      </Text>
+    </View>
+  );
+}
+
 export function Caption({ colors, children, tone, mono, numberOfLines }: {
   colors: Colors;
   children: ReactNode;
@@ -736,4 +784,8 @@ export const uiStyles = StyleSheet.create({
     flexShrink: 0,
   },
   verticalGrip: { width: 2, height: 28, borderRadius: 2, opacity: 0.45 },
+  folderLabelRow: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center" },
+  folderPrefix: { flexShrink: 1, minWidth: 0, fontWeight: "400" },
+  folderTail: { flexShrink: 0, maxWidth: "65%", fontWeight: "700" },
+  folderLeaf: { flex: 1, minWidth: 0, fontWeight: "600" },
 });
