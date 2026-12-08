@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRpc } from "@getpaseo/plugin/client";
 import { discover } from "../shared/contracts";
-import type { Run, Saved, Target } from "../shared/contracts";
+import type { Run, Saved, Target, WorkbenchScope } from "../shared/contracts";
 import { addedTargets } from "./workbench-state";
 import { errorMessage } from "./panel-ui";
 
@@ -9,8 +9,10 @@ type Result = { targets: Target[]; configurations: Saved[]; notices: string[] };
 
 type Request = { probes: Run[] };
 
-export function useDiscovery(workspaceId: string) {
+export function useDiscovery(scope: WorkbenchScope, scopeKey: string) {
   const get = useRpc(discover);
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
   const [snapshot, setSnapshot] = useState<{ result: Result; revision: number }>();
   const [saved, setSaved] = useState<Saved[]>([]);
   const savedChanged = useRef(0);
@@ -41,7 +43,7 @@ export function useDiscovery(workspaceId: string) {
         const probes = [...failed, ...request.probes];
         const revision = savedChanged.current;
         try {
-          const found = await get({ workspaceId });
+          const found = await get(scopeRef.current);
           if (cancelled) return;
           if (probes.length) setFeedback({ added: addedTargets(previous?.targets ?? [], found.targets, probes),
             limited: probes.some((run) => run.confirmedTargetsLimited) || found.notices.some((notice) => notice.includes("工作区仅显示")) });
@@ -61,7 +63,7 @@ export function useDiscovery(workspaceId: string) {
     }
     invoke.current({ probes: [] });
     return () => { cancelled = true; invoke.current = () => {}; };
-  }, [get, workspaceId]);
+  }, [get, scopeKey]);
   const refresh = useCallback((probes: Run[] = []) => invoke.current({ probes }), []);
   return { result: snapshot?.result, revision: snapshot?.revision, saved, replaceSaved, busy, failure, feedback, refresh };
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
   useActionHandler,
@@ -7,6 +7,7 @@ import {
   useSubscription,
   useWorkspaceLayout,
   type PluginSubscriptionState,
+  type PluginTab,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { Icon, Loading, useToast } from "@getpaseo/plugin/client/ui";
@@ -20,6 +21,7 @@ import type {
   CompareResult,
   DiffResult,
   GitConsoleEntry,
+  GitTargetScope,
   OperationState,
   RepoStatus,
   RepoWatchEvent,
@@ -91,17 +93,17 @@ const WORKING_TREE_WATCH_REASONS = new Set([
 ]);
 
 function RepoWatcher({
-  workspaceId,
+  targetScope,
   onChanged,
   onStateChange,
 }: {
-  workspaceId: string;
+  targetScope: GitTargetScope;
   onChanged(event: RepoWatchEvent): void;
   onStateChange(state: PluginSubscriptionState): void;
 }) {
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
-  const state = useSubscription(rpc.watchRepoSub, { workspaceId }, (event) => {
+  const state = useSubscription(rpc.watchRepoSub, targetScope, (event) => {
     onChangedRef.current(event);
   });
   useEffect(() => {
@@ -110,20 +112,62 @@ function RepoWatcher({
   return null;
 }
 
-export function GitPanel(props: PluginWorkspacePanelProps<GitPanelParams>) {
-  return <GitWorkbench key={JSON.stringify([props.host.id, props.workspaceId])} {...props} />;
+export interface GitWorkbenchProps {
+  targetScope: GitTargetScope;
+  scopeKey: string;
+  params?: GitPanelParams;
+  revision?: number;
+  layout: PluginWorkspacePanelProps["layout"];
+  theme: PluginWorkspacePanelProps["theme"];
+  tab?: PluginTab;
+  onOpenFile?: (path: string) => void;
+  toolbarPrefix?: ReactNode;
+  directoryLabel?: string;
 }
 
-function GitWorkbench({
-  workspaceId,
+export function GitPanel(props: PluginWorkspacePanelProps<GitPanelParams>) {
+  const toast = useToast();
+  const workspaceLayout = useWorkspaceLayout(props.workspaceId);
+  const targetScope = useMemo<GitTargetScope>(() => ({ workspaceId: props.workspaceId }), [props.workspaceId]);
+  const scopeKey = JSON.stringify([props.host.id, "ws", props.workspaceId]);
+  const openFileInPaseo = useCallback(
+    (path: string) => {
+      try {
+        workspaceLayout.open({ panelId: "paseo/file", params: { path } }, { intent: "reveal" });
+      } catch (err) {
+        toast.error(`无法打开文件：${errorMessage(err)}`);
+      }
+    },
+    [workspaceLayout, toast],
+  );
+  return (
+    <GitWorkbench
+      key={scopeKey}
+      targetScope={targetScope}
+      scopeKey={scopeKey}
+      params={props.params}
+      revision={props.revision}
+      layout={props.layout}
+      theme={props.theme}
+      tab={props.tab}
+      onOpenFile={openFileInPaseo}
+    />
+  );
+}
+
+export function GitWorkbench({
+  targetScope,
+  scopeKey,
   params,
-  revision,
+  revision = 0,
   layout,
   theme: { colors },
   tab,
-}: PluginWorkspacePanelProps<GitPanelParams>) {
+  onOpenFile,
+  toolbarPrefix,
+  directoryLabel,
+}: GitWorkbenchProps) {
   const toast = useToast();
-  const workspaceLayout = useWorkspaceLayout(workspaceId);
   const initial = useRef<PersistedState>(readPersistedState(tab?.state)).current;
   const tabRef = useRef(tab);
   tabRef.current = tab;
@@ -319,34 +363,34 @@ function GitWorkbench({
   // Core data loaders
   const loadConsole = useCallback(async () => {
     try {
-      const res = await getConsoleLog({ workspaceId });
+      const res = await getConsoleLog(targetScope);
       setConsoleEntries(res.entries);
     } catch {}
-  }, [getConsoleLog, workspaceId]);
+  }, [getConsoleLog, targetScope]);
 
   const loadBranches = useCallback(async () => {
     setBranchesLoading(true);
     try {
-      const res = await getBranches({ workspaceId });
+      const res = await getBranches(targetScope);
       setBranches(res);
     } catch {
       // Non-fatal background fetch
     } finally {
       setBranchesLoading(false);
     }
-  }, [getBranches, workspaceId]);
+  }, [getBranches, targetScope]);
 
   const loadStashes = useCallback(async () => {
     setStashesLoading(true);
     try {
-      const res = await getStashes({ workspaceId });
+      const res = await getStashes(targetScope);
       setStashes(res.stashes);
     } catch {
       // Non-fatal background fetch
     } finally {
       setStashesLoading(false);
     }
-  }, [getStashes, workspaceId]);
+  }, [getStashes, targetScope]);
 
   const loadLog = useCallback(
     async (opts: { append?: boolean; skip?: number; filters?: LogFilters } = {}) => {
@@ -357,7 +401,7 @@ function GitWorkbench({
       try {
         const trimmedBranch = activeFilters.branch.trim();
         const res = await getLog({
-          workspaceId,
+          ...targetScope,
           all: trimmedBranch === "",
           ref: trimmedBranch && trimmedBranch !== "HEAD" ? trimmedBranch : undefined,
           firstParent: activeFilters.firstParent,
@@ -380,7 +424,7 @@ function GitWorkbench({
         }
       }
     },
-    [getLog, workspaceId],
+    [getLog, targetScope],
   );
 
   const refreshStatus = useCallback(
@@ -389,7 +433,7 @@ function GitWorkbench({
       if (!silent) setStatusLoading(true);
       setStatusError("");
       try {
-        const st = await getStatus({ workspaceId });
+        const st = await getStatus(targetScope);
         if (seq !== statusReqSeqRef.current) return st;
         setStatus(st);
         if (!st.isGitRepo) {
@@ -410,7 +454,7 @@ function GitWorkbench({
         }
       }
     },
-    [getStatus, workspaceId],
+    [getStatus, targetScope],
   );
 
   const refreshAll = useCallback(
@@ -516,7 +560,7 @@ function GitWorkbench({
       setWorkingDiffLoading(true);
       setWorkingDiffError("");
       void getDiff({
-        workspaceId,
+        ...targetScope,
         scope: mainMode.selection.scope,
         path: mainMode.selection.path,
         ignoreWhitespace,
@@ -528,7 +572,7 @@ function GitWorkbench({
       setCommitDetailLoading(true);
       setCommitDetailError("");
       void getCommitDetail({
-        workspaceId,
+        ...targetScope,
         hash: mainMode.hash,
         path: mainMode.path,
         ignoreWhitespace,
@@ -540,7 +584,7 @@ function GitWorkbench({
       setCompareLoading(true);
       setCompareError("");
       void getCompare({
-        workspaceId,
+        ...targetScope,
         baseRef: mainMode.baseRef,
         targetRef: mainMode.targetRef,
         path: mainMode.path,
@@ -553,7 +597,7 @@ function GitWorkbench({
       setStashDetailLoading(true);
       setStashDetailError("");
       void getStashDetail({
-        workspaceId,
+        ...targetScope,
         ref: mainMode.ref,
         path: mainMode.path,
         ignoreWhitespace,
@@ -569,7 +613,7 @@ function GitWorkbench({
     mainMode,
     ignoreWhitespace,
     detailTick,
-    workspaceId,
+    targetScope,
     getDiff,
     getCommitDetail,
     getCompare,
@@ -672,18 +716,6 @@ function GitWorkbench({
     [compact],
   );
 
-  // Open file in Paseo native File Panel
-  const openFileInPaseo = useCallback(
-    (path: string) => {
-      try {
-        workspaceLayout.open({ panelId: "paseo/file", params: { path } }, { intent: "reveal" });
-      } catch (err) {
-        toast.error(`无法打开文件：${errorMessage(err)}`);
-      }
-    },
-    [workspaceLayout, toast],
-  );
-
   // Handlers
   const handleSelectChange = useCallback(
     (sel: SelectedChange) => {
@@ -719,16 +751,16 @@ function GitWorkbench({
             const localName = slash > 0 ? branch.name.slice(slash + 1) : branch.name;
             const alreadyExists = branches?.local.some((b) => b.name === localName);
             if (alreadyExists) {
-              return runCheckout({ workspaceId, ref: localName, noVerify });
+              return runCheckout({ ...targetScope, ref: localName, noVerify });
             }
-            return runCheckout({ workspaceId, ref: branch.name, createBranch: localName, trackRemote: true, noVerify });
+            return runCheckout({ ...targetScope, ref: branch.name, createBranch: localName, trackRemote: true, noVerify });
           }
-          return runCheckout({ workspaceId, ref: branch.name, noVerify });
+          return runCheckout({ ...targetScope, ref: branch.name, noVerify });
         },
         { closeModal: true, scope: "all" },
       );
     },
-    [runMutation, branches?.local, runCheckout, workspaceId, skipHooks],
+    [runMutation, branches?.local, runCheckout, targetScope, skipHooks],
   );
 
   const handleOperationAction = useCallback(
@@ -736,15 +768,15 @@ function GitWorkbench({
       const noVerify = skipHooks || undefined;
       void runMutation(
         async () => {
-          if (op === "merging") return runMerge({ workspaceId, action: action === "skip" ? "abort" : action, noVerify });
-          if (op === "rebasing") return runRebase({ workspaceId, action, noVerify });
-          if (op === "cherry-picking") return runCherryPick({ workspaceId, action: action === "skip" ? "abort" : action, noVerify });
-          return runRevertCommit({ workspaceId, action: action === "skip" ? "abort" : action, noVerify });
+          if (op === "merging") return runMerge({ ...targetScope, action: action === "skip" ? "abort" : action, noVerify });
+          if (op === "rebasing") return runRebase({ ...targetScope, action, noVerify });
+          if (op === "cherry-picking") return runCherryPick({ ...targetScope, action: action === "skip" ? "abort" : action, noVerify });
+          return runRevertCommit({ ...targetScope, action: action === "skip" ? "abort" : action, noVerify });
         },
         { scope: "all" },
       );
     },
-    [runMutation, runMerge, runRebase, runCherryPick, runRevertCommit, workspaceId, skipHooks],
+    [runMutation, runMerge, runRebase, runCherryPick, runRevertCommit, targetScope, skipHooks],
   );
 
   const handleCommit = useCallback(
@@ -752,7 +784,7 @@ function GitWorkbench({
       return runMutation(
         async () => {
           const res = await runCommit({
-            workspaceId,
+            ...targetScope,
             message: input.message,
             amend: input.amend,
             stageAll: input.stageAll,
@@ -767,7 +799,7 @@ function GitWorkbench({
         { scope: "all" },
       );
     },
-    [runMutation, runCommit, workspaceId],
+    [runMutation, runCommit, targetScope],
   );
 
   const currentWorkingSel = mainMode.kind === "working" ? mainMode.selection : undefined;
@@ -776,26 +808,26 @@ function GitWorkbench({
 
   const handleToggleIgnoreWhitespace = useCallback(() => setIgnoreWhitespace((v) => !v), []);
   const handleStagePaths = useCallback(
-    (paths: string[]) => void runMutation(() => runStage({ workspaceId, paths }), { scope: "status" }),
-    [runMutation, runStage, workspaceId],
+    (paths: string[]) => void runMutation(() => runStage({ ...targetScope, paths }), { scope: "status" }),
+    [runMutation, runStage, targetScope],
   );
   const handleStageAll = useCallback(
-    () => void runMutation(() => runStage({ workspaceId, paths: "all" }), { scope: "status" }),
-    [runMutation, runStage, workspaceId],
+    () => void runMutation(() => runStage({ ...targetScope, paths: "all" }), { scope: "status" }),
+    [runMutation, runStage, targetScope],
   );
   const handleUnstagePaths = useCallback(
-    (paths: string[]) => void runMutation(() => runUnstage({ workspaceId, paths }), { scope: "status" }),
-    [runMutation, runUnstage, workspaceId],
+    (paths: string[]) => void runMutation(() => runUnstage({ ...targetScope, paths }), { scope: "status" }),
+    [runMutation, runUnstage, targetScope],
   );
   const handleUnstageAll = useCallback(
-    () => void runMutation(() => runUnstage({ workspaceId, paths: "all" }), { scope: "status" }),
-    [runMutation, runUnstage, workspaceId],
+    () => void runMutation(() => runUnstage({ ...targetScope, paths: "all" }), { scope: "status" }),
+    [runMutation, runUnstage, targetScope],
   );
   const handleOpenDiscardModal = useCallback((items: DiscardTargetItem[]) => setModal({ kind: "discard", items }), []);
   const handleResolveConflict = useCallback(
     (path: string, strategy: "ours" | "theirs" | "mark-resolved") =>
-      void runMutation(() => runResolveConflict({ workspaceId, path, strategy }), { scope: "status" }),
-    [runMutation, runResolveConflict, workspaceId],
+      void runMutation(() => runResolveConflict({ ...targetScope, path, strategy }), { scope: "status" }),
+    [runMutation, runResolveConflict, targetScope],
   );
   const handleOpenStashModal = useCallback(() => setModal({ kind: "stash-save" }), []);
   const handleCloseModal = useCallback(() => setModal({ kind: "none" }), []);
@@ -816,14 +848,14 @@ function GitWorkbench({
   );
   const handleRefreshLog = useCallback(() => void loadLog({ append: false, skip: 0 }), [loadLog]);
   const handleClearConsole = useCallback(
-    () => void runMutation(() => clearConsoleLog({ workspaceId }), { scope: "console" }),
-    [runMutation, clearConsoleLog, workspaceId],
+    () => void runMutation(() => clearConsoleLog(targetScope), { scope: "console" }),
+    [runMutation, clearConsoleLog, targetScope],
   );
   const handleRefreshConsole = useCallback(() => void loadConsole(), [loadConsole]);
   const handleApplyHunk = useCallback(
     (patch: string, mode: "stage" | "unstage" | "revert" | "revert-staged") =>
-      void runMutation(() => runApplyHunk({ workspaceId, patch, mode }), { scope: "status" }),
-    [runMutation, runApplyHunk, workspaceId],
+      void runMutation(() => runApplyHunk({ ...targetScope, patch, mode }), { scope: "status" }),
+    [runMutation, runApplyHunk, targetScope],
   );
 
   const selPath = currentWorkingSel?.path;
@@ -854,26 +886,40 @@ function GitWorkbench({
   // Non-Git repository state
   if (!statusLoading && status && !status.isGitRepo) {
     return (
-      <View style={[local.root, local.nonGit, { backgroundColor: colors.surface0 }]}>
-        <View style={[local.nonGitCard, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
-          <Icon name="GitBranch" size={32} color={colors.accent} />
-          <Text style={[uiStyles.label, { fontSize: 16, fontWeight: "700", color: colors.foreground }]}>
-            当前工作区尚未初始化 Git 仓库
-          </Text>
-          <Caption colors={colors}>
-            初始化后即可使用变更管理、分栏差异审阅、分支提交图、暂存及远程同步功能。
-          </Caption>
-          {actionError ? <Notice colors={colors} tone="danger" title="初始化失败">{actionError}</Notice> : null}
-          <View style={uiStyles.actions}>
-            <Button
-              colors={colors}
-              primary
-              icon="GitBranchPlus"
-              label="初始化 Git 仓库 (git init)"
-              disabled={busy}
-              onPress={() => void runMutation(() => runInitRepo({ workspaceId }))}
-            />
-            <Button colors={colors} icon="RefreshCw" label="重新检测" disabled={busy} onPress={() => void refreshAll(false)} />
+      <View style={[local.root, { backgroundColor: colors.surface0 }]}>
+        {toolbarPrefix ? (
+          <View style={[local.toolbar, tight && local.toolbarTight, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
+            <View style={[uiStyles.inline, local.leftCluster]}>
+              {toolbarPrefix}
+            </View>
+          </View>
+        ) : null}
+        <View style={[local.root, local.nonGit]}>
+          <View style={[local.nonGitCard, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
+            <Icon name="GitBranch" size={32} color={colors.accent} />
+            <Text style={[uiStyles.label, { fontSize: 16, fontWeight: "700", color: colors.foreground }]}>
+              {targetScope.directory ? "当前目录尚未初始化 Git 仓库" : "当前工作区尚未初始化 Git 仓库"}
+            </Text>
+            {directoryLabel ? (
+              <Text selectable numberOfLines={2} style={[uiStyles.mono, { fontSize: 12, color: colors.foregroundMuted, textAlign: "center" }]}>
+                {directoryLabel}
+              </Text>
+            ) : null}
+            <Caption colors={colors}>
+              初始化后即可使用变更管理、分栏差异审阅、分支提交图、暂存及远程同步功能。
+            </Caption>
+            {actionError ? <Notice colors={colors} tone="danger" title="初始化失败">{actionError}</Notice> : null}
+            <View style={uiStyles.actions}>
+              <Button
+                colors={colors}
+                primary
+                icon="GitBranchPlus"
+                label="初始化 Git 仓库 (git init)"
+                disabled={busy}
+                onPress={() => void runMutation(() => runInitRepo(targetScope))}
+              />
+              <Button colors={colors} icon="RefreshCw" label="重新检测" disabled={busy} onPress={() => void refreshAll(false)} />
+            </View>
           </View>
         </View>
       </View>
@@ -891,11 +937,17 @@ function GitWorkbench({
         setSize((old) => (old.width === size.width && old.height === size.height ? old : { width: size.width, height: size.height }))
       }
     >
-      <RepoWatcher workspaceId={workspaceId} onChanged={handleRepoChanged} onStateChange={setWatchState} />
+      <RepoWatcher key={scopeKey} targetScope={targetScope} onChanged={handleRepoChanged} onStateChange={setWatchState} />
 
       {/* Top VCS Command Bar */}
       <View style={[local.toolbar, tight && local.toolbarTight, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
         <View style={[uiStyles.inline, local.leftCluster]}>
+          {toolbarPrefix ? (
+            <>
+              {toolbarPrefix}
+              {!tight ? <View style={[local.toolbarDivider, { backgroundColor: colors.border }]} /> : null}
+            </>
+          ) : null}
           {/* Current Branch Pill (JetBrains Branch Widget) */}
           <Pressable
             accessibilityRole="button"
@@ -967,7 +1019,7 @@ function GitWorkbench({
             label={tight ? "" : "获取"}
             iconOnly={tight}
             disabled={busy || !status?.remotes.length}
-            onPress={() => void runMutation(() => runFetch({ workspaceId, prune: true }))}
+            onPress={() => void runMutation(() => runFetch({ ...targetScope, prune: true }))}
           />
           <Button
             colors={colors}
@@ -1105,7 +1157,7 @@ function GitWorkbench({
               onCheckout={handleCheckoutBranch}
               onMerge={(b) => setModal({ kind: "merge", sourceRef: b.name })}
               onRebase={(b) =>
-                void runMutation(() => runRebase({ workspaceId, ontoRef: b.name, action: "start", noVerify: skipHooks || undefined }))
+                void runMutation(() => runRebase({ ...targetScope, ontoRef: b.name, action: "start", noVerify: skipHooks || undefined }))
               }
               onCompare={(b) => {
                 setMainMode({ kind: "compare", baseRef: b.name, targetRef: status?.branch ?? "HEAD" });
@@ -1134,7 +1186,7 @@ function GitWorkbench({
               onStashAction={(ref, action) =>
                 void runMutation(
                   async () => {
-                    const res = await runStashAction({ workspaceId, ref, action });
+                    const res = await runStashAction({ ...targetScope, ref, action });
                     if (action === "drop" && mainMode.kind === "stash" && mainMode.ref === ref) {
                       setMainMode({ kind: "working" });
                     }
@@ -1183,18 +1235,18 @@ function GitWorkbench({
               busy={busy}
               onClose={() => setMainMode({ kind: "working" })}
               onCheckout={(hash) =>
-                void runMutation(() => runCheckout({ workspaceId, ref: hash, noVerify: skipHooks || undefined }))
+                void runMutation(() => runCheckout({ ...targetScope, ref: hash, noVerify: skipHooks || undefined }))
               }
               onNewBranch={(hash) => setModal({ kind: "new-branch", startPoint: hash })}
               onCherryPick={(hash) =>
-                void runMutation(() => runCherryPick({ workspaceId, hash, action: "start", noVerify: skipHooks || undefined }))
+                void runMutation(() => runCherryPick({ ...targetScope, hash, action: "start", noVerify: skipHooks || undefined }))
               }
               onRevert={(hash) =>
-                void runMutation(() => runRevertCommit({ workspaceId, hash, action: "start", noVerify: skipHooks || undefined }))
+                void runMutation(() => runRevertCommit({ ...targetScope, hash, action: "start", noVerify: skipHooks || undefined }))
               }
               onReset={(hash) => setModal({ kind: "reset", ref: hash, label: commitDetail?.commit.shortHash ?? hash.slice(0, 8) })}
               onCompareWithHead={(hash) => setMainMode({ kind: "compare", baseRef: hash, targetRef: "HEAD" })}
-              onOpenFile={openFileInPaseo}
+              onOpenFile={onOpenFile}
               onFilterFileHistory={filterLogByFile}
             />
           ) : mainMode.kind === "compare" ? (
@@ -1218,7 +1270,7 @@ function GitWorkbench({
               onSwap={() => setMainMode({ kind: "compare", baseRef: mainMode.targetRef, targetRef: mainMode.baseRef })}
               onChangeRefs={() => setModal({ kind: "compare", baseRef: mainMode.baseRef, targetRef: mainMode.targetRef })}
               onClose={() => setMainMode({ kind: "working" })}
-              onOpenFile={openFileInPaseo}
+              onOpenFile={onOpenFile}
               onFilterFileHistory={filterLogByFile}
             />
           ) : mainMode.kind === "stash" ? (
@@ -1239,11 +1291,11 @@ function GitWorkbench({
               ignoreWhitespace={ignoreWhitespace}
               onToggleIgnoreWhitespace={() => setIgnoreWhitespace((v) => !v)}
               busy={busy}
-              onApply={() => void runMutation(() => runStashAction({ workspaceId, ref: mainMode.ref, action: "apply" }), { scope: "status-and-stash" })}
+              onApply={() => void runMutation(() => runStashAction({ ...targetScope, ref: mainMode.ref, action: "apply" }), { scope: "status-and-stash" })}
               onPop={() =>
                 void runMutation(
                   async () => {
-                    const res = await runStashAction({ workspaceId, ref: mainMode.ref, action: "pop" });
+                    const res = await runStashAction({ ...targetScope, ref: mainMode.ref, action: "pop" });
                     setMainMode({ kind: "working" });
                     return res;
                   },
@@ -1253,7 +1305,7 @@ function GitWorkbench({
               onDrop={() =>
                 void runMutation(
                   async () => {
-                    const res = await runStashAction({ workspaceId, ref: mainMode.ref, action: "drop" });
+                    const res = await runStashAction({ ...targetScope, ref: mainMode.ref, action: "drop" });
                     setMainMode({ kind: "working" });
                     return res;
                   },
@@ -1280,7 +1332,7 @@ function GitWorkbench({
               onUnstageFile={handleUnstageCurrentFile}
               onDiscardFile={handleDiscardCurrentFile}
               onApplyHunk={handleApplyHunk}
-              onOpenFile={openFileInPaseo}
+              onOpenFile={onOpenFile}
               onFilterFileHistory={filterLogByFile}
               onResolveConflict={handleResolveCurrentConflict}
             />
@@ -1342,27 +1394,27 @@ function GitWorkbench({
         skipHooks={skipHooks}
         onCreateBranch={(name, startPoint, checkout) =>
           void runMutation(
-            () => runCreateBranch({ workspaceId, name, startPoint, checkout, noVerify: skipHooks || undefined }),
+            () => runCreateBranch({ ...targetScope, name, startPoint, checkout, noVerify: skipHooks || undefined }),
             { closeModal: true, scope: "all" },
           )
         }
         onRenameBranch={(oldName, newName) =>
-          void runMutation(() => runRenameBranch({ workspaceId, oldName, newName }), { closeModal: true, scope: "all" })
+          void runMutation(() => runRenameBranch({ ...targetScope, oldName, newName }), { closeModal: true, scope: "all" })
         }
         onDeleteBranch={(name, force) =>
-          void runMutation(() => runDeleteBranch({ workspaceId, name, force }), { closeModal: true, scope: "all" })
+          void runMutation(() => runDeleteBranch({ ...targetScope, name, force }), { closeModal: true, scope: "all" })
         }
         onDiscard={(items) =>
-          void runMutation(() => runDiscard({ workspaceId, items }), { closeModal: true, scope: "status" })
+          void runMutation(() => runDiscard({ ...targetScope, items }), { closeModal: true, scope: "status" })
         }
         onReset={(ref, mode) =>
-          void runMutation(() => runReset({ workspaceId, ref, mode }), { closeModal: true, scope: "all" })
+          void runMutation(() => runReset({ ...targetScope, ref, mode }), { closeModal: true, scope: "all" })
         }
         onPush={(opts) =>
           void runMutation(
             () =>
               runPush({
-                workspaceId,
+                ...targetScope,
                 remote: opts.remote,
                 setUpstream: opts.setUpstream,
                 forceWithLease: opts.forceWithLease,
@@ -1375,7 +1427,7 @@ function GitWorkbench({
           void runMutation(
             () =>
               runPull({
-                workspaceId,
+                ...targetScope,
                 remote: opts.remote,
                 rebase: opts.rebase,
                 noVerify: opts.noVerify || undefined,
@@ -1387,7 +1439,7 @@ function GitWorkbench({
           void runMutation(
             () =>
               runMerge({
-                workspaceId,
+                ...targetScope,
                 sourceRef,
                 noFastForward,
                 noVerify: noVerify || undefined,
@@ -1402,7 +1454,7 @@ function GitWorkbench({
           if (compact) setCompactArea("diff");
         }}
         onStashSave={(message, includeUntracked) =>
-          void runMutation(() => runStashSave({ workspaceId, message: message || undefined, includeUntracked }), {
+          void runMutation(() => runStashSave({ ...targetScope, message: message || undefined, includeUntracked }), {
             closeModal: true,
             scope: "status-and-stash",
           })
@@ -1429,6 +1481,7 @@ const local = StyleSheet.create({
     flexWrap: "wrap",
   },
   toolbarTight: { paddingHorizontal: 6, gap: 6 },
+  toolbarDivider: { width: 1, height: 18, flexShrink: 0 },
   leftCluster: { flex: 1, minWidth: 120 },
   branchPill: {
     flexDirection: "row",

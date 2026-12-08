@@ -1,118 +1,152 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import * as rpc from "../shared/contracts";
-import type { Run, RunEvent } from "../shared/contracts";
+import type { Run, RunEvent, WorkbenchScope } from "../shared/contracts";
 import { activeWorkbench } from "./index";
-import { workspaceRoot } from "./paths";
+import { browseSystemDirectory, resolveDirectoryPath } from "./directory-store";
+import { digest, workspaceRoot } from "./paths";
 import { ConfigurationFieldError } from "./options";
+import type { Workspace } from "./workbench";
 
 const toError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
 
-export async function resolveWorkspace(paseo: PluginHandlerContext["paseo"], id: string) {
+export async function resolveWorkspace(paseo: PluginHandlerContext["paseo"], id: string): Promise<Workspace> {
   const snapshot = await paseo.workspaces.ref(id).refresh();
   if (!snapshot || snapshot.id !== id || snapshot.archivingAt || !snapshot.workspaceDirectory) throw new Error("当前宿主找不到可用的工作区");
-  return { id, root: workspaceRoot(snapshot.workspaceDirectory) };
+  return { id, root: workspaceRoot(snapshot.workspaceDirectory), workspaceId: id };
+}
+
+export async function resolveTarget(paseo: PluginHandlerContext["paseo"], target: WorkbenchScope): Promise<Workspace> {
+  if (target.directory) {
+    const root = resolveDirectoryPath(target.directory);
+    return { id: `dir:${digest(root)}`, root, directory: root };
+  }
+  if (target.workspaceId) {
+    return resolveWorkspace(paseo, target.workspaceId);
+  }
+  throw new Error("未指定目标工作区或目录");
 }
 
 export default function contribute(server: PluginServerContext) {
   let stopped = false;
   const activeSubscriptions = new Set<() => void>();
 
-  async function access(paseo: Parameters<typeof resolveWorkspace>[0], id: string) {
+  function activeStore() {
     if (stopped) throw new Error("构建工作台已停止");
     const store = activeWorkbench();
-    const workspace = await resolveWorkspace(paseo, id);
+    store.accept();
+    return store;
+  }
+
+  async function access(paseo: Parameters<typeof resolveWorkspace>[0], target: WorkbenchScope) {
+    if (stopped) throw new Error("构建工作台已停止");
+    const store = activeWorkbench();
+    const workspace = await resolveTarget(paseo, target);
     if (stopped || activeWorkbench() !== store) throw new Error("构建工作台已停止");
     store.accept();
     return { store, workspace };
   }
-  server.handle(rpc.discover, async ({ workspaceId }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+
+  server.handle(rpc.directoryState, async (_input, { paseo }) => {
+    const store = activeStore();
+    return store.directories.getState(paseo);
+  });
+  server.handle(rpc.selectDirectory, async ({ directory }) => {
+    const store = activeStore();
+    return store.directories.selectDirectory(directory);
+  });
+  server.handle(rpc.browseDirectory, async ({ path, showHidden }) => {
+    activeStore();
+    return browseSystemDirectory(path, showHidden);
+  });
+
+  server.handle(rpc.discover, async ({ workspaceId, directory }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.discover(workspace);
   });
-  server.handle(rpc.tools, async ({ workspaceId, target }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.tools, async ({ workspaceId, directory, target }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.tools(workspace, target);
   });
-  server.handle(rpc.selectTool, async ({ workspaceId, target, tool }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.selectTool, async ({ workspaceId, directory, target, tool }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.selectTool(workspace, target, tool);
   });
-  server.handle(rpc.verify, async ({ workspaceId, configuration }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.verify, async ({ workspaceId, directory, configuration }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.verify(workspace, configuration);
   });
-  server.handle(rpc.preview, async ({ workspaceId, configuration }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.preview, async ({ workspaceId, directory, configuration }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     try { return { kind: "ready" as const, ...store.preview(workspace, configuration) }; }
     catch (error) {
       if (error instanceof ConfigurationFieldError) return { kind: "invalid" as const, field: error.field, message: error.message };
       throw error;
     }
   });
-  server.handle(rpc.save, async ({ workspaceId, configuration }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.save, async ({ workspaceId, directory, configuration }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.save(workspace, configuration);
   });
-  server.handle(rpc.remove, async ({ workspaceId, name }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.remove, async ({ workspaceId, directory, name }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.remove(workspace, name);
   });
-  server.handle(rpc.start, async ({ workspaceId, configuration, fingerprint }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.start, async ({ workspaceId, directory, configuration, fingerprint }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.start(workspace, configuration, fingerprint);
   });
-  server.handle(rpc.retry, async ({ workspaceId, id, fingerprint, previewOnly }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.retry, async ({ workspaceId, directory, id, fingerprint, previewOnly }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.retry(workspace, id, fingerprint, previewOnly);
   });
-  server.handle(rpc.stop, async ({ workspaceId, id }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.stop, async ({ workspaceId, directory, id }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.stop(workspace, id);
   });
-  server.handle(rpc.list, async ({ workspaceId }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.list, async ({ workspaceId, directory }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.list(workspace);
   });
-  server.handle(rpc.detail, async ({ workspaceId, id, cursor }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.detail, async ({ workspaceId, directory, id, cursor }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.detail(workspace, id, cursor);
   });
-  server.handle(rpc.androidDevices, async ({ workspaceId }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.androidDevices, async ({ workspaceId, directory }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.androidDevices(workspace);
   });
-  server.handle(rpc.androidLaunchEmulator, async ({ workspaceId, avd }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.androidLaunchEmulator, async ({ workspaceId, directory, avd }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.androidLaunchEmulator(workspace, avd);
   });
-  server.handle(rpc.androidStopApp, async ({ workspaceId, deviceSerial, applicationId }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.androidStopApp, async ({ workspaceId, directory, deviceSerial, applicationId }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.androidStopApp(workspace, deviceSerial, applicationId);
   });
-  server.handle(rpc.artifactsList, async ({ workspaceId }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.artifactsList, async ({ workspaceId, directory }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.artifactsList(workspace);
   });
-  server.handle(rpc.artifactUpdate, async ({ workspaceId, id, pinned, note }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.artifactUpdate, async ({ workspaceId, directory, id, pinned, note }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.artifactUpdate(workspace, id, { pinned, note });
   });
-  server.handle(rpc.artifactDelete, async ({ workspaceId, id }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.artifactDelete, async ({ workspaceId, directory, id }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.artifactDelete(workspace, id);
   });
-  server.handle(rpc.artifactReveal, async ({ workspaceId, id }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.artifactReveal, async ({ workspaceId, directory, id }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.artifactReveal(workspace, id);
   });
-  server.handle(rpc.artifactInstall, async ({ workspaceId, id, deviceSerial, launch }, { paseo }) => {
-    const { store, workspace } = await access(paseo, workspaceId);
+  server.handle(rpc.artifactInstall, async ({ workspaceId, directory, id, deviceSerial, launch }, { paseo }) => {
+    const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.artifactInstall(workspace, id, deviceSerial, launch);
   });
-  server.handle(rpc.watchRuns, async ({ workspaceId }, context) => {
+  server.handle(rpc.watchRuns, async ({ workspaceId, directory }, context) => {
     if (stopped) throw new Error("构建工作台已停止");
     if (context.signal.aborted) return;
-    const { store, workspace } = await access(context.paseo, workspaceId);
+    const { store, workspace } = await access(context.paseo, { workspaceId, directory });
     if (context.signal.aborted) return;
 
     let closed = false;
@@ -179,10 +213,10 @@ export default function contribute(server: PluginServerContext) {
     const error = await done;
     if (error) throw error;
   });
-  server.handle(rpc.watchRun, async ({ workspaceId, id }, context) => {
+  server.handle(rpc.watchRun, async ({ workspaceId, directory, id }, context) => {
     if (stopped) throw new Error("构建工作台已停止");
     if (context.signal.aborted) return;
-    const { store, workspace } = await access(context.paseo, workspaceId);
+    const { store, workspace } = await access(context.paseo, { workspaceId, directory });
     if (context.signal.aborted) return;
 
     let closed = false;
