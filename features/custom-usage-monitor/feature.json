@@ -1,0 +1,11 @@
+{
+  "id": "custom-usage-monitor",
+  "name": "自定义用量监控",
+  "description": "配置多个自定义网关的接口、密钥、用量公式与重置规则，直接接入 Paseo 原生用量面板展示。",
+  "version": "0.1.0",
+  "tags": [
+    "观测分析",
+    "通用"
+  ],
+  "author": "hyrilx"
+}

@@ -24,8 +24,11 @@ test("clean source preparation and a dependency-free packed install use the same
   assert.equal(await readFile(readme, "utf8"), originalReadme);
   assert.equal(await updateReadme(root, { check: true }), false);
   const packed = JSON.parse(execFileSync("npm", ["pack", "--ignore-scripts", "--json"], { cwd: root, env, encoding: "utf8" }))[0];
+  const usageIcons = (await readdir(path.join(projectRoot, "assets/usage-icons")))
+    .filter((name) => name.endsWith(".svg"))
+    .map((name) => `assets/usage-icons/${name}`);
   assert.deepEqual(packed.files.map((file: { path: string }) => file.path).sort(), [
-    "OVERVIEW.md", "README.md", "assets/icon.png", "client/bundle.d.ts", "client/bundle.js", "index.client.tsx", "index.server.ts",
+    "OVERVIEW.md", "README.md", "assets/icon.png", ...usageIcons, "client/bundle.d.ts", "client/bundle.js", "index.client.tsx", "index.server.ts",
     "package.json", "paseo-plugin.json", "server/bundle.d.ts", "server/bundle.js", "tools/prepare.mjs",
   ].sort());
   execFileSync("tar", ["-xzf", path.join(root, packed.filename), "-C", root]);
