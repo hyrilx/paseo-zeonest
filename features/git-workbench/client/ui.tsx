@@ -514,6 +514,108 @@ export function ResizeHandle({
   );
 }
 
+export function VerticalResizeHandle({
+  colors,
+  width,
+  min,
+  max,
+  set,
+  label = "调整侧边栏宽度",
+}: {
+  colors: Colors;
+  width: number;
+  min: number;
+  max: number;
+  set(value: number): void;
+  label?: string;
+}) {
+  const origin = useRef(width);
+  const resize = (value: number) => set(clampNumber(value, min, max));
+  const drag = PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onPanResponderGrant: () => { origin.current = width; },
+    onPanResponderMove: (_, gesture) => resize(origin.current + gesture.dx),
+  });
+  const pointer = useRef<{ x: number; width: number } | undefined>(undefined);
+
+  if (Platform.OS === "web") {
+    return createElement(
+      "div",
+      {
+        "aria-label": label,
+        "aria-valuemin": min,
+        "aria-valuemax": max,
+        "aria-valuenow": width,
+        role: "separator" as const,
+        tabIndex: 0 as const,
+        "aria-orientation": "vertical" as const,
+        style: {
+          width: 7,
+          minWidth: 7,
+          flexShrink: 0,
+          cursor: "ew-resize",
+          touchAction: "none",
+          boxSizing: "border-box",
+          display: "grid",
+          placeItems: "center",
+          background: colors.surface1,
+          borderInline: `1px solid ${colors.border}`,
+        },
+        onKeyDown: (event: { key: string; shiftKey: boolean; preventDefault(): void; stopPropagation(): void }) => {
+          const step = event.shiftKey ? 48 : 16;
+          const next = { ArrowRight: width + step, ArrowLeft: width - step, Home: min, End: max }[event.key];
+          if (next !== undefined) {
+            event.preventDefault();
+            event.stopPropagation();
+            resize(next);
+          }
+        },
+        onPointerDown: (event: {
+          button: number;
+          pointerId: number;
+          clientX: number;
+          currentTarget: { focus(): void; setPointerCapture(id: number): void };
+          preventDefault(): void;
+        }) => {
+          if (event.button !== 0) return;
+          event.currentTarget.focus();
+          event.currentTarget.setPointerCapture(event.pointerId);
+          pointer.current = { x: event.clientX, width };
+          event.preventDefault();
+        },
+        onPointerMove: (event: {
+          pointerId: number;
+          clientX: number;
+          currentTarget: { hasPointerCapture(id: number): boolean };
+        }) => {
+          if (pointer.current && event.currentTarget.hasPointerCapture(event.pointerId)) {
+            resize(pointer.current.width + (event.clientX - pointer.current.x));
+          }
+        },
+        onLostPointerCapture: () => {
+          pointer.current = undefined;
+        },
+      },
+      <View style={[uiStyles.verticalGrip, { backgroundColor: colors.foregroundMuted }]} />,
+    );
+  }
+
+  return (
+    <View
+      {...drag.panHandlers}
+      accessible
+      accessibilityLabel={label}
+      accessibilityRole="adjustable"
+      accessibilityValue={{ min, max, now: width }}
+      accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+      onAccessibilityAction={(event) => resize(width + (event.nativeEvent.actionName === "increment" ? 16 : -16))}
+      style={[uiStyles.verticalHandle, { backgroundColor: colors.surface1, borderColor: colors.border }]}
+    >
+      <View style={[uiStyles.verticalGrip, { backgroundColor: colors.foregroundMuted }]} />
+    </View>
+  );
+}
+
 const webWrap = { overflowWrap: "anywhere" };
 
 export const uiStyles = StyleSheet.create({
@@ -625,4 +727,13 @@ export const uiStyles = StyleSheet.create({
     flexShrink: 0,
   },
   grip: { width: 32, height: 3, borderRadius: 2, opacity: 0.45 },
+  verticalHandle: {
+    width: 7,
+    alignItems: "center",
+    justifyContent: "center",
+    borderLeftWidth: 1,
+    borderRightWidth: 1,
+    flexShrink: 0,
+  },
+  verticalGrip: { width: 2, height: 28, borderRadius: 2, opacity: 0.45 },
 });

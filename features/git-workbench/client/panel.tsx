@@ -32,7 +32,7 @@ import { CommitInspector, CompareInspector, StashInspector } from "./commit-insp
 import { DiffViewer, type DiffViewMode } from "./diff-viewer.tsx";
 import { GitModals, type ModalState } from "./modals.tsx";
 import { StashesPane } from "./stashes-pane.tsx";
-import { Badge, Button, Caption, Notice, PaneHead, ResizeHandle, Tab, Tabs, clampNumber, errorMessage, uiStyles } from "./ui.tsx";
+import { Badge, Button, Caption, Notice, PaneHead, ResizeHandle, Tab, Tabs, VerticalResizeHandle, clampNumber, errorMessage, uiStyles } from "./ui.tsx";
 
 export const gitPanelParams = z.object({
   tab: z.enum(["changes", "branches", "stashes"]).optional(),
@@ -51,6 +51,8 @@ type MainMode =
 interface PersistedState {
   dockHeight?: number;
   dockCollapsed?: boolean;
+  sidebarWidth?: number;
+  inspectorFilesWidth?: number;
   diffViewMode?: DiffViewMode;
   ignoreWhitespace?: boolean;
   allBranches?: boolean;
@@ -62,6 +64,11 @@ function readPersistedState(raw: unknown): PersistedState {
   return {
     dockHeight: typeof obj.dockHeight === "number" && Number.isFinite(obj.dockHeight) ? obj.dockHeight : undefined,
     dockCollapsed: typeof obj.dockCollapsed === "boolean" ? obj.dockCollapsed : undefined,
+    sidebarWidth: typeof obj.sidebarWidth === "number" && Number.isFinite(obj.sidebarWidth) ? obj.sidebarWidth : undefined,
+    inspectorFilesWidth:
+      typeof obj.inspectorFilesWidth === "number" && Number.isFinite(obj.inspectorFilesWidth)
+        ? obj.inspectorFilesWidth
+        : undefined,
     diffViewMode: obj.diffViewMode === "split" || obj.diffViewMode === "unified" ? obj.diffViewMode : undefined,
     ignoreWhitespace: typeof obj.ignoreWhitespace === "boolean" ? obj.ignoreWhitespace : undefined,
     allBranches: typeof obj.allBranches === "boolean" ? obj.allBranches : undefined,
@@ -174,6 +181,8 @@ function GitWorkbench({
   });
   const [dockHeight, setDockHeight] = useState<number | undefined>(initial.dockHeight);
   const [dockCollapsed, setDockCollapsed] = useState<boolean>(initial.dockCollapsed ?? false);
+  const [sidebarWidth, setSidebarWidth] = useState<number | undefined>(initial.sidebarWidth);
+  const [inspectorFilesWidth, setInspectorFilesWidth] = useState<number>(initial.inspectorFilesWidth ?? 236);
   const [modal, setModal] = useState<ModalState>({ kind: "none" });
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
@@ -204,9 +213,13 @@ function GitWorkbench({
   const [{ width, height }, setSize] = useState({ width: 0, height: 0 });
   const compact = layout.compact || (width > 0 && width <= 860);
   const tight = width > 0 && width <= 540;
-  const navWidth = compact ? width : clampNumber(Math.round(width * 0.28), 270, 360);
-  const mainWidth = Math.max(0, width - (compact ? 0 : navWidth));
-  const narrowMain = mainWidth > 0 && mainWidth < 620;
+  const minSidebar = 210;
+  const maxSidebar = width > 0 ? Math.max(minSidebar, Math.min(560, Math.floor(width * 0.52))) : 520;
+  const defaultNavWidth = width > 0 ? clampNumber(Math.round(width * 0.28), 270, 360) : 300;
+  const navWidth = compact ? width : clampNumber(sidebarWidth ?? defaultNavWidth, minSidebar, maxSidebar);
+  const mainWidth = Math.max(0, width - (compact ? 0 : navWidth + 7));
+  const narrowMain = mainWidth > 0 && mainWidth < 560;
+  const maxInspectorFilesWidth = mainWidth > 0 ? Math.max(160, Math.min(480, Math.floor(mainWidth * 0.55))) : 420;
   const upperAndDock = Math.max(0, height - 46 - (compact ? 36 : 0));
   const minDock = Math.min(120, Math.floor(upperAndDock * 0.4));
   const maxDock = Math.max(minDock, Math.min(Math.floor(upperAndDock * 0.65), upperAndDock - 180));
@@ -223,6 +236,8 @@ function GitWorkbench({
     const next = {
       dockHeight: dockHeight ?? null,
       dockCollapsed,
+      sidebarWidth: sidebarWidth ?? null,
+      inspectorFilesWidth,
       diffViewMode,
       ignoreWhitespace,
       allBranches: allBranchesPref,
@@ -233,7 +248,7 @@ function GitWorkbench({
     try {
       tabRef.current?.setState(next);
     } catch {}
-  }, [dockHeight, dockCollapsed, diffViewMode, ignoreWhitespace, allBranchesPref]);
+  }, [dockHeight, dockCollapsed, sidebarWidth, inspectorFilesWidth, diffViewMode, ignoreWhitespace, allBranchesPref]);
 
   // React to params retargeting
   useEffect(() => {
@@ -787,7 +802,7 @@ function GitWorkbench({
         <View
           style={[
             uiStyles.pane,
-            !compact && [uiStyles.frame, { flexBasis: navWidth, flexGrow: 0, flexShrink: 0 }],
+            !compact && { flexBasis: navWidth, flexGrow: 0, flexShrink: 0 },
             { borderColor: colors.border, backgroundColor: colors.surface1 },
             compact && compactArea !== "changes" && compactArea !== "branches" && compactArea !== "stashes" && local.hidden,
           ]}
@@ -877,6 +892,18 @@ function GitWorkbench({
           )}
         </View>
 
+        {/* Resizable Vertical Splitter between Sidebar and Main Column */}
+        {!compact ? (
+          <VerticalResizeHandle
+            colors={colors}
+            width={navWidth}
+            min={minSidebar}
+            max={maxSidebar}
+            set={setSidebarWidth}
+            label="调整工作区侧边栏宽度"
+          />
+        ) : null}
+
         {/* Main Column: Diff Review / Commit Inspector / Compare Inspector / Stash Inspector */}
         <View style={[uiStyles.pane, compact && compactArea !== "diff" && local.hidden]}>
           {mainMode.kind === "commit" ? (
@@ -889,6 +916,9 @@ function GitWorkbench({
               onSelectPath={(path) => setMainMode({ kind: "commit", hash: mainMode.hash, path })}
               compact={compact}
               narrow={narrowMain}
+              filesWidth={inspectorFilesWidth}
+              maxFilesWidth={maxInspectorFilesWidth}
+              onChangeFilesWidth={setInspectorFilesWidth}
               viewMode={diffViewMode}
               onChangeViewMode={setDiffViewMode}
               ignoreWhitespace={ignoreWhitespace}
@@ -914,6 +944,9 @@ function GitWorkbench({
               onSelectPath={(path) => setMainMode({ ...mainMode, path })}
               compact={compact}
               narrow={narrowMain}
+              filesWidth={inspectorFilesWidth}
+              maxFilesWidth={maxInspectorFilesWidth}
+              onChangeFilesWidth={setInspectorFilesWidth}
               viewMode={diffViewMode}
               onChangeViewMode={setDiffViewMode}
               ignoreWhitespace={ignoreWhitespace}
@@ -935,6 +968,9 @@ function GitWorkbench({
               onSelectPath={(path) => setMainMode({ kind: "stash", ref: mainMode.ref, path })}
               compact={compact}
               narrow={narrowMain}
+              filesWidth={inspectorFilesWidth}
+              maxFilesWidth={maxInspectorFilesWidth}
+              onChangeFilesWidth={setInspectorFilesWidth}
               viewMode={diffViewMode}
               onChangeViewMode={setDiffViewMode}
               ignoreWhitespace={ignoreWhitespace}

@@ -4,7 +4,7 @@ import { Icon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui
 import type { CommitDetailResult, CompareResult, FileChange, StashDetailResult } from "../shared/contracts";
 import { buildNestedTree, type TreeNode } from "../shared/tree-utils";
 import { DiffViewer, type DiffViewMode } from "./diff-viewer.tsx";
-import { Badge, Button, Caption, SearchInput, formatRelativeTime, splitFilePath, statusMeta, toneColor, uiStyles, type Colors } from "./ui.tsx";
+import { Badge, Button, Caption, SearchInput, VerticalResizeHandle, clampNumber, formatRelativeTime, splitFilePath, statusMeta, toneColor, uiStyles, type Colors } from "./ui.tsx";
 
 function InspectorFileRow({
   colors,
@@ -162,6 +162,9 @@ function SplitFileTreeBody({
   onSelectPath,
   compact,
   narrow,
+  filesWidth,
+  maxFilesWidth,
+  onChangeFilesWidth,
   diffElement,
 }: {
   colors: Colors;
@@ -170,6 +173,9 @@ function SplitFileTreeBody({
   onSelectPath(path: string): void;
   compact: boolean;
   narrow: boolean;
+  filesWidth: number;
+  maxFilesWidth: number;
+  onChangeFilesWidth(width: number): void;
   diffElement: ReactNode;
 }) {
   const [search, setSearch] = useState("");
@@ -197,16 +203,21 @@ function SplitFileTreeBody({
   };
 
   const stackVertically = compact || narrow;
+  const minFilesWidth = 160;
+  const safeMaxFilesWidth = Math.max(minFilesWidth, maxFilesWidth);
+  const effectiveFilesWidth = clampNumber(filesWidth, minFilesWidth, safeMaxFilesWidth);
 
   const fileListPanel = (
     <View
       style={[
-        stackVertically ? local.filesDrawer : local.filesSidebar,
+        stackVertically
+          ? local.filesDrawer
+          : [local.filesSidebar, { width: treeOpen ? effectiveFilesWidth : 38 }],
         {
           borderColor: colors.border,
           backgroundColor: colors.surface1,
         },
-        !treeOpen && (stackVertically ? local.filesDrawerCollapsed : local.filesSidebarCollapsed),
+        !treeOpen && stackVertically && local.filesDrawerCollapsed,
       ]}
     >
       <View style={[local.filesHead, { borderBottomColor: colors.border }]}>
@@ -290,6 +301,16 @@ function SplitFileTreeBody({
   return (
     <View style={[local.splitBody, stackVertically && local.splitBodyVertical]}>
       {fileListPanel}
+      {!stackVertically && treeOpen ? (
+        <VerticalResizeHandle
+          colors={colors}
+          width={effectiveFilesWidth}
+          min={minFilesWidth}
+          max={safeMaxFilesWidth}
+          set={onChangeFilesWidth}
+          label="调整提交变更文件栏宽度"
+        />
+      ) : null}
       <View style={uiStyles.pane}>{diffElement}</View>
     </View>
   );
@@ -304,6 +325,9 @@ export function CommitInspector({
   onSelectPath,
   compact,
   narrow,
+  filesWidth,
+  maxFilesWidth,
+  onChangeFilesWidth,
   viewMode,
   onChangeViewMode,
   ignoreWhitespace,
@@ -327,6 +351,9 @@ export function CommitInspector({
   onSelectPath(path: string): void;
   compact: boolean;
   narrow: boolean;
+  filesWidth: number;
+  maxFilesWidth: number;
+  onChangeFilesWidth(width: number): void;
   viewMode: DiffViewMode;
   onChangeViewMode(mode: DiffViewMode): void;
   ignoreWhitespace: boolean;
@@ -428,6 +455,9 @@ export function CommitInspector({
         onSelectPath={onSelectPath}
         compact={compact}
         narrow={narrow}
+        filesWidth={filesWidth}
+        maxFilesWidth={maxFilesWidth}
+        onChangeFilesWidth={onChangeFilesWidth}
         diffElement={
           <DiffViewer
             colors={colors}
@@ -460,6 +490,9 @@ export function CompareInspector({
   onSelectPath,
   compact,
   narrow,
+  filesWidth,
+  maxFilesWidth,
+  onChangeFilesWidth,
   viewMode,
   onChangeViewMode,
   ignoreWhitespace,
@@ -479,6 +512,9 @@ export function CompareInspector({
   onSelectPath(path: string): void;
   compact: boolean;
   narrow: boolean;
+  filesWidth: number;
+  maxFilesWidth: number;
+  onChangeFilesWidth(width: number): void;
   viewMode: DiffViewMode;
   onChangeViewMode(mode: DiffViewMode): void;
   ignoreWhitespace: boolean;
@@ -520,6 +556,9 @@ export function CompareInspector({
         onSelectPath={onSelectPath}
         compact={compact}
         narrow={narrow}
+        filesWidth={filesWidth}
+        maxFilesWidth={maxFilesWidth}
+        onChangeFilesWidth={onChangeFilesWidth}
         diffElement={
           <DiffViewer
             colors={colors}
@@ -552,6 +591,9 @@ export function StashInspector({
   onSelectPath,
   compact,
   narrow,
+  filesWidth,
+  maxFilesWidth,
+  onChangeFilesWidth,
   viewMode,
   onChangeViewMode,
   ignoreWhitespace,
@@ -570,6 +612,9 @@ export function StashInspector({
   onSelectPath(path: string): void;
   compact: boolean;
   narrow: boolean;
+  filesWidth: number;
+  maxFilesWidth: number;
+  onChangeFilesWidth(width: number): void;
   viewMode: DiffViewMode;
   onChangeViewMode(mode: DiffViewMode): void;
   ignoreWhitespace: boolean;
@@ -614,6 +659,9 @@ export function StashInspector({
         onSelectPath={onSelectPath}
         compact={compact}
         narrow={narrow}
+        filesWidth={filesWidth}
+        maxFilesWidth={maxFilesWidth}
+        onChangeFilesWidth={onChangeFilesWidth}
         diffElement={
           <DiffViewer
             colors={colors}
@@ -646,8 +694,7 @@ const local = StyleSheet.create({
   body: { fontSize: 12, lineHeight: 17 },
   splitBody: { flex: 1, minHeight: 0, flexDirection: "row" },
   splitBodyVertical: { flexDirection: "column" },
-  filesSidebar: { width: 224, borderRightWidth: 1, flexShrink: 0, minHeight: 0 },
-  filesSidebarCollapsed: { width: 38 },
+  filesSidebar: { flexShrink: 0, minHeight: 0 },
   filesDrawer: { maxHeight: 185, borderBottomWidth: 1, flexShrink: 0 },
   filesDrawerCollapsed: { maxHeight: 34 },
   filesHead: {

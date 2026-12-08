@@ -425,6 +425,12 @@ test("GitPanel renders changes, side-by-side diff, commit graph, and supports co
   assert.match(afterInspect, /展开说明/);
   assert.match(afterInspect, /变更文件/);
 
+  // Verify both vertical sidebar resize handles are rendered on wide desktop
+  const sidebarResizer = renderer.root.find((node) => node.props?.accessibilityLabel === "调整工作区侧边栏宽度");
+  const commitFilesResizer = renderer.root.find((node) => node.props?.accessibilityLabel === "调整提交变更文件栏宽度");
+  assert.ok(sidebarResizer);
+  assert.ok(commitFilesResizer);
+
   act(() => renderer.unmount());
 });
 
