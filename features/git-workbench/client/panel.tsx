@@ -241,7 +241,11 @@ function GitWorkbench({
     maxDock,
   );
 
-  // Persist tab UI preferences
+  // Direct DOM refs for zero-rerender 60/120fps splitter dragging on web
+  const sidebarPaneRef = useRef<View | null>(null);
+  const dockPaneRef = useRef<View | null>(null);
+
+  // Persist tab UI preferences (debounced so rapid resizes never spam the host layout store)
   const lastSaved = useRef(JSON.stringify(initial));
   const allBranchesPref = logFilters.branch === "";
   useEffect(() => {
@@ -256,10 +260,14 @@ function GitWorkbench({
     };
     const serialized = JSON.stringify(next);
     if (serialized === lastSaved.current) return;
-    lastSaved.current = serialized;
-    try {
-      tabRef.current?.setState(next);
-    } catch {}
+    const timer = setTimeout(() => {
+      if (serialized === lastSaved.current) return;
+      lastSaved.current = serialized;
+      try {
+        tabRef.current?.setState(next);
+      } catch {}
+    }, 320);
+    return () => clearTimeout(timer);
   }, [dockHeight, dockCollapsed, sidebarWidth, inspectorFilesWidth, diffViewMode, ignoreWhitespace, allBranchesPref]);
 
   // React to params retargeting
@@ -790,6 +798,28 @@ function GitWorkbench({
     [runMutation, runResolveConflict, workspaceId],
   );
   const handleOpenStashModal = useCallback(() => setModal({ kind: "stash-save" }), []);
+  const handleCloseModal = useCallback(() => setModal({ kind: "none" }), []);
+  const handleToggleDockCollapse = useCallback(() => setDockCollapsed((c) => !c), []);
+  const handleChangeLogFilters = useCallback(
+    (patch: Partial<LogFilters>) => setLogFilters((prev) => ({ ...prev, ...patch })),
+    [],
+  );
+  const handleResetLogFilters = useCallback(
+    () => setLogFilters({ branch: "", search: "", author: "", path: "", commit: "", firstParent: false }),
+    [],
+  );
+  const commitsCountRef = useRef(0);
+  commitsCountRef.current = commits.length;
+  const handleLoadMoreCommits = useCallback(
+    () => void loadLog({ append: true, skip: commitsCountRef.current }),
+    [loadLog],
+  );
+  const handleRefreshLog = useCallback(() => void loadLog({ append: false, skip: 0 }), [loadLog]);
+  const handleClearConsole = useCallback(
+    () => void runMutation(() => clearConsoleLog({ workspaceId }), { scope: "console" }),
+    [runMutation, clearConsoleLog, workspaceId],
+  );
+  const handleRefreshConsole = useCallback(() => void loadConsole(), [loadConsole]);
   const handleApplyHunk = useCallback(
     (patch: string, mode: "stage" | "unstage" | "revert" | "revert-staged") =>
       void runMutation(() => runApplyHunk({ workspaceId, patch, mode }), { scope: "status" }),
@@ -1025,6 +1055,7 @@ function GitWorkbench({
       <View style={[local.upper, compact && compactArea === "graph" && local.hidden]}>
         {/* Left Sidebar: Changes / Branches / Stashes */}
         <View
+          ref={sidebarPaneRef}
           style={[
             uiStyles.pane,
             !compact && { flexBasis: navWidth, flexGrow: 0, flexShrink: 0 },
@@ -1124,6 +1155,8 @@ function GitWorkbench({
             min={minSidebar}
             max={maxSidebar}
             set={setSidebarWidth}
+            targetRef={sidebarPaneRef}
+            cssProp="flexBasis"
             label="调整工作区侧边栏宽度"
           />
         ) : null}
@@ -1263,15 +1296,17 @@ function GitWorkbench({
           min={minDock}
           max={maxDock}
           set={setDockHeight}
+          targetRef={dockPaneRef}
         />
       ) : null}
 
       {!compact || compactArea === "graph" ? (
         <CommitGraphDock
           colors={colors}
+          containerRef={dockPaneRef}
           height={compact ? undefined : effectiveDock}
           collapsed={!compact && dockCollapsed}
-          onToggleCollapse={() => setDockCollapsed((c) => !c)}
+          onToggleCollapse={handleToggleDockCollapse}
           compact={compact}
           dockTab={dockTab}
           onChangeDockTab={setDockTab}
@@ -1282,18 +1317,16 @@ function GitWorkbench({
           selectedHash={activeCommitHash}
           onSelectCommit={handleSelectCommit}
           filters={logFilters}
-          onChangeFilters={(patch) => setLogFilters((prev) => ({ ...prev, ...patch }))}
-          onResetFilters={() =>
-            setLogFilters({ branch: "", search: "", author: "", path: "", commit: "", firstParent: false })
-          }
+          onChangeFilters={handleChangeLogFilters}
+          onResetFilters={handleResetLogFilters}
           branches={branches}
           activeBranch={status?.branch}
-          onLoadMore={() => void loadLog({ append: true, skip: commits.length })}
-          onRefresh={() => void loadLog({ append: false, skip: 0 })}
+          onLoadMore={handleLoadMoreCommits}
+          onRefresh={handleRefreshLog}
           consoleEntries={consoleEntries}
           consoleBusy={busy}
-          onClearConsole={() => void runMutation(() => clearConsoleLog({ workspaceId }), { scope: "console" })}
-          onRefreshConsole={() => void loadConsole()}
+          onClearConsole={handleClearConsole}
+          onRefreshConsole={handleRefreshConsole}
         />
       ) : null}
 
@@ -1301,7 +1334,7 @@ function GitWorkbench({
       <GitModals
         colors={colors}
         modal={modal}
-        onClose={() => setModal({ kind: "none" })}
+        onClose={handleCloseModal}
         busy={busy}
         currentBranch={status?.branch}
         remotes={status?.remotes ?? []}

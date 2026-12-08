@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo, useState, type RefObject } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, Loading, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { BranchList, CommitItem, CommitRef, GitConsoleEntry } from "../shared/contracts";
@@ -255,8 +255,102 @@ function FilterField({
   );
 }
 
+const CommitRow = memo(function CommitRow({
+  colors,
+  commit,
+  rowLayout,
+  selected,
+  compact,
+  graphWidth,
+  laneWidth,
+  maxVisibleLanes,
+  overflowed,
+  onSelectCommit,
+}: {
+  colors: Colors;
+  commit: CommitItem;
+  rowLayout: GraphRowLayout;
+  selected: boolean;
+  compact: boolean;
+  graphWidth: number;
+  laneWidth: number;
+  maxVisibleLanes: number;
+  overflowed: boolean;
+  onSelectCommit(commit: CommitItem): void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`提交 ${commit.shortHash}: ${commit.subject}`}
+      accessibilityState={{ selected }}
+      onPress={() => onSelectCommit(commit)}
+      style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+        local.row,
+        {
+          borderBottomColor: colors.border,
+          backgroundColor: selected
+            ? colors.surface2
+            : pressed || hovered
+              ? colors.surface1
+              : "transparent",
+        },
+      ]}
+    >
+      {selected ? (
+        <View pointerEvents="none" style={[local.selectedBar, { backgroundColor: colors.accent }]} />
+      ) : null}
+
+      <GraphCell
+        colors={colors}
+        layout={rowLayout}
+        width={graphWidth}
+        laneWidth={laneWidth}
+        maxVisibleLanes={maxVisibleLanes}
+        overflowed={overflowed}
+      />
+
+      <View style={local.subjectCol}>
+        {commit.refs.slice(0, 3).map((ref) => (
+          <RefPill key={`${ref.kind}:${ref.name}`} colors={colors} item={ref} />
+        ))}
+        {commit.refs.length > 3 ? (
+          <Badge colors={colors}>+{commit.refs.length - 3}</Badge>
+        ) : null}
+        <Text
+          numberOfLines={1}
+          style={[
+            uiStyles.label,
+            local.subject,
+            {
+              color: colors.foreground,
+              fontWeight: rowLayout.isHead || selected ? "700" : "400",
+            },
+          ]}
+        >
+          {commit.subject || "(无提交说明)"}
+        </Text>
+      </View>
+
+      {!compact ? (
+        <Text numberOfLines={1} style={[local.author, { color: colors.foregroundMuted }]}>
+          {commit.authorName}
+        </Text>
+      ) : null}
+
+      <Text numberOfLines={1} style={[local.time, uiStyles.tabular, { color: colors.foregroundMuted }]}>
+        {formatRelativeTime(commit.authorDate)}
+      </Text>
+
+      <Text numberOfLines={1} style={[uiStyles.mono, uiStyles.tabular, local.hash, { color: colors.foregroundMuted }]}>
+        {commit.shortHash}
+      </Text>
+    </Pressable>
+  );
+});
+
 export const CommitGraphDock = memo(function CommitGraphDock({
   colors,
+  containerRef,
   height,
   collapsed,
   onToggleCollapse,
@@ -282,6 +376,7 @@ export const CommitGraphDock = memo(function CommitGraphDock({
   onRefreshConsole,
 }: {
   colors: Colors;
+  containerRef?: RefObject<View | null>;
   height?: number;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
@@ -344,6 +439,7 @@ export const CommitGraphDock = memo(function CommitGraphDock({
 
   return (
     <View
+      ref={containerRef}
       style={[
         local.dock,
         !compact && height !== undefined ? { height: collapsed ? 36 : height } : local.fill,
@@ -520,79 +616,21 @@ export const CommitGraphDock = memo(function CommitGraphDock({
               </View>
             ) : (
               <>
-                {commits.map((commit, idx) => {
-                  const rowLayout = graphLayouts[idx]!;
-                  const selected = selectedHash === commit.hash;
-                  return (
-                    <Pressable
-                      key={commit.hash}
-                      accessibilityRole="button"
-                      accessibilityLabel={`提交 ${commit.shortHash}: ${commit.subject}`}
-                      accessibilityState={{ selected }}
-                      onPress={() => onSelectCommit(commit)}
-                      style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                        local.row,
-                        {
-                          borderBottomColor: colors.border,
-                          backgroundColor: selected
-                            ? colors.surface2
-                            : pressed || hovered
-                              ? colors.surface1
-                              : "transparent",
-                        },
-                      ]}
-                    >
-                      {selected ? (
-                        <View pointerEvents="none" style={[local.selectedBar, { backgroundColor: colors.accent }]} />
-                      ) : null}
-
-                      <GraphCell
-                        colors={colors}
-                        layout={rowLayout}
-                        width={graphMetrics.width}
-                        laneWidth={graphMetrics.laneWidth}
-                        maxVisibleLanes={graphMetrics.maxVisibleLanes}
-                        overflowed={graphMetrics.overflowed}
-                      />
-
-                      <View style={local.subjectCol}>
-                        {commit.refs.slice(0, 3).map((ref) => (
-                          <RefPill key={`${ref.kind}:${ref.name}`} colors={colors} item={ref} />
-                        ))}
-                        {commit.refs.length > 3 ? (
-                          <Badge colors={colors}>+{commit.refs.length - 3}</Badge>
-                        ) : null}
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            uiStyles.label,
-                            local.subject,
-                            {
-                              color: colors.foreground,
-                              fontWeight: rowLayout.isHead || selected ? "700" : "400",
-                            },
-                          ]}
-                        >
-                          {commit.subject || "(无提交说明)"}
-                        </Text>
-                      </View>
-
-                      {!compact ? (
-                        <Text numberOfLines={1} style={[local.author, { color: colors.foregroundMuted }]}>
-                          {commit.authorName}
-                        </Text>
-                      ) : null}
-
-                      <Text numberOfLines={1} style={[local.time, uiStyles.tabular, { color: colors.foregroundMuted }]}>
-                        {formatRelativeTime(commit.authorDate)}
-                      </Text>
-
-                      <Text numberOfLines={1} style={[uiStyles.mono, uiStyles.tabular, local.hash, { color: colors.foregroundMuted }]}>
-                        {commit.shortHash}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
+                {commits.map((commit, idx) => (
+                  <CommitRow
+                    key={commit.hash}
+                    colors={colors}
+                    commit={commit}
+                    rowLayout={graphLayouts[idx]!}
+                    selected={selectedHash === commit.hash}
+                    compact={compact}
+                    graphWidth={graphMetrics.width}
+                    laneWidth={graphMetrics.laneWidth}
+                    maxVisibleLanes={graphMetrics.maxVisibleLanes}
+                    overflowed={graphMetrics.overflowed}
+                    onSelectCommit={onSelectCommit}
+                  />
+                ))}
 
                 {hasMore ? (
                   <View style={local.moreWrap}>

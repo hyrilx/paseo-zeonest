@@ -15,7 +15,7 @@ export type DiffViewMode = "split" | "unified";
 export type DiffScopeLabel = "staged" | "unstaged" | "untracked" | "conflicted" | "readonly";
 
 const webWrap = Platform.OS === "web" ? ({ overflowWrap: "anywhere" } as const) : {};
-const MAX_LINES_PER_HUNK_INITIAL = 400;
+const MAX_LINES_PER_HUNK_INITIAL = 180;
 
 function WordHighlightedText({
   segments,
@@ -440,7 +440,7 @@ export const DiffViewer = memo(function DiffViewer({
   );
 });
 
-function SplitHunkBody({
+const SplitHunkBody = memo(function SplitHunkBody({
   colors,
   hunk,
   wrap,
@@ -533,9 +533,9 @@ function SplitHunkBody({
       ) : null}
     </View>
   );
-}
+});
 
-function UnifiedHunkBody({
+const UnifiedHunkBody = memo(function UnifiedHunkBody({
   colors,
   hunk,
   wrap,
@@ -598,7 +598,7 @@ function UnifiedHunkBody({
       {content}
     </ScrollView>
   );
-}
+});
 
 const local = StyleSheet.create({
   container: { flex: 1, minHeight: 0, minWidth: 0 },

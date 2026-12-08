@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import type { CommitDetailResult, CompareResult, FileChange, StashDetailResult } from "../shared/contracts";
@@ -185,6 +185,7 @@ function SplitFileTreeBody({
   const [treeOpen, setTreeOpen] = useState(true);
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
   const [visibleLimit, setVisibleLimit] = useState(MAX_VISIBLE_INSPECTOR_FILES);
+  const filesPaneRef = useRef<View | null>(null);
 
   useEffect(() => {
     setVisibleLimit(MAX_VISIBLE_INSPECTOR_FILES);
@@ -222,6 +223,7 @@ function SplitFileTreeBody({
 
   const fileListPanel = (
     <View
+      ref={filesPaneRef}
       style={[
         stackVertically
           ? local.filesDrawer
@@ -331,6 +333,8 @@ function SplitFileTreeBody({
           min={minFilesWidth}
           max={safeMaxFilesWidth}
           set={onChangeFilesWidth}
+          targetRef={filesPaneRef}
+          cssProp="width"
           label="调整提交变更文件栏宽度"
         />
       ) : null}

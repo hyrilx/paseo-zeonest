@@ -387,11 +387,15 @@ function NestedChangeNodes({
       {nodes.map((node) => {
         if (node.kind === "folder") {
           const isCollapsed = collapsedFolders.has(node.key);
-          const leaves = collectTreeLeaves(node);
-          const keys = leaves.map((f) => changeKey(scope, f.path));
-          const checkedCount = keys.filter((k) => checkedKeys.has(k)).length;
-          const checkState: "none" | "some" | "all" =
-            checkedCount === 0 ? "none" : checkedCount === keys.length ? "all" : "some";
+          let checkState: "none" | "some" | "all" = "none";
+          if (checkedKeys.size > 0) {
+            const leaves = collectTreeLeaves(node);
+            let checkedCount = 0;
+            for (const f of leaves) {
+              if (checkedKeys.has(changeKey(scope, f.path))) checkedCount++;
+            }
+            checkState = checkedCount === 0 ? "none" : checkedCount === leaves.length ? "all" : "some";
+          }
 
           const indent = treeIndent(node.depth);
 
@@ -418,7 +422,10 @@ function NestedChangeNodes({
                     state={checkState}
                     label={`全选目录 ${node.name}`}
                     disabled={busy}
-                    onPress={() => onToggleKeys(keys, checkState !== "all")}
+                    onPress={() => {
+                      const keys = collectTreeLeaves(node).map((f) => changeKey(scope, f.path));
+                      onToggleKeys(keys, checkState !== "all");
+                    }}
                   />
                   <Icon
                     name={isCollapsed ? "ChevronRight" : "ChevronDown"}

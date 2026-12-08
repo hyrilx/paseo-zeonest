@@ -173,6 +173,9 @@ export const GitModals = memo(function GitModals({
     return names.slice(0, 10);
   }, [modal.kind, branches]);
 
+  // Avoid mounting 10 hidden Modal trees when no dialog is active
+  if (modal.kind === "none") return null;
+
   return (
     <>
       {/* New Branch */}
