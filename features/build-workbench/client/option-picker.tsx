@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import type { Target } from "../shared/contracts";
@@ -6,7 +6,7 @@ import { Button, Caption, Code, styles } from "./panel-ui.tsx";
 import type { Colors } from "./panel-ui.tsx";
 import { commonOptions, hasFlagToken, syncFlagTokens } from "./common-options";
 
-export function OptionPicker({ colors, target, context, currentOptions, close, apply }: {
+export const OptionPicker = memo(function OptionPicker({ colors, target, context, currentOptions, close, apply }: {
   colors: Colors;
   target: Target;
   context: string;
@@ -14,7 +14,7 @@ export function OptionPicker({ colors, target, context, currentOptions, close, a
   close(): void;
   apply(nextOptions: string): void;
 }) {
-  const options = commonOptions(target);
+  const options = useMemo(() => commonOptions(target), [target]);
   const [checked, setChecked] = useState<string[]>(() =>
     options.filter(([flag]) => hasFlagToken(currentOptions, flag)).map(([flag]) => flag),
   );
@@ -47,7 +47,7 @@ export function OptionPicker({ colors, target, context, currentOptions, close, a
       </View>
     </Modal.Content>
   </Modal>;
-}
+});
 
 const local = StyleSheet.create({
   content: { padding: 14 },
