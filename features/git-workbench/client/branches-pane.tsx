@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { BranchInfo, BranchList } from "../shared/contracts";
 import { buildNestedTree, type TreeNode } from "../shared/tree-utils";
-import { Badge, Button, Caption, SearchInput, formatRelativeTime, uiStyles, type Colors } from "./ui.tsx";
+import { Badge, Button, Caption, CompactFolderLabel, SearchInput, formatRelativeTime, treeIndent, uiStyles, type Colors } from "./ui.tsx";
 
 function BranchRow({
   colors,
@@ -42,13 +42,14 @@ function BranchRow({
 }) {
   const icon = branch.kind === "tag" ? "Tag" : branch.kind === "remote" ? "Cloud" : "GitBranch";
   const iconColor = branch.current ? colors.accent : branch.kind === "tag" ? colors.statusWarning : colors.foregroundMuted;
+  const indent = treeIndent(depth);
 
   return (
-    <View style={[local.indentWrap, depth > 0 && { paddingLeft: depth * 14 }]}>
-      {depth > 0 ? (
+    <View style={[local.indentWrap, indent > 0 && { paddingLeft: indent }]}>
+      {indent > 0 ? (
         <View
           pointerEvents="none"
-          style={[local.treeGuide, { left: depth * 14 - 7, backgroundColor: colors.border }]}
+          style={[local.treeGuide, { left: indent - 6, backgroundColor: colors.border }]}
         />
       ) : null}
       <View
@@ -168,13 +169,14 @@ function NestedBranchNodes({
       {nodes.map((node) => {
         if (node.kind === "folder") {
           const isCollapsed = collapsedFolders.has(node.key);
+          const indent = treeIndent(node.depth);
           return (
             <View key={node.key}>
-              <View style={[local.indentWrap, node.depth > 0 && { paddingLeft: node.depth * 14 }]}>
-                {node.depth > 0 ? (
+              <View style={[local.indentWrap, indent > 0 && { paddingLeft: indent }]}>
+                {indent > 0 ? (
                   <View
                     pointerEvents="none"
-                    style={[local.treeGuide, { left: node.depth * 14 - 7, backgroundColor: colors.border }]}
+                    style={[local.treeGuide, { left: indent - 6, backgroundColor: colors.border }]}
                   />
                 ) : null}
                 <Pressable
@@ -188,9 +190,7 @@ function NestedBranchNodes({
                 >
                   <Icon name={isCollapsed ? "ChevronRight" : "ChevronDown"} size={12} color={colors.foregroundMuted} />
                   <Icon name={isCollapsed ? "Folder" : "FolderOpen"} size={12} color={colors.accent} />
-                  <Text numberOfLines={1} style={[uiStyles.mono, local.folderName, { color: colors.foreground }]}>
-                    {node.name}
-                  </Text>
+                  <CompactFolderLabel colors={colors} segments={node.segments} fontSize={12} />
                   <Badge colors={colors}>{node.count}</Badge>
                 </Pressable>
               </View>
@@ -245,7 +245,9 @@ function NestedBranchNodes({
   );
 }
 
-export function BranchesPane({
+const MAX_VISIBLE_BRANCHES_PER_SECTION = 60;
+
+export const BranchesPane = memo(function BranchesPane({
   colors,
   branches,
   loading,
@@ -280,6 +282,19 @@ export function BranchesPane({
   const [grouped, setGrouped] = useState(true);
   const [expandedKey, setExpandedKey] = useState<string>("");
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
+  const [limits, setLimits] = useState<{ local: number; remote: number; tags: number }>({
+    local: MAX_VISIBLE_BRANCHES_PER_SECTION,
+    remote: MAX_VISIBLE_BRANCHES_PER_SECTION,
+    tags: MAX_VISIBLE_BRANCHES_PER_SECTION,
+  });
+
+  useEffect(() => {
+    setLimits({
+      local: MAX_VISIBLE_BRANCHES_PER_SECTION,
+      remote: MAX_VISIBLE_BRANCHES_PER_SECTION,
+      tags: MAX_VISIBLE_BRANCHES_PER_SECTION,
+    });
+  }, [search]);
 
   const q = search.trim().toLowerCase();
   const filter = (list: BranchInfo[]) =>
@@ -289,9 +304,31 @@ export function BranchesPane({
   const remoteList = useMemo(() => filter(branches?.remote ?? []), [branches?.remote, q]);
   const tagList = useMemo(() => filter(branches?.tags ?? []), [branches?.tags, q]);
 
-  const localTree = useMemo(() => (grouped ? buildNestedTree(localList, (b) => b.name, "local") : null), [localList, grouped]);
-  const remoteTree = useMemo(() => (grouped ? buildNestedTree(remoteList, (b) => b.name, "remote") : null), [remoteList, grouped]);
-  const tagTree = useMemo(() => (grouped ? buildNestedTree(tagList, (b) => b.name, "tags") : null), [tagList, grouped]);
+  const visibleLocal = useMemo(
+    () => (localList.length > limits.local ? localList.slice(0, limits.local) : localList),
+    [localList, limits.local],
+  );
+  const visibleRemote = useMemo(
+    () => (remoteList.length > limits.remote ? remoteList.slice(0, limits.remote) : remoteList),
+    [remoteList, limits.remote],
+  );
+  const visibleTags = useMemo(
+    () => (tagList.length > limits.tags ? tagList.slice(0, limits.tags) : tagList),
+    [tagList, limits.tags],
+  );
+
+  const localTree = useMemo(
+    () => (grouped ? buildNestedTree(visibleLocal, (b) => b.name, "local") : null),
+    [visibleLocal, grouped],
+  );
+  const remoteTree = useMemo(
+    () => (grouped ? buildNestedTree(visibleRemote, (b) => b.name, "remote") : null),
+    [visibleRemote, grouped],
+  );
+  const tagTree = useMemo(
+    () => (grouped ? buildNestedTree(visibleTags, (b) => b.name, "tags") : null),
+    [visibleTags, grouped],
+  );
 
   const toggleExpand = (key: string) => setExpandedKey((prev) => (prev === key ? "" : key));
   const toggleFolder = (key: string) => {
@@ -303,15 +340,24 @@ export function BranchesPane({
     });
   };
 
-  const renderSection = (title: string, list: BranchInfo[], tree: Array<TreeNode<BranchInfo>> | null, alwaysShow = false) => {
-    if (!alwaysShow && list.length === 0) return null;
+  const renderSection = (
+    sectionKey: "local" | "remote" | "tags",
+    title: string,
+    fullList: BranchInfo[],
+    visibleList: BranchInfo[],
+    tree: Array<TreeNode<BranchInfo>> | null,
+    truncatedOnServer?: boolean,
+    alwaysShow = false,
+  ) => {
+    if (!alwaysShow && fullList.length === 0) return null;
+    const hiddenCount = fullList.length - visibleList.length;
     return (
       <View style={local.group}>
         <View style={local.groupHead}>
           <Text style={[local.groupTitle, { color: colors.foregroundMuted }]}>{title}</Text>
-          <Badge colors={colors}>{list.length}</Badge>
+          <Badge colors={colors}>{truncatedOnServer ? `${fullList.length}+` : fullList.length}</Badge>
         </View>
-        {list.length === 0 ? <Caption colors={colors}>暂无记录。</Caption> : null}
+        {fullList.length === 0 ? <Caption colors={colors}>暂无记录。</Caption> : null}
         {tree ? (
           <NestedBranchNodes
             colors={colors}
@@ -332,7 +378,7 @@ export function BranchesPane({
             onCreateFrom={onCreateFrom}
           />
         ) : (
-          list.map((b) => (
+          visibleList.map((b) => (
             <BranchRow
               key={b.fullName}
               colors={colors}
@@ -354,6 +400,21 @@ export function BranchesPane({
             />
           ))
         )}
+        {hiddenCount > 0 ? (
+          <View style={local.moreRow}>
+            <Button
+              colors={colors}
+              small
+              label={`显示更多（还有 ${hiddenCount} 项）`}
+              onPress={() =>
+                setLimits((prev) => ({ ...prev, [sectionKey]: prev[sectionKey] + MAX_VISIBLE_BRANCHES_PER_SECTION }))
+              }
+            />
+          </View>
+        ) : null}
+        {truncatedOnServer && hiddenCount === 0 ? (
+          <Caption colors={colors}>已按最近提交时间加载前 {fullList.length} 项。</Caption>
+        ) : null}
       </View>
     );
   };
@@ -385,15 +446,15 @@ export function BranchesPane({
           <View style={local.center}><Loading /></View>
         ) : (
           <>
-            {renderSection("本地分支", localList, localTree, true)}
-            {renderSection("远程分支", remoteList, remoteTree)}
-            {renderSection("标签 (Tags)", tagList, tagTree)}
+            {renderSection("local", "本地分支", localList, visibleLocal, localTree, branches?.localTruncated, true)}
+            {renderSection("remote", "远程分支", remoteList, visibleRemote, remoteTree, branches?.remoteTruncated)}
+            {renderSection("tags", "标签 (Tags)", tagList, visibleTags, tagTree, branches?.tagsTruncated)}
           </>
         )}
       </ScrollView>
     </View>
   );
-}
+});
 
 const local = StyleSheet.create({
   root: { flex: 1, minHeight: 0, minWidth: 0 },
@@ -402,6 +463,7 @@ const local = StyleSheet.create({
   center: { padding: 24, alignItems: "center" },
   group: { gap: 2 },
   groupHead: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 4, paddingVertical: 2 },
+  moreRow: { paddingVertical: 6, alignItems: "center" },
   groupTitle: { fontSize: 11.5, fontWeight: "700" },
   indentWrap: { position: "relative" },
   treeGuide: { position: "absolute", top: 0, bottom: 0, width: 1, opacity: 0.6 },

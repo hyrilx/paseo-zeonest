@@ -1,9 +1,10 @@
-import { existsSync, openSync, closeSync, fstatSync, readSync, rmSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, openSync, closeSync, fstatSync, readSync, rmSync, statSync, watch, type FSWatcher } from "node:fs";
 import { join, resolve } from "node:path";
 import type {
   ActionMessage,
   BranchList,
   CommitDetailResult,
+  CommitItem,
   CommitResult,
   CompareResult,
   DiffResult,
@@ -35,7 +36,9 @@ import {
   parseNumstatZ,
   parseStashList,
   parseStatusPorcelainV2,
-  REF_FORMAT,
+  parseUpstreamTrackMap,
+  REF_FORMAT_FAST,
+  REF_TRACK_FORMAT,
   STASH_FORMAT,
 } from "./git-parsers";
 
@@ -43,6 +46,20 @@ const MAX_DIFF_BYTES = 1024 * 1024;
 const MAX_UNTRACKED_BYTES = 512 * 1024;
 const MAX_CONSOLE_ENTRIES = 150;
 const MAX_CONSOLE_OUTPUT = 16 * 1024;
+const MAX_NUMSTAT_FILES = 250;
+const MAX_LOCAL_BRANCHES = 400;
+const MAX_REMOTE_BRANCHES = 400;
+const MAX_TAGS = 200;
+const MAX_TRACKED_LOCAL_AHEAD_BEHIND = 30;
+const MAX_HEAD_COMMIT_CACHE = 64;
+const MAX_COMMIT_DETAIL_CACHE = 32;
+const FS_WATCH_DEBOUNCE_MS = 500;
+const POST_MUTATION_FS_SUPPRESS_MS = 950;
+const NULL_HOOKS_PATH = process.platform === "win32" ? "NUL" : "/dev/null";
+
+function withSkipHooks(args: string[], noVerify?: boolean): string[] {
+  return noVerify ? ["-c", `core.hooksPath=${NULL_HOOKS_PATH}`, ...args] : args;
+}
 
 function quoteArg(arg: string): string {
   if (/^[A-Za-z0-9._/:=@+-]+$/u.test(arg)) return arg;
@@ -68,6 +85,12 @@ interface WatchEntry {
   listeners: Set<(reason: string) => void>;
   watchers: FSWatcher[];
   timer?: ReturnType<typeof setTimeout>;
+  suppressFsUntil: number;
+}
+
+interface CachedRemotes {
+  mtimeMs: number;
+  remotes: string[];
 }
 
 export class GitService {
@@ -76,6 +99,10 @@ export class GitService {
   private consoleSeq = 0;
   private readonly watches = new Map<string, WatchEntry>();
   private readonly consoleLogs = new Map<string, GitConsoleEntry[]>();
+  private readonly repoCache = new Map<string, RepoContext>();
+  private readonly headCommitCache = new Map<string, { subject?: string; body?: string }>();
+  private readonly remotesCache = new Map<string, CachedRemotes>();
+  private readonly commitDetailCache = new Map<string, { commit: CommitItem; files: FileChange[] }>();
 
   accept() {
     if (this.closed) throw new Error("Git 工作台已停止");
@@ -94,6 +121,10 @@ export class GitService {
     }
     this.watches.clear();
     this.consoleLogs.clear();
+    this.repoCache.clear();
+    this.headCommitCache.clear();
+    this.remotesCache.clear();
+    this.commitDetailCache.clear();
   }
 
   private recordConsole(workspaceDir: string, entry: Omit<GitConsoleEntry, "id">) {
@@ -173,7 +204,7 @@ export class GitService {
     this.accept();
     let entry = this.watches.get(workspaceDir);
     if (!entry) {
-      entry = { listeners: new Set(), watchers: [] };
+      entry = { listeners: new Set(), watchers: [], suppressFsUntil: 0 };
       this.watches.set(workspaceDir, entry);
       void this.attachFsWatchers(workspaceDir, entry);
     }
@@ -209,10 +240,21 @@ export class GitService {
         if (!existsSync(target)) continue;
         try {
           const w = watch(target, { persistent: false }, (_eventType, filename) => {
-            if (typeof filename === "string" && (filename.endsWith(".lock") || filename === "node_modules")) {
+            if (
+              typeof filename === "string" &&
+              (filename.endsWith(".lock") ||
+                filename === "node_modules" ||
+                filename === ".git" ||
+                filename === ".DS_Store" ||
+                filename === "COMMIT_EDITMSG" ||
+                filename === "ORIG_HEAD" ||
+                filename === "gc.pid")
+            ) {
               return;
             }
-            this.scheduleNotify(workspaceDir, "fs");
+            const current = this.watches.get(workspaceDir);
+            if (!current || Date.now() < current.suppressFsUntil) return;
+            this.scheduleNotify(workspaceDir, target === ctx.repoRoot ? "fs-worktree" : "fs");
           });
           w.on("error", () => {});
           entry.watchers.push(w);
@@ -231,17 +273,20 @@ export class GitService {
     if (entry.timer) clearTimeout(entry.timer);
     entry.timer = setTimeout(() => {
       entry.timer = undefined;
-      if (this.closed) return;
+      if (this.closed || Date.now() < entry.suppressFsUntil) return;
       for (const listener of [...entry.listeners]) {
         try { listener(reason); } catch {}
       }
-    }, 260);
+    }, FS_WATCH_DEBOUNCE_MS);
     entry.timer.unref();
   }
 
   private notifyNow(workspaceDir: string, reason: string) {
     const entry = this.watches.get(workspaceDir);
     if (!entry || this.closed) return;
+    if (reason !== "console") {
+      entry.suppressFsUntil = Date.now() + POST_MUTATION_FS_SUPPRESS_MS;
+    }
     if (entry.timer) {
       clearTimeout(entry.timer);
       entry.timer = undefined;
@@ -252,6 +297,11 @@ export class GitService {
   }
 
   private async detectRepo(workspaceDir: string): Promise<RepoContext | null> {
+    const cached = this.repoCache.get(workspaceDir);
+    if (cached) {
+      if (existsSync(cached.gitDir)) return cached;
+      this.repoCache.delete(workspaceDir);
+    }
     const res = await runGit(
       workspaceDir,
       ["rev-parse", "--show-toplevel", "--git-dir"],
@@ -263,7 +313,57 @@ export class GitService {
     const repoRoot = lines[0]!;
     const rawGitDir = lines[1]!;
     const gitDir = resolve(workspaceDir, rawGitDir);
-    return { repoRoot, gitDir };
+    const ctx = { repoRoot, gitDir };
+    this.repoCache.set(workspaceDir, ctx);
+    return ctx;
+  }
+
+  private async getRemotesCached(ctx: RepoContext): Promise<string[]> {
+    const configPath = join(ctx.gitDir, "config");
+    let mtimeMs = -1;
+    try {
+      mtimeMs = statSync(configPath).mtimeMs;
+    } catch {}
+    const cached = this.remotesCache.get(ctx.gitDir);
+    if (cached && mtimeMs !== -1 && cached.mtimeMs === mtimeMs) {
+      return cached.remotes;
+    }
+    const remotesRes = await runGit(ctx.repoRoot, ["remote"], { readonly: true, allowNonZero: true });
+    const remotes = remotesRes.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (mtimeMs !== -1) {
+      this.remotesCache.set(ctx.gitDir, { mtimeMs, remotes });
+    }
+    return remotes;
+  }
+
+  private async getHeadCommitCached(
+    ctx: RepoContext,
+    headOid: string | undefined,
+  ): Promise<{ subject?: string; body?: string }> {
+    if (!headOid) return {};
+    const cacheKey = `${ctx.repoRoot}:${headOid}`;
+    const cached = this.headCommitCache.get(cacheKey);
+    if (cached) return cached;
+
+    const headLogRes = await runGit(
+      ctx.repoRoot,
+      ["log", "-n", "1", "--format=%s%x1f%b", headOid],
+      { readonly: true, allowNonZero: true },
+    );
+    let subject: string | undefined;
+    let body: string | undefined;
+    if (headLogRes.code === 0 && headLogRes.stdout.trim()) {
+      const [subj, ...rest] = headLogRes.stdout.split("\x1f");
+      subject = subj?.trim() || undefined;
+      body = rest.join("\x1f").trim() || undefined;
+    }
+    const entry = { subject, body };
+    if (this.headCommitCache.size >= MAX_HEAD_COMMIT_CACHE) {
+      const oldest = this.headCommitCache.keys().next().value;
+      if (oldest) this.headCommitCache.delete(oldest);
+    }
+    this.headCommitCache.set(cacheKey, entry);
+    return entry;
   }
 
   private async requireRepo(workspaceDir: string): Promise<RepoContext> {
@@ -300,42 +400,48 @@ export class GitService {
       };
     }
 
-    const [statusRes, unstagedStatRes, stagedStatRes, remotesRes, headLogRes] = await Promise.all([
+    const [statusRes, remotes] = await Promise.all([
       runGit(ctx.repoRoot, ["status", "--porcelain=v2", "--branch", "-z", "-uall"], { readonly: true }),
-      runGit(ctx.repoRoot, ["diff", "--numstat", "-z"], { readonly: true, allowNonZero: true }),
-      runGit(ctx.repoRoot, ["diff", "--cached", "--numstat", "-z"], { readonly: true, allowNonZero: true }),
-      runGit(ctx.repoRoot, ["remote"], { readonly: true, allowNonZero: true }),
-      runGit(ctx.repoRoot, ["log", "-n", "1", "--format=%s%x1f%b"], { readonly: true, allowNonZero: true }),
+      this.getRemotesCached(ctx),
     ]);
 
     const parsed = parseStatusPorcelainV2(statusRes.stdout);
-    const unstagedStats = parseNumstatZ(unstagedStatRes.stdout);
-    const stagedStats = parseNumstatZ(stagedStatRes.stdout);
 
-    for (const file of parsed.unstaged) {
-      const stat = unstagedStats.get(file.path);
-      if (stat) {
-        file.binary = stat.binary;
-        file.additions = stat.additions;
-        file.deletions = stat.deletions;
+    // Only spawn numstat / head-log subprocesses when actually needed and within safe bounds
+    const needUnstagedStat = parsed.unstaged.length > 0 && parsed.unstaged.length <= MAX_NUMSTAT_FILES;
+    const needStagedStat = parsed.staged.length > 0 && parsed.staged.length <= MAX_NUMSTAT_FILES;
+
+    const [unstagedStatRes, stagedStatRes, headCommit] = await Promise.all([
+      needUnstagedStat
+        ? runGit(ctx.repoRoot, ["diff", "--numstat", "-z"], { readonly: true, allowNonZero: true })
+        : Promise.resolve(undefined),
+      needStagedStat
+        ? runGit(ctx.repoRoot, ["diff", "--cached", "--numstat", "-z"], { readonly: true, allowNonZero: true })
+        : Promise.resolve(undefined),
+      parsed.unborn ? Promise.resolve<{ subject?: string; body?: string }>({}) : this.getHeadCommitCached(ctx, parsed.headOid),
+    ]);
+
+    if (unstagedStatRes) {
+      const unstagedStats = parseNumstatZ(unstagedStatRes.stdout);
+      for (const file of parsed.unstaged) {
+        const stat = unstagedStats.get(file.path);
+        if (stat) {
+          file.binary = stat.binary;
+          file.additions = stat.additions;
+          file.deletions = stat.deletions;
+        }
       }
     }
-    for (const file of parsed.staged) {
-      const stat = stagedStats.get(file.path);
-      if (stat) {
-        file.binary = stat.binary;
-        file.additions = stat.additions;
-        file.deletions = stat.deletions;
+    if (stagedStatRes) {
+      const stagedStats = parseNumstatZ(stagedStatRes.stdout);
+      for (const file of parsed.staged) {
+        const stat = stagedStats.get(file.path);
+        if (stat) {
+          file.binary = stat.binary;
+          file.additions = stat.additions;
+          file.deletions = stat.deletions;
+        }
       }
-    }
-
-    const remotes = remotesRes.stdout.split("\n").map((l) => l.trim()).filter(Boolean);
-    let lastCommitSubject: string | undefined;
-    let lastCommitBody: string | undefined;
-    if (headLogRes.code === 0 && headLogRes.stdout.trim()) {
-      const [subj, ...rest] = headLogRes.stdout.split("\x1f");
-      lastCommitSubject = subj?.trim() || undefined;
-      lastCommitBody = rest.join("\x1f").trim() || undefined;
     }
 
     return {
@@ -354,19 +460,63 @@ export class GitService {
       untracked: parsed.untracked,
       conflicted: parsed.conflicted,
       remotes,
-      lastCommitSubject,
-      lastCommitBody,
+      lastCommitSubject: headCommit.subject,
+      lastCommitBody: headCommit.body,
     };
   }
 
   async branches(workspaceDir: string): Promise<BranchList> {
     const ctx = await this.requireRepo(workspaceDir);
-    const res = await runGit(
-      ctx.repoRoot,
-      ["for-each-ref", `--format=${REF_FORMAT}`, "refs/heads", "refs/remotes", "refs/tags"],
-      { readonly: true, allowNonZero: true },
-    );
-    return parseForEachRef(res.stdout);
+    // Split ref queries and omit %(upstream:track) from remotes/tags & bulk scans so large repos
+    // with thousands of refs never stall on per-branch rev-list graph walks.
+    const [localRes, trackRes, remoteRes, tagRes] = await Promise.all([
+      runGit(
+        ctx.repoRoot,
+        ["for-each-ref", "--sort=-committerdate", `--count=${MAX_LOCAL_BRANCHES + 1}`, `--format=${REF_FORMAT_FAST}`, "refs/heads"],
+        { readonly: true, allowNonZero: true },
+      ),
+      runGit(
+        ctx.repoRoot,
+        ["for-each-ref", "--sort=-committerdate", `--count=${MAX_TRACKED_LOCAL_AHEAD_BEHIND}`, `--format=${REF_TRACK_FORMAT}`, "refs/heads"],
+        { readonly: true, allowNonZero: true },
+      ),
+      runGit(
+        ctx.repoRoot,
+        ["for-each-ref", "--sort=-committerdate", `--count=${MAX_REMOTE_BRANCHES + 1}`, `--format=${REF_FORMAT_FAST}`, "refs/remotes"],
+        { readonly: true, allowNonZero: true },
+      ),
+      runGit(
+        ctx.repoRoot,
+        ["for-each-ref", "--sort=-committerdate", `--count=${MAX_TAGS + 1}`, `--format=${REF_FORMAT_FAST}`, "refs/tags"],
+        { readonly: true, allowNonZero: true },
+      ),
+    ]);
+
+    const parsedLocal = parseForEachRef(localRes.stdout).local;
+    const parsedRemote = parseForEachRef(remoteRes.stdout).remote;
+    const parsedTags = parseForEachRef(tagRes.stdout).tags;
+
+    const trackMap = parseUpstreamTrackMap(trackRes.stdout);
+    for (const branch of parsedLocal) {
+      const tr = trackMap.get(branch.fullName);
+      if (tr) {
+        branch.ahead = tr.ahead;
+        branch.behind = tr.behind;
+      }
+    }
+
+    const localTruncated = parsedLocal.length > MAX_LOCAL_BRANCHES;
+    const remoteTruncated = parsedRemote.length > MAX_REMOTE_BRANCHES;
+    const tagsTruncated = parsedTags.length > MAX_TAGS;
+
+    return {
+      local: localTruncated ? parsedLocal.slice(0, MAX_LOCAL_BRANCHES) : parsedLocal,
+      remote: remoteTruncated ? parsedRemote.slice(0, MAX_REMOTE_BRANCHES) : parsedRemote,
+      tags: tagsTruncated ? parsedTags.slice(0, MAX_TAGS) : parsedTags,
+      ...(localTruncated ? { localTruncated: true } : {}),
+      ...(remoteTruncated ? { remoteTruncated: true } : {}),
+      ...(tagsTruncated ? { tagsTruncated: true } : {}),
+    };
   }
 
   async log(
@@ -384,7 +534,7 @@ export class GitService {
     } = {},
   ): Promise<LogResult> {
     const ctx = await this.requireRepo(workspaceDir);
-    const limit = Math.min(Math.max(opts.limit ?? 80, 1), 300);
+    const limit = Math.min(Math.max(opts.limit ?? 60, 1), 300);
     const skip = Math.max(opts.skip ?? 0, 0);
 
     const commitFilter = opts.commit?.trim();
@@ -401,9 +551,11 @@ export class GitService {
       resolvedCommit = revCheck.stdout.trim();
     }
 
+    // Use streaming reverse-chronological order (default git log priority queue) instead of
+    // --topo-order, which forces Git to traverse the entire reachable DAG across 10k+ commits
+    // before emitting the first page.
     const args = [
       "log",
-      "--topo-order",
       "--decorate=full",
       "-z",
       `--format=${LOG_FORMAT}`,
@@ -590,18 +742,37 @@ export class GitService {
   ): Promise<CommitDetailResult> {
     const ctx = await this.requireRepo(workspaceDir);
     const hash = validateRefName(opts.hash);
+    const isImmutableHash = /^[0-9a-f]{40}$/iu.test(hash);
+    const cacheKey = isImmutableHash ? `${ctx.repoRoot}:${hash.toLowerCase()}` : undefined;
 
-    const [metaRes, filesRes, numstatRes] = await Promise.all([
-      runGit(ctx.repoRoot, ["log", "-n", "1", "--decorate=full", "-z", `--format=${LOG_FORMAT}`, hash], { readonly: true }),
-      runGit(ctx.repoRoot, ["diff-tree", "--root", "--no-commit-id", "-r", "-M", "-m", "--first-parent", "--name-status", "-z", hash], { readonly: true }),
-      runGit(ctx.repoRoot, ["diff-tree", "--root", "--no-commit-id", "-r", "-M", "-m", "--first-parent", "--numstat", "-z", hash], { readonly: true }),
-    ]);
+    let commit: CommitItem;
+    let files: FileChange[];
+    const cached = cacheKey ? this.commitDetailCache.get(cacheKey) : undefined;
+    if (cached) {
+      commit = cached.commit;
+      files = cached.files;
+    } else {
+      const [metaRes, filesRes, numstatRes] = await Promise.all([
+        runGit(ctx.repoRoot, ["log", "-n", "1", "--decorate=full", "-z", `--format=${LOG_FORMAT}`, hash], { readonly: true }),
+        runGit(ctx.repoRoot, ["diff-tree", "--root", "--no-commit-id", "-r", "-M", "-m", "--first-parent", "--name-status", "-z", hash], { readonly: true }),
+        runGit(ctx.repoRoot, ["diff-tree", "--root", "--no-commit-id", "-r", "-M", "-m", "--first-parent", "--numstat", "-z", hash], { readonly: true }),
+      ]);
 
-    const commits = parseLogZ(metaRes.stdout);
-    const commit = commits[0];
-    if (!commit) throw new Error(`找不到提交：${hash}`);
+      const commits = parseLogZ(metaRes.stdout);
+      const found = commits[0];
+      if (!found) throw new Error(`找不到提交：${hash}`);
+      commit = found;
+      files = this.attachNumstat(parseNameStatusZ(filesRes.stdout), parseNumstatZ(numstatRes.stdout));
 
-    const files = this.attachNumstat(parseNameStatusZ(filesRes.stdout), parseNumstatZ(numstatRes.stdout));
+      if (cacheKey) {
+        if (this.commitDetailCache.size >= MAX_COMMIT_DETAIL_CACHE) {
+          const oldest = this.commitDetailCache.keys().next().value;
+          if (oldest) this.commitDetailCache.delete(oldest);
+        }
+        this.commitDetailCache.set(cacheKey, { commit, files });
+      }
+    }
+
     const targetPath = opts.path ? validateRelativePath(ctx.repoRoot, opts.path) : files[0]?.path;
     let diff: DiffResult | undefined;
 
@@ -626,7 +797,7 @@ export class GitService {
     const range = `${baseRef}..${targetRef}`;
 
     const [commitsRes, filesRes, numstatRes] = await Promise.all([
-      runGit(ctx.repoRoot, ["log", "--topo-order", "--decorate=full", "-z", `--format=${LOG_FORMAT}`, "-n", "100", range], { readonly: true }),
+      runGit(ctx.repoRoot, ["log", "--decorate=full", "-z", `--format=${LOG_FORMAT}`, "-n", "100", range], { readonly: true }),
       runGit(ctx.repoRoot, ["diff", "--name-status", "-M", "-z", baseRef, targetRef], { readonly: true }),
       runGit(ctx.repoRoot, ["diff", "--numstat", "-M", "-z", baseRef, targetRef], { readonly: true }),
     ]);
@@ -710,6 +881,7 @@ export class GitService {
   async initRepo(workspaceDir: string): Promise<ActionMessage> {
     this.accept();
     await this.execTracked(workspaceDir, workspaceDir, ["init"]);
+    this.repoCache.delete(workspaceDir);
     this.notifyNow(workspaceDir, "init");
     const entry = this.watches.get(workspaceDir);
     if (entry && entry.watchers.length === 0) {
@@ -864,7 +1036,7 @@ export class GitService {
 
   async commit(
     workspaceDir: string,
-    opts: { message: string; amend?: boolean; stageAll?: boolean; push?: boolean },
+    opts: { message: string; amend?: boolean; stageAll?: boolean; push?: boolean; noVerify?: boolean },
   ): Promise<CommitResult> {
     const ctx = await this.requireRepo(workspaceDir);
     const message = opts.message.trim();
@@ -876,7 +1048,8 @@ export class GitService {
 
     const args = ["commit", "-m", message];
     if (opts.amend) args.push("--amend");
-    await this.execTracked(workspaceDir, ctx.repoRoot, args);
+    if (opts.noVerify) args.push("--no-verify");
+    await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify));
 
     const hashRes = await runGit(ctx.repoRoot, ["rev-parse", "--short", "HEAD"], { readonly: true });
     const hash = hashRes.stdout.trim();
@@ -887,7 +1060,7 @@ export class GitService {
     }
 
     try {
-      const pushRes = await this.push(workspaceDir, {});
+      const pushRes = await this.push(workspaceDir, { noVerify: opts.noVerify });
       return {
         hash,
         message: opts.amend ? `已修订提交 ${hash} 并推送` : `已提交 ${hash} 并推送`,
@@ -915,12 +1088,15 @@ export class GitService {
     return { message: opts.remote ? `已获取远端 ${opts.remote}` : "已获取所有远端更新" };
   }
 
-  async pull(workspaceDir: string, opts: { remote?: string; rebase?: boolean } = {}): Promise<ActionMessage> {
+  async pull(workspaceDir: string, opts: { remote?: string; rebase?: boolean; noVerify?: boolean } = {}): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const args = ["pull"];
     if (opts.rebase) args.push("--rebase");
     if (opts.remote) args.push(validateRefName(opts.remote));
-    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { timeoutMs: 60_000, allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), {
+      timeoutMs: 60_000,
+      allowNonZero: true,
+    });
     this.notifyNow(workspaceDir, "pull");
     if (res.code !== 0) {
       const op = this.detectOperationState(ctx.gitDir);
@@ -935,7 +1111,7 @@ export class GitService {
 
   async push(
     workspaceDir: string,
-    opts: { remote?: string; branch?: string; setUpstream?: boolean; forceWithLease?: boolean } = {},
+    opts: { remote?: string; branch?: string; setUpstream?: boolean; forceWithLease?: boolean; noVerify?: boolean } = {},
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const status = await this.status(workspaceDir);
@@ -943,6 +1119,7 @@ export class GitService {
     const branch = opts.branch ? validateRefName(opts.branch) : status.branch;
     const args = ["push"];
     if (opts.forceWithLease) args.push("--force-with-lease");
+    if (opts.noVerify) args.push("--no-verify");
 
     if (opts.setUpstream || (!status.upstream && remote && branch)) {
       if (!remote || !branch) throw new Error("无法确定推送远端或分支");
@@ -951,7 +1128,7 @@ export class GitService {
       args.push(remote, branch);
     }
 
-    await this.execTracked(workspaceDir, ctx.repoRoot, args, { timeoutMs: 60_000 });
+    await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), { timeoutMs: 60_000 });
     this.notifyNow(workspaceDir, "push");
     return {
       message: opts.forceWithLease
@@ -962,7 +1139,7 @@ export class GitService {
 
   async checkout(
     workspaceDir: string,
-    opts: { ref: string; createBranch?: string; trackRemote?: boolean },
+    opts: { ref: string; createBranch?: string; trackRemote?: boolean; noVerify?: boolean },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const ref = validateRefName(opts.ref);
@@ -976,7 +1153,7 @@ export class GitService {
     } else {
       args.push(ref);
     }
-    await this.execTracked(workspaceDir, ctx.repoRoot, args);
+    await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify));
     this.notifyNow(workspaceDir, "checkout");
     return {
       message: opts.createBranch ? `已创建并切换到分支 ${opts.createBranch}` : `已检出 ${ref}`,
@@ -985,7 +1162,7 @@ export class GitService {
 
   async createBranch(
     workspaceDir: string,
-    opts: { name: string; startPoint?: string; checkout?: boolean },
+    opts: { name: string; startPoint?: string; checkout?: boolean; noVerify?: boolean },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const name = validateNewBranchName(opts.name);
@@ -993,7 +1170,7 @@ export class GitService {
     if (opts.checkout !== false) {
       const args = ["checkout", "-b", name];
       if (startPoint) args.push(startPoint);
-      await this.execTracked(workspaceDir, ctx.repoRoot, args);
+      await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify));
       this.notifyNow(workspaceDir, "branch-create");
       return { message: `已创建并切换到分支 ${name}` };
     }
@@ -1023,7 +1200,7 @@ export class GitService {
 
   async merge(
     workspaceDir: string,
-    opts: { sourceRef?: string; noFastForward?: boolean; action?: "start" | "continue" | "abort" },
+    opts: { sourceRef?: string; noFastForward?: boolean; noVerify?: boolean; action?: "start" | "continue" | "abort" },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
@@ -1033,7 +1210,9 @@ export class GitService {
       return { message: "已中止合并" };
     }
     if (action === "continue") {
-      await this.execTracked(workspaceDir, ctx.repoRoot, ["commit", "--no-edit"]);
+      const contArgs = ["commit", "--no-edit"];
+      if (opts.noVerify) contArgs.push("--no-verify");
+      await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(contArgs, opts.noVerify));
       this.notifyNow(workspaceDir, "merge-continue");
       return { message: "已完成合并提交" };
     }
@@ -1041,8 +1220,9 @@ export class GitService {
     const sourceRef = validateRefName(opts.sourceRef);
     const args = ["merge"];
     if (opts.noFastForward) args.push("--no-ff");
+    if (opts.noVerify) args.push("--no-verify");
     args.push(sourceRef);
-    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), { allowNonZero: true });
     this.notifyNow(workspaceDir, "merge");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "merging") {
@@ -1055,7 +1235,7 @@ export class GitService {
 
   async rebase(
     workspaceDir: string,
-    opts: { ontoRef?: string; action?: "start" | "continue" | "abort" | "skip" },
+    opts: { ontoRef?: string; noVerify?: boolean; action?: "start" | "continue" | "abort" | "skip" },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
@@ -1074,7 +1254,7 @@ export class GitService {
               return ["rebase", validateRefName(opts.ontoRef)];
             })();
 
-    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), { allowNonZero: true });
     this.notifyNow(workspaceDir, "rebase");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "rebasing") {
@@ -1089,7 +1269,7 @@ export class GitService {
 
   async cherryPick(
     workspaceDir: string,
-    opts: { hash?: string; action?: "start" | "continue" | "abort" },
+    opts: { hash?: string; noVerify?: boolean; action?: "start" | "continue" | "abort" },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
@@ -1106,7 +1286,7 @@ export class GitService {
             return ["cherry-pick", validateRefName(opts.hash)];
           })();
 
-    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), { allowNonZero: true });
     this.notifyNow(workspaceDir, "cherry-pick");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "cherry-picking") {
@@ -1119,7 +1299,7 @@ export class GitService {
 
   async revertCommit(
     workspaceDir: string,
-    opts: { hash?: string; action?: "start" | "continue" | "abort" },
+    opts: { hash?: string; noVerify?: boolean; action?: "start" | "continue" | "abort" },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
@@ -1136,7 +1316,7 @@ export class GitService {
             return ["revert", "--no-edit", validateRefName(opts.hash)];
           })();
 
-    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), { allowNonZero: true });
     this.notifyNow(workspaceDir, "revert");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "reverting") {

@@ -2,6 +2,8 @@ export interface TreeFolderNode<T> {
   kind: "folder";
   key: string;
   name: string;
+  /** Individual path segments merged into this folder node (length > 1 when compacted). */
+  segments: string[];
   depth: number;
   count: number;
   children: Array<TreeNode<T>>;
@@ -18,6 +20,15 @@ export interface TreeLeafNode<T> {
 
 export type TreeNode<T> = TreeFolderNode<T> | TreeLeafNode<T>;
 
+export interface BuildTreeOptions {
+  /**
+   * Collapses single-child folder chains (e.g. `androidHostTest/kotlin/com/escodro/alkaa`)
+   * into one compact folder node, matching JetBrains "Compact Middle Packages".
+   * Defaults to `true`.
+   */
+  compactFolders?: boolean;
+}
+
 interface MutableFolder<T> {
   key: string;
   name: string;
@@ -26,14 +37,17 @@ interface MutableFolder<T> {
 }
 
 /**
- * Builds a true nested folder/leaf tree from slash-delimited paths (file paths or branch names).
+ * Builds a nested folder/leaf tree from slash-delimited paths (file paths or branch names).
  * Folders are sorted before leaves alphabetically at each depth level.
+ * By default, single-child intermediate folders are compacted into one segment chain.
  */
 export function buildNestedTree<T>(
   items: readonly T[],
   getPath: (item: T) => string,
   keyPrefix = "",
+  options: BuildTreeOptions = {},
 ): Array<TreeNode<T>> {
+  const compactFolders = options.compactFolders !== false;
   const root: MutableFolder<T> = {
     key: keyPrefix,
     name: "",
@@ -74,12 +88,22 @@ export function buildNestedTree<T>(
 
     const sortedFolders = [...folder.folders.values()].sort((a, b) => a.name.localeCompare(b.name));
     for (const sub of sortedFolders) {
-      const built = finalize(sub, depth + 1);
+      let current = sub;
+      const segments = [sub.name];
+      while (compactFolders && current.leaves.length === 0 && current.folders.size === 1) {
+        const next = current.folders.values().next().value;
+        if (!next) break;
+        current = next;
+        segments.push(current.name);
+      }
+
+      const built = finalize(current, depth + 1);
       total += built.count;
       nodes.push({
         kind: "folder",
-        key: sub.key,
-        name: sub.name,
+        key: current.key,
+        name: segments.join("/"),
+        segments,
         depth,
         count: built.count,
         children: built.nodes,

@@ -1,4 +1,4 @@
-import { createElement, useRef, type ReactNode } from "react";
+import { createElement, memo, useEffect, useMemo, useRef, type ReactNode, type RefObject } from "react";
 import { PanResponder, Platform, Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
@@ -69,6 +69,54 @@ export function splitFilePath(path: string): { name: string; dir: string } {
 export function clampNumber(value: number, min: number, max: number): number {
   if (max <= min) return min;
   return Math.max(min, Math.min(max, value));
+}
+
+export const TREE_INDENT_STEP = 11;
+export const TREE_INDENT_MAX = 66;
+
+export function treeIndent(depth: number): number {
+  if (depth <= 0) return 0;
+  return Math.min(depth * TREE_INDENT_STEP, TREE_INDENT_MAX);
+}
+
+/**
+ * Renders a compacted folder path (e.g. `androidHostTest/kotlin/com/escodro/alkaa`)
+ * so the prefix shrinks cleanly on narrow panes while the final folder segment stays readable.
+ */
+export function CompactFolderLabel({
+  colors,
+  segments,
+  fontSize = 12,
+}: {
+  colors: Colors;
+  segments: readonly string[];
+  fontSize?: number;
+}) {
+  if (segments.length <= 1) {
+    return (
+      <Text numberOfLines={1} style={[uiStyles.mono, uiStyles.folderLeaf, { fontSize, color: colors.foreground }]}>
+        {segments[0] ?? ""}
+      </Text>
+    );
+  }
+  const prefix = `${segments.slice(0, -1).join("/")}/`;
+  const leaf = segments[segments.length - 1] ?? "";
+  return (
+    <View style={uiStyles.folderLabelRow}>
+      <Text
+        numberOfLines={1}
+        style={[uiStyles.mono, uiStyles.folderPrefix, { fontSize, color: colors.foregroundMuted }]}
+      >
+        {prefix}
+      </Text>
+      <Text
+        numberOfLines={1}
+        style={[uiStyles.mono, uiStyles.folderTail, { fontSize, color: colors.foreground }]}
+      >
+        {leaf}
+      </Text>
+    </View>
+  );
 }
 
 export function Caption({ colors, children, tone, mono, numberOfLines }: {
@@ -413,12 +461,41 @@ export function Notice({
   );
 }
 
-export function ResizeHandle({
+interface WebStyleTarget {
+  style?: Record<string, string>;
+  setAttribute?(name: string, value: string): void;
+}
+
+interface WebGlobal {
+  document?: { body?: { style?: Record<string, string> } };
+  requestAnimationFrame?: (cb: () => void) => number;
+  cancelAnimationFrame?: (id: number) => void;
+}
+
+function webGlobal(): WebGlobal {
+  return globalThis as unknown as WebGlobal;
+}
+
+function lockWebDragVisuals(cursor: "ns-resize" | "ew-resize"): () => void {
+  const bodyStyle = webGlobal().document?.body?.style;
+  if (!bodyStyle) return () => {};
+  const prevCursor = bodyStyle.cursor ?? "";
+  const prevUserSelect = bodyStyle.userSelect ?? "";
+  bodyStyle.cursor = cursor;
+  bodyStyle.userSelect = "none";
+  return () => {
+    bodyStyle.cursor = prevCursor;
+    bodyStyle.userSelect = prevUserSelect;
+  };
+}
+
+export const ResizeHandle = memo(function ResizeHandle({
   colors,
   height,
   min,
   max,
   set,
+  targetRef,
   label = "调整提交图高度",
 }: {
   colors: Colors;
@@ -426,18 +503,62 @@ export function ResizeHandle({
   min: number;
   max: number;
   set(value: number): void;
+  targetRef?: RefObject<unknown>;
   label?: string;
 }) {
   const origin = useRef(height);
-  const resize = (value: number) => set(clampNumber(value, min, max));
-  const drag = PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onPanResponderGrant: () => { origin.current = height; },
-    onPanResponderMove: (_, gesture) => resize(origin.current - gesture.dy),
-  });
-  const pointer = useRef<{ y: number; height: number } | undefined>(undefined);
+  const latest = useRef({ height, min, max, set });
+  latest.current = { height, min, max, set };
+
+  const resize = (value: number) => latest.current.set(clampNumber(value, latest.current.min, latest.current.max));
+  const drag = useMemo(
+    () =>
+      Platform.OS === "web"
+        ? undefined
+        : PanResponder.create({
+            onStartShouldSetPanResponder: () => true,
+            onPanResponderGrant: () => { origin.current = latest.current.height; },
+            onPanResponderMove: (_, gesture) => resize(origin.current - gesture.dy),
+          }),
+    [],
+  );
+
+  const session = useRef<{
+    y: number;
+    height: number;
+    pending: number;
+    rafId?: number;
+    directDom: boolean;
+    handleEl?: WebStyleTarget;
+    unlockBody?: () => void;
+  } | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      const s = session.current;
+      if (!s) return;
+      if (s.rafId !== undefined) webGlobal().cancelAnimationFrame?.(s.rafId);
+      s.unlockBody?.();
+      session.current = undefined;
+    };
+  }, []);
 
   if (Platform.OS === "web") {
+    const finishDrag = () => {
+      const s = session.current;
+      if (!s) return;
+      session.current = undefined;
+      if (s.rafId !== undefined) webGlobal().cancelAnimationFrame?.(s.rafId);
+      if (s.handleEl?.style) s.handleEl.style.background = colors.surface1;
+      s.unlockBody?.();
+      const finalValue = clampNumber(s.pending, latest.current.min, latest.current.max);
+      const target = targetRef?.current as WebStyleTarget | null | undefined;
+      if (s.directDom && target?.style) {
+        target.style.height = `${finalValue}px`;
+      }
+      latest.current.set(finalValue);
+    };
+
     return createElement(
       "div",
       {
@@ -472,27 +593,54 @@ export function ResizeHandle({
           button: number;
           pointerId: number;
           clientY: number;
-          currentTarget: { focus(): void; setPointerCapture(id: number): void };
+          currentTarget: WebStyleTarget & { focus(): void; setPointerCapture(id: number): void };
           preventDefault(): void;
         }) => {
           if (event.button !== 0) return;
           event.currentTarget.focus();
           event.currentTarget.setPointerCapture(event.pointerId);
-          pointer.current = { y: event.clientY, height };
+          const target = targetRef?.current as WebStyleTarget | null | undefined;
+          const directDom = Boolean(target?.style);
+          if (event.currentTarget.style) event.currentTarget.style.background = colors.surface2;
+          session.current = {
+            y: event.clientY,
+            height,
+            pending: height,
+            directDom,
+            handleEl: event.currentTarget,
+            unlockBody: lockWebDragVisuals("ns-resize"),
+          };
           event.preventDefault();
         },
         onPointerMove: (event: {
           pointerId: number;
           clientY: number;
-          currentTarget: { hasPointerCapture(id: number): boolean };
+          currentTarget: WebStyleTarget & { hasPointerCapture(id: number): boolean };
         }) => {
-          if (pointer.current && event.currentTarget.hasPointerCapture(event.pointerId)) {
-            resize(pointer.current.height + pointer.current.y - event.clientY);
-          }
+          const s = session.current;
+          if (!s || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          const next = clampNumber(s.height + s.y - event.clientY, latest.current.min, latest.current.max);
+          if (next === s.pending) return;
+          s.pending = next;
+          if (s.rafId !== undefined) return;
+          const apply = () => {
+            s.rafId = undefined;
+            const v = s.pending;
+            if (s.directDom) {
+              const target = targetRef?.current as WebStyleTarget | null | undefined;
+              if (target?.style) target.style.height = `${v}px`;
+              s.handleEl?.setAttribute?.("aria-valuenow", String(Math.round(v)));
+            } else {
+              latest.current.set(v);
+            }
+          };
+          const raf = webGlobal().requestAnimationFrame;
+          if (raf) s.rafId = raf(apply);
+          else apply();
         },
-        onLostPointerCapture: () => {
-          pointer.current = undefined;
-        },
+        onPointerUp: finishDrag,
+        onPointerCancel: finishDrag,
+        onLostPointerCapture: finishDrag,
       },
       <View style={[uiStyles.grip, { backgroundColor: colors.foregroundMuted }]} />,
     );
@@ -500,7 +648,7 @@ export function ResizeHandle({
 
   return (
     <View
-      {...drag.panHandlers}
+      {...(drag?.panHandlers ?? {})}
       accessible
       accessibilityLabel={label}
       accessibilityRole="adjustable"
@@ -512,14 +660,16 @@ export function ResizeHandle({
       <View style={[uiStyles.grip, { backgroundColor: colors.foregroundMuted }]} />
     </View>
   );
-}
+});
 
-export function VerticalResizeHandle({
+export const VerticalResizeHandle = memo(function VerticalResizeHandle({
   colors,
   width,
   min,
   max,
   set,
+  targetRef,
+  cssProp = "flexBasis",
   label = "调整侧边栏宽度",
 }: {
   colors: Colors;
@@ -527,18 +677,63 @@ export function VerticalResizeHandle({
   min: number;
   max: number;
   set(value: number): void;
+  targetRef?: RefObject<unknown>;
+  cssProp?: "flexBasis" | "width";
   label?: string;
 }) {
   const origin = useRef(width);
-  const resize = (value: number) => set(clampNumber(value, min, max));
-  const drag = PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onPanResponderGrant: () => { origin.current = width; },
-    onPanResponderMove: (_, gesture) => resize(origin.current + gesture.dx),
-  });
-  const pointer = useRef<{ x: number; width: number } | undefined>(undefined);
+  const latest = useRef({ width, min, max, set, cssProp });
+  latest.current = { width, min, max, set, cssProp };
+
+  const resize = (value: number) => latest.current.set(clampNumber(value, latest.current.min, latest.current.max));
+  const drag = useMemo(
+    () =>
+      Platform.OS === "web"
+        ? undefined
+        : PanResponder.create({
+            onStartShouldSetPanResponder: () => true,
+            onPanResponderGrant: () => { origin.current = latest.current.width; },
+            onPanResponderMove: (_, gesture) => resize(origin.current + gesture.dx),
+          }),
+    [],
+  );
+
+  const session = useRef<{
+    x: number;
+    width: number;
+    pending: number;
+    rafId?: number;
+    directDom: boolean;
+    handleEl?: WebStyleTarget;
+    unlockBody?: () => void;
+  } | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      const s = session.current;
+      if (!s) return;
+      if (s.rafId !== undefined) webGlobal().cancelAnimationFrame?.(s.rafId);
+      s.unlockBody?.();
+      session.current = undefined;
+    };
+  }, []);
 
   if (Platform.OS === "web") {
+    const finishDrag = () => {
+      const s = session.current;
+      if (!s) return;
+      session.current = undefined;
+      if (s.rafId !== undefined) webGlobal().cancelAnimationFrame?.(s.rafId);
+      if (s.handleEl?.style) s.handleEl.style.background = colors.surface1;
+      s.unlockBody?.();
+      const finalValue = clampNumber(s.pending, latest.current.min, latest.current.max);
+      const target = targetRef?.current as WebStyleTarget | null | undefined;
+      if (s.directDom && target?.style) {
+        target.style[latest.current.cssProp] = `${finalValue}px`;
+      }
+      latest.current.set(finalValue);
+    };
+
     return createElement(
       "div",
       {
@@ -574,27 +769,54 @@ export function VerticalResizeHandle({
           button: number;
           pointerId: number;
           clientX: number;
-          currentTarget: { focus(): void; setPointerCapture(id: number): void };
+          currentTarget: WebStyleTarget & { focus(): void; setPointerCapture(id: number): void };
           preventDefault(): void;
         }) => {
           if (event.button !== 0) return;
           event.currentTarget.focus();
           event.currentTarget.setPointerCapture(event.pointerId);
-          pointer.current = { x: event.clientX, width };
+          const target = targetRef?.current as WebStyleTarget | null | undefined;
+          const directDom = Boolean(target?.style);
+          if (event.currentTarget.style) event.currentTarget.style.background = colors.surface2;
+          session.current = {
+            x: event.clientX,
+            width,
+            pending: width,
+            directDom,
+            handleEl: event.currentTarget,
+            unlockBody: lockWebDragVisuals("ew-resize"),
+          };
           event.preventDefault();
         },
         onPointerMove: (event: {
           pointerId: number;
           clientX: number;
-          currentTarget: { hasPointerCapture(id: number): boolean };
+          currentTarget: WebStyleTarget & { hasPointerCapture(id: number): boolean };
         }) => {
-          if (pointer.current && event.currentTarget.hasPointerCapture(event.pointerId)) {
-            resize(pointer.current.width + (event.clientX - pointer.current.x));
-          }
+          const s = session.current;
+          if (!s || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          const next = clampNumber(s.width + (event.clientX - s.x), latest.current.min, latest.current.max);
+          if (next === s.pending) return;
+          s.pending = next;
+          if (s.rafId !== undefined) return;
+          const apply = () => {
+            s.rafId = undefined;
+            const v = s.pending;
+            if (s.directDom) {
+              const target = targetRef?.current as WebStyleTarget | null | undefined;
+              if (target?.style) target.style[latest.current.cssProp] = `${v}px`;
+              s.handleEl?.setAttribute?.("aria-valuenow", String(Math.round(v)));
+            } else {
+              latest.current.set(v);
+            }
+          };
+          const raf = webGlobal().requestAnimationFrame;
+          if (raf) s.rafId = raf(apply);
+          else apply();
         },
-        onLostPointerCapture: () => {
-          pointer.current = undefined;
-        },
+        onPointerUp: finishDrag,
+        onPointerCancel: finishDrag,
+        onLostPointerCapture: finishDrag,
       },
       <View style={[uiStyles.verticalGrip, { backgroundColor: colors.foregroundMuted }]} />,
     );
@@ -602,7 +824,7 @@ export function VerticalResizeHandle({
 
   return (
     <View
-      {...drag.panHandlers}
+      {...(drag?.panHandlers ?? {})}
       accessible
       accessibilityLabel={label}
       accessibilityRole="adjustable"
@@ -614,7 +836,7 @@ export function VerticalResizeHandle({
       <View style={[uiStyles.verticalGrip, { backgroundColor: colors.foregroundMuted }]} />
     </View>
   );
-}
+});
 
 const webWrap = { overflowWrap: "anywhere" };
 
@@ -736,4 +958,8 @@ export const uiStyles = StyleSheet.create({
     flexShrink: 0,
   },
   verticalGrip: { width: 2, height: 28, borderRadius: 2, opacity: 0.45 },
+  folderLabelRow: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center" },
+  folderPrefix: { flexShrink: 1, minWidth: 0, fontWeight: "400" },
+  folderTail: { flexShrink: 0, maxWidth: "65%", fontWeight: "700" },
+  folderLeaf: { flex: 1, minWidth: 0, fontWeight: "600" },
 });
