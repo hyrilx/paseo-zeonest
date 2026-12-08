@@ -22,11 +22,12 @@ import type {
   GitConsoleEntry,
   OperationState,
   RepoStatus,
+  RepoWatchEvent,
   StashDetailResult,
   StashItem,
 } from "../shared/contracts";
 import { BranchesPane } from "./branches-pane.tsx";
-import { ChangesPane, type DiscardTargetItem, type SelectedChange } from "./changes-pane.tsx";
+import { ChangesPane, type CommitSubmitInput, type DiscardTargetItem, type SelectedChange } from "./changes-pane.tsx";
 import { CommitGraphDock, type DockTab, type LogFilters } from "./commit-graph.tsx";
 import { CommitInspector, CompareInspector, StashInspector } from "./commit-inspector.tsx";
 import { DiffViewer, type DiffViewMode } from "./diff-viewer.tsx";
@@ -75,19 +76,33 @@ function readPersistedState(raw: unknown): PersistedState {
   };
 }
 
+type RefreshScope = "all" | "status" | "status-and-stash" | "console";
+
+const WORKING_TREE_WATCH_REASONS = new Set([
+  "fs-worktree",
+  "stage",
+  "unstage",
+  "discard",
+  "hunk-stage",
+  "hunk-unstage",
+  "hunk-revert",
+  "hunk-revert-staged",
+  "resolve",
+]);
+
 function RepoWatcher({
   workspaceId,
   onChanged,
   onStateChange,
 }: {
   workspaceId: string;
-  onChanged(): void;
+  onChanged(event: RepoWatchEvent): void;
   onStateChange(state: PluginSubscriptionState): void;
 }) {
   const onChangedRef = useRef(onChanged);
   onChangedRef.current = onChanged;
-  const state = useSubscription(rpc.watchRepoSub, { workspaceId }, () => {
-    onChangedRef.current();
+  const state = useSubscription(rpc.watchRepoSub, { workspaceId }, (event) => {
+    onChangedRef.current(event);
   });
   useEffect(() => {
     onStateChange(state);
@@ -187,11 +202,6 @@ function GitWorkbench({
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
 
-  // Commit composer state
-  const [commitMessage, setCommitMessage] = useState("");
-  const [amend, setAmend] = useState(false);
-  const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
-
   // Main inspector payloads
   const [workingDiff, setWorkingDiff] = useState<DiffResult>();
   const [workingDiffLoading, setWorkingDiffLoading] = useState(false);
@@ -278,6 +288,24 @@ function GitWorkbench({
     setTabTitle(totalChanges > 0 ? `Git · ${label} (${totalChanges})` : `Git · ${label}`);
   }, [setTabTitle, status?.isGitRepo, status?.branch, status?.detached, status?.headOid, totalChanges]);
 
+  // Refs to keep data loaders stable and avoid cascading re-runs on filter/mode changes
+  const logFiltersRef = useRef(logFilters);
+  logFiltersRef.current = logFilters;
+  const mainModeRef = useRef(mainMode);
+  mainModeRef.current = mainMode;
+  const isGitRepoRef = useRef(false);
+  isGitRepoRef.current = Boolean(status?.isGitRepo);
+  const logReqSeqRef = useRef(0);
+  const statusReqSeqRef = useRef(0);
+  const suppressWatchUntilRef = useRef(0);
+  const watchDebounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (watchDebounceRef.current) clearTimeout(watchDebounceRef.current);
+    };
+  }, []);
+
   // Core data loaders
   const loadConsole = useCallback(async () => {
     try {
@@ -286,91 +314,139 @@ function GitWorkbench({
     } catch {}
   }, [getConsoleLog, workspaceId]);
 
+  const loadBranches = useCallback(async () => {
+    setBranchesLoading(true);
+    try {
+      const res = await getBranches({ workspaceId });
+      setBranches(res);
+    } catch {
+      // Non-fatal background fetch
+    } finally {
+      setBranchesLoading(false);
+    }
+  }, [getBranches, workspaceId]);
+
+  const loadStashes = useCallback(async () => {
+    setStashesLoading(true);
+    try {
+      const res = await getStashes({ workspaceId });
+      setStashes(res.stashes);
+    } catch {
+      // Non-fatal background fetch
+    } finally {
+      setStashesLoading(false);
+    }
+  }, [getStashes, workspaceId]);
+
   const loadLog = useCallback(
-    async (opts: { append?: boolean; skip?: number } = {}) => {
+    async (opts: { append?: boolean; skip?: number; filters?: LogFilters } = {}) => {
+      const seq = ++logReqSeqRef.current;
+      const activeFilters = opts.filters ?? logFiltersRef.current;
       setLogLoading(true);
       setLogError("");
       try {
-        const trimmedBranch = logFilters.branch.trim();
+        const trimmedBranch = activeFilters.branch.trim();
         const res = await getLog({
           workspaceId,
           all: trimmedBranch === "",
           ref: trimmedBranch && trimmedBranch !== "HEAD" ? trimmedBranch : undefined,
-          firstParent: logFilters.firstParent,
-          search: logFilters.search.trim() || undefined,
-          author: logFilters.author.trim() || undefined,
-          path: logFilters.path.trim() || undefined,
-          commit: logFilters.commit.trim() || undefined,
-          limit: 80,
+          firstParent: activeFilters.firstParent,
+          search: activeFilters.search.trim() || undefined,
+          author: activeFilters.author.trim() || undefined,
+          path: activeFilters.path.trim() || undefined,
+          commit: activeFilters.commit.trim() || undefined,
+          limit: 60,
           skip: opts.skip ?? 0,
         });
+        if (seq !== logReqSeqRef.current) return;
         setCommits((prev) => (opts.append ? [...prev, ...res.commits] : res.commits));
         setHasMoreCommits(res.hasMore);
       } catch (err) {
+        if (seq !== logReqSeqRef.current) return;
         setLogError(errorMessage(err));
       } finally {
-        setLogLoading(false);
+        if (seq === logReqSeqRef.current) {
+          setLogLoading(false);
+        }
       }
     },
-    [getLog, workspaceId, logFilters],
+    [getLog, workspaceId],
   );
 
-  const refreshAll = useCallback(
-    async (silent = false) => {
+  const refreshStatus = useCallback(
+    async (silent = false): Promise<RepoStatus | undefined> => {
+      const seq = ++statusReqSeqRef.current;
       if (!silent) setStatusLoading(true);
       setStatusError("");
       try {
         const st = await getStatus({ workspaceId });
+        if (seq !== statusReqSeqRef.current) return st;
         setStatus(st);
-        void loadConsole();
         if (!st.isGitRepo) {
           setBranches(undefined);
           setStashes([]);
           setCommits([]);
           setHasMoreCommits(false);
-          return;
         }
-        setBranchesLoading(true);
-        setStashesLoading(true);
-        await Promise.all([
-          getBranches({ workspaceId })
-            .then(setBranches)
-            .catch(() => {})
-            .finally(() => setBranchesLoading(false)),
-          getStashes({ workspaceId })
-            .then((r) => setStashes(r.stashes))
-            .catch(() => {})
-            .finally(() => setStashesLoading(false)),
-          loadLog({ append: false, skip: 0 }),
-        ]);
+        return st;
       } catch (err) {
-        setStatusError(errorMessage(err));
+        if (seq === statusReqSeqRef.current) {
+          setStatusError(errorMessage(err));
+        }
+        return undefined;
       } finally {
-        setStatusLoading(false);
+        if (seq === statusReqSeqRef.current) {
+          setStatusLoading(false);
+        }
       }
     },
-    [getStatus, getBranches, getStashes, loadLog, loadConsole, workspaceId],
+    [getStatus, workspaceId],
   );
 
-  // Initial load & log filter reactive reload
+  const refreshAll = useCallback(
+    async (silent = false) => {
+      // Once known to be a Git repo, fire status + log + branches + stashes in parallel so
+      // panel interaction is never blocked behind a sequential waterfall.
+      if (isGitRepoRef.current) {
+        void loadLog({ append: false, skip: 0 });
+        void loadBranches();
+        void loadStashes();
+        void loadConsole();
+        await refreshStatus(silent);
+        return;
+      }
+
+      // First open: resolve status first to detect non-git dirs cleanly, then immediately paint
+      // Changes/Diff without waiting for background log/branches/stashes fetches.
+      const st = await refreshStatus(silent);
+      if (!st?.isGitRepo) return;
+      void loadLog({ append: false, skip: 0 });
+      void loadBranches();
+      void loadStashes();
+      void loadConsole();
+    },
+    [refreshStatus, loadLog, loadBranches, loadStashes, loadConsole],
+  );
+
+  // Initial load on workspace mount ONLY (decoupled from logFilters)
   useEffect(() => {
     void refreshAll(false);
   }, [refreshAll]);
 
-  // Reload log when filters change (debounced for text inputs)
+  // Reload log ONLY when filters change (debounced for text inputs, never triggers status/branches)
   const logFilterReady = useRef(false);
   useEffect(() => {
     if (!logFilterReady.current) {
       logFilterReady.current = true;
       return;
     }
-    if (!status?.isGitRepo) return;
+    if (!isGitRepoRef.current) return;
     const hasText = Boolean(logFilters.search || logFilters.author || logFilters.path || logFilters.commit);
     const timer = setTimeout(() => {
-      void loadLog({ append: false, skip: 0 });
-    }, hasText ? 240 : 0);
+      void loadLog({ append: false, skip: 0, filters: logFilters });
+    }, hasText ? 260 : 0);
     return () => clearTimeout(timer);
-  }, [logFilters, loadLog, status?.isGitRepo]);
+  }, [logFilters, loadLog]);
 
   // Action scope + refresh shortcut
   const scope = useActionScope("git-workbench");
@@ -490,36 +566,90 @@ function GitWorkbench({
     getStashDetail,
   ]);
 
-  // Real-time repo change callback
-  const handleRepoChanged = useCallback(() => {
-    void refreshAll(true);
-    bumpDetailTick((n) => n + 1);
-  }, [refreshAll]);
+  // Real-time repo change callback — scoped & coalesced so mutations never trigger duplicate storms
+  const handleRepoChanged = useCallback(
+    (event: RepoWatchEvent) => {
+      if (event.reason === "console") {
+        void loadConsole();
+        return;
+      }
+      if (Date.now() < suppressWatchUntilRef.current) {
+        return;
+      }
+      if (watchDebounceRef.current) clearTimeout(watchDebounceRef.current);
+      const workingOnly = WORKING_TREE_WATCH_REASONS.has(event.reason);
+      watchDebounceRef.current = setTimeout(() => {
+        watchDebounceRef.current = undefined;
+        if (workingOnly) {
+          void refreshStatus(true);
+          if (mainModeRef.current.kind === "working") {
+            bumpDetailTick((n) => n + 1);
+          }
+          return;
+        }
+        void refreshAll(true);
+        if (mainModeRef.current.kind === "working" || mainModeRef.current.kind === "stash") {
+          bumpDetailTick((n) => n + 1);
+        }
+      }, 220);
+    },
+    [loadConsole, refreshStatus, refreshAll],
+  );
 
-  // Mutation helper
+  // Mutation helper with scoped refresh & watch suppression
   const runMutation = useCallback(
-    async (task: () => Promise<{ message: string; conflicted?: boolean } | void>, closeModal = false) => {
-      if (busy) return;
+    async (
+      task: () => Promise<{ message: string; conflicted?: boolean } | void>,
+      opts: { closeModal?: boolean; scope?: RefreshScope } = {},
+    ): Promise<boolean> => {
+      if (busy) return false;
+      const scope = opts.scope ?? "all";
       setBusy(true);
       setActionError("");
+      // Suppress redundant self-triggered watchRepo events while mutation runs & settles
+      suppressWatchUntilRef.current = Date.now() + 30_000;
       try {
         const res = await task();
-        if (closeModal) setModal({ kind: "none" });
+        if (opts.closeModal) setModal({ kind: "none" });
         if (res?.message) {
           toast.show(res.message, { variant: res.conflicted ? "warning" : "success" });
         }
-        await refreshAll(true);
-        bumpDetailTick((n) => n + 1);
+        suppressWatchUntilRef.current = Date.now() + 1200;
+
+        if (scope === "console") {
+          await loadConsole();
+        } else if (scope === "status") {
+          await refreshStatus(true);
+          if (mainModeRef.current.kind === "working") {
+            bumpDetailTick((n) => n + 1);
+          }
+          void loadConsole();
+        } else if (scope === "status-and-stash") {
+          await refreshStatus(true);
+          void loadStashes();
+          void loadConsole();
+          if (mainModeRef.current.kind === "working" || mainModeRef.current.kind === "stash") {
+            bumpDetailTick((n) => n + 1);
+          }
+        } else {
+          await refreshAll(true);
+          if (mainModeRef.current.kind === "working" || mainModeRef.current.kind === "compare") {
+            bumpDetailTick((n) => n + 1);
+          }
+        }
+        return true;
       } catch (err) {
+        suppressWatchUntilRef.current = Date.now() + 600;
         const msg = errorMessage(err);
         setActionError(msg);
         toast.error(msg);
         void loadConsole();
+        return false;
       } finally {
         setBusy(false);
       }
     },
-    [busy, toast, refreshAll, loadConsole],
+    [busy, toast, refreshAll, refreshStatus, loadStashes, loadConsole],
   );
 
   const filterLogByFile = useCallback(
@@ -544,76 +674,147 @@ function GitWorkbench({
     [workspaceLayout, toast],
   );
 
-  // Amend toggle auto-populates last commit message
-  const handleToggleAmend = () => {
-    const next = !amend;
-    setAmend(next);
-    if (next && !commitMessage.trim() && status?.lastCommitSubject) {
-      const full = status.lastCommitBody
-        ? `${status.lastCommitSubject}\n\n${status.lastCommitBody}`
-        : status.lastCommitSubject;
-      setCommitMessage(full);
-    }
-  };
-
   // Handlers
-  const handleSelectChange = (sel: SelectedChange) => {
-    setMainMode({ kind: "working", selection: sel });
-    if (compact) setCompactArea("diff");
-  };
+  const handleSelectChange = useCallback(
+    (sel: SelectedChange) => {
+      setMainMode({ kind: "working", selection: sel });
+      if (compact) setCompactArea("diff");
+    },
+    [compact],
+  );
 
-  const handleSelectCommit = (commit: CommitItem) => {
-    setMainMode({ kind: "commit", hash: commit.hash });
-    if (compact) setCompactArea("diff");
-  };
+  const handleSelectCommit = useCallback(
+    (commit: CommitItem) => {
+      setMainMode({ kind: "commit", hash: commit.hash });
+      if (compact) setCompactArea("diff");
+    },
+    [compact],
+  );
 
-  const handleSelectStash = (stash: StashItem) => {
-    setMainMode({ kind: "stash", ref: stash.ref });
-    if (compact) setCompactArea("diff");
-  };
+  const handleSelectStash = useCallback(
+    (stash: StashItem) => {
+      setMainMode({ kind: "stash", ref: stash.ref });
+      if (compact) setCompactArea("diff");
+    },
+    [compact],
+  );
 
-  const handleCheckoutBranch = (branch: BranchInfo) => {
-    void runMutation(async () => {
-      if (branch.kind === "remote") {
-        const slash = branch.name.indexOf("/");
-        const localName = slash > 0 ? branch.name.slice(slash + 1) : branch.name;
-        const alreadyExists = branches?.local.some((b) => b.name === localName);
-        if (alreadyExists) {
-          return runCheckout({ workspaceId, ref: localName });
-        }
-        return runCheckout({ workspaceId, ref: branch.name, createBranch: localName, trackRemote: true });
-      }
-      return runCheckout({ workspaceId, ref: branch.name });
-    }, true);
-  };
+  const handleCheckoutBranch = useCallback(
+    (branch: BranchInfo) => {
+      void runMutation(
+        async () => {
+          if (branch.kind === "remote") {
+            const slash = branch.name.indexOf("/");
+            const localName = slash > 0 ? branch.name.slice(slash + 1) : branch.name;
+            const alreadyExists = branches?.local.some((b) => b.name === localName);
+            if (alreadyExists) {
+              return runCheckout({ workspaceId, ref: localName });
+            }
+            return runCheckout({ workspaceId, ref: branch.name, createBranch: localName, trackRemote: true });
+          }
+          return runCheckout({ workspaceId, ref: branch.name });
+        },
+        { closeModal: true, scope: "all" },
+      );
+    },
+    [runMutation, branches?.local, runCheckout, workspaceId],
+  );
 
-  const handleOperationAction = (op: Exclude<OperationState, "none">, action: "continue" | "abort" | "skip") => {
-    void runMutation(async () => {
-      if (op === "merging") return runMerge({ workspaceId, action: action === "skip" ? "abort" : action });
-      if (op === "rebasing") return runRebase({ workspaceId, action });
-      if (op === "cherry-picking") return runCherryPick({ workspaceId, action: action === "skip" ? "abort" : action });
-      return runRevertCommit({ workspaceId, action: action === "skip" ? "abort" : action });
-    });
-  };
+  const handleOperationAction = useCallback(
+    (op: Exclude<OperationState, "none">, action: "continue" | "abort" | "skip") => {
+      void runMutation(
+        async () => {
+          if (op === "merging") return runMerge({ workspaceId, action: action === "skip" ? "abort" : action });
+          if (op === "rebasing") return runRebase({ workspaceId, action });
+          if (op === "cherry-picking") return runCherryPick({ workspaceId, action: action === "skip" ? "abort" : action });
+          return runRevertCommit({ workspaceId, action: action === "skip" ? "abort" : action });
+        },
+        { scope: "all" },
+      );
+    },
+    [runMutation, runMerge, runRebase, runCherryPick, runRevertCommit, workspaceId],
+  );
 
-  const handleCommit = (pushAfter: boolean) => {
-    const shouldStageAll = stageAllOnCommit && (status?.staged.length ?? 0) === 0 && !amend;
-    void runMutation(async () => {
-      const res = await runCommit({
-        workspaceId,
-        message: commitMessage.trim(),
-        amend,
-        stageAll: shouldStageAll,
-        push: pushAfter,
-      });
-      setCommitMessage("");
-      setAmend(false);
-      if (pushAfter && res.pushed === false) {
-        return { message: `${res.message}：${res.pushMessage ?? ""}`, conflicted: true };
-      }
-      return { message: res.message };
-    });
-  };
+  const handleCommit = useCallback(
+    async (input: CommitSubmitInput): Promise<boolean> => {
+      return runMutation(
+        async () => {
+          const res = await runCommit({
+            workspaceId,
+            message: input.message,
+            amend: input.amend,
+            stageAll: input.stageAll,
+            push: input.push,
+          });
+          if (input.push && res.pushed === false) {
+            return { message: `${res.message}：${res.pushMessage ?? ""}`, conflicted: true };
+          }
+          return { message: res.message };
+        },
+        { scope: "all" },
+      );
+    },
+    [runMutation, runCommit, workspaceId],
+  );
+
+  const currentWorkingSel = mainMode.kind === "working" ? mainMode.selection : undefined;
+  const activeCommitHash = mainMode.kind === "commit" ? mainMode.hash : undefined;
+  const activeStashRef = mainMode.kind === "stash" ? mainMode.ref : undefined;
+
+  const handleToggleIgnoreWhitespace = useCallback(() => setIgnoreWhitespace((v) => !v), []);
+  const handleStagePaths = useCallback(
+    (paths: string[]) => void runMutation(() => runStage({ workspaceId, paths }), { scope: "status" }),
+    [runMutation, runStage, workspaceId],
+  );
+  const handleStageAll = useCallback(
+    () => void runMutation(() => runStage({ workspaceId, paths: "all" }), { scope: "status" }),
+    [runMutation, runStage, workspaceId],
+  );
+  const handleUnstagePaths = useCallback(
+    (paths: string[]) => void runMutation(() => runUnstage({ workspaceId, paths }), { scope: "status" }),
+    [runMutation, runUnstage, workspaceId],
+  );
+  const handleUnstageAll = useCallback(
+    () => void runMutation(() => runUnstage({ workspaceId, paths: "all" }), { scope: "status" }),
+    [runMutation, runUnstage, workspaceId],
+  );
+  const handleOpenDiscardModal = useCallback((items: DiscardTargetItem[]) => setModal({ kind: "discard", items }), []);
+  const handleResolveConflict = useCallback(
+    (path: string, strategy: "ours" | "theirs" | "mark-resolved") =>
+      void runMutation(() => runResolveConflict({ workspaceId, path, strategy }), { scope: "status" }),
+    [runMutation, runResolveConflict, workspaceId],
+  );
+  const handleOpenStashModal = useCallback(() => setModal({ kind: "stash-save" }), []);
+  const handleApplyHunk = useCallback(
+    (patch: string, mode: "stage" | "unstage" | "revert" | "revert-staged") =>
+      void runMutation(() => runApplyHunk({ workspaceId, patch, mode }), { scope: "status" }),
+    [runMutation, runApplyHunk, workspaceId],
+  );
+
+  const selPath = currentWorkingSel?.path;
+  const selScope = currentWorkingSel?.scope;
+  const handleStageCurrentFile = useMemo(
+    () => (selPath ? () => handleStagePaths([selPath]) : undefined),
+    [selPath, handleStagePaths],
+  );
+  const handleUnstageCurrentFile = useMemo(
+    () => (selPath ? () => handleUnstagePaths([selPath]) : undefined),
+    [selPath, handleUnstagePaths],
+  );
+  const handleDiscardCurrentFile = useMemo(
+    () =>
+      selPath && selScope
+        ? () => handleOpenDiscardModal([{ path: selPath, untracked: selScope === "untracked" }])
+        : undefined,
+    [selPath, selScope, handleOpenDiscardModal],
+  );
+  const handleResolveCurrentConflict = useMemo(
+    () =>
+      selPath && selScope === "conflicted"
+        ? (strategy: "ours" | "theirs" | "mark-resolved") => handleResolveConflict(selPath, strategy)
+        : undefined,
+    [selPath, selScope, handleResolveConflict],
+  );
 
   // Non-Git repository state
   if (!statusLoading && status && !status.isGitRepo) {
@@ -647,10 +848,6 @@ function GitWorkbench({
   const branchTitle = status?.detached
     ? `HEAD (${status.headOid?.slice(0, 7) ?? "detached"})`
     : status?.branch ?? (status?.unborn ? "main (未提交)" : "加载中…");
-
-  const currentWorkingSel = mainMode.kind === "working" ? mainMode.selection : undefined;
-  const activeCommitHash = mainMode.kind === "commit" ? mainMode.hash : undefined;
-  const activeStashRef = mainMode.kind === "stash" ? mainMode.ref : undefined;
 
   return (
     <View
@@ -826,23 +1023,15 @@ function GitWorkbench({
               selected={currentWorkingSel}
               busy={busy}
               onSelect={handleSelectChange}
-              onStagePaths={(paths) => void runMutation(() => runStage({ workspaceId, paths }))}
-              onStageAll={() => void runMutation(() => runStage({ workspaceId, paths: "all" }))}
-              onUnstagePaths={(paths) => void runMutation(() => runUnstage({ workspaceId, paths }))}
-              onUnstageAll={() => void runMutation(() => runUnstage({ workspaceId, paths: "all" }))}
-              onDiscard={(items: DiscardTargetItem[]) => setModal({ kind: "discard", items })}
-              onResolveConflict={(path, strategy) =>
-                void runMutation(() => runResolveConflict({ workspaceId, path, strategy }))
-              }
+              onStagePaths={handleStagePaths}
+              onStageAll={handleStageAll}
+              onUnstagePaths={handleUnstagePaths}
+              onUnstageAll={handleUnstageAll}
+              onDiscard={handleOpenDiscardModal}
+              onResolveConflict={handleResolveConflict}
               onOperationAction={handleOperationAction}
-              commitMessage={commitMessage}
-              onChangeCommitMessage={setCommitMessage}
-              amend={amend}
-              onToggleAmend={handleToggleAmend}
-              stageAllOnCommit={stageAllOnCommit}
-              onToggleStageAllOnCommit={() => setStageAllOnCommit((v) => !v)}
               onCommit={handleCommit}
-              onOpenStashModal={() => setModal({ kind: "stash-save" })}
+              onOpenStashModal={handleOpenStashModal}
             />
           ) : (!compact && sideTab === "branches") || (compact && compactArea === "branches") ? (
             <BranchesPane
@@ -880,13 +1069,16 @@ function GitWorkbench({
               onSaveStash={() => setModal({ kind: "stash-save" })}
               onSelectStash={handleSelectStash}
               onStashAction={(ref, action) =>
-                void runMutation(async () => {
-                  const res = await runStashAction({ workspaceId, ref, action });
-                  if (action === "drop" && mainMode.kind === "stash" && mainMode.ref === ref) {
-                    setMainMode({ kind: "working" });
-                  }
-                  return res;
-                })
+                void runMutation(
+                  async () => {
+                    const res = await runStashAction({ workspaceId, ref, action });
+                    if (action === "drop" && mainMode.kind === "stash" && mainMode.ref === ref) {
+                      setMainMode({ kind: "working" });
+                    }
+                    return res;
+                  },
+                  { scope: "status-and-stash" },
+                )
               }
             />
           )}
@@ -976,20 +1168,26 @@ function GitWorkbench({
               ignoreWhitespace={ignoreWhitespace}
               onToggleIgnoreWhitespace={() => setIgnoreWhitespace((v) => !v)}
               busy={busy}
-              onApply={() => void runMutation(() => runStashAction({ workspaceId, ref: mainMode.ref, action: "apply" }))}
+              onApply={() => void runMutation(() => runStashAction({ workspaceId, ref: mainMode.ref, action: "apply" }), { scope: "status-and-stash" })}
               onPop={() =>
-                void runMutation(async () => {
-                  const res = await runStashAction({ workspaceId, ref: mainMode.ref, action: "pop" });
-                  setMainMode({ kind: "working" });
-                  return res;
-                })
+                void runMutation(
+                  async () => {
+                    const res = await runStashAction({ workspaceId, ref: mainMode.ref, action: "pop" });
+                    setMainMode({ kind: "working" });
+                    return res;
+                  },
+                  { scope: "status-and-stash" },
+                )
               }
               onDrop={() =>
-                void runMutation(async () => {
-                  const res = await runStashAction({ workspaceId, ref: mainMode.ref, action: "drop" });
-                  setMainMode({ kind: "working" });
-                  return res;
-                })
+                void runMutation(
+                  async () => {
+                    const res = await runStashAction({ workspaceId, ref: mainMode.ref, action: "drop" });
+                    setMainMode({ kind: "working" });
+                    return res;
+                  },
+                  { scope: "status-and-stash" },
+                )
               }
               onClose={() => setMainMode({ kind: "working" })}
             />
@@ -1005,36 +1203,15 @@ function GitWorkbench({
               viewMode={diffViewMode}
               onChangeViewMode={setDiffViewMode}
               ignoreWhitespace={ignoreWhitespace}
-              onToggleIgnoreWhitespace={() => setIgnoreWhitespace((v) => !v)}
+              onToggleIgnoreWhitespace={handleToggleIgnoreWhitespace}
               busy={busy}
-              onStageFile={
-                currentWorkingSel
-                  ? () => void runMutation(() => runStage({ workspaceId, paths: [currentWorkingSel.path] }))
-                  : undefined
-              }
-              onUnstageFile={
-                currentWorkingSel
-                  ? () => void runMutation(() => runUnstage({ workspaceId, paths: [currentWorkingSel.path] }))
-                  : undefined
-              }
-              onDiscardFile={
-                currentWorkingSel
-                  ? () =>
-                      setModal({
-                        kind: "discard",
-                        items: [{ path: currentWorkingSel.path, untracked: currentWorkingSel.scope === "untracked" }],
-                      })
-                  : undefined
-              }
-              onApplyHunk={(patch, mode) => void runMutation(() => runApplyHunk({ workspaceId, patch, mode }))}
+              onStageFile={handleStageCurrentFile}
+              onUnstageFile={handleUnstageCurrentFile}
+              onDiscardFile={handleDiscardCurrentFile}
+              onApplyHunk={handleApplyHunk}
               onOpenFile={openFileInPaseo}
               onFilterFileHistory={filterLogByFile}
-              onResolveConflict={
-                currentWorkingSel?.scope === "conflicted"
-                  ? (strategy) =>
-                      void runMutation(() => runResolveConflict({ workspaceId, path: currentWorkingSel.path, strategy }))
-                  : undefined
-              }
+              onResolveConflict={handleResolveCurrentConflict}
             />
           )}
         </View>
@@ -1077,7 +1254,7 @@ function GitWorkbench({
           onRefresh={() => void loadLog({ append: false, skip: 0 })}
           consoleEntries={consoleEntries}
           consoleBusy={busy}
-          onClearConsole={() => void runMutation(() => clearConsoleLog({ workspaceId }))}
+          onClearConsole={() => void runMutation(() => clearConsoleLog({ workspaceId }), { scope: "console" })}
           onRefreshConsole={() => void loadConsole()}
         />
       ) : null}
@@ -1092,28 +1269,28 @@ function GitWorkbench({
         remotes={status?.remotes ?? []}
         branches={branches}
         onCreateBranch={(name, startPoint, checkout) =>
-          void runMutation(() => runCreateBranch({ workspaceId, name, startPoint, checkout }), true)
+          void runMutation(() => runCreateBranch({ workspaceId, name, startPoint, checkout }), { closeModal: true, scope: "all" })
         }
         onRenameBranch={(oldName, newName) =>
-          void runMutation(() => runRenameBranch({ workspaceId, oldName, newName }), true)
+          void runMutation(() => runRenameBranch({ workspaceId, oldName, newName }), { closeModal: true, scope: "all" })
         }
         onDeleteBranch={(name, force) =>
-          void runMutation(() => runDeleteBranch({ workspaceId, name, force }), true)
+          void runMutation(() => runDeleteBranch({ workspaceId, name, force }), { closeModal: true, scope: "all" })
         }
         onDiscard={(items) =>
-          void runMutation(() => runDiscard({ workspaceId, items }), true)
+          void runMutation(() => runDiscard({ workspaceId, items }), { closeModal: true, scope: "status" })
         }
         onReset={(ref, mode) =>
-          void runMutation(() => runReset({ workspaceId, ref, mode }), true)
+          void runMutation(() => runReset({ workspaceId, ref, mode }), { closeModal: true, scope: "all" })
         }
         onPush={(opts) =>
-          void runMutation(() => runPush({ workspaceId, ...opts }), true)
+          void runMutation(() => runPush({ workspaceId, ...opts }), { closeModal: true, scope: "all" })
         }
         onPull={(opts) =>
-          void runMutation(() => runPull({ workspaceId, ...opts }), true)
+          void runMutation(() => runPull({ workspaceId, ...opts }), { closeModal: true, scope: "all" })
         }
         onMerge={(sourceRef, noFastForward) =>
-          void runMutation(() => runMerge({ workspaceId, sourceRef, noFastForward, action: "start" }), true)
+          void runMutation(() => runMerge({ workspaceId, sourceRef, noFastForward, action: "start" }), { closeModal: true, scope: "all" })
         }
         onCompare={(baseRef, targetRef) => {
           setMainMode({ kind: "compare", baseRef, targetRef });
@@ -1121,7 +1298,10 @@ function GitWorkbench({
           if (compact) setCompactArea("diff");
         }}
         onStashSave={(message, includeUntracked) =>
-          void runMutation(() => runStashSave({ workspaceId, message: message || undefined, includeUntracked }), true)
+          void runMutation(() => runStashSave({ workspaceId, message: message || undefined, includeUntracked }), {
+            closeModal: true,
+            scope: "status-and-stash",
+          })
         }
         onCheckoutBranch={handleCheckoutBranch}
         onOpenNewBranch={() => setModal({ kind: "new-branch" })}

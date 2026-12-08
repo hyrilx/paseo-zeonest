@@ -1,9 +1,10 @@
+import { memo } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { StashItem } from "../shared/contracts";
 import { Badge, Button, Caption, formatRelativeTime, uiStyles, type Colors } from "./ui.tsx";
 
-export function StashesPane({
+export const StashesPane = memo(function StashesPane({
   colors,
   stashes,
   loading,
@@ -88,7 +89,7 @@ export function StashesPane({
       </ScrollView>
     </View>
   );
-}
+});
 
 const local = StyleSheet.create({
   root: { flex: 1, minHeight: 0, minWidth: 0 },

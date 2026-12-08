@@ -293,3 +293,43 @@ test("server/rpc.ts rejects RPC calls when feature is disabled or stopped", asyn
   stopServer();
   await assert.rejects(() => statusHandler({ workspaceId: "ws-1" }, fakeCtx), /未启用或已停止/);
 });
+
+test("GitService caches immutable commit metadata/files across file switches and computes local upstream tracking", async (t) => {
+  const { dir, cleanup } = await createTempRepo();
+  const bareDir = mkdtempSync(join(tmpdir(), "zeonest-git-track-"));
+  t.after(() => {
+    cleanup();
+    rmSync(bareDir, { recursive: true, force: true });
+  });
+
+  await runGit(bareDir, ["init", "--bare"]);
+  await runGit(dir, ["remote", "add", "origin", bareDir]);
+  writeFileSync(join(dir, "a.txt"), "alpha\n");
+  writeFileSync(join(dir, "b.txt"), "beta\n");
+
+  const service = new GitService();
+  t.after(() => service.close());
+
+  await service.commit(dir, { message: "feat: two files", stageAll: true });
+  await service.push(dir, { remote: "origin", setUpstream: true });
+
+  // Create one unpushed local commit -> ahead = 1
+  writeFileSync(join(dir, "a.txt"), "alpha-2\n");
+  await service.commit(dir, { message: "feat: ahead commit", stageAll: true });
+
+  const branches = await service.branches(dir);
+  const mainBranch = branches.local.find((b) => b.name === "main");
+  assert.ok(mainBranch);
+  assert.equal(mainBranch.ahead, 1);
+
+  // Switch between files of an immutable 40-char commit hash (uses commitDetailCache for metadata/files)
+  const log = await service.log(dir);
+  const firstCommitHash = log.commits[1]!.hash;
+  assert.equal(firstCommitHash.length, 40);
+  const d1 = await service.commitDetail(dir, { hash: firstCommitHash, path: "a.txt" });
+  const d2 = await service.commitDetail(dir, { hash: firstCommitHash, path: "b.txt" });
+  assert.equal(d1.files.length, 2);
+  assert.equal(d2.files.length, 2);
+  assert.equal(d1.diff?.path, "a.txt");
+  assert.equal(d2.diff?.path, "b.txt");
+});

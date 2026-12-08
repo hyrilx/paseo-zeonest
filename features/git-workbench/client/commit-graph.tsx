@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, Loading, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { BranchList, CommitItem, CommitRef, GitConsoleEntry } from "../shared/contracts";
@@ -36,7 +36,7 @@ function laneColor(colors: Colors, index: number): string {
   return palette[index % palette.length] ?? colors.accent;
 }
 
-function GraphCell({
+const GraphCell = memo(function GraphCell({
   colors,
   layout,
   width,
@@ -118,7 +118,7 @@ function GraphCell({
       />
     </View>
   );
-}
+});
 
 function RefPill({ colors, item }: { colors: Colors; item: CommitRef }) {
   const tone =
@@ -193,7 +193,7 @@ function FilterField({
   );
 }
 
-export function CommitGraphDock({
+export const CommitGraphDock = memo(function CommitGraphDock({
   colors,
   height,
   collapsed,
@@ -537,7 +537,7 @@ export function CommitGraphDock({
       ) : null}
     </View>
   );
-}
+});
 
 const local = StyleSheet.create({
   dock: { minHeight: 36, minWidth: 0, flexShrink: 0 },

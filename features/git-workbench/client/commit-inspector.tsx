@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import type { CommitDetailResult, CompareResult, FileChange, StashDetailResult } from "../shared/contracts";
@@ -155,6 +155,8 @@ function NestedInspectorTree({
   );
 }
 
+const MAX_VISIBLE_INSPECTOR_FILES = 120;
+
 function SplitFileTreeBody({
   colors,
   files,
@@ -182,15 +184,26 @@ function SplitFileTreeBody({
   const [grouped, setGrouped] = useState(true);
   const [treeOpen, setTreeOpen] = useState(true);
   const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
+  const [visibleLimit, setVisibleLimit] = useState(MAX_VISIBLE_INSPECTOR_FILES);
+
+  useEffect(() => {
+    setVisibleLimit(MAX_VISIBLE_INSPECTOR_FILES);
+  }, [files, search]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return q ? files.filter((f) => f.path.toLowerCase().includes(q)) : files;
   }, [files, search]);
 
+  const visibleFiles = useMemo(
+    () => (filtered.length > visibleLimit ? filtered.slice(0, visibleLimit) : filtered),
+    [filtered, visibleLimit],
+  );
+  const hiddenCount = filtered.length - visibleFiles.length;
+
   const treeNodes = useMemo(
-    () => (grouped ? buildNestedTree(filtered, (f) => f.path, "insp") : null),
-    [filtered, grouped],
+    () => (grouped ? buildNestedTree(visibleFiles, (f) => f.path, "insp") : null),
+    [visibleFiles, grouped],
   );
 
   const toggleFolder = (key: string) => {
@@ -280,7 +293,7 @@ function SplitFileTreeBody({
                 onSelectPath={onSelectPath}
               />
             ) : (
-              filtered.map((file) => (
+              visibleFiles.map((file) => (
                 <InspectorFileRow
                   key={file.path}
                   colors={colors}
@@ -292,6 +305,16 @@ function SplitFileTreeBody({
                 />
               ))
             )}
+            {hiddenCount > 0 ? (
+              <View style={local.moreRow}>
+                <Button
+                  colors={colors}
+                  small
+                  label={`显示更多（还有 ${hiddenCount} 个文件）`}
+                  onPress={() => setVisibleLimit((n) => n + MAX_VISIBLE_INSPECTOR_FILES)}
+                />
+              </View>
+            ) : null}
           </ScrollView>
         </>
       ) : null}
@@ -316,7 +339,7 @@ function SplitFileTreeBody({
   );
 }
 
-export function CommitInspector({
+export const CommitInspector = memo(function CommitInspector({
   colors,
   detail,
   loading,
@@ -479,9 +502,9 @@ export function CommitInspector({
       />
     </View>
   );
-}
+});
 
-export function CompareInspector({
+export const CompareInspector = memo(function CompareInspector({
   colors,
   compare,
   loading,
@@ -580,9 +603,9 @@ export function CompareInspector({
       />
     </View>
   );
-}
+});
 
-export function StashInspector({
+export const StashInspector = memo(function StashInspector({
   colors,
   detail,
   loading,
@@ -681,7 +704,7 @@ export function StashInspector({
       />
     </View>
   );
-}
+});
 
 const local = StyleSheet.create({
   root: { flex: 1, minHeight: 0, minWidth: 0 },
@@ -708,6 +731,7 @@ const local = StyleSheet.create({
   },
   filesSearch: { padding: 6, paddingBottom: 2 },
   filesScroll: { padding: 5, gap: 1, paddingBottom: 10 },
+  moreRow: { paddingVertical: 6, alignItems: "center" },
   indentWrap: { position: "relative" },
   treeGuide: { position: "absolute", top: 0, bottom: 0, width: 1, opacity: 0.6 },
   folderRow: {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { FileChange, OperationState, RepoStatus } from "../shared/contracts";
@@ -11,6 +11,134 @@ export interface SelectedChange {
   scope: ChangeScope;
   path: string;
 }
+
+export interface CommitSubmitInput {
+  message: string;
+  amend: boolean;
+  stageAll: boolean;
+  push: boolean;
+}
+
+const MAX_VISIBLE_SECTION_ITEMS = 120;
+
+const CommitComposer = memo(function CommitComposer({
+  colors,
+  busy,
+  unborn,
+  hasConflicted,
+  stagedCount,
+  hasStageable,
+  hasRemotes,
+  lastCommitSubject,
+  lastCommitBody,
+  onCommit,
+}: {
+  colors: Colors;
+  busy: boolean;
+  unborn: boolean;
+  hasConflicted: boolean;
+  stagedCount: number;
+  hasStageable: boolean;
+  hasRemotes: boolean;
+  lastCommitSubject?: string;
+  lastCommitBody?: string;
+  onCommit(input: CommitSubmitInput): Promise<boolean>;
+}) {
+  const [commitMessage, setCommitMessage] = useState("");
+  const [amend, setAmend] = useState(false);
+  const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
+
+  const canCommit =
+    !busy &&
+    !hasConflicted &&
+    commitMessage.trim().length > 0 &&
+    (amend || stagedCount > 0 || (stageAllOnCommit && hasStageable));
+
+  const handleToggleAmend = () => {
+    const next = !amend;
+    setAmend(next);
+    if (next && !commitMessage.trim() && lastCommitSubject) {
+      const full = lastCommitBody ? `${lastCommitSubject}\n\n${lastCommitBody}` : lastCommitSubject;
+      setCommitMessage(full);
+    }
+  };
+
+  const submit = async (push: boolean) => {
+    const trimmed = commitMessage.trim();
+    if (!trimmed) return;
+    const shouldStageAll = stageAllOnCommit && stagedCount === 0 && !amend;
+    const ok = await onCommit({
+      message: trimmed,
+      amend,
+      stageAll: shouldStageAll,
+      push,
+    });
+    if (ok) {
+      setCommitMessage("");
+      setAmend(false);
+    }
+  };
+
+  return (
+    <View style={[local.composer, { borderTopColor: colors.border, backgroundColor: colors.surface1 }]}>
+      <View style={[local.msgBox, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
+        <TextInput
+          accessibilityLabel="提交说明"
+          value={commitMessage}
+          onChangeText={setCommitMessage}
+          placeholder={amend ? "修订上次提交说明…" : "输入提交说明（首行标题，空行后可写详情）…"}
+          placeholderTextColor={colors.foregroundMuted}
+          multiline
+          maxLength={16384}
+          style={[local.msgInput, { color: colors.foreground }]}
+        />
+      </View>
+
+      <View style={local.composerOpts}>
+        <Chip
+          colors={colors}
+          label="Amend"
+          icon="History"
+          active={amend}
+          disabled={busy || unborn}
+          onPress={handleToggleAmend}
+        />
+        {stagedCount === 0 && hasStageable ? (
+          <Chip
+            colors={colors}
+            label="自动暂存全部"
+            icon="CheckCheck"
+            active={stageAllOnCommit}
+            disabled={busy}
+            onPress={() => setStageAllOnCommit((v) => !v)}
+          />
+        ) : null}
+      </View>
+
+      <View style={local.composerActions}>
+        <View style={local.commitPrimary}>
+          <Button
+            colors={colors}
+            primary
+            icon="GitCommitHorizontal"
+            label={amend ? "修订提交" : "提交"}
+            disabled={!canCommit}
+            onPress={() => void submit(false)}
+          />
+        </View>
+        {hasRemotes ? (
+          <Button
+            colors={colors}
+            icon="ArrowUp"
+            label="提交并推送"
+            disabled={!canCommit}
+            onPress={() => void submit(true)}
+          />
+        ) : null}
+      </View>
+    </View>
+  );
+});
 
 export interface DiscardTargetItem {
   path: string;
@@ -384,10 +512,23 @@ function SectionGroup({
   onResolveConflict(path: string, strategy: "ours" | "theirs" | "mark-resolved"): void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(MAX_VISIBLE_SECTION_ITEMS);
+
+  useEffect(() => {
+    if (files.length <= MAX_VISIBLE_SECTION_ITEMS && visibleLimit !== MAX_VISIBLE_SECTION_ITEMS) {
+      setVisibleLimit(MAX_VISIBLE_SECTION_ITEMS);
+    }
+  }, [files.length, visibleLimit]);
+
+  const visibleFiles = useMemo(
+    () => (files.length > visibleLimit ? files.slice(0, visibleLimit) : files),
+    [files, visibleLimit],
+  );
+  const hiddenCount = files.length - visibleFiles.length;
 
   const treeNodes = useMemo(
-    () => (grouped ? buildNestedTree(files, (f) => f.path, scope) : null),
-    [files, grouped, scope],
+    () => (grouped ? buildNestedTree(visibleFiles, (f) => f.path, scope) : null),
+    [visibleFiles, grouped, scope],
   );
 
   if (files.length === 0) return null;
@@ -432,8 +573,8 @@ function SectionGroup({
       </View>
 
       {!collapsed ? (
-        treeNodes ? (
-          <View style={local.groupList}>
+        <View style={local.groupList}>
+          {treeNodes ? (
             <NestedChangeNodes
               colors={colors}
               nodes={treeNodes}
@@ -451,10 +592,8 @@ function SectionGroup({
               onDiscard={onDiscard}
               onResolveConflict={onResolveConflict}
             />
-          </View>
-        ) : (
-          <View style={local.groupList}>
-            {files.map((file) => {
+          ) : (
+            visibleFiles.map((file) => {
               const key = changeKey(scope, file.path);
               return (
                 <FileRow
@@ -475,15 +614,25 @@ function SectionGroup({
                   onResolveConflict={(strategy) => onResolveConflict(file.path, strategy)}
                 />
               );
-            })}
-          </View>
-        )
+            })
+          )}
+          {hiddenCount > 0 ? (
+            <View style={local.moreRow}>
+              <Button
+                colors={colors}
+                small
+                label={`显示更多（还有 ${hiddenCount} 个文件）`}
+                onPress={() => setVisibleLimit((n) => n + MAX_VISIBLE_SECTION_ITEMS)}
+              />
+            </View>
+          ) : null}
+        </View>
       ) : null}
     </View>
   );
 }
 
-export function ChangesPane({
+export const ChangesPane = memo(function ChangesPane({
   colors,
   status,
   selected,
@@ -496,12 +645,6 @@ export function ChangesPane({
   onDiscard,
   onResolveConflict,
   onOperationAction,
-  commitMessage,
-  onChangeCommitMessage,
-  amend,
-  onToggleAmend,
-  stageAllOnCommit,
-  onToggleStageAllOnCommit,
   onCommit,
   onOpenStashModal,
 }: {
@@ -517,13 +660,7 @@ export function ChangesPane({
   onDiscard(items: DiscardTargetItem[]): void;
   onResolveConflict(path: string, strategy: "ours" | "theirs" | "mark-resolved"): void;
   onOperationAction(op: Exclude<OperationState, "none">, action: "continue" | "abort" | "skip"): void;
-  commitMessage: string;
-  onChangeCommitMessage(msg: string): void;
-  amend: boolean;
-  onToggleAmend(): void;
-  stageAllOnCommit: boolean;
-  onToggleStageAllOnCommit(): void;
-  onCommit(pushAfter: boolean): void;
+  onCommit(input: CommitSubmitInput): Promise<boolean>;
   onOpenStashModal(): void;
 }) {
   const [search, setSearch] = useState("");
@@ -533,12 +670,13 @@ export function ChangesPane({
 
   // Prune stale checked keys whenever status refreshes
   useEffect(() => {
-    const valid = new Set<string>();
-    for (const f of status.conflicted) valid.add(changeKey("conflicted", f.path));
-    for (const f of status.staged) valid.add(changeKey("staged", f.path));
-    for (const f of status.unstaged) valid.add(changeKey("unstaged", f.path));
-    for (const f of status.untracked) valid.add(changeKey("untracked", f.path));
     setCheckedKeys((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set<string>();
+      for (const f of status.conflicted) valid.add(changeKey("conflicted", f.path));
+      for (const f of status.staged) valid.add(changeKey("staged", f.path));
+      for (const f of status.unstaged) valid.add(changeKey("unstaged", f.path));
+      for (const f of status.untracked) valid.add(changeKey("untracked", f.path));
       let changed = false;
       const next = new Set<string>();
       for (const k of prev) {
@@ -550,23 +688,20 @@ export function ChangesPane({
   }, [status]);
 
   const q = search.trim().toLowerCase();
-  const filterFiles = (list: FileChange[]) =>
-    q ? list.filter((f) => f.path.toLowerCase().includes(q)) : list;
+  const filterFiles = useCallback(
+    (list: FileChange[]) => (q ? list.filter((f) => f.path.toLowerCase().includes(q)) : list),
+    [q],
+  );
 
-  const conflicted = useMemo(() => filterFiles(status.conflicted), [status.conflicted, q]);
-  const staged = useMemo(() => filterFiles(status.staged), [status.staged, q]);
-  const unstaged = useMemo(() => filterFiles(status.unstaged), [status.unstaged, q]);
-  const untracked = useMemo(() => filterFiles(status.untracked), [status.untracked, q]);
+  const conflicted = useMemo(() => filterFiles(status.conflicted), [status.conflicted, filterFiles]);
+  const staged = useMemo(() => filterFiles(status.staged), [status.staged, filterFiles]);
+  const unstaged = useMemo(() => filterFiles(status.unstaged), [status.unstaged, filterFiles]);
+  const untracked = useMemo(() => filterFiles(status.untracked), [status.untracked, filterFiles]);
 
   const totalCount =
     status.conflicted.length + status.staged.length + status.unstaged.length + status.untracked.length;
   const filteredCount = conflicted.length + staged.length + unstaged.length + untracked.length;
   const hasStageable = status.unstaged.length + status.untracked.length > 0;
-  const canCommit =
-    !busy &&
-    status.conflicted.length === 0 &&
-    commitMessage.trim().length > 0 &&
-    (amend || status.staged.length > 0 || (stageAllOnCommit && hasStageable));
 
   // Categorize currently checked items for batch toolbar
   const checkedSummary = useMemo(() => {
@@ -856,67 +991,22 @@ export function ChangesPane({
         )}
       </ScrollView>
 
-      {/* Sticky JetBrains-Style Commit Composer */}
-      <View style={[local.composer, { borderTopColor: colors.border, backgroundColor: colors.surface1 }]}>
-        <View style={[local.msgBox, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
-          <TextInput
-            accessibilityLabel="提交说明"
-            value={commitMessage}
-            onChangeText={onChangeCommitMessage}
-            placeholder={amend ? "修订上次提交说明…" : "输入提交说明（首行标题，空行后可写详情）…"}
-            placeholderTextColor={colors.foregroundMuted}
-            multiline
-            maxLength={16384}
-            style={[local.msgInput, { color: colors.foreground }]}
-          />
-        </View>
-
-        <View style={local.composerOpts}>
-          <Chip
-            colors={colors}
-            label="Amend"
-            icon="History"
-            active={amend}
-            disabled={busy || status.unborn}
-            onPress={onToggleAmend}
-          />
-          {status.staged.length === 0 && hasStageable ? (
-            <Chip
-              colors={colors}
-              label="自动暂存全部"
-              icon="CheckCheck"
-              active={stageAllOnCommit}
-              disabled={busy}
-              onPress={onToggleStageAllOnCommit}
-            />
-          ) : null}
-        </View>
-
-        <View style={local.composerActions}>
-          <View style={local.commitPrimary}>
-            <Button
-              colors={colors}
-              primary
-              icon="GitCommitHorizontal"
-              label={amend ? "修订提交" : "提交"}
-              disabled={!canCommit}
-              onPress={() => onCommit(false)}
-            />
-          </View>
-          {status.remotes.length > 0 ? (
-            <Button
-              colors={colors}
-              icon="ArrowUp"
-              label="提交并推送"
-              disabled={!canCommit}
-              onPress={() => onCommit(true)}
-            />
-          ) : null}
-        </View>
-      </View>
+      {/* Sticky JetBrains-Style Commit Composer (isolated state so typing never re-renders the panel) */}
+      <CommitComposer
+        colors={colors}
+        busy={busy}
+        unborn={status.unborn}
+        hasConflicted={status.conflicted.length > 0}
+        stagedCount={status.staged.length}
+        hasStageable={hasStageable}
+        hasRemotes={status.remotes.length > 0}
+        lastCommitSubject={status.lastCommitSubject}
+        lastCommitBody={status.lastCommitBody}
+        onCommit={onCommit}
+      />
     </View>
   );
-}
+});
 
 const local = StyleSheet.create({
   root: { flex: 1, minHeight: 0, minWidth: 0 },
@@ -946,6 +1036,7 @@ const local = StyleSheet.create({
   sectionToggle: { flexDirection: "row", alignItems: "center", gap: 4, flex: 1, minWidth: 0 },
   sectionTitle: { fontSize: 11.5, fontWeight: "700" },
   groupList: { gap: 1 },
+  moreRow: { paddingVertical: 6, alignItems: "center" },
   indentWrap: { position: "relative" },
   treeGuide: { position: "absolute", top: 0, bottom: 0, width: 1, opacity: 0.6 },
   checkBtn: { padding: 2, flexShrink: 0 },

@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { memo, useMemo, useState, type ReactNode } from "react";
 import { Platform, StyleSheet, Text, View } from "react-native";
 import { Icon, Loading, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import type { DiffResult } from "../shared/contracts";
@@ -116,7 +116,7 @@ function HunkHeaderBar({
   );
 }
 
-export function DiffViewer({
+export const DiffViewer = memo(function DiffViewer({
   colors,
   diff,
   loading,
@@ -438,7 +438,7 @@ export function DiffViewer({
       )}
     </View>
   );
-}
+});
 
 function SplitHunkBody({
   colors,

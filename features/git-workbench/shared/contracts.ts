@@ -78,6 +78,9 @@ export const branchListSchema = z.object({
   local: z.array(branchInfoSchema),
   remote: z.array(branchInfoSchema),
   tags: z.array(branchInfoSchema),
+  localTruncated: z.boolean().optional(),
+  remoteTruncated: z.boolean().optional(),
+  tagsTruncated: z.boolean().optional(),
 });
 export type BranchList = z.infer<typeof branchListSchema>;
 

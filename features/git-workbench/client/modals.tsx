@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { BranchInfo, BranchList } from "../shared/contracts";
@@ -54,7 +54,9 @@ function ModalField({
   );
 }
 
-export function GitModals({
+const MAX_QUICK_BRANCH_ROWS = 60;
+
+export const GitModals = memo(function GitModals({
   colors,
   modal,
   onClose,
@@ -102,6 +104,7 @@ export function GitModals({
   const [resetMode, setResetMode] = useState<"soft" | "mixed" | "hard">("mixed");
   const [selectedRemote, setSelectedRemote] = useState(remotes[0] ?? "origin");
   const [quickQuery, setQuickQuery] = useState("");
+  const [quickLimit, setQuickLimit] = useState(MAX_QUICK_BRANCH_ROWS);
 
   useEffect(() => {
     setSelectedRemote(remotes[0] ?? "origin");
@@ -135,8 +138,13 @@ export function GitModals({
       setFlag1(true);
     } else if (modal.kind === "quick-branch") {
       setQuickQuery("");
+      setQuickLimit(MAX_QUICK_BRANCH_ROWS);
     }
   }, [modal, remotes, branches, currentBranch]);
+
+  useEffect(() => {
+    setQuickLimit(MAX_QUICK_BRANCH_ROWS);
+  }, [quickQuery]);
 
   const quickMatches = useMemo(() => {
     if (modal.kind !== "quick-branch") return [];
@@ -145,12 +153,19 @@ export function GitModals({
     return q ? all.filter((b) => b.name.toLowerCase().includes(q)) : all;
   }, [modal.kind, quickQuery, branches]);
 
+  const visibleQuickMatches = useMemo(
+    () => (quickMatches.length > quickLimit ? quickMatches.slice(0, quickLimit) : quickMatches),
+    [quickMatches, quickLimit],
+  );
+  const hiddenQuickCount = quickMatches.length - visibleQuickMatches.length;
+
   const branchQuickPicks = useMemo(() => {
+    if (modal.kind !== "compare") return [];
     const names: string[] = [];
-    for (const b of branches?.local ?? []) names.push(b.name);
+    for (const b of (branches?.local ?? []).slice(0, 10)) names.push(b.name);
     for (const b of (branches?.remote ?? []).slice(0, 6)) names.push(b.name);
     return names.slice(0, 10);
-  }, [branches]);
+  }, [modal.kind, branches]);
 
   return (
     <>
@@ -588,7 +603,7 @@ export function GitModals({
             />
           </View>
           <View style={local.quickList}>
-            {quickMatches.map((b) => (
+            {visibleQuickMatches.map((b) => (
               <Pressable
                 key={b.fullName}
                 accessibilityRole="button"
@@ -613,13 +628,23 @@ export function GitModals({
                 {b.current ? <Badge colors={colors} tone="accent">当前</Badge> : <Caption colors={colors}>检出</Caption>}
               </Pressable>
             ))}
+            {hiddenQuickCount > 0 ? (
+              <View style={local.quickMore}>
+                <Button
+                  colors={colors}
+                  small
+                  label={`显示更多（还有 ${hiddenQuickCount} 个分支）`}
+                  onPress={() => setQuickLimit((n) => n + MAX_QUICK_BRANCH_ROWS)}
+                />
+              </View>
+            ) : null}
             {quickMatches.length === 0 ? <Caption colors={colors}>没有匹配的分支。</Caption> : null}
           </View>
         </Modal.Content>
       </Modal>
     </>
   );
-}
+});
 
 const local = StyleSheet.create({
   field: { gap: 6 },
@@ -631,6 +656,7 @@ const local = StyleSheet.create({
   quickContent: { padding: 16, gap: 10 },
   quickTop: { flexDirection: "row", alignItems: "center", gap: 8 },
   quickList: { gap: 6 },
+  quickMore: { paddingTop: 4, alignItems: "center" },
   quickRow: {
     flexDirection: "row",
     alignItems: "center",
