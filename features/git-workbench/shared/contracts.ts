@@ -352,6 +352,7 @@ export const commitRpc = defineRpc({
     amend: z.boolean().optional(),
     stageAll: z.boolean().optional(),
     push: z.boolean().optional(),
+    noVerify: z.boolean().optional(),
   }),
   output: commitResultSchema,
 });
@@ -372,6 +373,7 @@ export const pullRpc = defineRpc({
     workspaceId,
     remote: refName.optional(),
     rebase: z.boolean().optional(),
+    noVerify: z.boolean().optional(),
   }),
   output: actionMessageSchema,
 });
@@ -384,6 +386,7 @@ export const pushRpc = defineRpc({
     branch: refName.optional(),
     setUpstream: z.boolean().optional(),
     forceWithLease: z.boolean().optional(),
+    noVerify: z.boolean().optional(),
   }),
   output: actionMessageSchema,
 });
@@ -395,6 +398,7 @@ export const checkoutRpc = defineRpc({
     ref: refName,
     createBranch: refName.optional(),
     trackRemote: z.boolean().optional(),
+    noVerify: z.boolean().optional(),
   }),
   output: actionMessageSchema,
 });
@@ -406,6 +410,7 @@ export const createBranchRpc = defineRpc({
     name: refName,
     startPoint: refName.optional(),
     checkout: z.boolean().optional(),
+    noVerify: z.boolean().optional(),
   }),
   output: actionMessageSchema,
 });
@@ -436,6 +441,7 @@ export const mergeRpc = defineRpc({
     workspaceId,
     sourceRef: refName.optional(),
     noFastForward: z.boolean().optional(),
+    noVerify: z.boolean().optional(),
     action: z.enum(["start", "continue", "abort"]).optional(),
   }),
   output: actionMessageSchema,
@@ -446,6 +452,7 @@ export const rebaseRpc = defineRpc({
   input: z.object({
     workspaceId,
     ontoRef: refName.optional(),
+    noVerify: z.boolean().optional(),
     action: z.enum(["start", "continue", "abort", "skip"]).optional(),
   }),
   output: actionMessageSchema,
@@ -456,6 +463,7 @@ export const cherryPickRpc = defineRpc({
   input: z.object({
     workspaceId,
     hash: refName.optional(),
+    noVerify: z.boolean().optional(),
     action: z.enum(["start", "continue", "abort"]).optional(),
   }),
   output: actionMessageSchema,
@@ -466,6 +474,7 @@ export const revertCommitRpc = defineRpc({
   input: z.object({
     workspaceId,
     hash: refName.optional(),
+    noVerify: z.boolean().optional(),
     action: z.enum(["start", "continue", "abort"]).optional(),
   }),
   output: actionMessageSchema,

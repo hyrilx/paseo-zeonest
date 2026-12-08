@@ -276,3 +276,65 @@ test("buildNestedTree compacts single-child folder chains by default and preserv
   assert.equal(branchTree[2]!.kind, "leaf");
   assert.equal(branchTree[2]!.name, "main");
 });
+
+test("computeCommitGraph frees lanes for external/filtered parents and reports true parallel laneCount", () => {
+  // 25 filtered commits whose parents are not in the visible window -> must stay 1 lane wide
+  const filteredCommits: CommitItem[] = Array.from({ length: 25 }, (_, i) => ({
+    hash: `match-${i}`,
+    shortHash: `m${i}`,
+    parents: [`outside-parent-${i}`],
+    authorName: "Alice",
+    authorEmail: "alice@example.com",
+    authorDate: 10000 - i * 10,
+    subject: `perf: filtered match #${i}`,
+    body: "",
+    refs: [],
+  }));
+  const filteredGraph = computeCommitGraph(filteredCommits);
+  assert.equal(filteredGraph[0]!.laneCount, 1);
+  for (const row of filteredGraph) {
+    assert.equal(row.lane, 0);
+    assert.equal(row.outgoingLanes.length, 0);
+    assert.equal(row.hasExternalParent, true);
+  }
+
+  // 15 genuinely parallel active branches all converging onto a shared base commit inside the window
+  const parallelCommits: CommitItem[] = [
+    ...Array.from({ length: 15 }, (_, i) => ({
+      hash: `tip-${i}`,
+      shortHash: `t${i}`,
+      parents: [`mid-${i}`],
+      authorName: "Dev",
+      authorEmail: "dev@example.com",
+      authorDate: 5000 - i,
+      subject: `feat: branch ${i}`,
+      body: "",
+      refs: [{ name: `feat/b-${i}`, kind: "local" as const }],
+    })),
+    ...Array.from({ length: 15 }, (_, i) => ({
+      hash: `mid-${i}`,
+      shortHash: `d${i}`,
+      parents: ["base"],
+      authorName: "Dev",
+      authorEmail: "dev@example.com",
+      authorDate: 4000 - i,
+      subject: `feat: branch ${i} base`,
+      body: "",
+      refs: [],
+    })),
+    {
+      hash: "base",
+      shortHash: "base",
+      parents: [],
+      authorName: "Dev",
+      authorEmail: "dev@example.com",
+      authorDate: 1000,
+      subject: "chore: root",
+      body: "",
+      refs: [{ name: "main", kind: "head" }],
+    },
+  ];
+  const parallelGraph = computeCommitGraph(parallelCommits);
+  assert.equal(parallelGraph[0]!.laneCount, 15);
+  assert.equal(parallelGraph.at(-1)!.lane, 0);
+});

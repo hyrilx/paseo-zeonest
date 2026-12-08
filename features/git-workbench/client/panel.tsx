@@ -33,7 +33,7 @@ import { CommitInspector, CompareInspector, StashInspector } from "./commit-insp
 import { DiffViewer, type DiffViewMode } from "./diff-viewer.tsx";
 import { GitModals, type ModalState } from "./modals.tsx";
 import { StashesPane } from "./stashes-pane.tsx";
-import { Badge, Button, Caption, Notice, PaneHead, ResizeHandle, Tab, Tabs, VerticalResizeHandle, clampNumber, errorMessage, uiStyles } from "./ui.tsx";
+import { Badge, Button, Caption, Chip, Notice, PaneHead, ResizeHandle, Tab, Tabs, VerticalResizeHandle, clampNumber, errorMessage, uiStyles } from "./ui.tsx";
 
 export const gitPanelParams = z.object({
   tab: z.enum(["changes", "branches", "stashes"]).optional(),
@@ -201,6 +201,8 @@ function GitWorkbench({
   const [modal, setModal] = useState<ModalState>({ kind: "none" });
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [skipHooks, setSkipHooks] = useState(false);
+  const toggleSkipHooks = useCallback(() => setSkipHooks((v) => !v), []);
 
   // Main inspector payloads
   const [workingDiff, setWorkingDiff] = useState<DiffResult>();
@@ -701,6 +703,7 @@ function GitWorkbench({
 
   const handleCheckoutBranch = useCallback(
     (branch: BranchInfo) => {
+      const noVerify = skipHooks || undefined;
       void runMutation(
         async () => {
           if (branch.kind === "remote") {
@@ -708,31 +711,32 @@ function GitWorkbench({
             const localName = slash > 0 ? branch.name.slice(slash + 1) : branch.name;
             const alreadyExists = branches?.local.some((b) => b.name === localName);
             if (alreadyExists) {
-              return runCheckout({ workspaceId, ref: localName });
+              return runCheckout({ workspaceId, ref: localName, noVerify });
             }
-            return runCheckout({ workspaceId, ref: branch.name, createBranch: localName, trackRemote: true });
+            return runCheckout({ workspaceId, ref: branch.name, createBranch: localName, trackRemote: true, noVerify });
           }
-          return runCheckout({ workspaceId, ref: branch.name });
+          return runCheckout({ workspaceId, ref: branch.name, noVerify });
         },
         { closeModal: true, scope: "all" },
       );
     },
-    [runMutation, branches?.local, runCheckout, workspaceId],
+    [runMutation, branches?.local, runCheckout, workspaceId, skipHooks],
   );
 
   const handleOperationAction = useCallback(
     (op: Exclude<OperationState, "none">, action: "continue" | "abort" | "skip") => {
+      const noVerify = skipHooks || undefined;
       void runMutation(
         async () => {
-          if (op === "merging") return runMerge({ workspaceId, action: action === "skip" ? "abort" : action });
-          if (op === "rebasing") return runRebase({ workspaceId, action });
-          if (op === "cherry-picking") return runCherryPick({ workspaceId, action: action === "skip" ? "abort" : action });
-          return runRevertCommit({ workspaceId, action: action === "skip" ? "abort" : action });
+          if (op === "merging") return runMerge({ workspaceId, action: action === "skip" ? "abort" : action, noVerify });
+          if (op === "rebasing") return runRebase({ workspaceId, action, noVerify });
+          if (op === "cherry-picking") return runCherryPick({ workspaceId, action: action === "skip" ? "abort" : action, noVerify });
+          return runRevertCommit({ workspaceId, action: action === "skip" ? "abort" : action, noVerify });
         },
         { scope: "all" },
       );
     },
-    [runMutation, runMerge, runRebase, runCherryPick, runRevertCommit, workspaceId],
+    [runMutation, runMerge, runRebase, runCherryPick, runRevertCommit, workspaceId, skipHooks],
   );
 
   const handleCommit = useCallback(
@@ -745,6 +749,7 @@ function GitWorkbench({
             amend: input.amend,
             stageAll: input.stageAll,
             push: input.push,
+            noVerify: input.noVerify || undefined,
           });
           if (input.push && res.pushed === false) {
             return { message: `${res.message}：${res.pushMessage ?? ""}`, conflicted: true };
@@ -902,6 +907,29 @@ function GitWorkbench({
         </View>
 
         <View style={uiStyles.actions}>
+          {tight ? (
+            <Button
+              colors={colors}
+              small
+              icon="ShieldOff"
+              iconOnly
+              label={skipHooks ? "已开启：操作时跳过 Git Hook" : "操作时跳过 Git Hook"}
+              warning={skipHooks}
+              active={skipHooks}
+              disabled={busy || !status?.isGitRepo}
+              onPress={toggleSkipHooks}
+            />
+          ) : (
+            <Chip
+              colors={colors}
+              label="跳过 Hook"
+              icon="ShieldOff"
+              tone="warning"
+              active={skipHooks}
+              disabled={busy || !status?.isGitRepo}
+              onPress={toggleSkipHooks}
+            />
+          )}
           <Button
             colors={colors}
             small
@@ -1030,6 +1058,8 @@ function GitWorkbench({
               onDiscard={handleOpenDiscardModal}
               onResolveConflict={handleResolveConflict}
               onOperationAction={handleOperationAction}
+              skipHooks={skipHooks}
+              onToggleSkipHooks={toggleSkipHooks}
               onCommit={handleCommit}
               onOpenStashModal={handleOpenStashModal}
             />
@@ -1043,7 +1073,9 @@ function GitWorkbench({
               onNewBranch={() => setModal({ kind: "new-branch" })}
               onCheckout={handleCheckoutBranch}
               onMerge={(b) => setModal({ kind: "merge", sourceRef: b.name })}
-              onRebase={(b) => void runMutation(() => runRebase({ workspaceId, ontoRef: b.name, action: "start" }))}
+              onRebase={(b) =>
+                void runMutation(() => runRebase({ workspaceId, ontoRef: b.name, action: "start", noVerify: skipHooks || undefined }))
+              }
               onCompare={(b) => {
                 setMainMode({ kind: "compare", baseRef: b.name, targetRef: status?.branch ?? "HEAD" });
                 if (compact) setCompactArea("diff");
@@ -1117,10 +1149,16 @@ function GitWorkbench({
               onToggleIgnoreWhitespace={() => setIgnoreWhitespace((v) => !v)}
               busy={busy}
               onClose={() => setMainMode({ kind: "working" })}
-              onCheckout={(hash) => void runMutation(() => runCheckout({ workspaceId, ref: hash }))}
+              onCheckout={(hash) =>
+                void runMutation(() => runCheckout({ workspaceId, ref: hash, noVerify: skipHooks || undefined }))
+              }
               onNewBranch={(hash) => setModal({ kind: "new-branch", startPoint: hash })}
-              onCherryPick={(hash) => void runMutation(() => runCherryPick({ workspaceId, hash, action: "start" }))}
-              onRevert={(hash) => void runMutation(() => runRevertCommit({ workspaceId, hash, action: "start" }))}
+              onCherryPick={(hash) =>
+                void runMutation(() => runCherryPick({ workspaceId, hash, action: "start", noVerify: skipHooks || undefined }))
+              }
+              onRevert={(hash) =>
+                void runMutation(() => runRevertCommit({ workspaceId, hash, action: "start", noVerify: skipHooks || undefined }))
+              }
               onReset={(hash) => setModal({ kind: "reset", ref: hash, label: commitDetail?.commit.shortHash ?? hash.slice(0, 8) })}
               onCompareWithHead={(hash) => setMainMode({ kind: "compare", baseRef: hash, targetRef: "HEAD" })}
               onOpenFile={openFileInPaseo}
@@ -1268,8 +1306,12 @@ function GitWorkbench({
         currentBranch={status?.branch}
         remotes={status?.remotes ?? []}
         branches={branches}
+        skipHooks={skipHooks}
         onCreateBranch={(name, startPoint, checkout) =>
-          void runMutation(() => runCreateBranch({ workspaceId, name, startPoint, checkout }), { closeModal: true, scope: "all" })
+          void runMutation(
+            () => runCreateBranch({ workspaceId, name, startPoint, checkout, noVerify: skipHooks || undefined }),
+            { closeModal: true, scope: "all" },
+          )
         }
         onRenameBranch={(oldName, newName) =>
           void runMutation(() => runRenameBranch({ workspaceId, oldName, newName }), { closeModal: true, scope: "all" })
@@ -1284,13 +1326,42 @@ function GitWorkbench({
           void runMutation(() => runReset({ workspaceId, ref, mode }), { closeModal: true, scope: "all" })
         }
         onPush={(opts) =>
-          void runMutation(() => runPush({ workspaceId, ...opts }), { closeModal: true, scope: "all" })
+          void runMutation(
+            () =>
+              runPush({
+                workspaceId,
+                remote: opts.remote,
+                setUpstream: opts.setUpstream,
+                forceWithLease: opts.forceWithLease,
+                noVerify: opts.noVerify || undefined,
+              }),
+            { closeModal: true, scope: "all" },
+          )
         }
         onPull={(opts) =>
-          void runMutation(() => runPull({ workspaceId, ...opts }), { closeModal: true, scope: "all" })
+          void runMutation(
+            () =>
+              runPull({
+                workspaceId,
+                remote: opts.remote,
+                rebase: opts.rebase,
+                noVerify: opts.noVerify || undefined,
+              }),
+            { closeModal: true, scope: "all" },
+          )
         }
-        onMerge={(sourceRef, noFastForward) =>
-          void runMutation(() => runMerge({ workspaceId, sourceRef, noFastForward, action: "start" }), { closeModal: true, scope: "all" })
+        onMerge={(sourceRef, noFastForward, noVerify) =>
+          void runMutation(
+            () =>
+              runMerge({
+                workspaceId,
+                sourceRef,
+                noFastForward,
+                noVerify: noVerify || undefined,
+                action: "start",
+              }),
+            { closeModal: true, scope: "all" },
+          )
         }
         onCompare={(baseRef, targetRef) => {
           setMainMode({ kind: "compare", baseRef, targetRef });

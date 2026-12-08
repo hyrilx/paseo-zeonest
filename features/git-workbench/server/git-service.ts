@@ -55,6 +55,11 @@ const MAX_HEAD_COMMIT_CACHE = 64;
 const MAX_COMMIT_DETAIL_CACHE = 32;
 const FS_WATCH_DEBOUNCE_MS = 500;
 const POST_MUTATION_FS_SUPPRESS_MS = 950;
+const NULL_HOOKS_PATH = process.platform === "win32" ? "NUL" : "/dev/null";
+
+function withSkipHooks(args: string[], noVerify?: boolean): string[] {
+  return noVerify ? ["-c", `core.hooksPath=${NULL_HOOKS_PATH}`, ...args] : args;
+}
 
 function quoteArg(arg: string): string {
   if (/^[A-Za-z0-9._/:=@+-]+$/u.test(arg)) return arg;
@@ -1031,7 +1036,7 @@ export class GitService {
 
   async commit(
     workspaceDir: string,
-    opts: { message: string; amend?: boolean; stageAll?: boolean; push?: boolean },
+    opts: { message: string; amend?: boolean; stageAll?: boolean; push?: boolean; noVerify?: boolean },
   ): Promise<CommitResult> {
     const ctx = await this.requireRepo(workspaceDir);
     const message = opts.message.trim();
@@ -1043,7 +1048,8 @@ export class GitService {
 
     const args = ["commit", "-m", message];
     if (opts.amend) args.push("--amend");
-    await this.execTracked(workspaceDir, ctx.repoRoot, args);
+    if (opts.noVerify) args.push("--no-verify");
+    await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify));
 
     const hashRes = await runGit(ctx.repoRoot, ["rev-parse", "--short", "HEAD"], { readonly: true });
     const hash = hashRes.stdout.trim();
@@ -1054,7 +1060,7 @@ export class GitService {
     }
 
     try {
-      const pushRes = await this.push(workspaceDir, {});
+      const pushRes = await this.push(workspaceDir, { noVerify: opts.noVerify });
       return {
         hash,
         message: opts.amend ? `已修订提交 ${hash} 并推送` : `已提交 ${hash} 并推送`,
@@ -1082,12 +1088,15 @@ export class GitService {
     return { message: opts.remote ? `已获取远端 ${opts.remote}` : "已获取所有远端更新" };
   }
 
-  async pull(workspaceDir: string, opts: { remote?: string; rebase?: boolean } = {}): Promise<ActionMessage> {
+  async pull(workspaceDir: string, opts: { remote?: string; rebase?: boolean; noVerify?: boolean } = {}): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const args = ["pull"];
     if (opts.rebase) args.push("--rebase");
     if (opts.remote) args.push(validateRefName(opts.remote));
-    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { timeoutMs: 60_000, allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), {
+      timeoutMs: 60_000,
+      allowNonZero: true,
+    });
     this.notifyNow(workspaceDir, "pull");
     if (res.code !== 0) {
       const op = this.detectOperationState(ctx.gitDir);
@@ -1102,7 +1111,7 @@ export class GitService {
 
   async push(
     workspaceDir: string,
-    opts: { remote?: string; branch?: string; setUpstream?: boolean; forceWithLease?: boolean } = {},
+    opts: { remote?: string; branch?: string; setUpstream?: boolean; forceWithLease?: boolean; noVerify?: boolean } = {},
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const status = await this.status(workspaceDir);
@@ -1110,6 +1119,7 @@ export class GitService {
     const branch = opts.branch ? validateRefName(opts.branch) : status.branch;
     const args = ["push"];
     if (opts.forceWithLease) args.push("--force-with-lease");
+    if (opts.noVerify) args.push("--no-verify");
 
     if (opts.setUpstream || (!status.upstream && remote && branch)) {
       if (!remote || !branch) throw new Error("无法确定推送远端或分支");
@@ -1118,7 +1128,7 @@ export class GitService {
       args.push(remote, branch);
     }
 
-    await this.execTracked(workspaceDir, ctx.repoRoot, args, { timeoutMs: 60_000 });
+    await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), { timeoutMs: 60_000 });
     this.notifyNow(workspaceDir, "push");
     return {
       message: opts.forceWithLease
@@ -1129,7 +1139,7 @@ export class GitService {
 
   async checkout(
     workspaceDir: string,
-    opts: { ref: string; createBranch?: string; trackRemote?: boolean },
+    opts: { ref: string; createBranch?: string; trackRemote?: boolean; noVerify?: boolean },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const ref = validateRefName(opts.ref);
@@ -1143,7 +1153,7 @@ export class GitService {
     } else {
       args.push(ref);
     }
-    await this.execTracked(workspaceDir, ctx.repoRoot, args);
+    await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify));
     this.notifyNow(workspaceDir, "checkout");
     return {
       message: opts.createBranch ? `已创建并切换到分支 ${opts.createBranch}` : `已检出 ${ref}`,
@@ -1152,7 +1162,7 @@ export class GitService {
 
   async createBranch(
     workspaceDir: string,
-    opts: { name: string; startPoint?: string; checkout?: boolean },
+    opts: { name: string; startPoint?: string; checkout?: boolean; noVerify?: boolean },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const name = validateNewBranchName(opts.name);
@@ -1160,7 +1170,7 @@ export class GitService {
     if (opts.checkout !== false) {
       const args = ["checkout", "-b", name];
       if (startPoint) args.push(startPoint);
-      await this.execTracked(workspaceDir, ctx.repoRoot, args);
+      await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify));
       this.notifyNow(workspaceDir, "branch-create");
       return { message: `已创建并切换到分支 ${name}` };
     }
@@ -1190,7 +1200,7 @@ export class GitService {
 
   async merge(
     workspaceDir: string,
-    opts: { sourceRef?: string; noFastForward?: boolean; action?: "start" | "continue" | "abort" },
+    opts: { sourceRef?: string; noFastForward?: boolean; noVerify?: boolean; action?: "start" | "continue" | "abort" },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
@@ -1200,7 +1210,9 @@ export class GitService {
       return { message: "已中止合并" };
     }
     if (action === "continue") {
-      await this.execTracked(workspaceDir, ctx.repoRoot, ["commit", "--no-edit"]);
+      const contArgs = ["commit", "--no-edit"];
+      if (opts.noVerify) contArgs.push("--no-verify");
+      await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(contArgs, opts.noVerify));
       this.notifyNow(workspaceDir, "merge-continue");
       return { message: "已完成合并提交" };
     }
@@ -1208,8 +1220,9 @@ export class GitService {
     const sourceRef = validateRefName(opts.sourceRef);
     const args = ["merge"];
     if (opts.noFastForward) args.push("--no-ff");
+    if (opts.noVerify) args.push("--no-verify");
     args.push(sourceRef);
-    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), { allowNonZero: true });
     this.notifyNow(workspaceDir, "merge");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "merging") {
@@ -1222,7 +1235,7 @@ export class GitService {
 
   async rebase(
     workspaceDir: string,
-    opts: { ontoRef?: string; action?: "start" | "continue" | "abort" | "skip" },
+    opts: { ontoRef?: string; noVerify?: boolean; action?: "start" | "continue" | "abort" | "skip" },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
@@ -1241,7 +1254,7 @@ export class GitService {
               return ["rebase", validateRefName(opts.ontoRef)];
             })();
 
-    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), { allowNonZero: true });
     this.notifyNow(workspaceDir, "rebase");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "rebasing") {
@@ -1256,7 +1269,7 @@ export class GitService {
 
   async cherryPick(
     workspaceDir: string,
-    opts: { hash?: string; action?: "start" | "continue" | "abort" },
+    opts: { hash?: string; noVerify?: boolean; action?: "start" | "continue" | "abort" },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
@@ -1273,7 +1286,7 @@ export class GitService {
             return ["cherry-pick", validateRefName(opts.hash)];
           })();
 
-    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), { allowNonZero: true });
     this.notifyNow(workspaceDir, "cherry-pick");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "cherry-picking") {
@@ -1286,7 +1299,7 @@ export class GitService {
 
   async revertCommit(
     workspaceDir: string,
-    opts: { hash?: string; action?: "start" | "continue" | "abort" },
+    opts: { hash?: string; noVerify?: boolean; action?: "start" | "continue" | "abort" },
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
@@ -1303,7 +1316,7 @@ export class GitService {
             return ["revert", "--no-edit", validateRefName(opts.hash)];
           })();
 
-    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, withSkipHooks(args, opts.noVerify), { allowNonZero: true });
     this.notifyNow(workspaceDir, "revert");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "reverting") {

@@ -17,6 +17,7 @@ export interface CommitSubmitInput {
   amend: boolean;
   stageAll: boolean;
   push: boolean;
+  noVerify: boolean;
 }
 
 const MAX_VISIBLE_SECTION_ITEMS = 120;
@@ -31,6 +32,8 @@ const CommitComposer = memo(function CommitComposer({
   hasRemotes,
   lastCommitSubject,
   lastCommitBody,
+  skipHooks,
+  onToggleSkipHooks,
   onCommit,
 }: {
   colors: Colors;
@@ -42,6 +45,8 @@ const CommitComposer = memo(function CommitComposer({
   hasRemotes: boolean;
   lastCommitSubject?: string;
   lastCommitBody?: string;
+  skipHooks: boolean;
+  onToggleSkipHooks(): void;
   onCommit(input: CommitSubmitInput): Promise<boolean>;
 }) {
   const [commitMessage, setCommitMessage] = useState("");
@@ -72,6 +77,7 @@ const CommitComposer = memo(function CommitComposer({
       amend,
       stageAll: shouldStageAll,
       push,
+      noVerify: skipHooks,
     });
     if (ok) {
       setCommitMessage("");
@@ -113,6 +119,15 @@ const CommitComposer = memo(function CommitComposer({
             onPress={() => setStageAllOnCommit((v) => !v)}
           />
         ) : null}
+        <Chip
+          colors={colors}
+          label="跳过 Hook"
+          icon="ShieldOff"
+          tone="warning"
+          active={skipHooks}
+          disabled={busy}
+          onPress={onToggleSkipHooks}
+        />
       </View>
 
       <View style={local.composerActions}>
@@ -645,6 +660,8 @@ export const ChangesPane = memo(function ChangesPane({
   onDiscard,
   onResolveConflict,
   onOperationAction,
+  skipHooks,
+  onToggleSkipHooks,
   onCommit,
   onOpenStashModal,
 }: {
@@ -660,6 +677,8 @@ export const ChangesPane = memo(function ChangesPane({
   onDiscard(items: DiscardTargetItem[]): void;
   onResolveConflict(path: string, strategy: "ours" | "theirs" | "mark-resolved"): void;
   onOperationAction(op: Exclude<OperationState, "none">, action: "continue" | "abort" | "skip"): void;
+  skipHooks: boolean;
+  onToggleSkipHooks(): void;
   onCommit(input: CommitSubmitInput): Promise<boolean>;
   onOpenStashModal(): void;
 }) {
@@ -1002,6 +1021,8 @@ export const ChangesPane = memo(function ChangesPane({
         hasRemotes={status.remotes.length > 0}
         lastCommitSubject={status.lastCommitSubject}
         lastCommitBody={status.lastCommitBody}
+        skipHooks={skipHooks}
+        onToggleSkipHooks={onToggleSkipHooks}
         onCommit={onCommit}
       />
     </View>

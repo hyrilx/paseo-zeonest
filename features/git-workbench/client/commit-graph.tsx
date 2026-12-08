@@ -18,9 +18,19 @@ export interface LogFilters {
   firstParent: boolean;
 }
 
-const LANE_WIDTH = 14;
 const ROW_HEIGHT = 30;
 const NODE_RADIUS = 4;
+const MAX_VISIBLE_LANES_WIDE = 10;
+const MAX_VISIBLE_LANES_COMPACT = 5;
+
+function computeGraphMetrics(rawLaneCount: number, compact: boolean) {
+  const maxVisibleLanes = compact ? MAX_VISIBLE_LANES_COMPACT : MAX_VISIBLE_LANES_WIDE;
+  const visibleLanes = Math.max(1, Math.min(rawLaneCount, maxVisibleLanes));
+  const laneWidth = visibleLanes <= 6 ? 14 : visibleLanes <= 8 ? 12 : 10;
+  const overflowed = rawLaneCount > maxVisibleLanes;
+  const width = Math.max(24, visibleLanes * laneWidth + (overflowed ? 10 : 6));
+  return { maxVisibleLanes, laneWidth, width, overflowed };
+}
 
 // Curated high-contrast branch lane palette (no violet/lavender)
 function laneColor(colors: Colors, index: number): string {
@@ -40,18 +50,54 @@ const GraphCell = memo(function GraphCell({
   colors,
   layout,
   width,
+  laneWidth,
+  maxVisibleLanes,
+  overflowed,
 }: {
   colors: Colors;
   layout: GraphRowLayout;
   width: number;
+  laneWidth: number;
+  maxVisibleLanes: number;
+  overflowed: boolean;
 }) {
-  const cx = (lane: number) => lane * LANE_WIDTH + LANE_WIDTH / 2;
+  const clampLane = (lane: number) => Math.min(lane, maxVisibleLanes - 1);
+  const cx = (lane: number) => clampLane(lane) * laneWidth + laneWidth / 2;
   const midY = ROW_HEIGHT / 2;
   const nodeColor = laneColor(colors, layout.colorIndex);
+  const clampedNodeLane = clampLane(layout.lane);
+  const nodeOverflowed = layout.lane >= maxVisibleLanes;
+  const hasContinuingOwnRail = layout.outgoingLanes.some((l) => l.lane === layout.lane);
+
+  // Deduplicate rails that collapse onto the rightmost overflow rail
+  const seenIn = new Set<number>();
+  const visibleIn: Array<{ lane: number; colorIndex: number }> = [];
+  for (const l of layout.incomingLanes) {
+    const mapped = clampLane(l.lane);
+    if (seenIn.has(mapped)) continue;
+    seenIn.add(mapped);
+    visibleIn.push({ lane: mapped, colorIndex: l.colorIndex });
+  }
+
+  const seenOut = new Set<number>();
+  const visibleOut: Array<{ lane: number; colorIndex: number }> = [];
+  for (const l of layout.outgoingLanes) {
+    const mapped = clampLane(l.lane);
+    if (seenOut.has(mapped)) continue;
+    seenOut.add(mapped);
+    visibleOut.push({ lane: mapped, colorIndex: l.colorIndex });
+  }
 
   return (
-    <View style={[local.graphCell, { width, height: ROW_HEIGHT }]} pointerEvents="none">
-      {layout.incomingLanes.map((l) => (
+    <View
+      style={[
+        local.graphCell,
+        { width, height: ROW_HEIGHT },
+        overflowed && { borderRightWidth: 1, borderRightColor: colors.border },
+      ]}
+      pointerEvents="none"
+    >
+      {visibleIn.map((l) => (
         <View
           key={`in-${l.lane}`}
           style={{
@@ -66,7 +112,7 @@ const GraphCell = memo(function GraphCell({
         />
       ))}
 
-      {layout.outgoingLanes.map((l) => (
+      {visibleOut.map((l) => (
         <View
           key={`out-${l.lane}`}
           style={{
@@ -81,10 +127,26 @@ const GraphCell = memo(function GraphCell({
         />
       ))}
 
+      {layout.hasExternalParent && !hasContinuingOwnRail ? (
+        <View
+          style={{
+            position: "absolute",
+            left: cx(clampedNodeLane) - 1,
+            top: midY + NODE_RADIUS,
+            width: 2,
+            height: 7,
+            backgroundColor: nodeColor,
+            opacity: 0.35,
+          }}
+        />
+      ) : null}
+
       {layout.edges.map((edge, idx) => {
-        if (edge.fromLane === edge.toLane) return null;
-        const leftX = Math.min(cx(edge.fromLane), cx(edge.toLane));
-        const rightX = Math.max(cx(edge.fromLane), cx(edge.toLane));
+        const from = clampLane(edge.fromLane);
+        const to = clampLane(edge.toLane);
+        if (from === to) return null;
+        const leftX = Math.min(cx(from), cx(to));
+        const rightX = Math.max(cx(from), cx(to));
         const edgeColor = laneColor(colors, edge.colorIndex);
         const y = edge.kind === "branch-in" ? midY - 1 : midY;
         return (
@@ -106,13 +168,13 @@ const GraphCell = memo(function GraphCell({
       <View
         style={{
           position: "absolute",
-          left: cx(layout.lane) - (layout.isHead ? NODE_RADIUS + 2 : NODE_RADIUS),
+          left: cx(clampedNodeLane) - (layout.isHead ? NODE_RADIUS + 2 : NODE_RADIUS),
           top: midY - (layout.isHead ? NODE_RADIUS + 2 : NODE_RADIUS),
           width: (layout.isHead ? NODE_RADIUS + 2 : NODE_RADIUS) * 2,
           height: (layout.isHead ? NODE_RADIUS + 2 : NODE_RADIUS) * 2,
           borderRadius: NODE_RADIUS + 3,
-          backgroundColor: layout.isMerge ? colors.surface0 : nodeColor,
-          borderWidth: layout.isHead || layout.isMerge ? 2 : 0,
+          backgroundColor: layout.isMerge || nodeOverflowed ? colors.surface0 : nodeColor,
+          borderWidth: layout.isHead || layout.isMerge || nodeOverflowed ? 2 : 0,
           borderColor: layout.isHead ? colors.foreground : nodeColor,
         }}
       />
@@ -247,10 +309,10 @@ export const CommitGraphDock = memo(function CommitGraphDock({
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   const graphLayouts = useMemo(() => computeCommitGraph(commits), [commits]);
-  const graphWidth = useMemo(() => {
-    const lanes = graphLayouts[0]?.laneCount ?? 1;
-    return Math.max(24, lanes * LANE_WIDTH + 6);
-  }, [graphLayouts]);
+  const graphMetrics = useMemo(
+    () => computeGraphMetrics(graphLayouts[0]?.laneCount ?? 1, compact),
+    [graphLayouts, compact],
+  );
 
   const activeAdvancedCount =
     (filters.branch ? 1 : 0) +
@@ -484,7 +546,14 @@ export const CommitGraphDock = memo(function CommitGraphDock({
                         <View pointerEvents="none" style={[local.selectedBar, { backgroundColor: colors.accent }]} />
                       ) : null}
 
-                      <GraphCell colors={colors} layout={rowLayout} width={graphWidth} />
+                      <GraphCell
+                        colors={colors}
+                        layout={rowLayout}
+                        width={graphMetrics.width}
+                        laneWidth={graphMetrics.laneWidth}
+                        maxVisibleLanes={graphMetrics.maxVisibleLanes}
+                        overflowed={graphMetrics.overflowed}
+                      />
 
                       <View style={local.subjectCol}>
                         {commit.refs.slice(0, 3).map((ref) => (
@@ -578,7 +647,7 @@ const local = StyleSheet.create({
     position: "relative",
   },
   selectedBar: { position: "absolute", left: 0, top: 0, bottom: 0, width: 3 },
-  graphCell: { position: "relative", flexShrink: 0 },
+  graphCell: { position: "relative", flexShrink: 0, overflow: "hidden" },
   subjectCol: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 5, overflow: "hidden" },
   subject: { flex: 1, minWidth: 0, fontSize: 12.5 },
   refPill: {

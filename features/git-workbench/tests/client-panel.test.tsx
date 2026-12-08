@@ -397,7 +397,13 @@ test("GitPanel renders changes, side-by-side diff, commit graph, and supports co
     await flush();
   });
 
-  // Type commit message and press Commit
+  // Type commit message, toggle Skip Hook, and press Commit
+  const skipHookChips = renderer.root.findAll((node) => node.props?.accessibilityLabel === "跳过 Hook");
+  assert.ok(skipHookChips.length >= 1);
+  await act(async () => {
+    skipHookChips[0]!.props.onPress();
+    await flush();
+  });
   const msgInput = renderer.root.find((node) => node.props?.accessibilityLabel === "提交说明");
   await act(async () => {
     msgInput.props.onChangeText("feat: ship git panel");
@@ -409,6 +415,7 @@ test("GitPanel renders changes, side-by-side diff, commit graph, and supports co
     await flush();
   });
   assert.equal(committed.length, 1);
+  assert.equal((committed[0] as { noVerify?: boolean }).noVerify, true);
 
   // Click commit row to inspect commit details (collapsible long body + vertical file tree)
   const commitRow = renderer.root.find((node) =>

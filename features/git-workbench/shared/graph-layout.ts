@@ -13,6 +13,8 @@ export interface GraphRowLayout {
   colorIndex: number;
   isMerge: boolean;
   isHead: boolean;
+  /** True when at least one parent commit lies outside the currently loaded/filtered commit window. */
+  hasExternalParent?: boolean;
   /** Lanes that enter this row from the row above. */
   incomingLanes: Array<{ lane: number; colorIndex: number }>;
   /** Lanes that exit this row toward the row below. */
@@ -30,13 +32,24 @@ interface LaneSlot {
 const MAX_COLORS = 7;
 
 /**
- * Computes a deterministic multi-lane commit graph layout for a topologically ordered commit list.
- * Each lane tracks the next expected parent hash on that branch rail.
+ * Computes a deterministic multi-lane commit graph layout for a commit list.
+ * Each lane tracks the next expected parent hash that actually appears later
+ * in the current commit window; external parents outside the window (or filtered
+ * out) free their lane immediately so parallel branches/filters never leak rails.
  */
 export function computeCommitGraph(commits: readonly CommitItem[]): GraphRowLayout[] {
   const lanes: Array<LaneSlot | null> = [];
   let nextColor = 0;
   let maxSeenLanes = 1;
+
+  const commitIndexByHash = new Map<string, number>();
+  for (let i = 0; i < commits.length; i++) {
+    commitIndexByHash.set(commits[i]!.hash, i);
+  }
+  const hasVisibleParent = (parentHash: string, rowIndex: number): boolean => {
+    const idx = commitIndexByHash.get(parentHash);
+    return idx !== undefined && idx > rowIndex;
+  };
 
   const allocColor = () => {
     const color = nextColor % MAX_COLORS;
@@ -59,7 +72,8 @@ export function computeCommitGraph(commits: readonly CommitItem[]): GraphRowLayo
 
   const rows: GraphRowLayout[] = [];
 
-  for (const commit of commits) {
+  for (let rowIndex = 0; rowIndex < commits.length; rowIndex++) {
+    const commit = commits[rowIndex]!;
     const incomingLanes: Array<{ lane: number; colorIndex: number }> = [];
     for (let i = 0; i < lanes.length; i++) {
       const slot = lanes[i];
@@ -99,54 +113,66 @@ export function computeCommitGraph(commits: readonly CommitItem[]): GraphRowLayo
       lanes[lane] = { expectedHash: commit.hash, colorIndex };
     }
 
-    // Advance this commit's lane(s) to its parents
+    let hasExternalParent = false;
+
+    // Advance this commit's lane(s) only to parents present later in this commit window
     const [firstParent, ...otherParents] = commit.parents;
     if (firstParent) {
-      // Check if another lane already expects firstParent
-      const existingParentLane = lanes.findIndex((s, idx) => idx !== lane && s?.expectedHash === firstParent);
-      if (existingParentLane !== -1) {
-        // Keep the left-most lane straight (e.g. main trunk on lane 0) and fold the rightward lane into it
-        if (lane < existingParentLane) {
-          const foldedSlot = lanes[existingParentLane]!;
+      if (hasVisibleParent(firstParent, rowIndex)) {
+        // Check if another lane already expects firstParent
+        const existingParentLane = lanes.findIndex((s, idx) => idx !== lane && s?.expectedHash === firstParent);
+        if (existingParentLane !== -1) {
+          // Keep the left-most lane straight (e.g. main trunk on lane 0) and fold the rightward lane into it
+          if (lane < existingParentLane) {
+            const foldedSlot = lanes[existingParentLane]!;
+            lanes[lane] = { expectedHash: firstParent, colorIndex };
+            lanes[existingParentLane] = null;
+            edges.push({
+              fromLane: lane,
+              toLane: lane,
+              colorIndex,
+              kind: "straight",
+            });
+            edges.push({
+              fromLane: existingParentLane,
+              toLane: lane,
+              colorIndex: foldedSlot.colorIndex,
+              kind: "branch-in",
+            });
+          } else {
+            edges.push({
+              fromLane: lane,
+              toLane: existingParentLane,
+              colorIndex,
+              kind: "merge-out",
+            });
+            lanes[lane] = null;
+          }
+        } else {
           lanes[lane] = { expectedHash: firstParent, colorIndex };
-          lanes[existingParentLane] = null;
           edges.push({
             fromLane: lane,
             toLane: lane,
             colorIndex,
             kind: "straight",
           });
-          edges.push({
-            fromLane: existingParentLane,
-            toLane: lane,
-            colorIndex: foldedSlot.colorIndex,
-            kind: "branch-in",
-          });
-        } else {
-          edges.push({
-            fromLane: lane,
-            toLane: existingParentLane,
-            colorIndex,
-            kind: "merge-out",
-          });
-          lanes[lane] = null;
         }
       } else {
-        lanes[lane] = { expectedHash: firstParent, colorIndex };
-        edges.push({
-          fromLane: lane,
-          toLane: lane,
-          colorIndex,
-          kind: "straight",
-        });
+        // Parent lies outside this loaded/filtered window: free the rail immediately
+        hasExternalParent = true;
+        lanes[lane] = null;
       }
     } else {
       // Root commit ends this rail
       lanes[lane] = null;
     }
 
-    // Spawn/connect lanes for secondary parents (merge commits)
+    // Spawn/connect lanes for secondary parents (merge commits) that exist in this window
     for (const parentHash of otherParents) {
+      if (!hasVisibleParent(parentHash, rowIndex)) {
+        hasExternalParent = true;
+        continue;
+      }
       const existingIdx = lanes.findIndex((s) => s?.expectedHash === parentHash);
       if (existingIdx !== -1) {
         edges.push({
@@ -190,6 +216,7 @@ export function computeCommitGraph(commits: readonly CommitItem[]): GraphRowLayo
       colorIndex,
       isMerge: commit.parents.length > 1,
       isHead: commit.refs.some((r) => r.kind === "head"),
+      ...(hasExternalParent ? { hasExternalParent: true } : {}),
       incomingLanes,
       outgoingLanes,
       edges,
@@ -198,7 +225,7 @@ export function computeCommitGraph(commits: readonly CommitItem[]): GraphRowLayo
   }
 
   for (const row of rows) {
-    row.laneCount = Math.min(maxSeenLanes, 8);
+    row.laneCount = maxSeenLanes;
   }
 
   return rows;
