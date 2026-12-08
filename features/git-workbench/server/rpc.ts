@@ -73,9 +73,9 @@ export default function contribute(server: PluginServerContext) {
     const { service, root } = await access(paseo, workspaceId);
     return service.unstage(root, paths);
   });
-  server.handle(rpc.discardRpc, async ({ workspaceId, paths, untracked }, { paseo }) => {
+  server.handle(rpc.discardRpc, async ({ workspaceId, paths, untracked, items }, { paseo }) => {
     const { service, root } = await access(paseo, workspaceId);
-    return service.discard(root, paths, untracked);
+    return service.discard(root, paths, untracked, items);
   });
   server.handle(rpc.applyHunkRpc, async ({ workspaceId, patch, mode }, { paseo }) => {
     const { service, root } = await access(paseo, workspaceId);
@@ -144,6 +144,16 @@ export default function contribute(server: PluginServerContext) {
   server.handle(rpc.stashActionRpc, async ({ workspaceId, ref, action }, { paseo }) => {
     const { service, root } = await access(paseo, workspaceId);
     return service.stashAction(root, ref, action);
+  });
+
+  // Git Console
+  server.handle(rpc.consoleLogRpc, async ({ workspaceId }, { paseo }) => {
+    const { service, root } = await access(paseo, workspaceId);
+    return service.getConsoleLog(root);
+  });
+  server.handle(rpc.consoleClearRpc, async ({ workspaceId }, { paseo }) => {
+    const { service, root } = await access(paseo, workspaceId);
+    return service.clearConsoleLog(root);
   });
 
   // Real-time repository watch subscription

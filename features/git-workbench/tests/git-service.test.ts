@@ -198,6 +198,48 @@ test("GitService supports branches, checkout, merge conflicts, compare, stash, c
   assert.equal((await service.log(dir)).commits.length, log.commits.length + 1);
   await service.reset(dir, headHash, "hard");
   assert.equal((await service.log(dir)).commits[0]!.hash, headHash);
+
+  // Console log recorded commands & supports clear
+  const consoleBeforeClear = service.getConsoleLog(dir);
+  assert.ok(consoleBeforeClear.entries.length > 5);
+  assert.ok(consoleBeforeClear.entries.some((e) => e.command.startsWith("git commit")));
+  assert.ok(consoleBeforeClear.entries.some((e) => e.command.startsWith("git push")));
+  service.clearConsoleLog(dir);
+  assert.equal(service.getConsoleLog(dir).entries.length, 0);
+
+  // Multi-dimensional log filters: author, path, commit hash
+  const peerByAuthor = await service.log(dir, { author: "Peer" });
+  assert.equal(peerByAuthor.commits.length, 1);
+  assert.equal(peerByAuthor.commits[0]!.authorName, "Peer");
+
+  const byPath = await service.log(dir, { path: "peer.txt" });
+  assert.equal(byPath.commits.length, 1);
+  assert.equal(byPath.commits[0]!.hash, headHash);
+
+  const byHash = await service.log(dir, { commit: headHash.slice(0, 7) });
+  assert.equal(byHash.commits.length, 1);
+  assert.equal(byHash.commits[0]!.hash, headHash);
+
+  const missingHash = await service.log(dir, { commit: "deadbeef999" });
+  assert.equal(missingHash.commits.length, 0);
+
+  // Staged hunk revert (revert-staged) + mixed discard (tracked + untracked)
+  writeFileSync(join(dir, "main.txt"), "staged change to revert\n");
+  await service.stage(dir, ["main.txt"]);
+  const stagedDiff = await service.diff(dir, { scope: "staged", path: "main.txt" });
+  const stagedParsed = parseUnifiedDiff(stagedDiff.raw);
+  await service.applyHunk(dir, buildHunkPatch(stagedParsed, 0)!, "revert-staged");
+  assert.equal(readFileSync(join(dir, "main.txt"), "utf8"), "feature change\n");
+  assert.equal((await service.status(dir)).staged.length, 0);
+
+  writeFileSync(join(dir, "main.txt"), "dirty tracked\n");
+  writeFileSync(join(dir, "temp-untracked.txt"), "temp\n");
+  await service.discard(dir, undefined, undefined, [
+    { path: "main.txt", untracked: false },
+    { path: "temp-untracked.txt", untracked: true },
+  ]);
+  assert.equal((await service.status(dir)).unstaged.length, 0);
+  assert.equal((await service.status(dir)).untracked.length, 0);
 });
 
 test("Path and ref validators reject traversal and flag injection", () => {

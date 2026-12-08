@@ -19,15 +19,15 @@ import type {
   CommitItem,
   CompareResult,
   DiffResult,
-  FileChange,
+  GitConsoleEntry,
   OperationState,
   RepoStatus,
   StashDetailResult,
   StashItem,
 } from "../shared/contracts";
 import { BranchesPane } from "./branches-pane.tsx";
-import { ChangesPane, type ChangeScope, type SelectedChange } from "./changes-pane.tsx";
-import { CommitGraphDock } from "./commit-graph.tsx";
+import { ChangesPane, type DiscardTargetItem, type SelectedChange } from "./changes-pane.tsx";
+import { CommitGraphDock, type DockTab, type LogFilters } from "./commit-graph.tsx";
 import { CommitInspector, CompareInspector, StashInspector } from "./commit-inspector.tsx";
 import { DiffViewer, type DiffViewMode } from "./diff-viewer.tsx";
 import { GitModals, type ModalState } from "./modals.tsx";
@@ -115,6 +115,8 @@ function GitWorkbench({
   const getCompare = useRpc(rpc.compareRpc);
   const getStashes = useRpc(rpc.stashesRpc);
   const getStashDetail = useRpc(rpc.stashDetailRpc);
+  const getConsoleLog = useRpc(rpc.consoleLogRpc);
+  const clearConsoleLog = useRpc(rpc.consoleClearRpc);
 
   const runInitRepo = useRpc(rpc.initRepoRpc);
   const runStage = useRpc(rpc.stageRpc);
@@ -150,19 +152,26 @@ function GitWorkbench({
   const [hasMoreCommits, setHasMoreCommits] = useState(false);
   const [logLoading, setLogLoading] = useState(false);
   const [logError, setLogError] = useState("");
+  const [consoleEntries, setConsoleEntries] = useState<GitConsoleEntry[]>([]);
   const [watchState, setWatchState] = useState<PluginSubscriptionState>({ status: "connecting" });
 
   // UI navigation & view state
   const [sideTab, setSideTab] = useState<SideTab>(params?.tab ?? "changes");
   const [compactArea, setCompactArea] = useState<CompactArea>("changes");
+  const [dockTab, setDockTab] = useState<DockTab>("graph");
   const [mainMode, setMainMode] = useState<MainMode>(
     params?.commitHash ? { kind: "commit", hash: params.commitHash } : { kind: "working" },
   );
   const [diffViewMode, setDiffViewMode] = useState<DiffViewMode>(initial.diffViewMode ?? "split");
   const [ignoreWhitespace, setIgnoreWhitespace] = useState<boolean>(initial.ignoreWhitespace ?? false);
-  const [allBranches, setAllBranches] = useState<boolean>(initial.allBranches ?? true);
-  const [firstParent, setFirstParent] = useState(false);
-  const [logSearch, setLogSearch] = useState("");
+  const [logFilters, setLogFilters] = useState<LogFilters>({
+    branch: initial.allBranches === false ? "HEAD" : "",
+    search: "",
+    author: "",
+    path: "",
+    commit: "",
+    firstParent: false,
+  });
   const [dockHeight, setDockHeight] = useState<number | undefined>(initial.dockHeight);
   const [dockCollapsed, setDockCollapsed] = useState<boolean>(initial.dockCollapsed ?? false);
   const [modal, setModal] = useState<ModalState>({ kind: "none" });
@@ -209,13 +218,14 @@ function GitWorkbench({
 
   // Persist tab UI preferences
   const lastSaved = useRef(JSON.stringify(initial));
+  const allBranchesPref = logFilters.branch === "";
   useEffect(() => {
     const next = {
       dockHeight: dockHeight ?? null,
       dockCollapsed,
       diffViewMode,
       ignoreWhitespace,
-      allBranches,
+      allBranches: allBranchesPref,
     };
     const serialized = JSON.stringify(next);
     if (serialized === lastSaved.current) return;
@@ -223,7 +233,7 @@ function GitWorkbench({
     try {
       tabRef.current?.setState(next);
     } catch {}
-  }, [dockHeight, dockCollapsed, diffViewMode, ignoreWhitespace, allBranches]);
+  }, [dockHeight, dockCollapsed, diffViewMode, ignoreWhitespace, allBranchesPref]);
 
   // React to params retargeting
   useEffect(() => {
@@ -254,16 +264,28 @@ function GitWorkbench({
   }, [setTabTitle, status?.isGitRepo, status?.branch, status?.detached, status?.headOid, totalChanges]);
 
   // Core data loaders
+  const loadConsole = useCallback(async () => {
+    try {
+      const res = await getConsoleLog({ workspaceId });
+      setConsoleEntries(res.entries);
+    } catch {}
+  }, [getConsoleLog, workspaceId]);
+
   const loadLog = useCallback(
     async (opts: { append?: boolean; skip?: number } = {}) => {
       setLogLoading(true);
       setLogError("");
       try {
+        const trimmedBranch = logFilters.branch.trim();
         const res = await getLog({
           workspaceId,
-          all: allBranches,
-          firstParent,
-          search: logSearch.trim() || undefined,
+          all: trimmedBranch === "",
+          ref: trimmedBranch && trimmedBranch !== "HEAD" ? trimmedBranch : undefined,
+          firstParent: logFilters.firstParent,
+          search: logFilters.search.trim() || undefined,
+          author: logFilters.author.trim() || undefined,
+          path: logFilters.path.trim() || undefined,
+          commit: logFilters.commit.trim() || undefined,
           limit: 80,
           skip: opts.skip ?? 0,
         });
@@ -275,7 +297,7 @@ function GitWorkbench({
         setLogLoading(false);
       }
     },
-    [getLog, workspaceId, allBranches, firstParent, logSearch],
+    [getLog, workspaceId, logFilters],
   );
 
   const refreshAll = useCallback(
@@ -285,6 +307,7 @@ function GitWorkbench({
       try {
         const st = await getStatus({ workspaceId });
         setStatus(st);
+        void loadConsole();
         if (!st.isGitRepo) {
           setBranches(undefined);
           setStashes([]);
@@ -311,7 +334,7 @@ function GitWorkbench({
         setStatusLoading(false);
       }
     },
-    [getStatus, getBranches, getStashes, loadLog, workspaceId],
+    [getStatus, getBranches, getStashes, loadLog, loadConsole, workspaceId],
   );
 
   // Initial load & log filter reactive reload
@@ -319,7 +342,7 @@ function GitWorkbench({
     void refreshAll(false);
   }, [refreshAll]);
 
-  // Reload log when filters change (debounced for search)
+  // Reload log when filters change (debounced for text inputs)
   const logFilterReady = useRef(false);
   useEffect(() => {
     if (!logFilterReady.current) {
@@ -327,11 +350,12 @@ function GitWorkbench({
       return;
     }
     if (!status?.isGitRepo) return;
+    const hasText = Boolean(logFilters.search || logFilters.author || logFilters.path || logFilters.commit);
     const timer = setTimeout(() => {
       void loadLog({ append: false, skip: 0 });
-    }, logSearch ? 220 : 0);
+    }, hasText ? 240 : 0);
     return () => clearTimeout(timer);
-  }, [allBranches, firstParent, logSearch, loadLog, status?.isGitRepo]);
+  }, [logFilters, loadLog, status?.isGitRepo]);
 
   // Action scope + refresh shortcut
   const scope = useActionScope("git-workbench");
@@ -475,11 +499,22 @@ function GitWorkbench({
         const msg = errorMessage(err);
         setActionError(msg);
         toast.error(msg);
+        void loadConsole();
       } finally {
         setBusy(false);
       }
     },
-    [busy, toast, refreshAll],
+    [busy, toast, refreshAll, loadConsole],
+  );
+
+  const filterLogByFile = useCallback(
+    (path: string) => {
+      setLogFilters((prev) => ({ ...prev, path }));
+      setDockTab("graph");
+      setDockCollapsed(false);
+      if (compact) setCompactArea("graph");
+    },
+    [compact],
   );
 
   // Open file in Paseo native File Panel
@@ -776,13 +811,11 @@ function GitWorkbench({
               selected={currentWorkingSel}
               busy={busy}
               onSelect={handleSelectChange}
-              onStage={(path) => void runMutation(() => runStage({ workspaceId, paths: [path] }))}
+              onStagePaths={(paths) => void runMutation(() => runStage({ workspaceId, paths }))}
               onStageAll={() => void runMutation(() => runStage({ workspaceId, paths: "all" }))}
-              onUnstage={(path) => void runMutation(() => runUnstage({ workspaceId, paths: [path] }))}
+              onUnstagePaths={(paths) => void runMutation(() => runUnstage({ workspaceId, paths }))}
               onUnstageAll={() => void runMutation(() => runUnstage({ workspaceId, paths: "all" }))}
-              onDiscard={(file: FileChange, scope: ChangeScope) =>
-                setModal({ kind: "discard", paths: [file.path], untracked: scope === "untracked" })
-              }
+              onDiscard={(items: DiscardTargetItem[]) => setModal({ kind: "discard", items })}
               onResolveConflict={(path, strategy) =>
                 void runMutation(() => runResolveConflict({ workspaceId, path, strategy }))
               }
@@ -810,6 +843,12 @@ function GitWorkbench({
               onCompare={(b) => {
                 setMainMode({ kind: "compare", baseRef: b.name, targetRef: status?.branch ?? "HEAD" });
                 if (compact) setCompactArea("diff");
+              }}
+              onFilterLog={(b) => {
+                setLogFilters((prev) => ({ ...prev, branch: b.name }));
+                setDockTab("graph");
+                setDockCollapsed(false);
+                if (compact) setCompactArea("graph");
               }}
               onRename={(b) => setModal({ kind: "rename-branch", oldName: b.name })}
               onDelete={(b) => setModal({ kind: "delete-branch", name: b.name })}
@@ -863,6 +902,7 @@ function GitWorkbench({
               onReset={(hash) => setModal({ kind: "reset", ref: hash, label: commitDetail?.commit.shortHash ?? hash.slice(0, 8) })}
               onCompareWithHead={(hash) => setMainMode({ kind: "compare", baseRef: hash, targetRef: "HEAD" })}
               onOpenFile={openFileInPaseo}
+              onFilterFileHistory={filterLogByFile}
             />
           ) : mainMode.kind === "compare" ? (
             <CompareInspector
@@ -883,6 +923,7 @@ function GitWorkbench({
               onChangeRefs={() => setModal({ kind: "compare", baseRef: mainMode.baseRef, targetRef: mainMode.targetRef })}
               onClose={() => setMainMode({ kind: "working" })}
               onOpenFile={openFileInPaseo}
+              onFilterFileHistory={filterLogByFile}
             />
           ) : mainMode.kind === "stash" ? (
             <StashInspector
@@ -945,13 +986,13 @@ function GitWorkbench({
                   ? () =>
                       setModal({
                         kind: "discard",
-                        paths: [currentWorkingSel.path],
-                        untracked: currentWorkingSel.scope === "untracked",
+                        items: [{ path: currentWorkingSel.path, untracked: currentWorkingSel.scope === "untracked" }],
                       })
                   : undefined
               }
               onApplyHunk={(patch, mode) => void runMutation(() => runApplyHunk({ workspaceId, patch, mode }))}
               onOpenFile={openFileInPaseo}
+              onFilterFileHistory={filterLogByFile}
               onResolveConflict={
                 currentWorkingSel?.scope === "conflicted"
                   ? (strategy) =>
@@ -981,21 +1022,27 @@ function GitWorkbench({
           collapsed={!compact && dockCollapsed}
           onToggleCollapse={() => setDockCollapsed((c) => !c)}
           compact={compact}
+          dockTab={dockTab}
+          onChangeDockTab={setDockTab}
           commits={commits}
           hasMore={hasMoreCommits}
           loading={logLoading}
           error={logError}
           selectedHash={activeCommitHash}
           onSelectCommit={handleSelectCommit}
-          allBranches={allBranches}
-          onToggleAllBranches={() => setAllBranches((v) => !v)}
-          firstParent={firstParent}
-          onToggleFirstParent={() => setFirstParent((v) => !v)}
-          search={logSearch}
-          onChangeSearch={setLogSearch}
+          filters={logFilters}
+          onChangeFilters={(patch) => setLogFilters((prev) => ({ ...prev, ...patch }))}
+          onResetFilters={() =>
+            setLogFilters({ branch: "", search: "", author: "", path: "", commit: "", firstParent: false })
+          }
+          branches={branches}
+          activeBranch={status?.branch}
           onLoadMore={() => void loadLog({ append: true, skip: commits.length })}
           onRefresh={() => void loadLog({ append: false, skip: 0 })}
-          activeBranch={status?.branch}
+          consoleEntries={consoleEntries}
+          consoleBusy={busy}
+          onClearConsole={() => void runMutation(() => clearConsoleLog({ workspaceId }))}
+          onRefreshConsole={() => void loadConsole()}
         />
       ) : null}
 
@@ -1017,8 +1064,8 @@ function GitWorkbench({
         onDeleteBranch={(name, force) =>
           void runMutation(() => runDeleteBranch({ workspaceId, name, force }), true)
         }
-        onDiscard={(paths, untracked) =>
-          void runMutation(() => runDiscard({ workspaceId, paths, untracked }), true)
+        onDiscard={(items) =>
+          void runMutation(() => runDiscard({ workspaceId, items }), true)
         }
         onReset={(ref, mode) =>
           void runMutation(() => runReset({ workspaceId, ref, mode }), true)

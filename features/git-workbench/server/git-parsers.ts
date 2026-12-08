@@ -235,7 +235,9 @@ export function parseDecorations(raw: string): CommitRef[] {
     } else if (item === "HEAD") {
       refs.push({ name: "HEAD", kind: "head" });
     } else if (item.startsWith("tag: ")) {
-      refs.push({ name: item.slice("tag: ".length).trim(), kind: "tag" });
+      const rawTag = item.slice("tag: ".length).trim();
+      const tagName = rawTag.startsWith("refs/tags/") ? rawTag.slice("refs/tags/".length) : rawTag;
+      refs.push({ name: tagName, kind: "tag" });
     } else if (item.startsWith("refs/remotes/")) {
       const name = item.slice("refs/remotes/".length);
       if (!name.endsWith("/HEAD")) refs.push({ name, kind: "remote" });

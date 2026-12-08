@@ -7,6 +7,7 @@ import {
   parseUnifiedDiff,
 } from "../shared/diff-parser";
 import { computeCommitGraph } from "../shared/graph-layout";
+import { buildNestedTree, collectTreeLeaves } from "../shared/tree-utils";
 import type { CommitItem } from "../shared/contracts";
 import {
   LOG_FIELD_SEP,
@@ -180,7 +181,7 @@ test("git-parsers parse porcelain v2 status, numstat, log, refs, and stash list"
   assert.deepEqual(numstat.get("img.png"), { binary: true });
 
   const logRaw = [
-    ["aaaa1111", "aaaa111", "bbbb2222", "Dev", "dev@example.com", "1700000000", "HEAD -> refs/heads/main, tag: v1.0", "feat: init", "body line"].join(LOG_FIELD_SEP),
+    ["aaaa1111", "aaaa111", "bbbb2222", "Dev", "dev@example.com", "1700000000", "HEAD -> refs/heads/main, tag: refs/tags/v1.0", "feat: init", "body line"].join(LOG_FIELD_SEP),
     "",
   ].join("\0");
   const commits = parseLogZ(logRaw);
@@ -189,6 +190,7 @@ test("git-parsers parse porcelain v2 status, numstat, log, refs, and stash list"
   assert.equal(commits[0]!.refs[0]!.kind, "head");
   assert.equal(commits[0]!.refs[0]!.name, "main");
   assert.equal(commits[0]!.refs[1]!.kind, "tag");
+  assert.equal(commits[0]!.refs[1]!.name, "v1.0");
 
   const refsRaw = [
     ["refs/heads/main", "main", "*", "aaa", "aaa", "origin/main", "[ahead 1, behind 2]", "1700000000", "init"].join(REF_FIELD_SEP),
@@ -207,4 +209,45 @@ test("git-parsers parse porcelain v2 status, numstat, log, refs, and stash list"
   assert.equal(stashes.length, 1);
   assert.equal(stashes[0]!.branch, "main");
   assert.equal(stashes[0]!.message, "save work");
+});
+
+test("buildNestedTree creates properly indented nested folders for files and branches", () => {
+  const files = [
+    { path: "README.md" },
+    { path: "src/services/auth.ts" },
+    { path: "src/services/token.ts" },
+    { path: "src/ui/panel.tsx" },
+  ];
+  const tree = buildNestedTree(files, (f) => f.path, "staged");
+  assert.equal(tree.length, 2);
+  const srcFolder = tree[0]!;
+  assert.equal(srcFolder.kind, "folder");
+  assert.equal(srcFolder.name, "src");
+  assert.equal(srcFolder.depth, 0);
+  assert.equal(srcFolder.count, 3);
+  assert.equal(collectTreeLeaves(srcFolder).length, 3);
+
+  const servicesFolder = srcFolder.children[0]!;
+  assert.equal(servicesFolder.kind, "folder");
+  assert.equal(servicesFolder.name, "services");
+  assert.equal(servicesFolder.depth, 1);
+  assert.equal(servicesFolder.count, 2);
+  assert.equal(servicesFolder.children[0]!.depth, 2);
+
+  const rootReadme = tree[1]!;
+  assert.equal(rootReadme.kind, "leaf");
+  assert.equal(rootReadme.depth, 0);
+  assert.equal(rootReadme.name, "README.md");
+
+  // Nested branches
+  const branchTree = buildNestedTree(
+    ["main", "feature/auth/login", "feature/auth/logout", "feature/ui"],
+    (b) => b,
+    "local",
+  );
+  assert.equal(branchTree[0]!.kind, "folder");
+  assert.equal(branchTree[0]!.name, "feature");
+  assert.equal(branchTree[0]!.count, 3);
+  assert.equal(branchTree[1]!.kind, "leaf");
+  assert.equal(branchTree[1]!.name, "main");
 });

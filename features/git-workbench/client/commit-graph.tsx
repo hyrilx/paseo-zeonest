@@ -1,9 +1,22 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
-import type { CommitItem, CommitRef } from "../shared/contracts";
+import { Icon, Loading, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import type { BranchList, CommitItem, CommitRef, GitConsoleEntry } from "../shared/contracts";
 import { computeCommitGraph, type GraphRowLayout } from "../shared/graph-layout";
-import { Badge, Button, Caption, Chip, Heading, PaneHead, SearchInput, formatRelativeTime, uiStyles, type Colors } from "./ui.tsx";
+import { GitConsolePane } from "./console-pane.tsx";
+import { Badge, Button, Caption, Chip, PaneHead, SearchInput, Tab, Tabs, formatRelativeTime, uiStyles, type Colors } from "./ui.tsx";
+
+export type DockTab = "graph" | "console";
+
+export interface LogFilters {
+  /** "" = all branches, "HEAD" = current branch, or specific branch/ref name */
+  branch: string;
+  search: string;
+  author: string;
+  path: string;
+  commit: string;
+  firstParent: boolean;
+}
 
 const LANE_WIDTH = 14;
 const ROW_HEIGHT = 30;
@@ -38,7 +51,6 @@ function GraphCell({
 
   return (
     <View style={[local.graphCell, { width, height: ROW_HEIGHT }]} pointerEvents="none">
-      {/* Upper vertical rails (incoming lanes from top to midpoint) */}
       {layout.incomingLanes.map((l) => (
         <View
           key={`in-${l.lane}`}
@@ -54,7 +66,6 @@ function GraphCell({
         />
       ))}
 
-      {/* Lower vertical rails (outgoing lanes from midpoint to bottom) */}
       {layout.outgoingLanes.map((l) => (
         <View
           key={`out-${l.lane}`}
@@ -70,7 +81,6 @@ function GraphCell({
         />
       ))}
 
-      {/* Branch / Merge horizontal elbow connectors */}
       {layout.edges.map((edge, idx) => {
         if (edge.fromLane === edge.toLane) return null;
         const leftX = Math.min(cx(edge.fromLane), cx(edge.toLane));
@@ -93,7 +103,6 @@ function GraphCell({
         );
       })}
 
-      {/* Commit Node */}
       <View
         style={{
           position: "absolute",
@@ -147,57 +156,138 @@ function RefPill({ colors, item }: { colors: Colors; item: CommitRef }) {
   );
 }
 
+function FilterField({
+  colors,
+  icon,
+  label,
+  value,
+  placeholder,
+  onChange,
+}: {
+  colors: Colors;
+  icon: string;
+  label: string;
+  value: string;
+  placeholder: string;
+  onChange(v: string): void;
+}) {
+  return (
+    <View style={[local.filterBox, { borderColor: value.trim() ? colors.accent : colors.border, backgroundColor: colors.surface0 }]}>
+      <Icon name={icon} size={12} color={value.trim() ? colors.accent : colors.foregroundMuted} />
+      <TextInput
+        accessibilityLabel={label}
+        value={value}
+        onChangeText={onChange}
+        placeholder={placeholder}
+        placeholderTextColor={colors.foregroundMuted}
+        autoCapitalize="none"
+        autoCorrect={false}
+        style={[local.filterInput, uiStyles.mono, { color: colors.foreground }]}
+      />
+      {value ? (
+        <Pressable accessibilityRole="button" accessibilityLabel={`清空${label}`} onPress={() => onChange("")}>
+          <Icon name="X" size={11} color={colors.foregroundMuted} />
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
 export function CommitGraphDock({
   colors,
   height,
   collapsed,
   onToggleCollapse,
   compact,
+  dockTab,
+  onChangeDockTab,
   commits,
   hasMore,
   loading,
   error,
   selectedHash,
   onSelectCommit,
-  allBranches,
-  onToggleAllBranches,
-  firstParent,
-  onToggleFirstParent,
-  search,
-  onChangeSearch,
+  filters,
+  onChangeFilters,
+  onResetFilters,
+  branches,
+  activeBranch,
   onLoadMore,
   onRefresh,
-  activeBranch,
+  consoleEntries,
+  consoleBusy,
+  onClearConsole,
+  onRefreshConsole,
 }: {
   colors: Colors;
   height?: number;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
   compact: boolean;
+  dockTab: DockTab;
+  onChangeDockTab(tab: DockTab): void;
   commits: CommitItem[];
   hasMore: boolean;
   loading: boolean;
   error?: string;
   selectedHash?: string;
   onSelectCommit(commit: CommitItem): void;
-  allBranches: boolean;
-  onToggleAllBranches(): void;
-  firstParent: boolean;
-  onToggleFirstParent(): void;
-  search: string;
-  onChangeSearch(value: string): void;
+  filters: LogFilters;
+  onChangeFilters(patch: Partial<LogFilters>): void;
+  onResetFilters(): void;
+  branches?: BranchList;
+  activeBranch?: string;
   onLoadMore(): void;
   onRefresh(): void;
-  activeBranch?: string;
+  consoleEntries: GitConsoleEntry[];
+  consoleBusy: boolean;
+  onClearConsole(): void;
+  onRefreshConsole(): void;
 }) {
+  const [filtersOpen, setFiltersOpen] = useState(false);
+
   const graphLayouts = useMemo(() => computeCommitGraph(commits), [commits]);
   const graphWidth = useMemo(() => {
     const lanes = graphLayouts[0]?.laneCount ?? 1;
     return Math.max(24, lanes * LANE_WIDTH + 6);
   }, [graphLayouts]);
 
+  const activeAdvancedCount =
+    (filters.branch ? 1 : 0) +
+    (filters.author.trim() ? 1 : 0) +
+    (filters.path.trim() ? 1 : 0) +
+    (filters.commit.trim() ? 1 : 0) +
+    (filters.firstParent ? 1 : 0);
+
+  const showFilterStrip = filtersOpen || activeAdvancedCount > 0;
+  const lastConsoleFailed = consoleEntries.length > 0 && !consoleEntries[consoleEntries.length - 1]!.ok;
+
+  const branchLabel =
+    filters.branch === ""
+      ? "全部分支"
+      : filters.branch === "HEAD"
+        ? `当前 (${activeBranch ?? "HEAD"})`
+        : filters.branch;
+
+  const quickBranchOptions = useMemo(() => {
+    const list: Array<{ label: string; value: string }> = [
+      { label: "全部分支", value: "" },
+      { label: activeBranch ? `当前 (${activeBranch})` : "当前分支", value: "HEAD" },
+    ];
+    for (const b of (branches?.local ?? []).slice(0, 6)) {
+      if (b.name !== activeBranch) list.push({ label: b.name, value: b.name });
+    }
+    return list;
+  }, [branches?.local, activeBranch]);
+
   return (
-    <View style={[local.dock, !compact && height !== undefined ? { height: collapsed ? 36 : height } : local.fill, { backgroundColor: colors.surface0 }]}>
+    <View
+      style={[
+        local.dock,
+        !compact && height !== undefined ? { height: collapsed ? 36 : height } : local.fill,
+        { backgroundColor: colors.surface0 },
+      ]}
+    >
       <PaneHead colors={colors} bar>
         <View style={uiStyles.inline}>
           {onToggleCollapse && !compact ? (
@@ -206,39 +296,71 @@ export function CommitGraphDock({
               small
               iconOnly
               icon={collapsed ? "ChevronUp" : "ChevronDown"}
-              label={collapsed ? "展开提交图" : "折叠提交图"}
+              label={collapsed ? "展开底部面板" : "折叠底部面板"}
               onPress={onToggleCollapse}
             />
           ) : null}
-          <Icon name="GitCommitHorizontal" size={14} color={colors.accent} />
-          <Heading colors={colors}>提交图</Heading>
-          <Badge colors={colors}>{commits.length}{hasMore ? "+" : ""}</Badge>
+          <Tabs label="底部 Git 面板">
+            <Tab
+              colors={colors}
+              icon="GitCommitHorizontal"
+              label="提交图"
+              count={commits.length || undefined}
+              active={dockTab === "graph"}
+              onPress={() => {
+                onChangeDockTab("graph");
+                if (collapsed && onToggleCollapse) onToggleCollapse();
+              }}
+            />
+            <Tab
+              colors={colors}
+              icon="SquareTerminal"
+              label="控制台"
+              count={consoleEntries.length || undefined}
+              active={dockTab === "console"}
+              onPress={() => {
+                onChangeDockTab("console");
+                if (collapsed && onToggleCollapse) onToggleCollapse();
+              }}
+            />
+          </Tabs>
+          {lastConsoleFailed && dockTab !== "console" ? (
+            <Badge colors={colors} tone="danger">错误</Badge>
+          ) : null}
         </View>
 
-        {!collapsed ? (
+        {!collapsed && dockTab === "graph" ? (
           <View style={[uiStyles.inline, local.filters]}>
-            <Chip
-              colors={colors}
-              label={allBranches ? "全部分支" : activeBranch ? `当前 (${activeBranch})` : "当前分支"}
-              icon="GitFork"
-              active={allBranches}
-              onPress={onToggleAllBranches}
-            />
             {!compact ? (
               <Chip
                 colors={colors}
-                label="仅主线"
-                active={firstParent}
-                onPress={onToggleFirstParent}
+                label={branchLabel}
+                icon="GitFork"
+                active={filters.branch !== ""}
+                onPress={() =>
+                  onChangeFilters({
+                    branch: filters.branch === "" ? "HEAD" : "",
+                  })
+                }
               />
             ) : null}
+            <Button
+              colors={colors}
+              small
+              icon="SlidersHorizontal"
+              label={compact ? "" : "筛选"}
+              iconOnly={compact}
+              active={showFilterStrip}
+              badge={activeAdvancedCount > 0 ? String(activeAdvancedCount) : undefined}
+              onPress={() => setFiltersOpen((v) => !v)}
+            />
             <View style={local.searchWrap}>
               <SearchInput
                 colors={colors}
-                value={search}
-                onChange={onChangeSearch}
+                value={filters.search}
+                onChange={(search) => onChangeFilters({ search })}
                 placeholder="筛选提交说明…"
-                label="筛选提交记录"
+                label="筛选提交说明"
               />
             </View>
             <Button colors={colors} small iconOnly icon="RefreshCw" label="刷新提交图" onPress={onRefresh} />
@@ -246,95 +368,172 @@ export function CommitGraphDock({
         ) : null}
       </PaneHead>
 
-      {!collapsed ? (
-        <ScrollView style={uiStyles.region} contentContainerStyle={local.list} nestedScrollEnabled>
-          {loading && commits.length === 0 ? (
-            <View style={local.empty}><Loading /></View>
-          ) : error ? (
-            <View style={local.empty}><Caption colors={colors} tone="danger">{error}</Caption></View>
-          ) : commits.length === 0 ? (
-            <View style={local.empty}>
-              <Caption colors={colors}>
-                {search ? "没有匹配的提交记录。" : "当前仓库还没有提交记录。"}
-              </Caption>
-            </View>
-          ) : (
-            <>
-              {commits.map((commit, idx) => {
-                const rowLayout = graphLayouts[idx]!;
-                const selected = selectedHash === commit.hash;
-                return (
-                  <Pressable
-                    key={commit.hash}
-                    accessibilityRole="button"
-                    accessibilityLabel={`提交 ${commit.shortHash}: ${commit.subject}`}
-                    accessibilityState={{ selected }}
-                    onPress={() => onSelectCommit(commit)}
-                    style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-                      local.row,
-                      {
-                        borderBottomColor: colors.border,
-                        backgroundColor: selected
-                          ? colors.surface2
-                          : pressed || hovered
-                            ? colors.surface1
-                            : "transparent",
-                      },
-                    ]}
-                  >
-                    {selected ? (
-                      <View pointerEvents="none" style={[local.selectedBar, { backgroundColor: colors.accent }]} />
-                    ) : null}
+      {!collapsed && dockTab === "console" ? (
+        <GitConsolePane
+          colors={colors}
+          entries={consoleEntries}
+          busy={consoleBusy}
+          onClear={onClearConsole}
+          onRefresh={onRefreshConsole}
+        />
+      ) : null}
 
-                    <GraphCell colors={colors} layout={rowLayout} width={graphWidth} />
-
-                    <View style={local.subjectCol}>
-                      {commit.refs.slice(0, 3).map((ref) => (
-                        <RefPill key={`${ref.kind}:${ref.name}`} colors={colors} item={ref} />
-                      ))}
-                      {commit.refs.length > 3 ? (
-                        <Badge colors={colors}>+{commit.refs.length - 3}</Badge>
-                      ) : null}
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          uiStyles.label,
-                          local.subject,
-                          {
-                            color: colors.foreground,
-                            fontWeight: rowLayout.isHead || selected ? "700" : "400",
-                          },
-                        ]}
-                      >
-                        {commit.subject || "(无提交说明)"}
-                      </Text>
-                    </View>
-
-                    {!compact ? (
-                      <Text numberOfLines={1} style={[local.author, { color: colors.foregroundMuted }]}>
-                        {commit.authorName}
-                      </Text>
-                    ) : null}
-
-                    <Text numberOfLines={1} style={[local.time, uiStyles.tabular, { color: colors.foregroundMuted }]}>
-                      {formatRelativeTime(commit.authorDate)}
-                    </Text>
-
-                    <Text numberOfLines={1} style={[uiStyles.mono, uiStyles.tabular, local.hash, { color: colors.foregroundMuted }]}>
-                      {commit.shortHash}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-
-              {hasMore ? (
-                <View style={local.moreWrap}>
-                  <Button colors={colors} small label={loading ? "加载中…" : "加载更多提交"} disabled={loading} onPress={onLoadMore} />
+      {!collapsed && dockTab === "graph" ? (
+        <>
+          {/* Multi-Dimensional Filter Bar: Branch / File or Dir / Author / Commit Hash / First-parent */}
+          {showFilterStrip ? (
+            <View style={[local.filterStrip, { borderBottomColor: colors.border, backgroundColor: colors.surface1 }]}>
+              <View style={local.filterRow}>
+                <FilterField
+                  colors={colors}
+                  icon="FileCode"
+                  label="文件或目录路径"
+                  value={filters.path}
+                  placeholder="文件/目录，如 src/services"
+                  onChange={(path) => onChangeFilters({ path })}
+                />
+                <FilterField
+                  colors={colors}
+                  icon="User"
+                  label="作者"
+                  value={filters.author}
+                  placeholder="作者名或邮箱"
+                  onChange={(author) => onChangeFilters({ author })}
+                />
+                <FilterField
+                  colors={colors}
+                  icon="Hash"
+                  label="提交哈希"
+                  value={filters.commit}
+                  placeholder="提交 Hash"
+                  onChange={(commit) => onChangeFilters({ commit })}
+                />
+                <FilterField
+                  colors={colors}
+                  icon="GitBranch"
+                  label="指定分支或引用"
+                  value={filters.branch === "HEAD" ? "" : filters.branch}
+                  placeholder="分支 / Tag"
+                  onChange={(branch) => onChangeFilters({ branch })}
+                />
+                <Chip
+                  colors={colors}
+                  label="仅主线"
+                  active={filters.firstParent}
+                  onPress={() => onChangeFilters({ firstParent: !filters.firstParent })}
+                />
+                {(activeAdvancedCount > 0 || filters.search) ? (
+                  <Button colors={colors} small icon="RotateCcw" label="重置" onPress={onResetFilters} />
+                ) : null}
+              </View>
+              {quickBranchOptions.length > 2 ? (
+                <View style={local.quickBranches}>
+                  <Caption colors={colors}>分支：</Caption>
+                  {quickBranchOptions.map((opt) => (
+                    <Chip
+                      key={opt.value || "__all__"}
+                      colors={colors}
+                      label={opt.label}
+                      active={filters.branch === opt.value}
+                      onPress={() => onChangeFilters({ branch: opt.value })}
+                    />
+                  ))}
                 </View>
               ) : null}
-            </>
-          )}
-        </ScrollView>
+            </View>
+          ) : null}
+
+          <ScrollView style={uiStyles.region} contentContainerStyle={local.list} nestedScrollEnabled>
+            {loading && commits.length === 0 ? (
+              <View style={local.empty}><Loading /></View>
+            ) : error ? (
+              <View style={local.empty}><Caption colors={colors} tone="danger">{error}</Caption></View>
+            ) : commits.length === 0 ? (
+              <View style={local.empty}>
+                <Caption colors={colors}>
+                  {activeAdvancedCount > 0 || filters.search
+                    ? "当前筛选条件下没有匹配的提交记录。"
+                    : "当前仓库还没有提交记录。"}
+                </Caption>
+              </View>
+            ) : (
+              <>
+                {commits.map((commit, idx) => {
+                  const rowLayout = graphLayouts[idx]!;
+                  const selected = selectedHash === commit.hash;
+                  return (
+                    <Pressable
+                      key={commit.hash}
+                      accessibilityRole="button"
+                      accessibilityLabel={`提交 ${commit.shortHash}: ${commit.subject}`}
+                      accessibilityState={{ selected }}
+                      onPress={() => onSelectCommit(commit)}
+                      style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+                        local.row,
+                        {
+                          borderBottomColor: colors.border,
+                          backgroundColor: selected
+                            ? colors.surface2
+                            : pressed || hovered
+                              ? colors.surface1
+                              : "transparent",
+                        },
+                      ]}
+                    >
+                      {selected ? (
+                        <View pointerEvents="none" style={[local.selectedBar, { backgroundColor: colors.accent }]} />
+                      ) : null}
+
+                      <GraphCell colors={colors} layout={rowLayout} width={graphWidth} />
+
+                      <View style={local.subjectCol}>
+                        {commit.refs.slice(0, 3).map((ref) => (
+                          <RefPill key={`${ref.kind}:${ref.name}`} colors={colors} item={ref} />
+                        ))}
+                        {commit.refs.length > 3 ? (
+                          <Badge colors={colors}>+{commit.refs.length - 3}</Badge>
+                        ) : null}
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            uiStyles.label,
+                            local.subject,
+                            {
+                              color: colors.foreground,
+                              fontWeight: rowLayout.isHead || selected ? "700" : "400",
+                            },
+                          ]}
+                        >
+                          {commit.subject || "(无提交说明)"}
+                        </Text>
+                      </View>
+
+                      {!compact ? (
+                        <Text numberOfLines={1} style={[local.author, { color: colors.foregroundMuted }]}>
+                          {commit.authorName}
+                        </Text>
+                      ) : null}
+
+                      <Text numberOfLines={1} style={[local.time, uiStyles.tabular, { color: colors.foregroundMuted }]}>
+                        {formatRelativeTime(commit.authorDate)}
+                      </Text>
+
+                      <Text numberOfLines={1} style={[uiStyles.mono, uiStyles.tabular, local.hash, { color: colors.foregroundMuted }]}>
+                        {commit.shortHash}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+
+                {hasMore ? (
+                  <View style={local.moreWrap}>
+                    <Button colors={colors} small label={loading ? "加载中…" : "加载更多提交"} disabled={loading} onPress={onLoadMore} />
+                  </View>
+                ) : null}
+              </>
+            )}
+          </ScrollView>
+        </>
       ) : null}
     </View>
   );
@@ -344,7 +543,29 @@ const local = StyleSheet.create({
   dock: { minHeight: 36, minWidth: 0, flexShrink: 0 },
   fill: { flex: 1, minHeight: 0 },
   filters: { flex: 1, justifyContent: "flex-end" },
-  searchWrap: { width: 170, maxWidth: "40%", minWidth: 100 },
+  searchWrap: { width: 160, maxWidth: "38%", minWidth: 96 },
+  filterStrip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    gap: 6,
+    borderBottomWidth: 1,
+    flexShrink: 0,
+  },
+  filterRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 },
+  filterBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    borderWidth: 1,
+    borderRadius: 5,
+    paddingHorizontal: 7,
+    height: 26,
+    minWidth: 120,
+    flexGrow: 1,
+    maxWidth: 210,
+  },
+  filterInput: { flex: 1, minWidth: 0, padding: 0, fontSize: 11.5 },
+  quickBranches: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 },
   list: { paddingBottom: 12 },
   empty: { padding: 18, alignItems: "center", justifyContent: "center" },
   row: {

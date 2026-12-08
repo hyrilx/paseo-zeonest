@@ -105,11 +105,11 @@ function HunkHeaderBar({
         {scope === "unstaged" && onStageHunk ? (
           <Button colors={colors} small icon="Plus" label="暂存块" disabled={busy} onPress={onStageHunk} />
         ) : null}
-        {scope === "unstaged" && onRevertHunk ? (
-          <Button colors={colors} small icon="RotateCcw" label="回退块" disabled={busy} onPress={onRevertHunk} />
-        ) : null}
         {scope === "staged" && onUnstageHunk ? (
           <Button colors={colors} small icon="Minus" label="取消暂存块" disabled={busy} onPress={onUnstageHunk} />
+        ) : null}
+        {(scope === "unstaged" || scope === "staged") && onRevertHunk ? (
+          <Button colors={colors} small danger icon="RotateCcw" label="回退块" disabled={busy} onPress={onRevertHunk} />
         ) : null}
       </View>
     </View>
@@ -134,6 +134,7 @@ export function DiffViewer({
   onDiscardFile,
   onApplyHunk,
   onOpenFile,
+  onFilterFileHistory,
   onResolveConflict,
   headerExtra,
 }: {
@@ -152,8 +153,9 @@ export function DiffViewer({
   onStageFile?: () => void;
   onUnstageFile?: () => void;
   onDiscardFile?: () => void;
-  onApplyHunk?: (patch: string, mode: "stage" | "unstage" | "revert") => void;
+  onApplyHunk?: (patch: string, mode: "stage" | "unstage" | "revert" | "revert-staged") => void;
   onOpenFile?: (path: string) => void;
+  onFilterFileHistory?: (path: string) => void;
   onResolveConflict?: (strategy: "ours" | "theirs" | "mark-resolved") => void;
   headerExtra?: ReactNode;
 }) {
@@ -183,7 +185,7 @@ export function DiffViewer({
   const addHighlight = `${colors.statusSuccess}33`;
   const delHighlight = `${colors.statusDanger}33`;
 
-  const triggerHunk = (hunkIndex: number, mode: "stage" | "unstage" | "revert") => {
+  const triggerHunk = (hunkIndex: number, mode: "stage" | "unstage" | "revert" | "revert-staged") => {
     if (!parsed || !onApplyHunk) return;
     const patch = buildHunkPatch(parsed, hunkIndex);
     if (!patch) {
@@ -311,6 +313,17 @@ export function DiffViewer({
             />
           ) : null}
 
+          {diff && onFilterFileHistory ? (
+            <Button
+              colors={colors}
+              small
+              icon="History"
+              iconOnly
+              label="在提交图中查看此文件历史"
+              onPress={() => onFilterFileHistory(diff.path)}
+            />
+          ) : null}
+
           {diff && onOpenFile ? (
             <Button
               colors={colors}
@@ -391,7 +404,11 @@ export function DiffViewer({
                   scope={scope}
                   busy={busy}
                   onStageHunk={canApplyHunk && scope === "unstaged" ? () => triggerHunk(hunk.index, "stage") : undefined}
-                  onRevertHunk={canApplyHunk && scope === "unstaged" ? () => triggerHunk(hunk.index, "revert") : undefined}
+                  onRevertHunk={
+                    canApplyHunk && (scope === "unstaged" || scope === "staged")
+                      ? () => triggerHunk(hunk.index, scope === "staged" ? "revert-staged" : "revert")
+                      : undefined
+                  }
                   onUnstageHunk={canApplyHunk && scope === "staged" ? () => triggerHunk(hunk.index, "unstage") : undefined}
                 />
 

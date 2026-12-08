@@ -1,7 +1,8 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { FileChange, OperationState, RepoStatus } from "../shared/contracts";
+import { buildNestedTree, collectTreeLeaves, type TreeNode } from "../shared/tree-utils";
 import { Badge, Button, Caption, Chip, Notice, SearchInput, splitFilePath, statusMeta, toneColor, uiStyles, type Colors } from "./ui.tsx";
 
 export type ChangeScope = "conflicted" | "staged" | "unstaged" | "untracked";
@@ -11,6 +12,11 @@ export interface SelectedChange {
   path: string;
 }
 
+export interface DiscardTargetItem {
+  path: string;
+  untracked: boolean;
+}
+
 const OP_LABELS: Record<Exclude<OperationState, "none">, string> = {
   merging: "正在合并 (Merge)",
   rebasing: "正在变基 (Rebase)",
@@ -18,12 +24,50 @@ const OP_LABELS: Record<Exclude<OperationState, "none">, string> = {
   reverting: "正在撤销提交 (Revert)",
 };
 
+const changeKey = (scope: ChangeScope, path: string) => `${scope}:${path}`;
+
+function CheckBox({
+  colors,
+  state,
+  label,
+  disabled,
+  onPress,
+}: {
+  colors: Colors;
+  state: "none" | "some" | "all";
+  label: string;
+  disabled?: boolean;
+  onPress(): void;
+}) {
+  const icon = state === "all" ? "SquareCheck" : state === "some" ? "SquareMinus" : "Square";
+  const color = state === "none" ? colors.foregroundMuted : colors.accent;
+  return (
+    <Pressable
+      accessibilityRole="checkbox"
+      accessibilityLabel={label}
+      accessibilityState={{ checked: state === "all" ? true : state === "some" ? "mixed" : false, disabled }}
+      disabled={disabled}
+      onPress={(e) => {
+        e.stopPropagation?.();
+        onPress();
+      }}
+      style={local.checkBtn}
+    >
+      <Icon name={icon} size={14} color={color} />
+    </Pressable>
+  );
+}
+
 function FileRow({
   colors,
   file,
   scope,
+  depth,
+  showDir,
   active,
+  checked,
   busy,
+  onToggleCheck,
   onSelect,
   onStage,
   onUnstage,
@@ -33,8 +77,12 @@ function FileRow({
   colors: Colors;
   file: FileChange;
   scope: ChangeScope;
+  depth: number;
+  showDir: boolean;
   active: boolean;
+  checked: boolean;
   busy: boolean;
+  onToggleCheck(): void;
   onSelect(): void;
   onStage?: () => void;
   onUnstage?: () => void;
@@ -46,98 +94,249 @@ function FileRow({
   const { name, dir } = splitFilePath(file.path);
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`${meta.label} ${file.path}`}
-      accessibilityState={{ selected: active }}
-      onPress={onSelect}
-      style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-        local.fileRow,
-        {
-          borderColor: active ? colors.accent : "transparent",
-          backgroundColor: active
-            ? colors.surface2
-            : pressed || hovered
-              ? colors.surface0
-              : "transparent",
-        },
-      ]}
-    >
-      {active ? <View pointerEvents="none" style={[local.activeEdge, { backgroundColor: colors.accent }]} /> : null}
-      <Text style={[uiStyles.mono, local.statusLetter, { color: badgeColor }]}>{meta.letter}</Text>
-      <View style={local.fileInfo}>
-        <Text numberOfLines={1} style={[uiStyles.label, local.fileName, { color: colors.foreground }]}>
-          {name}
-        </Text>
-        {dir ? (
-          <Text numberOfLines={1} style={[uiStyles.mono, local.fileDir, { color: colors.foregroundMuted }]}>
-            {dir}
+    <View style={[local.indentWrap, depth > 0 && { paddingLeft: depth * 14 }]}>
+      {depth > 0 ? (
+        <View
+          pointerEvents="none"
+          style={[local.treeGuide, { left: depth * 14 - 7, backgroundColor: colors.border }]}
+        />
+      ) : null}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`${meta.label} ${file.path}`}
+        accessibilityState={{ selected: active }}
+        onPress={onSelect}
+        style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+          local.fileRow,
+          {
+            borderColor: active ? colors.accent : checked ? `${colors.accent}88` : "transparent",
+            backgroundColor: active
+              ? colors.surface2
+              : pressed || hovered
+                ? colors.surface0
+                : "transparent",
+          },
+        ]}
+      >
+        {active ? <View pointerEvents="none" style={[local.activeEdge, { backgroundColor: colors.accent }]} /> : null}
+        <CheckBox
+          colors={colors}
+          state={checked ? "all" : "none"}
+          label={`多选 ${file.path}`}
+          disabled={busy}
+          onPress={onToggleCheck}
+        />
+        <Text style={[uiStyles.mono, local.statusLetter, { color: badgeColor }]}>{meta.letter}</Text>
+        <View style={local.fileInfo}>
+          <Text numberOfLines={1} style={[uiStyles.label, local.fileName, { color: colors.foreground }]}>
+            {name}
           </Text>
-        ) : null}
-      </View>
-
-      {!file.binary && (file.additions !== undefined || file.deletions !== undefined) ? (
-        <View style={local.deltaWrap}>
-          {file.additions ? (
-            <Text style={[uiStyles.mono, uiStyles.tabular, local.delta, { color: colors.statusSuccess }]}>
-              +{file.additions}
-            </Text>
-          ) : null}
-          {file.deletions ? (
-            <Text style={[uiStyles.mono, uiStyles.tabular, local.delta, { color: colors.statusDanger }]}>
-              −{file.deletions}
+          {showDir && dir ? (
+            <Text numberOfLines={1} style={[uiStyles.mono, local.fileDir, { color: colors.foregroundMuted }]}>
+              {dir}
             </Text>
           ) : null}
         </View>
-      ) : null}
 
-      <View style={local.rowActions}>
-        {scope === "conflicted" && onResolveConflict ? (
-          <Button
-            colors={colors}
-            small
-            iconOnly
-            icon="Check"
-            label={`标记解决 ${file.path}`}
-            disabled={busy}
-            onPress={() => onResolveConflict("mark-resolved")}
-          />
+        {!file.binary && (file.additions !== undefined || file.deletions !== undefined) ? (
+          <View style={local.deltaWrap}>
+            {file.additions ? (
+              <Text style={[uiStyles.mono, uiStyles.tabular, local.delta, { color: colors.statusSuccess }]}>
+                +{file.additions}
+              </Text>
+            ) : null}
+            {file.deletions ? (
+              <Text style={[uiStyles.mono, uiStyles.tabular, local.delta, { color: colors.statusDanger }]}>
+                −{file.deletions}
+              </Text>
+            ) : null}
+          </View>
         ) : null}
-        {(scope === "unstaged" || scope === "untracked") && onStage ? (
-          <Button
+
+        <View style={local.rowActions}>
+          {scope === "conflicted" && onResolveConflict ? (
+            <Button
+              colors={colors}
+              small
+              iconOnly
+              icon="Check"
+              label={`标记解决 ${file.path}`}
+              disabled={busy}
+              onPress={() => onResolveConflict("mark-resolved")}
+            />
+          ) : null}
+          {(scope === "unstaged" || scope === "untracked") && onStage ? (
+            <Button
+              colors={colors}
+              small
+              iconOnly
+              icon="Plus"
+              label={`暂存 ${file.path}`}
+              disabled={busy}
+              onPress={onStage}
+            />
+          ) : null}
+          {scope === "staged" && onUnstage ? (
+            <Button
+              colors={colors}
+              small
+              iconOnly
+              icon="Minus"
+              label={`取消暂存 ${file.path}`}
+              disabled={busy}
+              onPress={onUnstage}
+            />
+          ) : null}
+          {(scope === "unstaged" || scope === "untracked") && onDiscard ? (
+            <Button
+              colors={colors}
+              small
+              iconOnly
+              icon="RotateCcw"
+              label={`回退 ${file.path}`}
+              disabled={busy}
+              onPress={onDiscard}
+            />
+          ) : null}
+        </View>
+      </Pressable>
+    </View>
+  );
+}
+
+function NestedChangeNodes({
+  colors,
+  nodes,
+  scope,
+  selected,
+  checkedKeys,
+  collapsedFolders,
+  busy,
+  onToggleFolder,
+  onToggleKey,
+  onToggleKeys,
+  onSelect,
+  onStage,
+  onUnstage,
+  onDiscard,
+  onResolveConflict,
+}: {
+  colors: Colors;
+  nodes: Array<TreeNode<FileChange>>;
+  scope: ChangeScope;
+  selected?: SelectedChange;
+  checkedKeys: ReadonlySet<string>;
+  collapsedFolders: ReadonlySet<string>;
+  busy: boolean;
+  onToggleFolder(key: string): void;
+  onToggleKey(key: string): void;
+  onToggleKeys(keys: string[], checkAll: boolean): void;
+  onSelect(item: SelectedChange): void;
+  onStage(path: string): void;
+  onUnstage(path: string): void;
+  onDiscard(items: DiscardTargetItem[]): void;
+  onResolveConflict(path: string, strategy: "ours" | "theirs" | "mark-resolved"): void;
+}) {
+  return (
+    <>
+      {nodes.map((node) => {
+        if (node.kind === "folder") {
+          const isCollapsed = collapsedFolders.has(node.key);
+          const leaves = collectTreeLeaves(node);
+          const keys = leaves.map((f) => changeKey(scope, f.path));
+          const checkedCount = keys.filter((k) => checkedKeys.has(k)).length;
+          const checkState: "none" | "some" | "all" =
+            checkedCount === 0 ? "none" : checkedCount === keys.length ? "all" : "some";
+
+          return (
+            <View key={node.key}>
+              <View style={[local.indentWrap, node.depth > 0 && { paddingLeft: node.depth * 14 }]}>
+                {node.depth > 0 ? (
+                  <View
+                    pointerEvents="none"
+                    style={[local.treeGuide, { left: node.depth * 14 - 7, backgroundColor: colors.border }]}
+                  />
+                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`目录 ${node.name}（${node.count} 个文件）`}
+                  onPress={() => onToggleFolder(node.key)}
+                  style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+                    local.folderRow,
+                    (pressed || hovered) && { backgroundColor: colors.surface0 },
+                  ]}
+                >
+                  <CheckBox
+                    colors={colors}
+                    state={checkState}
+                    label={`全选目录 ${node.name}`}
+                    disabled={busy}
+                    onPress={() => onToggleKeys(keys, checkState !== "all")}
+                  />
+                  <Icon
+                    name={isCollapsed ? "ChevronRight" : "ChevronDown"}
+                    size={12}
+                    color={colors.foregroundMuted}
+                  />
+                  <Icon
+                    name={isCollapsed ? "Folder" : "FolderOpen"}
+                    size={12}
+                    color={colors.accent}
+                  />
+                  <Text numberOfLines={1} style={[uiStyles.mono, local.folderName, { color: colors.foreground }]}>
+                    {node.name}
+                  </Text>
+                  <Text style={[uiStyles.mono, local.folderCount, { color: colors.foregroundMuted }]}>
+                    {node.count}
+                  </Text>
+                </Pressable>
+              </View>
+              {!isCollapsed ? (
+                <NestedChangeNodes
+                  colors={colors}
+                  nodes={node.children}
+                  scope={scope}
+                  selected={selected}
+                  checkedKeys={checkedKeys}
+                  collapsedFolders={collapsedFolders}
+                  busy={busy}
+                  onToggleFolder={onToggleFolder}
+                  onToggleKey={onToggleKey}
+                  onToggleKeys={onToggleKeys}
+                  onSelect={onSelect}
+                  onStage={onStage}
+                  onUnstage={onUnstage}
+                  onDiscard={onDiscard}
+                  onResolveConflict={onResolveConflict}
+                />
+              ) : null}
+            </View>
+          );
+        }
+
+        const file = node.item;
+        const key = changeKey(scope, file.path);
+        return (
+          <FileRow
+            key={key}
             colors={colors}
-            small
-            iconOnly
-            icon="Plus"
-            label={`暂存 ${file.path}`}
-            disabled={busy}
-            onPress={onStage}
+            file={file}
+            scope={scope}
+            depth={node.depth}
+            showDir={false}
+            active={selected?.scope === scope && selected.path === file.path}
+            checked={checkedKeys.has(key)}
+            busy={busy}
+            onToggleCheck={() => onToggleKey(key)}
+            onSelect={() => onSelect({ scope, path: file.path })}
+            onStage={() => onStage(file.path)}
+            onUnstage={() => onUnstage(file.path)}
+            onDiscard={() => onDiscard([{ path: file.path, untracked: scope === "untracked" }])}
+            onResolveConflict={(strategy) => onResolveConflict(file.path, strategy)}
           />
-        ) : null}
-        {scope === "staged" && onUnstage ? (
-          <Button
-            colors={colors}
-            small
-            iconOnly
-            icon="Minus"
-            label={`取消暂存 ${file.path}`}
-            disabled={busy}
-            onPress={onUnstage}
-          />
-        ) : null}
-        {(scope === "unstaged" || scope === "untracked") && onDiscard ? (
-          <Button
-            colors={colors}
-            small
-            iconOnly
-            icon="RotateCcw"
-            label={`回退 ${file.path}`}
-            disabled={busy}
-            onPress={onDiscard}
-          />
-        ) : null}
-      </View>
-    </Pressable>
+        );
+      })}
+    </>
   );
 }
 
@@ -148,9 +347,14 @@ function SectionGroup({
   files,
   scope,
   selected,
+  checkedKeys,
+  collapsedFolders,
   busy,
   grouped,
   batchAction,
+  onToggleFolder,
+  onToggleKey,
+  onToggleKeys,
   onSelect,
   onStage,
   onUnstage,
@@ -163,35 +367,44 @@ function SectionGroup({
   files: FileChange[];
   scope: ChangeScope;
   selected?: SelectedChange;
+  checkedKeys: ReadonlySet<string>;
+  collapsedFolders: ReadonlySet<string>;
   busy: boolean;
   grouped: boolean;
   batchAction?: { icon: string; label: string; onPress(): void };
+  onToggleFolder(key: string): void;
+  onToggleKey(key: string): void;
+  onToggleKeys(keys: string[], checkAll: boolean): void;
   onSelect(item: SelectedChange): void;
   onStage(path: string): void;
   onUnstage(path: string): void;
-  onDiscard(file: FileChange, scope: ChangeScope): void;
+  onDiscard(items: DiscardTargetItem[]): void;
   onResolveConflict(path: string, strategy: "ours" | "theirs" | "mark-resolved"): void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
 
-  const dirGroups = useMemo(() => {
-    if (!grouped) return null;
-    const map = new Map<string, FileChange[]>();
-    for (const f of files) {
-      const { dir } = splitFilePath(f.path);
-      const key = dir || "(根目录)";
-      const list = map.get(key) ?? [];
-      list.push(f);
-      map.set(key, list);
-    }
-    return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]));
-  }, [files, grouped]);
+  const treeNodes = useMemo(
+    () => (grouped ? buildNestedTree(files, (f) => f.path, scope) : null),
+    [files, grouped, scope],
+  );
 
   if (files.length === 0) return null;
+
+  const sectionKeys = files.map((f) => changeKey(scope, f.path));
+  const checkedCount = sectionKeys.filter((k) => checkedKeys.has(k)).length;
+  const checkState: "none" | "some" | "all" =
+    checkedCount === 0 ? "none" : checkedCount === sectionKeys.length ? "all" : "some";
 
   return (
     <View style={local.section}>
       <View style={local.sectionHead}>
+        <CheckBox
+          colors={colors}
+          state={checkState}
+          label={`全选 ${title}`}
+          disabled={busy}
+          onPress={() => onToggleKeys(sectionKeys, checkState !== "all")}
+        />
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`折叠或展开 ${title}`}
@@ -217,51 +430,50 @@ function SectionGroup({
       </View>
 
       {!collapsed ? (
-        dirGroups ? (
+        treeNodes ? (
           <View style={local.groupList}>
-            {dirGroups.map(([dir, list]) => (
-              <View key={dir} style={local.dirGroup}>
-                <View style={local.dirHead}>
-                  <Icon name="Folder" size={11} color={colors.foregroundMuted} />
-                  <Text numberOfLines={1} style={[uiStyles.mono, local.dirLabel, { color: colors.foregroundMuted }]}>
-                    {dir}
-                  </Text>
-                </View>
-                {list.map((file) => (
-                  <FileRow
-                    key={`${scope}:${file.path}`}
-                    colors={colors}
-                    file={file}
-                    scope={scope}
-                    active={selected?.scope === scope && selected.path === file.path}
-                    busy={busy}
-                    onSelect={() => onSelect({ scope, path: file.path })}
-                    onStage={() => onStage(file.path)}
-                    onUnstage={() => onUnstage(file.path)}
-                    onDiscard={() => onDiscard(file, scope)}
-                    onResolveConflict={(strategy) => onResolveConflict(file.path, strategy)}
-                  />
-                ))}
-              </View>
-            ))}
+            <NestedChangeNodes
+              colors={colors}
+              nodes={treeNodes}
+              scope={scope}
+              selected={selected}
+              checkedKeys={checkedKeys}
+              collapsedFolders={collapsedFolders}
+              busy={busy}
+              onToggleFolder={onToggleFolder}
+              onToggleKey={onToggleKey}
+              onToggleKeys={onToggleKeys}
+              onSelect={onSelect}
+              onStage={onStage}
+              onUnstage={onUnstage}
+              onDiscard={onDiscard}
+              onResolveConflict={onResolveConflict}
+            />
           </View>
         ) : (
           <View style={local.groupList}>
-            {files.map((file) => (
-              <FileRow
-                key={`${scope}:${file.path}`}
-                colors={colors}
-                file={file}
-                scope={scope}
-                active={selected?.scope === scope && selected.path === file.path}
-                busy={busy}
-                onSelect={() => onSelect({ scope, path: file.path })}
-                onStage={() => onStage(file.path)}
-                onUnstage={() => onUnstage(file.path)}
-                onDiscard={() => onDiscard(file, scope)}
-                onResolveConflict={(strategy) => onResolveConflict(file.path, strategy)}
-              />
-            ))}
+            {files.map((file) => {
+              const key = changeKey(scope, file.path);
+              return (
+                <FileRow
+                  key={key}
+                  colors={colors}
+                  file={file}
+                  scope={scope}
+                  depth={0}
+                  showDir
+                  active={selected?.scope === scope && selected.path === file.path}
+                  checked={checkedKeys.has(key)}
+                  busy={busy}
+                  onToggleCheck={() => onToggleKey(key)}
+                  onSelect={() => onSelect({ scope, path: file.path })}
+                  onStage={() => onStage(file.path)}
+                  onUnstage={() => onUnstage(file.path)}
+                  onDiscard={() => onDiscard([{ path: file.path, untracked: scope === "untracked" }])}
+                  onResolveConflict={(strategy) => onResolveConflict(file.path, strategy)}
+                />
+              );
+            })}
           </View>
         )
       ) : null}
@@ -275,9 +487,9 @@ export function ChangesPane({
   selected,
   busy,
   onSelect,
-  onStage,
+  onStagePaths,
   onStageAll,
-  onUnstage,
+  onUnstagePaths,
   onUnstageAll,
   onDiscard,
   onResolveConflict,
@@ -296,11 +508,11 @@ export function ChangesPane({
   selected?: SelectedChange;
   busy: boolean;
   onSelect(item: SelectedChange): void;
-  onStage(path: string): void;
+  onStagePaths(paths: string[]): void;
   onStageAll(): void;
-  onUnstage(path: string): void;
+  onUnstagePaths(paths: string[]): void;
   onUnstageAll(): void;
-  onDiscard(file: FileChange, scope: ChangeScope): void;
+  onDiscard(items: DiscardTargetItem[]): void;
   onResolveConflict(path: string, strategy: "ours" | "theirs" | "mark-resolved"): void;
   onOperationAction(op: Exclude<OperationState, "none">, action: "continue" | "abort" | "skip"): void;
   commitMessage: string;
@@ -313,7 +525,27 @@ export function ChangesPane({
   onOpenStashModal(): void;
 }) {
   const [search, setSearch] = useState("");
-  const [grouped, setGrouped] = useState(false);
+  const [grouped, setGrouped] = useState(true);
+  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
+  const [checkedKeys, setCheckedKeys] = useState<Set<string>>(() => new Set());
+
+  // Prune stale checked keys whenever status refreshes
+  useEffect(() => {
+    const valid = new Set<string>();
+    for (const f of status.conflicted) valid.add(changeKey("conflicted", f.path));
+    for (const f of status.staged) valid.add(changeKey("staged", f.path));
+    for (const f of status.unstaged) valid.add(changeKey("unstaged", f.path));
+    for (const f of status.untracked) valid.add(changeKey("untracked", f.path));
+    setCheckedKeys((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const k of prev) {
+        if (valid.has(k)) next.add(k);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [status]);
 
   const q = search.trim().toLowerCase();
   const filterFiles = (list: FileChange[]) =>
@@ -333,6 +565,63 @@ export function ChangesPane({
     status.conflicted.length === 0 &&
     commitMessage.trim().length > 0 &&
     (amend || status.staged.length > 0 || (stageAllOnCommit && hasStageable));
+
+  // Categorize currently checked items for batch toolbar
+  const checkedSummary = useMemo(() => {
+    const stageablePaths: string[] = [];
+    const unstageablePaths: string[] = [];
+    const discardItems: DiscardTargetItem[] = [];
+    for (const f of status.staged) {
+      if (checkedKeys.has(changeKey("staged", f.path))) unstageablePaths.push(f.path);
+    }
+    for (const f of status.unstaged) {
+      if (checkedKeys.has(changeKey("unstaged", f.path))) {
+        stageablePaths.push(f.path);
+        discardItems.push({ path: f.path, untracked: false });
+      }
+    }
+    for (const f of status.untracked) {
+      if (checkedKeys.has(changeKey("untracked", f.path))) {
+        stageablePaths.push(f.path);
+        discardItems.push({ path: f.path, untracked: true });
+      }
+    }
+    return {
+      total: checkedKeys.size,
+      stageablePaths,
+      unstageablePaths,
+      discardItems,
+    };
+  }, [checkedKeys, status]);
+
+  const toggleFolder = (key: string) => {
+    setCollapsedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleKey = (key: string) => {
+    setCheckedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const toggleKeys = (keys: string[], checkAll: boolean) => {
+    setCheckedKeys((prev) => {
+      const next = new Set(prev);
+      for (const k of keys) {
+        if (checkAll) next.add(k);
+        else next.delete(k);
+      }
+      return next;
+    });
+  };
 
   return (
     <View style={local.root}>
@@ -391,7 +680,7 @@ export function ChangesPane({
           small
           iconOnly
           icon={grouped ? "FolderTree" : "List"}
-          label={grouped ? "切换为平铺列表" : "按目录分组显示"}
+          label={grouped ? "切换为平铺列表" : "按嵌套目录分组显示"}
           active={grouped}
           onPress={() => setGrouped((g) => !g)}
         />
@@ -407,6 +696,63 @@ export function ChangesPane({
           />
         ) : null}
       </View>
+
+      {/* Multi-Select Batch Action Bar */}
+      {checkedSummary.total > 0 ? (
+        <View style={[local.batchBar, { borderColor: colors.accent, backgroundColor: colors.surface0 }]}>
+          <View style={[uiStyles.tint, { backgroundColor: colors.accent, opacity: 0.08 }]} pointerEvents="none" />
+          <View style={local.batchHead}>
+            <Badge colors={colors} tone="accent">已选 {checkedSummary.total} 项</Badge>
+            <Button
+              colors={colors}
+              small
+              icon="X"
+              label="取消选择"
+              onPress={() => setCheckedKeys(new Set())}
+            />
+          </View>
+          <View style={uiStyles.actions}>
+            {checkedSummary.stageablePaths.length > 0 ? (
+              <Button
+                colors={colors}
+                small
+                primary
+                icon="Plus"
+                label={`暂存所选 (${checkedSummary.stageablePaths.length})`}
+                disabled={busy}
+                onPress={() => {
+                  onStagePaths(checkedSummary.stageablePaths);
+                  setCheckedKeys(new Set());
+                }}
+              />
+            ) : null}
+            {checkedSummary.unstageablePaths.length > 0 ? (
+              <Button
+                colors={colors}
+                small
+                icon="Minus"
+                label={`取消暂存 (${checkedSummary.unstageablePaths.length})`}
+                disabled={busy}
+                onPress={() => {
+                  onUnstagePaths(checkedSummary.unstageablePaths);
+                  setCheckedKeys(new Set());
+                }}
+              />
+            ) : null}
+            {checkedSummary.discardItems.length > 0 ? (
+              <Button
+                colors={colors}
+                small
+                danger
+                icon="RotateCcw"
+                label={`回退所选 (${checkedSummary.discardItems.length})`}
+                disabled={busy}
+                onPress={() => onDiscard(checkedSummary.discardItems)}
+              />
+            ) : null}
+          </View>
+        </View>
+      ) : null}
 
       {/* Change Lists */}
       <ScrollView style={uiStyles.region} contentContainerStyle={local.listBody} keyboardShouldPersistTaps="handled" nestedScrollEnabled>
@@ -429,11 +775,16 @@ export function ChangesPane({
               files={conflicted}
               scope="conflicted"
               selected={selected}
+              checkedKeys={checkedKeys}
+              collapsedFolders={collapsedFolders}
               busy={busy}
               grouped={grouped}
+              onToggleFolder={toggleFolder}
+              onToggleKey={toggleKey}
+              onToggleKeys={toggleKeys}
               onSelect={onSelect}
-              onStage={onStage}
-              onUnstage={onUnstage}
+              onStage={(p) => onStagePaths([p])}
+              onUnstage={(p) => onUnstagePaths([p])}
               onDiscard={onDiscard}
               onResolveConflict={onResolveConflict}
             />
@@ -444,12 +795,17 @@ export function ChangesPane({
               files={staged}
               scope="staged"
               selected={selected}
+              checkedKeys={checkedKeys}
+              collapsedFolders={collapsedFolders}
               busy={busy}
               grouped={grouped}
               batchAction={{ icon: "Minus", label: "全部取消", onPress: onUnstageAll }}
+              onToggleFolder={toggleFolder}
+              onToggleKey={toggleKey}
+              onToggleKeys={toggleKeys}
               onSelect={onSelect}
-              onStage={onStage}
-              onUnstage={onUnstage}
+              onStage={(p) => onStagePaths([p])}
+              onUnstage={(p) => onUnstagePaths([p])}
               onDiscard={onDiscard}
               onResolveConflict={onResolveConflict}
             />
@@ -460,12 +816,17 @@ export function ChangesPane({
               files={unstaged}
               scope="unstaged"
               selected={selected}
+              checkedKeys={checkedKeys}
+              collapsedFolders={collapsedFolders}
               busy={busy}
               grouped={grouped}
               batchAction={{ icon: "Plus", label: "全部暂存", onPress: onStageAll }}
+              onToggleFolder={toggleFolder}
+              onToggleKey={toggleKey}
+              onToggleKeys={toggleKeys}
               onSelect={onSelect}
-              onStage={onStage}
-              onUnstage={onUnstage}
+              onStage={(p) => onStagePaths([p])}
+              onUnstage={(p) => onUnstagePaths([p])}
               onDiscard={onDiscard}
               onResolveConflict={onResolveConflict}
             />
@@ -475,12 +836,17 @@ export function ChangesPane({
               files={untracked}
               scope="untracked"
               selected={selected}
+              checkedKeys={checkedKeys}
+              collapsedFolders={collapsedFolders}
               busy={busy}
               grouped={grouped}
               batchAction={unstaged.length === 0 ? { icon: "Plus", label: "全部暂存", onPress: onStageAll } : undefined}
+              onToggleFolder={toggleFolder}
+              onToggleKey={toggleKey}
+              onToggleKeys={toggleKeys}
               onSelect={onSelect}
-              onStage={onStage}
-              onUnstage={onUnstage}
+              onStage={(p) => onStagePaths([p])}
+              onUnstage={(p) => onUnstagePaths([p])}
               onDiscard={onDiscard}
               onResolveConflict={onResolveConflict}
             />
@@ -554,6 +920,16 @@ const local = StyleSheet.create({
   root: { flex: 1, minHeight: 0, minWidth: 0 },
   opWrap: { padding: 8, gap: 6 },
   searchBar: { flexDirection: "row", alignItems: "center", gap: 6, padding: 8, paddingBottom: 4 },
+  batchBar: {
+    marginHorizontal: 8,
+    marginBottom: 4,
+    padding: 7,
+    borderRadius: 6,
+    borderWidth: 1,
+    gap: 6,
+    overflow: "hidden",
+  },
+  batchHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 },
   listBody: { paddingHorizontal: 6, paddingBottom: 10, gap: 8 },
   cleanBox: { paddingVertical: 28, paddingHorizontal: 14, alignItems: "center", gap: 6 },
   section: { gap: 2 },
@@ -561,29 +937,39 @@ const local = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 6,
+    gap: 4,
     paddingHorizontal: 4,
     paddingVertical: 3,
   },
   sectionToggle: { flexDirection: "row", alignItems: "center", gap: 4, flex: 1, minWidth: 0 },
   sectionTitle: { fontSize: 11.5, fontWeight: "700" },
-  groupList: { gap: 2 },
-  dirGroup: { gap: 2, marginBottom: 4 },
-  dirHead: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8, paddingTop: 2 },
-  dirLabel: { fontSize: 11, flex: 1 },
+  groupList: { gap: 1 },
+  indentWrap: { position: "relative" },
+  treeGuide: { position: "absolute", top: 0, bottom: 0, width: 1, opacity: 0.6 },
+  checkBtn: { padding: 2, flexShrink: 0 },
+  folderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingVertical: 4,
+    paddingHorizontal: 5,
+    borderRadius: 4,
+  },
+  folderName: { fontSize: 12, fontWeight: "600", flex: 1 },
+  folderCount: { fontSize: 10.5 },
   fileRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    paddingVertical: 5,
-    paddingHorizontal: 7,
+    gap: 5,
+    paddingVertical: 4,
+    paddingHorizontal: 5,
     borderRadius: 5,
     borderWidth: 1,
     position: "relative",
     overflow: "hidden",
   },
   activeEdge: { position: "absolute", left: 0, top: 0, bottom: 0, width: 3 },
-  statusLetter: { width: 14, textAlign: "center", fontWeight: "700", fontSize: 11.5, flexShrink: 0 },
+  statusLetter: { width: 13, textAlign: "center", fontWeight: "700", fontSize: 11.5, flexShrink: 0 },
   fileInfo: { flex: 1, minWidth: 0, gap: 1 },
   fileName: { fontSize: 12.5, fontWeight: "600" },
   fileDir: { fontSize: 10.5 },

@@ -178,6 +178,23 @@ export const repoWatchEventSchema = z.object({
 });
 export type RepoWatchEvent = z.infer<typeof repoWatchEventSchema>;
 
+export const consoleEntrySchema = z.object({
+  id: z.string(),
+  timestamp: z.number().int().nonnegative(),
+  command: z.string(),
+  exitCode: z.number().int(),
+  durationMs: z.number().int().nonnegative(),
+  stdout: z.string(),
+  stderr: z.string(),
+  ok: z.boolean(),
+});
+export type GitConsoleEntry = z.infer<typeof consoleEntrySchema>;
+
+export const consoleLogResultSchema = z.object({
+  entries: z.array(consoleEntrySchema),
+});
+export type GitConsoleLogResult = z.infer<typeof consoleLogResultSchema>;
+
 // Queries
 export const statusRpc = defineRpc({
   name: "git-workbench.status",
@@ -200,6 +217,9 @@ export const logRpc = defineRpc({
     limit: z.number().int().min(1).max(300).optional(),
     skip: z.number().int().min(0).max(10000).optional(),
     search: z.string().max(256).optional(),
+    author: z.string().max(256).optional(),
+    path: relPath.optional(),
+    commit: z.string().max(128).optional(),
     firstParent: z.boolean().optional(),
   }),
   output: logResultSchema,
@@ -285,8 +305,18 @@ export const discardRpc = defineRpc({
   name: "git-workbench.discard",
   input: z.object({
     workspaceId,
-    paths: z.array(relPath).min(1).max(500),
+    paths: z.array(relPath).max(500).optional(),
     untracked: z.boolean().optional(),
+    items: z
+      .array(
+        z.object({
+          path: relPath,
+          untracked: z.boolean(),
+        }),
+      )
+      .min(1)
+      .max(500)
+      .optional(),
   }),
   output: actionMessageSchema,
 });
@@ -296,7 +326,7 @@ export const applyHunkRpc = defineRpc({
   input: z.object({
     workspaceId,
     patch: z.string().min(1).max(512 * 1024),
-    mode: z.enum(["stage", "unstage", "revert"]),
+    mode: z.enum(["stage", "unstage", "revert", "revert-staged"]),
   }),
   output: actionMessageSchema,
 });
@@ -465,6 +495,19 @@ export const stashActionRpc = defineRpc({
     ref: refName,
     action: z.enum(["apply", "pop", "drop"]),
   }),
+  output: actionMessageSchema,
+});
+
+// Git Console (Command history & output)
+export const consoleLogRpc = defineRpc({
+  name: "git-workbench.console-log",
+  input: z.object({ workspaceId }),
+  output: consoleLogResultSchema,
+});
+
+export const consoleClearRpc = defineRpc({
+  name: "git-workbench.console-clear",
+  input: z.object({ workspaceId }),
   output: actionMessageSchema,
 });
 

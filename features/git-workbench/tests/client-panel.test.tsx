@@ -294,7 +294,7 @@ test("GitPanel renders changes, side-by-side diff, commit graph, and supports co
     authorEmail: "hyrilx@example.com",
     authorDate: Date.now() - 120_000,
     subject: "feat: bootstrap git workbench",
-    body: "",
+    body: "Detailed line 1\nDetailed line 2\nDetailed line 3",
     refs: [{ name: "feature/git-ui", kind: "head" }],
   };
 
@@ -322,6 +322,22 @@ test("GitPanel renders changes, side-by-side diff, commit graph, and supports co
           } satisfies rpc.BranchList;
         }
         if (method === rpc.stashesRpc.name) return { stashes: [] };
+        if (method === rpc.consoleLogRpc.name) {
+          return {
+            entries: [
+              {
+                id: "cmd-1",
+                timestamp: Date.now() - 5000,
+                command: "git add -- src/app.ts",
+                exitCode: 0,
+                durationMs: 12,
+                stdout: "",
+                stderr: "",
+                ok: true,
+              },
+            ],
+          } satisfies rpc.GitConsoleLogResult;
+        }
         if (method === rpc.logRpc.name) return { commits: [sampleCommit], hasMore: false };
         if (method === rpc.diffRpc.name) return sampleDiff;
         if (method === rpc.commitDetailRpc.name) {
@@ -347,8 +363,39 @@ test("GitPanel renders changes, side-by-side diff, commit graph, and supports co
   assert.match(text, /暂存块/);
   assert.match(text, /回退块/);
   assert.match(text, /提交图/);
+  assert.match(text, /控制台/);
   assert.match(text, /feat: bootstrap git workbench/);
   assert.equal(titles.at(-1), "Git · feature/git-ui (2)");
+
+  // Multi-select checkbox shows batch bar
+  const checkBox = renderer.root.find((node) => node.props?.accessibilityLabel === "多选 src/app.ts");
+  await act(async () => {
+    checkBox.props.onPress({ stopPropagation() {} });
+    await flush();
+  });
+  assert.match(collectText(renderer), /已选 1 项/);
+  assert.match(collectText(renderer), /暂存所选/);
+
+  // Switch bottom dock to Console tab
+  const findTab = (label: string) =>
+    renderer.root.find(
+      (node) =>
+        node.props?.accessibilityRole === "tab" &&
+        node.findAllByType("Text" as unknown as React.ElementType).some((t) => t.children.join("") === label),
+    );
+  const consoleTab = findTab("控制台");
+  await act(async () => {
+    consoleTab.props.onPress();
+    await flush();
+  });
+  assert.match(collectText(renderer), /git add -- src\/app\.ts/);
+
+  // Switch back to Commit Graph tab
+  const graphTab = findTab("提交图");
+  await act(async () => {
+    graphTab.props.onPress();
+    await flush();
+  });
 
   // Type commit message and press Commit
   const msgInput = renderer.root.find((node) => node.props?.accessibilityLabel === "提交说明");
@@ -363,7 +410,7 @@ test("GitPanel renders changes, side-by-side diff, commit graph, and supports co
   });
   assert.equal(committed.length, 1);
 
-  // Click commit row to inspect commit details
+  // Click commit row to inspect commit details (collapsible long body + vertical file tree)
   const commitRow = renderer.root.find((node) =>
     typeof node.props?.accessibilityLabel === "string" &&
     node.props.accessibilityLabel.includes("提交 abcdef1"),
@@ -375,6 +422,8 @@ test("GitPanel renders changes, side-by-side diff, commit graph, and supports co
   const afterInspect = collectText(renderer);
   assert.match(afterInspect, /Cherry-Pick/);
   assert.match(afterInspect, /重置到此/);
+  assert.match(afterInspect, /展开说明/);
+  assert.match(afterInspect, /变更文件/);
 
   act(() => renderer.unmount());
 });
@@ -404,6 +453,7 @@ test("GitPanel compact layout exposes 5 area tabs", async () => {
         }
         if (method === rpc.branchesRpc.name) return { local: [], remote: [], tags: [] };
         if (method === rpc.stashesRpc.name) return { stashes: [] };
+        if (method === rpc.consoleLogRpc.name) return { entries: [] };
         if (method === rpc.logRpc.name) return { commits: [], hasMore: false };
         return { message: "ok" };
       }, makeProps(true)),

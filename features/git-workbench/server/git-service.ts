@@ -8,6 +8,8 @@ import type {
   CompareResult,
   DiffResult,
   FileChange,
+  GitConsoleEntry,
+  GitConsoleLogResult,
   LogResult,
   OperationState,
   RepoStatus,
@@ -19,6 +21,8 @@ import {
   cleanGitError,
   GitCommandError,
   runGit,
+  type GitRunOptions,
+  type GitRunResult,
   validateNewBranchName,
   validateRefName,
   validateRelativePath,
@@ -37,6 +41,23 @@ import {
 
 const MAX_DIFF_BYTES = 1024 * 1024;
 const MAX_UNTRACKED_BYTES = 512 * 1024;
+const MAX_CONSOLE_ENTRIES = 150;
+const MAX_CONSOLE_OUTPUT = 16 * 1024;
+
+function quoteArg(arg: string): string {
+  if (/^[A-Za-z0-9._/:=@+-]+$/u.test(arg)) return arg;
+  return `"${arg.replace(/\\/gu, "\\\\").replace(/"/gu, '\\"').replace(/\n/gu, "\\n")}"`;
+}
+
+function formatGitCommand(args: readonly string[]): string {
+  return `git ${args.map(quoteArg).join(" ")}`;
+}
+
+function clipOutput(text: string): string {
+  const trimmed = text.trimEnd();
+  if (trimmed.length <= MAX_CONSOLE_OUTPUT) return trimmed;
+  return `${trimmed.slice(0, MAX_CONSOLE_OUTPUT)}\n…（输出过长已截断）`;
+}
 
 interface RepoContext {
   repoRoot: string;
@@ -52,7 +73,9 @@ interface WatchEntry {
 export class GitService {
   private closed = false;
   private seq = 0;
+  private consoleSeq = 0;
   private readonly watches = new Map<string, WatchEntry>();
+  private readonly consoleLogs = new Map<string, GitConsoleEntry[]>();
 
   accept() {
     if (this.closed) throw new Error("Git 工作台已停止");
@@ -70,6 +93,80 @@ export class GitService {
       entry.listeners.clear();
     }
     this.watches.clear();
+    this.consoleLogs.clear();
+  }
+
+  private recordConsole(workspaceDir: string, entry: Omit<GitConsoleEntry, "id">) {
+    const list = this.consoleLogs.get(workspaceDir) ?? [];
+    list.push({
+      ...entry,
+      id: `cmd-${++this.consoleSeq}`,
+      stdout: clipOutput(entry.stdout),
+      stderr: clipOutput(entry.stderr),
+    });
+    if (list.length > MAX_CONSOLE_ENTRIES) {
+      list.splice(0, list.length - MAX_CONSOLE_ENTRIES);
+    }
+    this.consoleLogs.set(workspaceDir, list);
+  }
+
+  private async execTracked(
+    workspaceDir: string,
+    cwd: string,
+    args: readonly string[],
+    options: GitRunOptions = {},
+  ): Promise<GitRunResult> {
+    const startedAt = Date.now();
+    const command = formatGitCommand(args);
+    try {
+      const res = await runGit(cwd, args, options);
+      this.recordConsole(workspaceDir, {
+        timestamp: startedAt,
+        command,
+        exitCode: res.code,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        stdout: res.stdout,
+        stderr: res.stderr,
+        ok: res.code === 0,
+      });
+      return res;
+    } catch (error) {
+      if (error instanceof GitCommandError) {
+        this.recordConsole(workspaceDir, {
+          timestamp: startedAt,
+          command,
+          exitCode: error.code,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          stdout: error.stdout,
+          stderr: error.stderr || error.message,
+          ok: false,
+        });
+      } else {
+        this.recordConsole(workspaceDir, {
+          timestamp: startedAt,
+          command,
+          exitCode: 1,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          stdout: "",
+          stderr: error instanceof Error ? error.message : String(error),
+          ok: false,
+        });
+      }
+      this.notifyNow(workspaceDir, "console");
+      throw error;
+    }
+  }
+
+  getConsoleLog(workspaceDir: string): GitConsoleLogResult {
+    this.accept();
+    return { entries: [...(this.consoleLogs.get(workspaceDir) ?? [])] };
+  }
+
+  clearConsoleLog(workspaceDir: string): ActionMessage {
+    this.accept();
+    this.consoleLogs.delete(workspaceDir);
+    this.notifyNow(workspaceDir, "console");
+    return { message: "已清空 Git 命令行输出" };
   }
 
   subscribe(workspaceDir: string, onChange: (seq: number, reason: string) => void): () => void {
@@ -274,29 +371,66 @@ export class GitService {
 
   async log(
     workspaceDir: string,
-    opts: { ref?: string; all?: boolean; limit?: number; skip?: number; search?: string; firstParent?: boolean } = {},
+    opts: {
+      ref?: string;
+      all?: boolean;
+      limit?: number;
+      skip?: number;
+      search?: string;
+      author?: string;
+      path?: string;
+      commit?: string;
+      firstParent?: boolean;
+    } = {},
   ): Promise<LogResult> {
     const ctx = await this.requireRepo(workspaceDir);
     const limit = Math.min(Math.max(opts.limit ?? 80, 1), 300);
     const skip = Math.max(opts.skip ?? 0, 0);
+
+    const commitFilter = opts.commit?.trim();
+    let resolvedCommit: string | undefined;
+    if (commitFilter) {
+      const validRev = validateRefName(commitFilter);
+      const revCheck = await runGit(ctx.repoRoot, ["rev-parse", "--verify", `${validRev}^{commit}`], {
+        readonly: true,
+        allowNonZero: true,
+      });
+      if (revCheck.code !== 0) {
+        return { commits: [], hasMore: false };
+      }
+      resolvedCommit = revCheck.stdout.trim();
+    }
+
     const args = [
       "log",
       "--topo-order",
       "--decorate=full",
       "-z",
       `--format=${LOG_FORMAT}`,
-      `-n`,
-      String(limit + 1),
-      `--skip=${skip}`,
+      "-n",
+      String(resolvedCommit ? 1 : limit + 1),
+      `--skip=${resolvedCommit ? 0 : skip}`,
     ];
     if (opts.firstParent) args.push("--first-parent");
     if (opts.search?.trim()) {
       args.push("--regexp-ignore-case", `--grep=${opts.search.trim()}`);
     }
-    if (opts.ref) {
+    if (opts.author?.trim()) {
+      args.push("--regexp-ignore-case", `--author=${opts.author.trim()}`);
+    }
+    if (resolvedCommit) {
+      args.push(resolvedCommit);
+    } else if (opts.ref) {
       args.push(validateRefName(opts.ref));
     } else if (opts.all !== false) {
       args.push("--exclude=refs/stash", "--all");
+    }
+
+    if (opts.path?.trim()) {
+      const cleanedPath = opts.path.trim().replace(/^\/+|\/+$/gu, "");
+      if (cleanedPath) {
+        args.push("--", validateRelativePath(ctx.repoRoot, cleanedPath));
+      }
     }
 
     const res = await runGit(ctx.repoRoot, args, { readonly: true, allowNonZero: true });
@@ -309,7 +443,7 @@ export class GitService {
     }
 
     const parsed = parseLogZ(res.stdout);
-    const hasMore = parsed.length > limit;
+    const hasMore = !resolvedCommit && parsed.length > limit;
     return {
       commits: hasMore ? parsed.slice(0, limit) : parsed,
       hasMore,
@@ -575,9 +709,8 @@ export class GitService {
 
   async initRepo(workspaceDir: string): Promise<ActionMessage> {
     this.accept();
-    await runGit(workspaceDir, ["init"]);
+    await this.execTracked(workspaceDir, workspaceDir, ["init"]);
     this.notifyNow(workspaceDir, "init");
-    // Re-attach fs watchers if any subscribers are listening
     const entry = this.watches.get(workspaceDir);
     if (entry && entry.watchers.length === 0) {
       void this.attachFsWatchers(workspaceDir, entry);
@@ -588,12 +721,12 @@ export class GitService {
   async stage(workspaceDir: string, paths: "all" | string[]): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     if (paths === "all") {
-      await runGit(ctx.repoRoot, ["add", "-A"]);
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["add", "-A"]);
       this.notifyNow(workspaceDir, "stage");
       return { message: "已暂存全部变更" };
     }
     const valid = paths.map((p) => validateRelativePath(ctx.repoRoot, p));
-    await runGit(ctx.repoRoot, ["add", "--", ...valid]);
+    await this.execTracked(workspaceDir, ctx.repoRoot, ["add", "--", ...valid]);
     this.notifyNow(workspaceDir, "stage");
     return { message: valid.length === 1 ? `已暂存 ${valid[0]}` : `已暂存 ${valid.length} 个文件` };
   }
@@ -603,50 +736,102 @@ export class GitService {
     const hasHead = (await runGit(ctx.repoRoot, ["rev-parse", "--verify", "HEAD"], { readonly: true, allowNonZero: true })).code === 0;
     if (paths === "all") {
       if (hasHead) {
-        await runGit(ctx.repoRoot, ["reset", "HEAD", "--"]);
+        await this.execTracked(workspaceDir, ctx.repoRoot, ["reset", "HEAD", "--"]);
       } else {
-        await runGit(ctx.repoRoot, ["rm", "-r", "--cached", "--ignore-unmatch", "."]);
+        await this.execTracked(workspaceDir, ctx.repoRoot, ["rm", "-r", "--cached", "--ignore-unmatch", "."]);
       }
       this.notifyNow(workspaceDir, "unstage");
       return { message: "已取消全部暂存" };
     }
     const valid = paths.map((p) => validateRelativePath(ctx.repoRoot, p));
     if (hasHead) {
-      await runGit(ctx.repoRoot, ["reset", "HEAD", "--", ...valid]);
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["reset", "HEAD", "--", ...valid]);
     } else {
-      await runGit(ctx.repoRoot, ["rm", "--cached", "--ignore-unmatch", "--", ...valid]);
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["rm", "--cached", "--ignore-unmatch", "--", ...valid]);
     }
     this.notifyNow(workspaceDir, "unstage");
     return { message: valid.length === 1 ? `已取消暂存 ${valid[0]}` : `已取消暂存 ${valid.length} 个文件` };
   }
 
-  async discard(workspaceDir: string, paths: string[], untracked?: boolean): Promise<ActionMessage> {
+  async discard(
+    workspaceDir: string,
+    paths: string[] | undefined,
+    untracked?: boolean,
+    items?: Array<{ path: string; untracked: boolean }>,
+  ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
-    const valid = paths.map((p) => validateRelativePath(ctx.repoRoot, p));
-    if (untracked) {
-      for (const rel of valid) {
-        rmSync(resolve(ctx.repoRoot, rel), { recursive: true, force: true });
+    const trackedList: string[] = [];
+    const untrackedList: string[] = [];
+
+    if (items && items.length > 0) {
+      for (const item of items) {
+        const valid = validateRelativePath(ctx.repoRoot, item.path);
+        if (item.untracked) untrackedList.push(valid);
+        else trackedList.push(valid);
+      }
+    } else if (paths && paths.length > 0) {
+      for (const p of paths) {
+        const valid = validateRelativePath(ctx.repoRoot, p);
+        if (untracked) untrackedList.push(valid);
+        else trackedList.push(valid);
       }
     } else {
-      await runGit(ctx.repoRoot, ["checkout", "--", ...valid]);
+      throw new Error("未选择要回退的文件");
     }
+
+    if (trackedList.length > 0) {
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["checkout", "--", ...trackedList]);
+    }
+    if (untrackedList.length > 0) {
+      const startedAt = Date.now();
+      for (const rel of untrackedList) {
+        rmSync(resolve(ctx.repoRoot, rel), { recursive: true, force: true });
+      }
+      this.recordConsole(workspaceDir, {
+        timestamp: startedAt,
+        command: formatGitCommand(["clean", "-fd", "--", ...untrackedList]),
+        exitCode: 0,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        stdout: untrackedList.map((p) => `Removing ${p}`).join("\n"),
+        stderr: "",
+        ok: true,
+      });
+    }
+    const total = trackedList.length + untrackedList.length;
     this.notifyNow(workspaceDir, "discard");
-    return { message: valid.length === 1 ? `已回退 ${valid[0]}` : `已回退 ${valid.length} 个文件` };
+    return { message: total === 1 ? `已回退 ${(trackedList[0] ?? untrackedList[0])!}` : `已回退 ${total} 个文件` };
   }
 
   async applyHunk(
     workspaceDir: string,
     patch: string,
-    mode: "stage" | "unstage" | "revert",
+    mode: "stage" | "unstage" | "revert" | "revert-staged",
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
+    if (mode === "revert-staged") {
+      await this.execTracked(
+        workspaceDir,
+        ctx.repoRoot,
+        ["apply", "--unidiff-zero", "--whitespace=nowarn", "--cached", "--reverse", "-"],
+        { stdin: patch },
+      );
+      await this.execTracked(
+        workspaceDir,
+        ctx.repoRoot,
+        ["apply", "--unidiff-zero", "--whitespace=nowarn", "--reverse", "-"],
+        { stdin: patch },
+      );
+      this.notifyNow(workspaceDir, "hunk-revert-staged");
+      return { message: "已取消暂存并回退选中代码块" };
+    }
+
     const args = ["apply", "--unidiff-zero", "--whitespace=nowarn"];
     if (mode === "stage") args.push("--cached");
     else if (mode === "unstage") args.push("--cached", "--reverse");
     else args.push("--reverse");
     args.push("-");
 
-    await runGit(ctx.repoRoot, args, { stdin: patch });
+    await this.execTracked(workspaceDir, ctx.repoRoot, args, { stdin: patch });
     this.notifyNow(workspaceDir, `hunk-${mode}`);
     return {
       message: mode === "stage" ? "已暂存选中代码块" : mode === "unstage" ? "已取消暂存选中代码块" : "已回退选中代码块",
@@ -661,11 +846,11 @@ export class GitService {
     const ctx = await this.requireRepo(workspaceDir);
     const rel = validateRelativePath(ctx.repoRoot, path);
     if (strategy === "ours") {
-      await runGit(ctx.repoRoot, ["checkout", "--ours", "--", rel]);
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["checkout", "--ours", "--", rel]);
     } else if (strategy === "theirs") {
-      await runGit(ctx.repoRoot, ["checkout", "--theirs", "--", rel]);
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["checkout", "--theirs", "--", rel]);
     }
-    await runGit(ctx.repoRoot, ["add", "--", rel]);
+    await this.execTracked(workspaceDir, ctx.repoRoot, ["add", "--", rel]);
     this.notifyNow(workspaceDir, "resolve");
     return {
       message:
@@ -686,12 +871,12 @@ export class GitService {
     if (!message) throw new Error("提交说明不能为空");
 
     if (opts.stageAll) {
-      await runGit(ctx.repoRoot, ["add", "-A"]);
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["add", "-A"]);
     }
 
     const args = ["commit", "-m", message];
     if (opts.amend) args.push("--amend");
-    await runGit(ctx.repoRoot, args);
+    await this.execTracked(workspaceDir, ctx.repoRoot, args);
 
     const hashRes = await runGit(ctx.repoRoot, ["rev-parse", "--short", "HEAD"], { readonly: true });
     const hash = hashRes.stdout.trim();
@@ -725,7 +910,7 @@ export class GitService {
     if (opts.prune !== false) args.push("--prune");
     if (opts.remote) args.push(validateRefName(opts.remote));
     else args.push("--all");
-    await runGit(ctx.repoRoot, args, { timeoutMs: 60_000 });
+    await this.execTracked(workspaceDir, ctx.repoRoot, args, { timeoutMs: 60_000 });
     this.notifyNow(workspaceDir, "fetch");
     return { message: opts.remote ? `已获取远端 ${opts.remote}` : "已获取所有远端更新" };
   }
@@ -735,7 +920,7 @@ export class GitService {
     const args = ["pull"];
     if (opts.rebase) args.push("--rebase");
     if (opts.remote) args.push(validateRefName(opts.remote));
-    const res = await runGit(ctx.repoRoot, args, { timeoutMs: 60_000, allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { timeoutMs: 60_000, allowNonZero: true });
     this.notifyNow(workspaceDir, "pull");
     if (res.code !== 0) {
       const op = this.detectOperationState(ctx.gitDir);
@@ -766,7 +951,7 @@ export class GitService {
       args.push(remote, branch);
     }
 
-    await runGit(ctx.repoRoot, args, { timeoutMs: 60_000 });
+    await this.execTracked(workspaceDir, ctx.repoRoot, args, { timeoutMs: 60_000 });
     this.notifyNow(workspaceDir, "push");
     return {
       message: opts.forceWithLease
@@ -791,7 +976,7 @@ export class GitService {
     } else {
       args.push(ref);
     }
-    await runGit(ctx.repoRoot, args);
+    await this.execTracked(workspaceDir, ctx.repoRoot, args);
     this.notifyNow(workspaceDir, "checkout");
     return {
       message: opts.createBranch ? `已创建并切换到分支 ${opts.createBranch}` : `已检出 ${ref}`,
@@ -808,13 +993,13 @@ export class GitService {
     if (opts.checkout !== false) {
       const args = ["checkout", "-b", name];
       if (startPoint) args.push(startPoint);
-      await runGit(ctx.repoRoot, args);
+      await this.execTracked(workspaceDir, ctx.repoRoot, args);
       this.notifyNow(workspaceDir, "branch-create");
       return { message: `已创建并切换到分支 ${name}` };
     }
     const args = ["branch", name];
     if (startPoint) args.push(startPoint);
-    await runGit(ctx.repoRoot, args);
+    await this.execTracked(workspaceDir, ctx.repoRoot, args);
     this.notifyNow(workspaceDir, "branch-create");
     return { message: `已创建分支 ${name}` };
   }
@@ -822,7 +1007,7 @@ export class GitService {
   async deleteBranch(workspaceDir: string, name: string, force?: boolean): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const valid = validateNewBranchName(name);
-    await runGit(ctx.repoRoot, ["branch", force ? "-D" : "-d", valid]);
+    await this.execTracked(workspaceDir, ctx.repoRoot, ["branch", force ? "-D" : "-d", valid]);
     this.notifyNow(workspaceDir, "branch-delete");
     return { message: `已删除分支 ${valid}` };
   }
@@ -831,7 +1016,7 @@ export class GitService {
     const ctx = await this.requireRepo(workspaceDir);
     const from = validateNewBranchName(oldName);
     const to = validateNewBranchName(newName);
-    await runGit(ctx.repoRoot, ["branch", "-m", from, to]);
+    await this.execTracked(workspaceDir, ctx.repoRoot, ["branch", "-m", from, to]);
     this.notifyNow(workspaceDir, "branch-rename");
     return { message: `已将分支 ${from} 重命名为 ${to}` };
   }
@@ -843,12 +1028,12 @@ export class GitService {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
     if (action === "abort") {
-      await runGit(ctx.repoRoot, ["merge", "--abort"]);
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["merge", "--abort"]);
       this.notifyNow(workspaceDir, "merge-abort");
       return { message: "已中止合并" };
     }
     if (action === "continue") {
-      await runGit(ctx.repoRoot, ["commit", "--no-edit"]);
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["commit", "--no-edit"]);
       this.notifyNow(workspaceDir, "merge-continue");
       return { message: "已完成合并提交" };
     }
@@ -857,7 +1042,7 @@ export class GitService {
     const args = ["merge"];
     if (opts.noFastForward) args.push("--no-ff");
     args.push(sourceRef);
-    const res = await runGit(ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
     this.notifyNow(workspaceDir, "merge");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "merging") {
@@ -875,7 +1060,7 @@ export class GitService {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
     if (action === "abort") {
-      await runGit(ctx.repoRoot, ["rebase", "--abort"]);
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["rebase", "--abort"]);
       this.notifyNow(workspaceDir, "rebase-abort");
       return { message: "已中止变基" };
     }
@@ -889,7 +1074,7 @@ export class GitService {
               return ["rebase", validateRefName(opts.ontoRef)];
             })();
 
-    const res = await runGit(ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
     this.notifyNow(workspaceDir, "rebase");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "rebasing") {
@@ -909,7 +1094,7 @@ export class GitService {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
     if (action === "abort") {
-      await runGit(ctx.repoRoot, ["cherry-pick", "--abort"]);
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["cherry-pick", "--abort"]);
       this.notifyNow(workspaceDir, "cherry-pick-abort");
       return { message: "已中止 Cherry-Pick" };
     }
@@ -921,7 +1106,7 @@ export class GitService {
             return ["cherry-pick", validateRefName(opts.hash)];
           })();
 
-    const res = await runGit(ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
     this.notifyNow(workspaceDir, "cherry-pick");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "cherry-picking") {
@@ -939,7 +1124,7 @@ export class GitService {
     const ctx = await this.requireRepo(workspaceDir);
     const action = opts.action ?? "start";
     if (action === "abort") {
-      await runGit(ctx.repoRoot, ["revert", "--abort"]);
+      await this.execTracked(workspaceDir, ctx.repoRoot, ["revert", "--abort"]);
       this.notifyNow(workspaceDir, "revert-abort");
       return { message: "已中止撤销提交" };
     }
@@ -951,7 +1136,7 @@ export class GitService {
             return ["revert", "--no-edit", validateRefName(opts.hash)];
           })();
 
-    const res = await runGit(ctx.repoRoot, args, { allowNonZero: true });
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args, { allowNonZero: true });
     this.notifyNow(workspaceDir, "revert");
     if (res.code !== 0) {
       if (this.detectOperationState(ctx.gitDir) === "reverting") {
@@ -965,7 +1150,7 @@ export class GitService {
   async reset(workspaceDir: string, ref: string, mode: "soft" | "mixed" | "hard"): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const target = validateRefName(ref);
-    await runGit(ctx.repoRoot, ["reset", `--${mode}`, target]);
+    await this.execTracked(workspaceDir, ctx.repoRoot, ["reset", `--${mode}`, target]);
     this.notifyNow(workspaceDir, "reset");
     const label = mode === "soft" ? "Soft" : mode === "mixed" ? "Mixed" : "Hard";
     return { message: `已 ${label} 重置到 ${target.slice(0, 12)}` };
@@ -979,7 +1164,7 @@ export class GitService {
     const args = ["stash", "push"];
     if (opts.includeUntracked) args.push("-u");
     if (opts.message?.trim()) args.push("-m", opts.message.trim());
-    const res = await runGit(ctx.repoRoot, args);
+    const res = await this.execTracked(workspaceDir, ctx.repoRoot, args);
     this.notifyNow(workspaceDir, "stash-save");
     if (res.stdout.includes("No local changes to save")) {
       throw new Error("当前没有可暂存的本地更改");
@@ -994,7 +1179,7 @@ export class GitService {
   ): Promise<ActionMessage> {
     const ctx = await this.requireRepo(workspaceDir);
     const valid = validateRefName(ref);
-    await runGit(ctx.repoRoot, ["stash", action, valid]);
+    await this.execTracked(workspaceDir, ctx.repoRoot, ["stash", action, valid]);
     this.notifyNow(workspaceDir, `stash-${action}`);
     return {
       message:

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { BranchInfo, BranchList } from "../shared/contracts";
+import type { DiscardTargetItem } from "./changes-pane.tsx";
 import { Badge, Button, Caption, Chip, Notice, SearchInput, uiStyles, type Colors } from "./ui.tsx";
 
 export type ModalState =
@@ -9,7 +10,7 @@ export type ModalState =
   | { kind: "new-branch"; startPoint?: string }
   | { kind: "rename-branch"; oldName: string }
   | { kind: "delete-branch"; name: string }
-  | { kind: "discard"; paths: string[]; untracked: boolean }
+  | { kind: "discard"; items: DiscardTargetItem[] }
   | { kind: "reset"; ref: string; label?: string }
   | { kind: "push" }
   | { kind: "pull" }
@@ -84,7 +85,7 @@ export function GitModals({
   onCreateBranch(name: string, startPoint: string | undefined, checkout: boolean): void;
   onRenameBranch(oldName: string, newName: string): void;
   onDeleteBranch(name: string, force: boolean): void;
-  onDiscard(paths: string[], untracked: boolean): void;
+  onDiscard(items: DiscardTargetItem[]): void;
   onReset(ref: string, mode: "soft" | "mixed" | "hard"): void;
   onPush(opts: { remote?: string; setUpstream: boolean; forceWithLease: boolean }): void;
   onPull(opts: { remote?: string; rebase: boolean }): void;
@@ -259,33 +260,46 @@ export function GitModals({
         onOpenChange={(open) => { if (!open) onClose(); }}
       >
         <Modal.Content>
-          {modal.kind === "discard" ? (
-            <>
-              <Notice
-                colors={colors}
-                tone="danger"
-                title={modal.untracked ? "将永久删除以下未跟踪文件" : "将放弃以下文件的未暂存更改"}
-              >
-                此操作无法撤销。
-              </Notice>
-              <View style={[local.pathList, { borderColor: colors.border, backgroundColor: colors.surface0 }]}>
-                {modal.paths.map((p) => (
-                  <Text key={p} style={[uiStyles.mono, { color: colors.foreground }]}>{p}</Text>
-                ))}
-              </View>
-              <View style={local.footer}>
-                <Button colors={colors} label="取消" onPress={onClose} />
-                <Button
-                  colors={colors}
-                  danger
-                  icon="RotateCcw"
-                  label={modal.untracked ? "永久删除" : "确认回退"}
-                  disabled={busy}
-                  onPress={() => onDiscard(modal.paths, modal.untracked)}
-                />
-              </View>
-            </>
-          ) : null}
+          {modal.kind === "discard" ? (() => {
+            const untrackedCount = modal.items.filter((i) => i.untracked).length;
+            const trackedCount = modal.items.length - untrackedCount;
+            const title =
+              untrackedCount > 0 && trackedCount > 0
+                ? `将回退 ${trackedCount} 个已跟踪文件并永久删除 ${untrackedCount} 个未跟踪文件`
+                : untrackedCount > 0
+                  ? `将永久删除以下 ${untrackedCount} 个未跟踪文件`
+                  : `将放弃以下 ${trackedCount} 个文件的未暂存更改`;
+            return (
+              <>
+                <Notice colors={colors} tone="danger" title={title}>
+                  此操作无法撤销。
+                </Notice>
+                <ScrollView style={[local.pathList, { borderColor: colors.border, backgroundColor: colors.surface0 }]} nestedScrollEnabled>
+                  {modal.items.map((item) => (
+                    <View key={`${item.untracked ? "u" : "t"}:${item.path}`} style={uiStyles.inline}>
+                      <Badge colors={colors} tone={item.untracked ? "danger" : "warning"}>
+                        {item.untracked ? "删除" : "回退"}
+                      </Badge>
+                      <Text numberOfLines={1} style={[uiStyles.mono, { color: colors.foreground, flex: 1 }]}>
+                        {item.path}
+                      </Text>
+                    </View>
+                  ))}
+                </ScrollView>
+                <View style={local.footer}>
+                  <Button colors={colors} label="取消" onPress={onClose} />
+                  <Button
+                    colors={colors}
+                    danger
+                    icon="RotateCcw"
+                    label={untrackedCount > 0 && trackedCount === 0 ? "永久删除" : "确认回退"}
+                    disabled={busy}
+                    onPress={() => onDiscard(modal.items)}
+                  />
+                </View>
+              </>
+            );
+          })() : null}
         </Modal.Content>
       </Modal>
 
@@ -548,14 +562,14 @@ export function GitModals({
         </Modal.Content>
       </Modal>
 
-      {/* Quick Branch Switcher Modal */}
+      {/* Quick Branch Switcher Modal — natural height, zero wasted dead space */}
       <Modal
         title="快速切换分支"
         icon={<Icon name="GitBranch" size={16} color={colors.accent} />}
         open={modal.kind === "quick-branch"}
         onOpenChange={(open) => { if (!open) onClose(); }}
       >
-        <Modal.Content scrollable={false} style={local.quickBody}>
+        <Modal.Content contentContainerStyle={local.quickContent}>
           <View style={local.quickTop}>
             <SearchInput
               colors={colors}
@@ -573,7 +587,7 @@ export function GitModals({
               onPress={onOpenNewBranch}
             />
           </View>
-          <ScrollView style={uiStyles.region} contentContainerStyle={local.quickList}>
+          <View style={local.quickList}>
             {quickMatches.map((b) => (
               <Pressable
                 key={b.fullName}
@@ -600,7 +614,7 @@ export function GitModals({
               </Pressable>
             ))}
             {quickMatches.length === 0 ? <Caption colors={colors}>没有匹配的分支。</Caption> : null}
-          </ScrollView>
+          </View>
         </Modal.Content>
       </Modal>
     </>
@@ -612,17 +626,17 @@ const local = StyleSheet.create({
   inputWrap: { borderWidth: 1, borderRadius: 6, paddingHorizontal: 10, height: 36, justifyContent: "center" },
   input: { fontSize: 13, padding: 0 },
   footer: { flexDirection: "row", justifyContent: "flex-end", gap: 8, paddingTop: 8 },
-  pathList: { borderWidth: 1, borderRadius: 6, padding: 8, gap: 4, maxHeight: 160 },
+  pathList: { borderWidth: 1, borderRadius: 6, padding: 8, gap: 5, maxHeight: 180 },
   optionCard: { borderWidth: 1, borderRadius: 6, padding: 10, gap: 3 },
-  quickBody: { flex: 1, minHeight: 280, maxHeight: 420, padding: 14, gap: 10 },
+  quickContent: { padding: 16, gap: 10 },
   quickTop: { flexDirection: "row", alignItems: "center", gap: 8 },
-  quickList: { gap: 6, paddingBottom: 12 },
+  quickList: { gap: 6 },
   quickRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
     paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingVertical: 7,
     borderRadius: 6,
     borderWidth: 1,
   },

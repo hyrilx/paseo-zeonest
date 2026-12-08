@@ -2,11 +2,14 @@ import { useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
 import type { BranchInfo, BranchList } from "../shared/contracts";
+import { buildNestedTree, type TreeNode } from "../shared/tree-utils";
 import { Badge, Button, Caption, SearchInput, formatRelativeTime, uiStyles, type Colors } from "./ui.tsx";
 
 function BranchRow({
   colors,
   branch,
+  displayName,
+  depth,
   currentBranch,
   expanded,
   busy,
@@ -15,12 +18,15 @@ function BranchRow({
   onMerge,
   onRebase,
   onCompare,
+  onFilterLog,
   onRename,
   onDelete,
   onCreateFrom,
 }: {
   colors: Colors;
   branch: BranchInfo;
+  displayName: string;
+  depth: number;
   currentBranch?: string;
   expanded: boolean;
   busy: boolean;
@@ -29,6 +35,7 @@ function BranchRow({
   onMerge(): void;
   onRebase(): void;
   onCompare(): void;
+  onFilterLog(): void;
   onRename?: () => void;
   onDelete?: () => void;
   onCreateFrom(): void;
@@ -37,78 +44,204 @@ function BranchRow({
   const iconColor = branch.current ? colors.accent : branch.kind === "tag" ? colors.statusWarning : colors.foregroundMuted;
 
   return (
-    <View
-      style={[
-        local.branchCard,
-        {
-          borderColor: expanded || branch.current ? colors.accent : "transparent",
-          backgroundColor: expanded ? colors.surface0 : branch.current ? colors.surface2 : "transparent",
-        },
-      ]}
-    >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel={`${branch.kind === "tag" ? "标签" : "分支"} ${branch.name}`}
-        onPress={onToggleExpand}
-        style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
-          local.branchHead,
-          !expanded && (pressed || hovered) && { backgroundColor: colors.surface0 },
+    <View style={[local.indentWrap, depth > 0 && { paddingLeft: depth * 14 }]}>
+      {depth > 0 ? (
+        <View
+          pointerEvents="none"
+          style={[local.treeGuide, { left: depth * 14 - 7, backgroundColor: colors.border }]}
+        />
+      ) : null}
+      <View
+        style={[
+          local.branchCard,
+          {
+            borderColor: expanded || branch.current ? colors.accent : "transparent",
+            backgroundColor: expanded ? colors.surface0 : branch.current ? colors.surface2 : "transparent",
+          },
         ]}
       >
-        <Icon name={icon} size={13} color={iconColor} />
-        <View style={local.branchInfo}>
-          <View style={uiStyles.inline}>
-            <Text
-              numberOfLines={1}
-              style={[
-                uiStyles.mono,
-                local.branchName,
-                { color: colors.foreground, fontWeight: branch.current ? "700" : "500" },
-              ]}
-            >
-              {branch.name}
-            </Text>
-            {branch.current ? <Badge colors={colors} tone="accent">HEAD</Badge> : null}
-            {branch.ahead ? (
-              <Text style={[uiStyles.mono, uiStyles.tabular, local.ab, { color: colors.statusSuccess }]}>
-                ↑{branch.ahead}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`${branch.kind === "tag" ? "标签" : "分支"} ${branch.name}`}
+          onPress={onToggleExpand}
+          style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+            local.branchHead,
+            !expanded && (pressed || hovered) && { backgroundColor: colors.surface0 },
+          ]}
+        >
+          <Icon name={icon} size={13} color={iconColor} />
+          <View style={local.branchInfo}>
+            <View style={uiStyles.inline}>
+              <Text
+                numberOfLines={1}
+                style={[
+                  uiStyles.mono,
+                  local.branchName,
+                  { color: colors.foreground, fontWeight: branch.current ? "700" : "500" },
+                ]}
+              >
+                {displayName}
               </Text>
+              {branch.current ? <Badge colors={colors} tone="accent">HEAD</Badge> : null}
+              {branch.ahead ? (
+                <Text style={[uiStyles.mono, uiStyles.tabular, local.ab, { color: colors.statusSuccess }]}>
+                  ↑{branch.ahead}
+                </Text>
+              ) : null}
+              {branch.behind ? (
+                <Text style={[uiStyles.mono, uiStyles.tabular, local.ab, { color: colors.statusWarning }]}>
+                  ↓{branch.behind}
+                </Text>
+              ) : null}
+            </View>
+            <Caption colors={colors} numberOfLines={1}>
+              {branch.shortOid} · {branch.subject || formatRelativeTime(branch.authorDate)}
+            </Caption>
+          </View>
+          <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={12} color={colors.foregroundMuted} />
+        </Pressable>
+
+        {expanded ? (
+          <View style={[local.branchActions, { borderTopColor: colors.border }]}>
+            {!branch.current ? (
+              <Button colors={colors} small primary icon="LogIn" label="检出" disabled={busy} onPress={onCheckout} />
             ) : null}
-            {branch.behind ? (
-              <Text style={[uiStyles.mono, uiStyles.tabular, local.ab, { color: colors.statusWarning }]}>
-                ↓{branch.behind}
-              </Text>
+            <Button colors={colors} small icon="GitBranchPlus" label="建分支" disabled={busy} onPress={onCreateFrom} />
+            <Button colors={colors} small icon="Filter" label="筛选提交图" disabled={busy} onPress={onFilterLog} />
+            {!branch.current && currentBranch ? (
+              <>
+                <Button colors={colors} small icon="GitMerge" label="合并" disabled={busy} onPress={onMerge} />
+                <Button colors={colors} small icon="GitPullRequestArrow" label="变基" disabled={busy} onPress={onRebase} />
+                <Button colors={colors} small icon="GitCompare" label="与当前比较" disabled={busy} onPress={onCompare} />
+              </>
+            ) : null}
+            {branch.kind === "local" && onRename ? (
+              <Button colors={colors} small icon="Pencil" label="重命名" disabled={busy} onPress={onRename} />
+            ) : null}
+            {branch.kind === "local" && !branch.current && onDelete ? (
+              <Button colors={colors} small danger icon="Trash2" label="删除" disabled={busy} onPress={onDelete} />
             ) : null}
           </View>
-          <Caption colors={colors} numberOfLines={1}>
-            {branch.shortOid} · {branch.subject || formatRelativeTime(branch.authorDate)}
-          </Caption>
-        </View>
-        <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={12} color={colors.foregroundMuted} />
-      </Pressable>
-
-      {expanded ? (
-        <View style={[local.branchActions, { borderTopColor: colors.border }]}>
-          {!branch.current ? (
-            <Button colors={colors} small primary icon="LogIn" label="检出" disabled={busy} onPress={onCheckout} />
-          ) : null}
-          <Button colors={colors} small icon="GitBranchPlus" label="建分支" disabled={busy} onPress={onCreateFrom} />
-          {!branch.current && currentBranch ? (
-            <>
-              <Button colors={colors} small icon="GitMerge" label="合并" disabled={busy} onPress={onMerge} />
-              <Button colors={colors} small icon="GitPullRequestArrow" label="变基" disabled={busy} onPress={onRebase} />
-              <Button colors={colors} small icon="GitCompare" label="与当前比较" disabled={busy} onPress={onCompare} />
-            </>
-          ) : null}
-          {branch.kind === "local" && onRename ? (
-            <Button colors={colors} small icon="Pencil" label="重命名" disabled={busy} onPress={onRename} />
-          ) : null}
-          {branch.kind === "local" && !branch.current && onDelete ? (
-            <Button colors={colors} small danger icon="Trash2" label="删除" disabled={busy} onPress={onDelete} />
-          ) : null}
-        </View>
-      ) : null}
+        ) : null}
+      </View>
     </View>
+  );
+}
+
+function NestedBranchNodes({
+  colors,
+  nodes,
+  currentBranch,
+  expandedKey,
+  collapsedFolders,
+  busy,
+  onToggleFolder,
+  onToggleExpand,
+  onCheckout,
+  onMerge,
+  onRebase,
+  onCompare,
+  onFilterLog,
+  onRename,
+  onDelete,
+  onCreateFrom,
+}: {
+  colors: Colors;
+  nodes: Array<TreeNode<BranchInfo>>;
+  currentBranch?: string;
+  expandedKey: string;
+  collapsedFolders: ReadonlySet<string>;
+  busy: boolean;
+  onToggleFolder(key: string): void;
+  onToggleExpand(fullName: string): void;
+  onCheckout(branch: BranchInfo): void;
+  onMerge(branch: BranchInfo): void;
+  onRebase(branch: BranchInfo): void;
+  onCompare(branch: BranchInfo): void;
+  onFilterLog(branch: BranchInfo): void;
+  onRename(branch: BranchInfo): void;
+  onDelete(branch: BranchInfo): void;
+  onCreateFrom(branch: BranchInfo): void;
+}) {
+  return (
+    <>
+      {nodes.map((node) => {
+        if (node.kind === "folder") {
+          const isCollapsed = collapsedFolders.has(node.key);
+          return (
+            <View key={node.key}>
+              <View style={[local.indentWrap, node.depth > 0 && { paddingLeft: node.depth * 14 }]}>
+                {node.depth > 0 ? (
+                  <View
+                    pointerEvents="none"
+                    style={[local.treeGuide, { left: node.depth * 14 - 7, backgroundColor: colors.border }]}
+                  />
+                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`分支目录 ${node.name}（${node.count} 项）`}
+                  onPress={() => onToggleFolder(node.key)}
+                  style={({ pressed, hovered }: { pressed: boolean; hovered?: boolean }) => [
+                    local.folderRow,
+                    (pressed || hovered) && { backgroundColor: colors.surface0 },
+                  ]}
+                >
+                  <Icon name={isCollapsed ? "ChevronRight" : "ChevronDown"} size={12} color={colors.foregroundMuted} />
+                  <Icon name={isCollapsed ? "Folder" : "FolderOpen"} size={12} color={colors.accent} />
+                  <Text numberOfLines={1} style={[uiStyles.mono, local.folderName, { color: colors.foreground }]}>
+                    {node.name}
+                  </Text>
+                  <Badge colors={colors}>{node.count}</Badge>
+                </Pressable>
+              </View>
+              {!isCollapsed ? (
+                <NestedBranchNodes
+                  colors={colors}
+                  nodes={node.children}
+                  currentBranch={currentBranch}
+                  expandedKey={expandedKey}
+                  collapsedFolders={collapsedFolders}
+                  busy={busy}
+                  onToggleFolder={onToggleFolder}
+                  onToggleExpand={onToggleExpand}
+                  onCheckout={onCheckout}
+                  onMerge={onMerge}
+                  onRebase={onRebase}
+                  onCompare={onCompare}
+                  onFilterLog={onFilterLog}
+                  onRename={onRename}
+                  onDelete={onDelete}
+                  onCreateFrom={onCreateFrom}
+                />
+              ) : null}
+            </View>
+          );
+        }
+
+        const b = node.item;
+        return (
+          <BranchRow
+            key={b.fullName}
+            colors={colors}
+            branch={b}
+            displayName={node.name}
+            depth={node.depth}
+            currentBranch={currentBranch}
+            expanded={expandedKey === b.fullName}
+            busy={busy}
+            onToggleExpand={() => onToggleExpand(b.fullName)}
+            onCheckout={() => onCheckout(b)}
+            onMerge={() => onMerge(b)}
+            onRebase={() => onRebase(b)}
+            onCompare={() => onCompare(b)}
+            onFilterLog={() => onFilterLog(b)}
+            onRename={() => onRename(b)}
+            onDelete={() => onDelete(b)}
+            onCreateFrom={() => onCreateFrom(b)}
+          />
+        );
+      })}
+    </>
   );
 }
 
@@ -123,6 +256,7 @@ export function BranchesPane({
   onMerge,
   onRebase,
   onCompare,
+  onFilterLog,
   onRename,
   onDelete,
   onCreateFrom,
@@ -137,12 +271,15 @@ export function BranchesPane({
   onMerge(branch: BranchInfo): void;
   onRebase(branch: BranchInfo): void;
   onCompare(branch: BranchInfo): void;
+  onFilterLog(branch: BranchInfo): void;
   onRename(branch: BranchInfo): void;
   onDelete(branch: BranchInfo): void;
   onCreateFrom(branch: BranchInfo): void;
 }) {
   const [search, setSearch] = useState("");
+  const [grouped, setGrouped] = useState(true);
   const [expandedKey, setExpandedKey] = useState<string>("");
+  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => new Set());
 
   const q = search.trim().toLowerCase();
   const filter = (list: BranchInfo[]) =>
@@ -152,7 +289,74 @@ export function BranchesPane({
   const remoteList = useMemo(() => filter(branches?.remote ?? []), [branches?.remote, q]);
   const tagList = useMemo(() => filter(branches?.tags ?? []), [branches?.tags, q]);
 
-  const toggle = (key: string) => setExpandedKey((prev) => (prev === key ? "" : key));
+  const localTree = useMemo(() => (grouped ? buildNestedTree(localList, (b) => b.name, "local") : null), [localList, grouped]);
+  const remoteTree = useMemo(() => (grouped ? buildNestedTree(remoteList, (b) => b.name, "remote") : null), [remoteList, grouped]);
+  const tagTree = useMemo(() => (grouped ? buildNestedTree(tagList, (b) => b.name, "tags") : null), [tagList, grouped]);
+
+  const toggleExpand = (key: string) => setExpandedKey((prev) => (prev === key ? "" : key));
+  const toggleFolder = (key: string) => {
+    setCollapsedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const renderSection = (title: string, list: BranchInfo[], tree: Array<TreeNode<BranchInfo>> | null, alwaysShow = false) => {
+    if (!alwaysShow && list.length === 0) return null;
+    return (
+      <View style={local.group}>
+        <View style={local.groupHead}>
+          <Text style={[local.groupTitle, { color: colors.foregroundMuted }]}>{title}</Text>
+          <Badge colors={colors}>{list.length}</Badge>
+        </View>
+        {list.length === 0 ? <Caption colors={colors}>暂无记录。</Caption> : null}
+        {tree ? (
+          <NestedBranchNodes
+            colors={colors}
+            nodes={tree}
+            currentBranch={currentBranch}
+            expandedKey={expandedKey}
+            collapsedFolders={collapsedFolders}
+            busy={busy}
+            onToggleFolder={toggleFolder}
+            onToggleExpand={toggleExpand}
+            onCheckout={onCheckout}
+            onMerge={onMerge}
+            onRebase={onRebase}
+            onCompare={onCompare}
+            onFilterLog={onFilterLog}
+            onRename={onRename}
+            onDelete={onDelete}
+            onCreateFrom={onCreateFrom}
+          />
+        ) : (
+          list.map((b) => (
+            <BranchRow
+              key={b.fullName}
+              colors={colors}
+              branch={b}
+              displayName={b.name}
+              depth={0}
+              currentBranch={currentBranch}
+              expanded={expandedKey === b.fullName}
+              busy={busy}
+              onToggleExpand={() => toggleExpand(b.fullName)}
+              onCheckout={() => onCheckout(b)}
+              onMerge={() => onMerge(b)}
+              onRebase={() => onRebase(b)}
+              onCompare={() => onCompare(b)}
+              onFilterLog={() => onFilterLog(b)}
+              onRename={() => onRename(b)}
+              onDelete={() => onDelete(b)}
+              onCreateFrom={() => onCreateFrom(b)}
+            />
+          ))
+        )}
+      </View>
+    );
+  };
 
   return (
     <View style={local.root}>
@@ -164,6 +368,15 @@ export function BranchesPane({
           placeholder="搜索本地、远端分支或标签…"
           label="搜索分支"
         />
+        <Button
+          colors={colors}
+          small
+          iconOnly
+          icon={grouped ? "FolderTree" : "List"}
+          label={grouped ? "切换为平铺分支" : "按分支前缀目录折叠"}
+          active={grouped}
+          onPress={() => setGrouped((g) => !g)}
+        />
         <Button colors={colors} small primary icon="GitBranchPlus" label="新建" disabled={busy} onPress={onNewBranch} />
       </View>
 
@@ -172,81 +385,9 @@ export function BranchesPane({
           <View style={local.center}><Loading /></View>
         ) : (
           <>
-            <View style={local.group}>
-              <View style={local.groupHead}>
-                <Text style={[local.groupTitle, { color: colors.foregroundMuted }]}>本地分支</Text>
-                <Badge colors={colors}>{localList.length}</Badge>
-              </View>
-              {localList.length === 0 ? <Caption colors={colors}>无本地分支。</Caption> : null}
-              {localList.map((b) => (
-                <BranchRow
-                  key={b.fullName}
-                  colors={colors}
-                  branch={b}
-                  currentBranch={currentBranch}
-                  expanded={expandedKey === b.fullName}
-                  busy={busy}
-                  onToggleExpand={() => toggle(b.fullName)}
-                  onCheckout={() => onCheckout(b)}
-                  onMerge={() => onMerge(b)}
-                  onRebase={() => onRebase(b)}
-                  onCompare={() => onCompare(b)}
-                  onRename={() => onRename(b)}
-                  onDelete={() => onDelete(b)}
-                  onCreateFrom={() => onCreateFrom(b)}
-                />
-              ))}
-            </View>
-
-            {remoteList.length > 0 ? (
-              <View style={local.group}>
-                <View style={local.groupHead}>
-                  <Text style={[local.groupTitle, { color: colors.foregroundMuted }]}>远程分支</Text>
-                  <Badge colors={colors}>{remoteList.length}</Badge>
-                </View>
-                {remoteList.map((b) => (
-                  <BranchRow
-                    key={b.fullName}
-                    colors={colors}
-                    branch={b}
-                    currentBranch={currentBranch}
-                    expanded={expandedKey === b.fullName}
-                    busy={busy}
-                    onToggleExpand={() => toggle(b.fullName)}
-                    onCheckout={() => onCheckout(b)}
-                    onMerge={() => onMerge(b)}
-                    onRebase={() => onRebase(b)}
-                    onCompare={() => onCompare(b)}
-                    onCreateFrom={() => onCreateFrom(b)}
-                  />
-                ))}
-              </View>
-            ) : null}
-
-            {tagList.length > 0 ? (
-              <View style={local.group}>
-                <View style={local.groupHead}>
-                  <Text style={[local.groupTitle, { color: colors.foregroundMuted }]}>标签 (Tags)</Text>
-                  <Badge colors={colors}>{tagList.length}</Badge>
-                </View>
-                {tagList.map((b) => (
-                  <BranchRow
-                    key={b.fullName}
-                    colors={colors}
-                    branch={b}
-                    currentBranch={currentBranch}
-                    expanded={expandedKey === b.fullName}
-                    busy={busy}
-                    onToggleExpand={() => toggle(b.fullName)}
-                    onCheckout={() => onCheckout(b)}
-                    onMerge={() => onMerge(b)}
-                    onRebase={() => onRebase(b)}
-                    onCompare={() => onCompare(b)}
-                    onCreateFrom={() => onCreateFrom(b)}
-                  />
-                ))}
-              </View>
-            ) : null}
+            {renderSection("本地分支", localList, localTree, true)}
+            {renderSection("远程分支", remoteList, remoteTree)}
+            {renderSection("标签 (Tags)", tagList, tagTree)}
           </>
         )}
       </ScrollView>
@@ -259,12 +400,23 @@ const local = StyleSheet.create({
   topBar: { flexDirection: "row", alignItems: "center", gap: 6, padding: 8, paddingBottom: 4 },
   list: { paddingHorizontal: 6, paddingBottom: 14, gap: 10 },
   center: { padding: 24, alignItems: "center" },
-  group: { gap: 3 },
+  group: { gap: 2 },
   groupHead: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 4, paddingVertical: 2 },
   groupTitle: { fontSize: 11.5, fontWeight: "700" },
+  indentWrap: { position: "relative" },
+  treeGuide: { position: "absolute", top: 0, bottom: 0, width: 1, opacity: 0.6 },
+  folderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingVertical: 4,
+    paddingHorizontal: 6,
+    borderRadius: 5,
+  },
+  folderName: { fontSize: 12, fontWeight: "700", flex: 1 },
   branchCard: { borderRadius: 6, borderWidth: 1, overflow: "hidden" },
-  branchHead: { flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 8, paddingVertical: 6 },
-  branchInfo: { flex: 1, minWidth: 0, gap: 2 },
+  branchHead: { flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 8, paddingVertical: 5 },
+  branchInfo: { flex: 1, minWidth: 0, gap: 1 },
   branchName: { fontSize: 12.5, flexShrink: 1 },
   ab: { fontSize: 11, fontWeight: "700" },
   branchActions: {
