@@ -312,6 +312,46 @@ export const REF_FORMAT = [
   "%(subject)",
 ].join(REF_FIELD_SEP) + REF_RECORD_SEP;
 
+/**
+ * Fast ref format that omits `%(upstream:track)` to avoid expensive per-branch
+ * rev-list graph walks across hundreds/thousands of refs in large repositories.
+ */
+export const REF_FORMAT_FAST = [
+  "%(refname)",
+  "%(refname:short)",
+  "%(HEAD)",
+  "%(objectname)",
+  "%(objectname:short)",
+  "%(upstream:short)",
+  "",
+  "%(committerdate:unix)",
+  "%(subject)",
+].join(REF_FIELD_SEP) + REF_RECORD_SEP;
+
+export const REF_TRACK_FORMAT = ["%(refname)", "%(upstream:track)"].join(REF_FIELD_SEP) + REF_RECORD_SEP;
+
+export function parseUpstreamTrackMap(stdout: string): Map<string, { ahead?: number; behind?: number }> {
+  const map = new Map<string, { ahead?: number; behind?: number }>();
+  if (!stdout) return map;
+  for (const record of stdout.split(REF_RECORD_SEP)) {
+    const trimmed = record.replace(/^\r?\n/u, "");
+    if (!trimmed) continue;
+    const sepIdx = trimmed.indexOf(REF_FIELD_SEP);
+    if (sepIdx === -1) continue;
+    const fullName = trimmed.slice(0, sepIdx);
+    const track = trimmed.slice(sepIdx + 1);
+    if (!fullName || !track) continue;
+    const aheadMatch = /ahead (\d+)/u.exec(track);
+    const behindMatch = /behind (\d+)/u.exec(track);
+    const ahead = aheadMatch ? Number.parseInt(aheadMatch[1]!, 10) : undefined;
+    const behind = behindMatch ? Number.parseInt(behindMatch[1]!, 10) : undefined;
+    if (ahead !== undefined || behind !== undefined) {
+      map.set(fullName, { ahead, behind });
+    }
+  }
+  return map;
+}
+
 export function parseForEachRef(stdout: string): {
   local: BranchInfo[];
   remote: BranchInfo[];

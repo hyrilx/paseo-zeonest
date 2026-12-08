@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -292,4 +292,92 @@ test("server/rpc.ts rejects RPC calls when feature is disabled or stopped", asyn
   // After stop -> rejects again
   stopServer();
   await assert.rejects(() => statusHandler({ workspaceId: "ws-1" }, fakeCtx), /未启用或已停止/);
+});
+
+test("GitService caches immutable commit metadata/files across file switches and computes local upstream tracking", async (t) => {
+  const { dir, cleanup } = await createTempRepo();
+  const bareDir = mkdtempSync(join(tmpdir(), "zeonest-git-track-"));
+  t.after(() => {
+    cleanup();
+    rmSync(bareDir, { recursive: true, force: true });
+  });
+
+  await runGit(bareDir, ["init", "--bare"]);
+  await runGit(dir, ["remote", "add", "origin", bareDir]);
+  writeFileSync(join(dir, "a.txt"), "alpha\n");
+  writeFileSync(join(dir, "b.txt"), "beta\n");
+
+  const service = new GitService();
+  t.after(() => service.close());
+
+  await service.commit(dir, { message: "feat: two files", stageAll: true });
+  await service.push(dir, { remote: "origin", setUpstream: true });
+
+  // Create one unpushed local commit -> ahead = 1
+  writeFileSync(join(dir, "a.txt"), "alpha-2\n");
+  await service.commit(dir, { message: "feat: ahead commit", stageAll: true });
+
+  const branches = await service.branches(dir);
+  const mainBranch = branches.local.find((b) => b.name === "main");
+  assert.ok(mainBranch);
+  assert.equal(mainBranch.ahead, 1);
+
+  // Switch between files of an immutable 40-char commit hash (uses commitDetailCache for metadata/files)
+  const log = await service.log(dir);
+  const firstCommitHash = log.commits[1]!.hash;
+  assert.equal(firstCommitHash.length, 40);
+  const d1 = await service.commitDetail(dir, { hash: firstCommitHash, path: "a.txt" });
+  const d2 = await service.commitDetail(dir, { hash: firstCommitHash, path: "b.txt" });
+  assert.equal(d1.files.length, 2);
+  assert.equal(d2.files.length, 2);
+  assert.equal(d1.diff?.path, "a.txt");
+  assert.equal(d2.diff?.path, "b.txt");
+});
+
+test("GitService supports skipping Git hooks via noVerify on commit and push", async (t) => {
+  const { dir, cleanup } = await createTempRepo();
+  const bareDir = mkdtempSync(join(tmpdir(), "zeonest-git-nohooks-"));
+  t.after(() => {
+    cleanup();
+    rmSync(bareDir, { recursive: true, force: true });
+  });
+
+  await runGit(bareDir, ["init", "--bare"]);
+  await runGit(dir, ["remote", "add", "origin", bareDir]);
+
+  // Install blocking pre-commit & pre-push hooks
+  const preCommit = join(dir, ".git", "hooks", "pre-commit");
+  const prePush = join(dir, ".git", "hooks", "pre-push");
+  writeFileSync(preCommit, "#!/bin/sh\necho 'pre-commit blocked' >&2\nexit 1\n");
+  writeFileSync(prePush, "#!/bin/sh\necho 'pre-push blocked' >&2\nexit 1\n");
+  chmodSync(preCommit, 0o755);
+  chmodSync(prePush, 0o755);
+
+  const service = new GitService();
+  t.after(() => service.close());
+
+  writeFileSync(join(dir, "hooked.txt"), "v1\n");
+
+  // Default commit fails due to pre-commit hook
+  await assert.rejects(
+    () => service.commit(dir, { message: "blocked commit", stageAll: true }),
+    /pre-commit blocked/,
+  );
+
+  // Commit with noVerify succeeds
+  const res = await service.commit(dir, { message: "feat: bypass hook", stageAll: true, noVerify: true });
+  assert.ok(res.hash.length >= 4);
+
+  // Default push fails due to pre-push hook
+  await assert.rejects(
+    () => service.push(dir, { remote: "origin", setUpstream: true }),
+    /pre-push blocked/,
+  );
+
+  // Push with noVerify succeeds and logs --no-verify in Git Console
+  const pushRes = await service.push(dir, { remote: "origin", setUpstream: true, noVerify: true });
+  assert.match(pushRes.message, /推送/);
+  const consoleEntries = service.getConsoleLog(dir).entries;
+  assert.ok(consoleEntries.some((e) => e.ok && e.command.includes("commit") && e.command.includes("--no-verify")));
+  assert.ok(consoleEntries.some((e) => e.ok && e.command.includes("push") && e.command.includes("--no-verify")));
 });

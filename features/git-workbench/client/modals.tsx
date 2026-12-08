@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import type { BranchInfo, BranchList } from "../shared/contracts";
@@ -54,7 +54,9 @@ function ModalField({
   );
 }
 
-export function GitModals({
+const MAX_QUICK_BRANCH_ROWS = 60;
+
+export const GitModals = memo(function GitModals({
   colors,
   modal,
   onClose,
@@ -62,6 +64,7 @@ export function GitModals({
   currentBranch,
   remotes,
   branches,
+  skipHooks,
   onCreateBranch,
   onRenameBranch,
   onDeleteBranch,
@@ -82,14 +85,15 @@ export function GitModals({
   currentBranch?: string;
   remotes: string[];
   branches?: BranchList;
+  skipHooks: boolean;
   onCreateBranch(name: string, startPoint: string | undefined, checkout: boolean): void;
   onRenameBranch(oldName: string, newName: string): void;
   onDeleteBranch(name: string, force: boolean): void;
   onDiscard(items: DiscardTargetItem[]): void;
   onReset(ref: string, mode: "soft" | "mixed" | "hard"): void;
-  onPush(opts: { remote?: string; setUpstream: boolean; forceWithLease: boolean }): void;
-  onPull(opts: { remote?: string; rebase: boolean }): void;
-  onMerge(sourceRef: string, noFastForward: boolean): void;
+  onPush(opts: { remote?: string; setUpstream: boolean; forceWithLease: boolean; noVerify: boolean }): void;
+  onPull(opts: { remote?: string; rebase: boolean; noVerify: boolean }): void;
+  onMerge(sourceRef: string, noFastForward: boolean, noVerify: boolean): void;
   onCompare(baseRef: string, targetRef: string): void;
   onStashSave(message: string, includeUntracked: boolean): void;
   onCheckoutBranch(branch: BranchInfo): void;
@@ -99,9 +103,11 @@ export function GitModals({
   const [text2, setText2] = useState("");
   const [flag1, setFlag1] = useState(true);
   const [flag2, setFlag2] = useState(false);
+  const [flag3, setFlag3] = useState(false);
   const [resetMode, setResetMode] = useState<"soft" | "mixed" | "hard">("mixed");
   const [selectedRemote, setSelectedRemote] = useState(remotes[0] ?? "origin");
   const [quickQuery, setQuickQuery] = useState("");
+  const [quickLimit, setQuickLimit] = useState(MAX_QUICK_BRANCH_ROWS);
 
   useEffect(() => {
     setSelectedRemote(remotes[0] ?? "origin");
@@ -118,10 +124,13 @@ export function GitModals({
     } else if (modal.kind === "push") {
       setFlag1(false);
       setFlag2(false);
+      setFlag3(skipHooks);
     } else if (modal.kind === "pull") {
       setFlag1(false);
+      setFlag3(skipHooks);
     } else if (modal.kind === "merge") {
       setFlag1(false);
+      setFlag3(skipHooks);
     } else if (modal.kind === "compare") {
       const defaultBase =
         modal.baseRef ??
@@ -135,8 +144,13 @@ export function GitModals({
       setFlag1(true);
     } else if (modal.kind === "quick-branch") {
       setQuickQuery("");
+      setQuickLimit(MAX_QUICK_BRANCH_ROWS);
     }
-  }, [modal, remotes, branches, currentBranch]);
+  }, [modal, remotes, branches, currentBranch, skipHooks]);
+
+  useEffect(() => {
+    setQuickLimit(MAX_QUICK_BRANCH_ROWS);
+  }, [quickQuery]);
 
   const quickMatches = useMemo(() => {
     if (modal.kind !== "quick-branch") return [];
@@ -145,12 +159,22 @@ export function GitModals({
     return q ? all.filter((b) => b.name.toLowerCase().includes(q)) : all;
   }, [modal.kind, quickQuery, branches]);
 
+  const visibleQuickMatches = useMemo(
+    () => (quickMatches.length > quickLimit ? quickMatches.slice(0, quickLimit) : quickMatches),
+    [quickMatches, quickLimit],
+  );
+  const hiddenQuickCount = quickMatches.length - visibleQuickMatches.length;
+
   const branchQuickPicks = useMemo(() => {
+    if (modal.kind !== "compare") return [];
     const names: string[] = [];
-    for (const b of branches?.local ?? []) names.push(b.name);
+    for (const b of (branches?.local ?? []).slice(0, 10)) names.push(b.name);
     for (const b of (branches?.remote ?? []).slice(0, 6)) names.push(b.name);
     return names.slice(0, 10);
-  }, [branches]);
+  }, [modal.kind, branches]);
+
+  // Avoid mounting 10 hidden Modal trees when no dialog is active
+  if (modal.kind === "none") return null;
 
   return (
     <>
@@ -405,6 +429,14 @@ export function GitModals({
               active={flag2}
               onPress={() => setFlag2((v) => !v)}
             />
+            <Chip
+              colors={colors}
+              label="跳过 Hook (--no-verify)"
+              icon="ShieldOff"
+              tone="warning"
+              active={flag3}
+              onPress={() => setFlag3((v) => !v)}
+            />
           </View>
           {flag2 ? (
             <Notice colors={colors} tone="warning" title="将使用 --force-with-lease 覆盖远端分支">
@@ -420,7 +452,7 @@ export function GitModals({
               icon="ArrowUp"
               label={flag2 ? "安全强推" : "推送"}
               disabled={busy || remotes.length === 0}
-              onPress={() => onPush({ remote: selectedRemote, setUpstream: flag1, forceWithLease: flag2 })}
+              onPress={() => onPush({ remote: selectedRemote, setUpstream: flag1, forceWithLease: flag2, noVerify: flag3 })}
             />
           </View>
         </Modal.Content>
@@ -446,6 +478,14 @@ export function GitModals({
           ) : null}
           <View style={uiStyles.actions}>
             <Chip colors={colors} label="拉取时使用变基 (--rebase)" active={flag1} onPress={() => setFlag1((v) => !v)} />
+            <Chip
+              colors={colors}
+              label="跳过 Hook"
+              icon="ShieldOff"
+              tone="warning"
+              active={flag3}
+              onPress={() => setFlag3((v) => !v)}
+            />
           </View>
           <View style={local.footer}>
             <Button colors={colors} label="取消" onPress={onClose} />
@@ -455,7 +495,7 @@ export function GitModals({
               icon="ArrowDown"
               label={flag1 ? "Pull (--rebase)" : "拉取"}
               disabled={busy || remotes.length === 0}
-              onPress={() => onPull({ remote: selectedRemote, rebase: flag1 })}
+              onPress={() => onPull({ remote: selectedRemote, rebase: flag1, noVerify: flag3 })}
             />
           </View>
         </Modal.Content>
@@ -479,6 +519,14 @@ export function GitModals({
               <Caption colors={colors}>将 {modal.sourceRef} 的提交合并到当前分支 {currentBranch ?? "HEAD"}。</Caption>
               <View style={uiStyles.actions}>
                 <Chip colors={colors} label="禁用快进 (--no-ff，保留合并节点)" active={flag1} onPress={() => setFlag1((v) => !v)} />
+                <Chip
+                  colors={colors}
+                  label="跳过 Hook (--no-verify)"
+                  icon="ShieldOff"
+                  tone="warning"
+                  active={flag3}
+                  onPress={() => setFlag3((v) => !v)}
+                />
               </View>
               <View style={local.footer}>
                 <Button colors={colors} label="取消" onPress={onClose} />
@@ -488,7 +536,7 @@ export function GitModals({
                   icon="GitMerge"
                   label="执行合并"
                   disabled={busy}
-                  onPress={() => onMerge(modal.sourceRef, flag1)}
+                  onPress={() => onMerge(modal.sourceRef, flag1, flag3)}
                 />
               </View>
             </>
@@ -588,7 +636,7 @@ export function GitModals({
             />
           </View>
           <View style={local.quickList}>
-            {quickMatches.map((b) => (
+            {visibleQuickMatches.map((b) => (
               <Pressable
                 key={b.fullName}
                 accessibilityRole="button"
@@ -613,13 +661,23 @@ export function GitModals({
                 {b.current ? <Badge colors={colors} tone="accent">当前</Badge> : <Caption colors={colors}>检出</Caption>}
               </Pressable>
             ))}
+            {hiddenQuickCount > 0 ? (
+              <View style={local.quickMore}>
+                <Button
+                  colors={colors}
+                  small
+                  label={`显示更多（还有 ${hiddenQuickCount} 个分支）`}
+                  onPress={() => setQuickLimit((n) => n + MAX_QUICK_BRANCH_ROWS)}
+                />
+              </View>
+            ) : null}
             {quickMatches.length === 0 ? <Caption colors={colors}>没有匹配的分支。</Caption> : null}
           </View>
         </Modal.Content>
       </Modal>
     </>
   );
-}
+});
 
 const local = StyleSheet.create({
   field: { gap: 6 },
@@ -631,6 +689,7 @@ const local = StyleSheet.create({
   quickContent: { padding: 16, gap: 10 },
   quickTop: { flexDirection: "row", alignItems: "center", gap: 8 },
   quickList: { gap: 6 },
+  quickMore: { paddingTop: 4, alignItems: "center" },
   quickRow: {
     flexDirection: "row",
     alignItems: "center",

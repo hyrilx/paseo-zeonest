@@ -397,7 +397,13 @@ test("GitPanel renders changes, side-by-side diff, commit graph, and supports co
     await flush();
   });
 
-  // Type commit message and press Commit
+  // Type commit message, toggle Skip Hook, and press Commit
+  const skipHookChips = renderer.root.findAll((node) => node.props?.accessibilityLabel === "跳过 Hook");
+  assert.ok(skipHookChips.length >= 1);
+  await act(async () => {
+    skipHookChips[0]!.props.onPress();
+    await flush();
+  });
   const msgInput = renderer.root.find((node) => node.props?.accessibilityLabel === "提交说明");
   await act(async () => {
     msgInput.props.onChangeText("feat: ship git panel");
@@ -409,6 +415,7 @@ test("GitPanel renders changes, side-by-side diff, commit graph, and supports co
     await flush();
   });
   assert.equal(committed.length, 1);
+  assert.equal((committed[0] as { noVerify?: boolean }).noVerify, true);
 
   // Click commit row to inspect commit details (collapsible long body + vertical file tree)
   const commitRow = renderer.root.find((node) =>
@@ -474,5 +481,91 @@ test("GitPanel compact layout exposes 5 area tabs", async () => {
   assert.match(text, /暂存/);
   assert.match(text, /提交图/);
   assert.match(text, /工作区很干净/);
+  act(() => renderer.unmount());
+});
+
+test("GitPanel scopes working-tree mutations and decouples log filter typing from full refresh", async () => {
+  const methodCounts = new Map<string, number>();
+  const bump = (m: string) => methodCounts.set(m, (methodCounts.get(m) ?? 0) + 1);
+
+  const manyUnstaged: rpc.FileChange[] = Array.from({ length: 145 }, (_, i) => ({
+    path: `src/pkg/file-${String(i).padStart(3, "0")}.ts`,
+    status: "modified" as const,
+    code: "M",
+  }));
+
+  const sampleStatus: rpc.RepoStatus = {
+    isGitRepo: true,
+    repoRoot: "/tmp/large-repo",
+    branch: "main",
+    headOid: "abcdef1234567890abcdef1234567890abcdef12",
+    detached: false,
+    unborn: false,
+    ahead: 0,
+    behind: 0,
+    operationState: "none",
+    staged: [],
+    unstaged: manyUnstaged,
+    untracked: [],
+    conflicted: [],
+    remotes: ["origin"],
+    lastCommitSubject: "chore: bulk update",
+  };
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      renderWithProviders(async (method) => {
+        bump(method);
+        if (method === rpc.statusRpc.name) return sampleStatus;
+        if (method === rpc.branchesRpc.name) return { local: [], remote: [], tags: [] };
+        if (method === rpc.stashesRpc.name) return { stashes: [] };
+        if (method === rpc.consoleLogRpc.name) return { entries: [] };
+        if (method === rpc.logRpc.name) return { commits: [], hasMore: false };
+        if (method === rpc.diffRpc.name) {
+          return { path: manyUnstaged[0]!.path, raw: "", binary: false, truncated: false, additions: 0, deletions: 0 };
+        }
+        return { message: "已暂存" };
+      }, makeProps(false)),
+    );
+    await flush();
+  });
+
+  // Initial progressive cap should show "显示更多（还有 25 个文件）" instead of mounting all 145 rows
+  assert.match(collectText(renderer), /显示更多（还有 25 个文件）/);
+
+  const beforeFilter = {
+    status: methodCounts.get(rpc.statusRpc.name) ?? 0,
+    branches: methodCounts.get(rpc.branchesRpc.name) ?? 0,
+    stashes: methodCounts.get(rpc.stashesRpc.name) ?? 0,
+    log: methodCounts.get(rpc.logRpc.name) ?? 0,
+  };
+
+  // Typing in Commit Graph search must ONLY reload log (debounced), NEVER status/branches/stashes
+  const logSearchInput = renderer.root.find((node) => node.props?.accessibilityLabel === "筛选提交说明");
+  await act(async () => {
+    logSearchInput.props.onChangeText("perf");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 320));
+  });
+
+  assert.equal(methodCounts.get(rpc.statusRpc.name), beforeFilter.status);
+  assert.equal(methodCounts.get(rpc.branchesRpc.name), beforeFilter.branches);
+  assert.equal(methodCounts.get(rpc.stashesRpc.name), beforeFilter.stashes);
+  assert.equal(methodCounts.get(rpc.logRpc.name), beforeFilter.log + 1);
+
+  // Staging a file must ONLY refresh status + diff + console, NEVER branches/stashes/log
+  const stageBtn = renderer.root.find((node) => node.props?.accessibilityLabel === `暂存 ${manyUnstaged[0]!.path}`);
+  await act(async () => {
+    stageBtn.props.onPress();
+    await flush();
+  });
+
+  assert.equal(methodCounts.get(rpc.statusRpc.name), beforeFilter.status + 1);
+  assert.equal(methodCounts.get(rpc.branchesRpc.name), beforeFilter.branches);
+  assert.equal(methodCounts.get(rpc.stashesRpc.name), beforeFilter.stashes);
+  assert.equal(methodCounts.get(rpc.logRpc.name), beforeFilter.log + 1);
+
   act(() => renderer.unmount());
 });
