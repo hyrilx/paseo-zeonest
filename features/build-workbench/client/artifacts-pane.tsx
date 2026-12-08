@@ -1,9 +1,11 @@
-import { useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { Icon, copyText, useToast } from "@getpaseo/plugin/client/ui";
 import type { AndroidDevice, RememberedArtifact } from "../shared/contracts";
 import { Badge, Button, Caption, Chip, Code, Field, Region, formatBytes, formatRelativeTime, styles } from "./panel-ui.tsx";
 import type { Colors } from "./panel-ui.tsx";
+
+const INITIAL_VISIBLE_ARTIFACTS = 40;
 
 const kindLabel: Record<RememberedArtifact["kind"], string> = {
   apk: "APK",
@@ -15,7 +17,7 @@ const kindLabel: Record<RememberedArtifact["kind"], string> = {
   file: "文件",
 };
 
-export function ArtifactCard({
+export const ArtifactCard = memo(function ArtifactCard({
   colors,
   item,
   busy,
@@ -119,9 +121,9 @@ export function ArtifactCard({
       </View>
     </View>
   );
-}
+});
 
-export function ArtifactsPane({
+export const ArtifactsPane = memo(function ArtifactsPane({
   colors,
   items,
   busy,
@@ -144,7 +146,13 @@ export function ArtifactsPane({
 }) {
   const [query, setQuery] = useState("");
   const [pinnedOnly, setPinnedOnly] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_ARTIFACTS);
 
+  useEffect(() => {
+    setVisibleLimit(INITIAL_VISIBLE_ARTIFACTS);
+  }, [query, pinnedOnly]);
+
+  const pinnedCount = useMemo(() => items.filter((i) => i.pinned).length, [items]);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return items.filter((item) => {
@@ -155,6 +163,8 @@ export function ArtifactsPane({
         .includes(q);
     });
   }, [items, query, pinnedOnly]);
+  const visibleItems = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
+  const hiddenCount = Math.max(0, filtered.length - visibleItems.length);
 
   return (
     <View style={styles.pane}>
@@ -162,7 +172,7 @@ export function ArtifactsPane({
         <Field colors={colors} label="搜索产物" hideLabel icon="Search" clearable value={query} set={setQuery} placeholder="搜索 APK / 二进制 / 变体" />
         <View style={styles.actions}>
           <Chip colors={colors} label="全部" active={!pinnedOnly} onPress={() => setPinnedOnly(false)} badge={String(items.length)} />
-          <Chip colors={colors} label="已固定" icon="Pin" active={pinnedOnly} onPress={() => setPinnedOnly((v) => !v)} badge={String(items.filter((i) => i.pinned).length)} />
+          <Chip colors={colors} label="已固定" icon="Pin" active={pinnedOnly} onPress={() => setPinnedOnly((v) => !v)} badge={String(pinnedCount)} />
         </View>
       </View>
       <Region label="产物记忆库" content={local.list}>
@@ -173,25 +183,37 @@ export function ArtifactsPane({
               : "没有匹配的产物记录。"}
           </Caption>
         ) : (
-          filtered.map((item) => (
-            <ArtifactCard
-              key={item.id}
-              colors={colors}
-              item={item}
-              busy={busy}
-              onlineDevice={onlineDevice}
-              onInstall={onInstall}
-              onReveal={onReveal}
-              onPin={onPin}
-              onDelete={onDelete}
-              onOpenRun={onOpenRun}
-            />
-          ))
+          <>
+            {visibleItems.map((item) => (
+              <ArtifactCard
+                key={item.id}
+                colors={colors}
+                item={item}
+                busy={busy}
+                onlineDevice={onlineDevice}
+                onInstall={onInstall}
+                onReveal={onReveal}
+                onPin={onPin}
+                onDelete={onDelete}
+                onOpenRun={onOpenRun}
+              />
+            ))}
+            {hiddenCount > 0 ? (
+              <View style={styles.actions}>
+                <Button
+                  colors={colors}
+                  small
+                  label={`显示更多（还有 ${hiddenCount} 条产物）`}
+                  onPress={() => setVisibleLimit((limit) => limit + INITIAL_VISIBLE_ARTIFACTS)}
+                />
+              </View>
+            ) : null}
+          </>
         )}
       </Region>
     </View>
   );
-}
+});
 
 const local = StyleSheet.create({
   filterBar: { padding: 8, gap: 6 },

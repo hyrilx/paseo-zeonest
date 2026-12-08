@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { Icon, Modal } from "@getpaseo/plugin/client/ui";
 import type { Candidate } from "../shared/contracts";
@@ -11,7 +12,7 @@ export type ToolList = {
   selected?: string;
 };
 
-export function ToolchainModal({
+export const ToolchainModal = memo(function ToolchainModal({
   open,
   close,
   colors,
@@ -40,6 +41,7 @@ export function ToolchainModal({
   onSelect(id: string): void;
   onVerify(): void;
 }) {
+  if (!open) return null;
   const sdk = actual?.androidSdk ?? tools?.candidates.find((c) => c.androidSdk)?.androidSdk;
   const effectiveError = checkError || actual?.checkError || "";
   return (
@@ -127,9 +129,9 @@ export function ToolchainModal({
       </Modal.Content>
     </Modal>
   );
-}
+});
 
-function ToolCard({ colors, candidate, active, disabled, choose }: {
+const ToolCard = memo(function ToolCard({ colors, candidate, active, disabled, choose }: {
   colors: Colors;
   candidate: Candidate;
   active: boolean;
@@ -164,7 +166,7 @@ function ToolCard({ colors, candidate, active, disabled, choose }: {
               : null}
     </Choice>
   );
-}
+});
 
 const local = StyleSheet.create({
   content: { padding: 14 },

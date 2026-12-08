@@ -743,3 +743,193 @@ test("ToolchainModal preserves failed check status across refresh and replaces �
   assert.match(afterRefresh, /版本不符合要求或声明无法验证：pnpm 12\.26\.0/u);
   assert.doesNotMatch(afterRefresh, /版本待检查/u, "failed candidate must still not revert to 版本待检查 after refresh");
 });
+
+test("BuildPanel optimizes large target lists, large log streams, hidden modal zero-mount, tool cache, splitters, and debounced tab persistence", async (t) => {
+  const targets: rpc.Target[] = Array.from({ length: 135 }, (_, i) => ({
+    adapter: "npm",
+    project: ".",
+    name: `task-${String(i).padStart(3, "0")}`,
+    source: "package.json",
+    outputs: ["dist"],
+  }));
+
+  const toolCalls = new Map<string, number>();
+  let previewCalls = 0;
+  const savedStates: unknown[] = [];
+  const subs: ActiveSub[] = [];
+
+  const invoke = async (method: string, input: unknown) => {
+    if (method === rpc.discover.name) return { targets, notices: [], configurations: [] };
+    if (method === rpc.artifactsList.name) return [];
+    if (method === rpc.tools.name) {
+      const key = rpc.targetId((input as { target: rpc.TargetKey }).target);
+      toolCalls.set(key, (toolCalls.get(key) ?? 0) + 1);
+      return {
+        candidates: [{ id: "npm-1", label: "npm", paths: ["/usr/bin/npm"], requirement: "npm", version: "11.0.0" }],
+        requirement: "npm",
+        issues: [],
+        selected: "npm-1",
+      };
+    }
+    if (method === rpc.preview.name) {
+      previewCalls++;
+      const cfg = (input as { configuration: rpc.Configuration }).configuration;
+      return {
+        kind: "ready",
+        command: {
+          cwd: ".",
+          argv: ["npm", "run", cfg.target.name],
+          source: "package.json",
+          tool: { id: "npm-1", label: "npm", paths: ["/usr/bin/npm"], requirement: "npm", version: "11.0.0" },
+        },
+        fingerprint: "d".repeat(64),
+      };
+    }
+    throw new Error(`unexpected rpc call: ${method}`);
+  };
+
+  const subscribe: PluginSubscribe = (method, input, observer) => {
+    const entry: ActiveSub = {
+      method,
+      input,
+      observer,
+      released: false,
+      resolveReady() {},
+      rejectReady() {},
+      emit(event) { if (!entry.released) observer.event(event); },
+      close(error) { if (!entry.released) observer.closed(error); },
+    };
+    subs.push(entry);
+    const release = () => { entry.released = true; };
+    return Object.assign(release, { ready: Promise.resolve(), release: async () => { entry.released = true; } }) as PluginSubscriptionHandle;
+  };
+
+  const baseProps = panelProps("ws-perf");
+  const props: PluginWorkspacePanelProps<{ runId?: string }> = {
+    ...baseProps,
+    tab: {
+      ...baseProps.tab!,
+      setState(next) { savedStates.push(next); },
+    },
+  };
+
+  const root = await mount(
+    t,
+    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+      <BuildPanel {...props} />
+    </PluginRpcProvider>,
+  );
+
+  for (let i = 0; i < 4; i++) {
+    await act(async () => { await Promise.resolve(); });
+  }
+
+  // 1. Hidden ToolchainModal must not mount Modal when closed
+  assert.equal(
+    root.root.findAll((node) => typeof node.type === "string" && (node.type as string) === "Modal").length,
+    0,
+    "hidden ToolchainModal must not mount",
+  );
+
+  // 2. Both horizontal dock resizer and vertical sidebar resizer must exist on desktop
+  assert.ok(
+    root.root.find((node) => node.props?.accessibilityLabel === "调整构建导航栏宽度"),
+    "desktop sidebar vertical resizer must be rendered",
+  );
+  assert.ok(
+    root.root.find((node) => node.props?.accessibilityLabel === "调整运行区高度"),
+    "dock horizontal resizer must be rendered",
+  );
+
+  // 3. Large target list progressive rendering (initial 100, remaining 35 hidden behind button)
+  const initialText = allText(root);
+  assert.match(initialText, /显示更多（还有 35 个目标）/u);
+  assert.doesNotMatch(initialText, /task-134/u);
+  await act(async () => {
+    findButton(root, "显示更多（还有 35 个目标）")!.props.onPress();
+  });
+  assert.match(allText(root), /task-134/u);
+
+  // 4. Switching A -> B -> A must reuse cached tools for A without calling rpc.tools again
+  const id0 = rpc.targetId(targets[0]!);
+  const id1 = rpc.targetId(targets[1]!);
+  assert.equal(toolCalls.get(id0), 1);
+  await act(async () => {
+    findButton(root, "task-001")!.props.onPress();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.equal(toolCalls.get(id1), 1);
+  await act(async () => {
+    findButton(root, "task-000")!.props.onPress();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.equal(toolCalls.get(id0), 1, "returning to a previously inspected target must hit tools cache");
+
+  // Let task-000's initial debounced preview settle before measuring typing isolation
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+
+  // 5. Typing in target search or preset name must not trigger preview RPCs
+  const previewsBeforeTyping = previewCalls;
+  assert.ok(previewsBeforeTyping >= 1, "initial preview must have settled");
+  const searchInput = root.root.find((node) => node.props?.accessibilityLabel === "搜索任务或路径");
+  const presetInput = root.root.find((node) => node.props?.accessibilityLabel === "配置名称");
+  await act(async () => {
+    searchInput.props.onChangeText("task-000");
+    presetInput.props.onChangeText("My Fast Preset");
+    await new Promise((r) => setTimeout(r, 240));
+  });
+  assert.equal(previewCalls, previewsBeforeTyping, "search/preset typing must not trigger rpc.preview");
+
+  // 6. Debounced tab.setState should coalesce rapid selection changes
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 380));
+  });
+  assert.equal(savedStates.length, 1, "rapid selection switches should coalesce into one debounced tab.setState");
+
+  // 7. Large log stream must progressively window tail lines and allow expanding earlier output
+  const run = makeRun({ sequence: 1, status: "running", startedAt: Date.now() - 2000 });
+  const runsSub = subs.find((s) => s.method === rpc.watchRuns.name)!;
+  await act(async () => {
+    runsSub.emit({ kind: "snapshot", runs: [run] } satisfies RunsEvent);
+  });
+  const historyBtn = root.root.find((node) =>
+    typeof node.type === "string" && (node.type as string) === "Pressable" && node.findAll((c) => c.children.some((x) => typeof x === "string" && x.includes("build"))).length > 0 && node.props.accessibilityRole === "button",
+  );
+  assert.ok(historyBtn);
+  // Select the run via notification param update to open watchRun cleanly
+  await act(async () => {
+    root.update(
+      <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+        <BuildPanel {...props} params={{ runId: run.id }} revision={2} />
+      </PluginRpcProvider>,
+    );
+  });
+  const runSub = subs.find((s) => s.method === rpc.watchRun.name)!;
+  const bigOutput = Array.from({ length: 400 }, (_, i) => `log-line-${String(i + 1).padStart(3, "0")}`).join("\n");
+  await act(async () => {
+    runSub.emit({
+      kind: "snapshot",
+      run,
+      rows: [{ cursor: 1, stream: "stdout", text: bigOutput }],
+      cursor: 1,
+      truncated: false,
+      artifacts: [],
+      artifactsLimited: false,
+    } satisfies RunEvent);
+  });
+  const windowedLogText = allText(root);
+  assert.match(windowedLogText, /log-line-400/u, "tail log line must be visible immediately");
+  assert.doesNotMatch(windowedLogText, /log-line-001/u, "earliest log line should be folded behind progressive button");
+  assert.match(windowedLogText, /显示更早的日志/u);
+
+  const showAllBtn = findButton(root, "显示全部");
+  assert.ok(showAllBtn);
+  await act(async () => {
+    showAllBtn.props.onPress();
+  });
+  assert.match(allText(root), /log-line-001/u, "expanding earlier output must reveal initial lines");
+});

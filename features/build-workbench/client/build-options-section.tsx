@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useEffect, useState } from "react";
 import type { RefObject } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { TextInput } from "react-native";
@@ -12,7 +12,55 @@ import type { Colors } from "./panel-ui.tsx";
 
 const QUICK_LIMIT = 4;
 
-export function BuildOptionsSection({
+const PresetSaveField = memo(function PresetSaveField({
+  colors,
+  initialName,
+  resetKey,
+  placeholder,
+  canSaveBase,
+  onSavePreset,
+  tight,
+}: {
+  colors: Colors;
+  initialName: string;
+  resetKey: number;
+  placeholder: string;
+  canSaveBase: boolean;
+  onSavePreset(name: string): void;
+  tight: boolean;
+}) {
+  const [presetName, setPresetName] = useState(initialName);
+  useEffect(() => {
+    setPresetName(initialName);
+  }, [initialName, resetKey]);
+
+  const trimmed = presetName.trim();
+  const presetNameError = trimmed.length > 64 ? "配置名称最多 64 个字符。" : undefined;
+  const canSave = canSaveBase && !!trimmed && !presetNameError;
+
+  return (
+    <Field
+      colors={colors}
+      sideLabel
+      label="配置名称"
+      placeholder={placeholder}
+      value={presetName}
+      set={setPresetName}
+      error={presetNameError}
+      action={
+        <Button
+          colors={colors}
+          icon={tight ? undefined : "Save"}
+          label="保存"
+          disabled={!canSave}
+          onPress={() => onSavePreset(trimmed)}
+        />
+      }
+    />
+  );
+});
+
+export const BuildOptionsSection = memo(function BuildOptionsSection({
   colors,
   allCommonOptions,
   options,
@@ -22,12 +70,11 @@ export function BuildOptionsSection({
   onChangeOptions,
   argsInput,
   onOpenOptionPicker,
-  presetName,
+  initialPresetName,
+  presetResetKey,
   presetPlaceholder,
-  presetNameError,
-  onChangePresetName,
   onSavePreset,
-  canSavePreset,
+  canSavePresetBase,
   savedPresetName,
   onDeletePreset,
   artifactsDraft,
@@ -49,12 +96,11 @@ export function BuildOptionsSection({
   onChangeOptions(value: string): void;
   argsInput: RefObject<TextInput | null>;
   onOpenOptionPicker(): void;
-  presetName: string;
+  initialPresetName: string;
+  presetResetKey: number;
   presetPlaceholder: string;
-  presetNameError?: string;
-  onChangePresetName(value: string): void;
-  onSavePreset(): void;
-  canSavePreset: boolean;
+  onSavePreset(name: string): void;
+  canSavePresetBase: boolean;
   savedPresetName?: string;
   onDeletePreset?: () => void;
   artifactsDraft: string;
@@ -120,23 +166,14 @@ export function BuildOptionsSection({
           </View>
         ) : null}
 
-        <Field
+        <PresetSaveField
           colors={colors}
-          sideLabel
-          label="配置名称"
+          initialName={initialPresetName}
+          resetKey={presetResetKey}
           placeholder={presetPlaceholder}
-          value={presetName}
-          set={onChangePresetName}
-          error={presetNameError}
-          action={
-            <Button
-              colors={colors}
-              icon={tight ? undefined : "Save"}
-              label="保存"
-              disabled={!canSavePreset}
-              onPress={onSavePreset}
-            />
-          }
+          canSaveBase={canSavePresetBase}
+          onSavePreset={onSavePreset}
+          tight={tight}
         />
 
         {savedPresetName && onDeletePreset ? (
@@ -199,7 +236,7 @@ export function BuildOptionsSection({
       ) : null}
     </View>
   );
-}
+});
 
 const local = StyleSheet.create({
   stack: { gap: 10 },

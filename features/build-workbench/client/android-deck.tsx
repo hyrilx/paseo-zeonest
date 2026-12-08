@@ -1,12 +1,12 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { ActionKind, AndroidDeviceSnapshot, AndroidSelection, RememberedArtifact, Run, Target } from "../shared/contracts";
-import { Badge, Button, Caption, Chip, Heading, Notice, formatElapsed, formatRelativeTime, styles } from "./panel-ui.tsx";
+import { Badge, Button, Caption, Chip, Heading, Notice, StopRunButton, formatRelativeTime, styles } from "./panel-ui.tsx";
 import type { Colors } from "./panel-ui.tsx";
 import { ArtifactCard } from "./artifacts-pane.tsx";
 
-export function AndroidDeck({
+export const AndroidDeck = memo(function AndroidDeck({
   colors,
   target,
   selection,
@@ -17,7 +17,6 @@ export function AndroidDeck({
   onLaunchEmulator,
   onStopApp,
   activeRun,
-  elapsedMs,
   busy,
   blocked,
   onRunAction,
@@ -40,7 +39,6 @@ export function AndroidDeck({
   onLaunchEmulator(avd: string): void;
   onStopApp(deviceSerial: string, applicationId: string): void;
   activeRun?: Run;
-  elapsedMs: number;
   busy: boolean;
   blocked: string;
   onRunAction(action: ActionKind): void;
@@ -110,12 +108,10 @@ export function AndroidDeck({
       {/* Primary Lifecycle Action Bar (Build / Run / Sync / Clean / Stop) */}
       <View style={[local.actionBar, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
         {isRunning ? (
-          <Button
+          <StopRunButton
             colors={colors}
-            danger
-            icon="Square"
-            label={`停止 (${formatElapsed(elapsedMs)})`}
-            disabled={busy || activeRun.status === "stopping"}
+            run={activeRun}
+            disabled={busy}
             onPress={() => onStopRun(activeRun.id)}
           />
         ) : (
@@ -306,7 +302,7 @@ export function AndroidDeck({
       ) : null}
     </View>
   );
-}
+});
 
 const local = StyleSheet.create({
   container: { gap: 10 },

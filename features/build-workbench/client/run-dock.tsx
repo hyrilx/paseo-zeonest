@@ -1,12 +1,32 @@
-import { createElement, useEffect, useMemo, useRef, useState } from "react";
+import { createElement, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { RefObject } from "react";
 import { PanResponder, Platform, StyleSheet, Text, View } from "react-native";
 import { useSubscription } from "@getpaseo/plugin/client";
 import type { PluginSubscriptionState } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import * as rpc from "../shared/contracts";
 import type { AndroidDevice, Artifact, Log, RememberedArtifact, Run } from "../shared/contracts";
-import { Badge, Button, Caption, Choice, Code, Heading, PaneHead, Region, Tab, Tabs, actionLabels, errorMessage, formatDurationShort, formatElapsed, labels, styles } from "./panel-ui.tsx";
-import type { Colors } from "./panel-ui.tsx";
+import {
+  Badge,
+  Button,
+  Caption,
+  Choice,
+  Code,
+  Heading,
+  LiveRunMeta,
+  PaneHead,
+  Region,
+  StopRunButton,
+  Tab,
+  Tabs,
+  actionLabels,
+  errorMessage,
+  labels,
+  lockWebDragVisuals,
+  styles,
+  webGlobal,
+} from "./panel-ui.tsx";
+import type { Colors, WebStyleTarget } from "./panel-ui.tsx";
 import { limitDock } from "./workbench-state";
 import { RunOutput } from "./run-output.tsx";
 import type { OutputView } from "./output-state";
@@ -15,42 +35,164 @@ import { ArtifactCard } from "./artifacts-pane.tsx";
 export type DetailTab = "output" | "artifacts";
 const assetLabels = { new: "新增", changed: "变化", existing: "已有", missing: "缺失", removed: "已移除", unavailable: "无法观察" };
 
-export function ResizeHandle({ colors, height, min, max, set }: { colors: Colors; height: number; min: number; max: number; set(value: number): void }) {
+export const ResizeHandle = memo(function ResizeHandle({
+  colors,
+  height,
+  min,
+  max,
+  set,
+  targetRef,
+}: {
+  colors: Colors;
+  height: number;
+  min: number;
+  max: number;
+  set(value: number): void;
+  targetRef?: RefObject<unknown>;
+}) {
   const origin = useRef(height);
-  const resize = (value: number) => set(limitDock(value, min, max));
-  const drag = PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onPanResponderGrant: () => { origin.current = height; },
-    onPanResponderMove: (_, gesture) => resize(origin.current - gesture.dy),
-  });
-  const pointer = useRef<{ y: number; height: number }>(undefined);
-  if (Platform.OS === "web") return createElement("div", {
-    "aria-label": "调整运行区高度", "aria-valuemin": min, "aria-valuemax": max, "aria-valuenow": height,
-    style: {
-      minHeight: 13, flexShrink: 0, cursor: "ns-resize", touchAction: "none", boxSizing: "border-box",
-      display: "grid", placeItems: "center", background: colors.surface1, borderBlock: `1px solid ${colors.border}`,
-    },
-    role: "separator" as const, tabIndex: 0 as const, "aria-orientation": "horizontal" as const,
-    onKeyDown: (event: { key: string; shiftKey: boolean; preventDefault(): void; stopPropagation(): void }) => {
-      const step = event.shiftKey ? 64 : 16;
-      const next = { ArrowUp: height + step, ArrowDown: height - step, Home: min, End: max }[event.key];
-      if (next !== undefined) { event.preventDefault(); event.stopPropagation(); resize(next); }
-    },
-    onPointerDown: (event: { button: number; pointerId: number; clientY: number; currentTarget: { focus(): void; setPointerCapture(id: number): void }; preventDefault(): void }) => {
-      if (event.button !== 0) return;
-      event.currentTarget.focus();
-      event.currentTarget.setPointerCapture(event.pointerId);
-      pointer.current = { y: event.clientY, height };
-      event.preventDefault();
-    },
-    onPointerMove: (event: { pointerId: number; clientY: number; currentTarget: { hasPointerCapture(id: number): boolean } }) => {
-      if (pointer.current && event.currentTarget.hasPointerCapture(event.pointerId)) resize(pointer.current.height + pointer.current.y - event.clientY);
-    },
-    onLostPointerCapture: () => { pointer.current = undefined; },
-  }, <View style={[local.grip, { backgroundColor: colors.foregroundMuted }]} />);
+  const latest = useRef({ height, min, max, set });
+  latest.current = { height, min, max, set };
+
+  const resize = (value: number) => latest.current.set(limitDock(value, latest.current.min, latest.current.max));
+  const drag = useMemo(
+    () =>
+      Platform.OS === "web"
+        ? undefined
+        : PanResponder.create({
+            onStartShouldSetPanResponder: () => true,
+            onPanResponderGrant: () => { origin.current = latest.current.height; },
+            onPanResponderMove: (_, gesture) => resize(origin.current - gesture.dy),
+          }),
+    [],
+  );
+
+  const session = useRef<{
+    y: number;
+    height: number;
+    pending: number;
+    rafId?: number;
+    directDom: boolean;
+    handleEl?: WebStyleTarget;
+    unlockBody?: () => void;
+  } | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      const s = session.current;
+      if (!s) return;
+      if (s.rafId !== undefined) webGlobal().cancelAnimationFrame?.(s.rafId);
+      s.unlockBody?.();
+      session.current = undefined;
+    };
+  }, []);
+
+  if (Platform.OS === "web") {
+    const finishDrag = () => {
+      const s = session.current;
+      if (!s) return;
+      session.current = undefined;
+      if (s.rafId !== undefined) webGlobal().cancelAnimationFrame?.(s.rafId);
+      if (s.handleEl?.style) s.handleEl.style.background = colors.surface1;
+      s.unlockBody?.();
+      const finalValue = limitDock(s.pending, latest.current.min, latest.current.max);
+      const target = targetRef?.current as WebStyleTarget | null | undefined;
+      if (s.directDom && target?.style) {
+        target.style.height = `${finalValue}px`;
+      }
+      latest.current.set(finalValue);
+    };
+
+    return createElement(
+      "div",
+      {
+        "aria-label": "调整运行区高度",
+        "aria-valuemin": min,
+        "aria-valuemax": max,
+        "aria-valuenow": height,
+        style: {
+          minHeight: 13,
+          flexShrink: 0,
+          cursor: "ns-resize",
+          touchAction: "none",
+          boxSizing: "border-box",
+          display: "grid",
+          placeItems: "center",
+          background: colors.surface1,
+          borderBlock: `1px solid ${colors.border}`,
+        },
+        role: "separator" as const,
+        tabIndex: 0 as const,
+        "aria-orientation": "horizontal" as const,
+        onKeyDown: (event: { key: string; shiftKey: boolean; preventDefault(): void; stopPropagation(): void }) => {
+          const step = event.shiftKey ? 64 : 16;
+          const next = { ArrowUp: height + step, ArrowDown: height - step, Home: min, End: max }[event.key];
+          if (next !== undefined) {
+            event.preventDefault();
+            event.stopPropagation();
+            resize(next);
+          }
+        },
+        onPointerDown: (event: {
+          button: number;
+          pointerId: number;
+          clientY: number;
+          currentTarget: WebStyleTarget & { focus(): void; setPointerCapture(id: number): void };
+          preventDefault(): void;
+        }) => {
+          if (event.button !== 0) return;
+          event.currentTarget.focus();
+          event.currentTarget.setPointerCapture(event.pointerId);
+          const target = targetRef?.current as WebStyleTarget | null | undefined;
+          const directDom = Boolean(target?.style);
+          if (event.currentTarget.style) event.currentTarget.style.background = colors.surface2;
+          session.current = {
+            y: event.clientY,
+            height,
+            pending: height,
+            directDom,
+            handleEl: event.currentTarget,
+            unlockBody: lockWebDragVisuals("ns-resize"),
+          };
+          event.preventDefault();
+        },
+        onPointerMove: (event: {
+          pointerId: number;
+          clientY: number;
+          currentTarget: WebStyleTarget & { hasPointerCapture(id: number): boolean };
+        }) => {
+          const s = session.current;
+          if (!s || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          const next = limitDock(s.height + s.y - event.clientY, latest.current.min, latest.current.max);
+          if (next === s.pending) return;
+          s.pending = next;
+          if (s.rafId !== undefined) return;
+          const apply = () => {
+            s.rafId = undefined;
+            const v = s.pending;
+            if (s.directDom) {
+              const target = targetRef?.current as WebStyleTarget | null | undefined;
+              if (target?.style) target.style.height = `${v}px`;
+              s.handleEl?.setAttribute?.("aria-valuenow", String(Math.round(v)));
+            } else {
+              latest.current.set(v);
+            }
+          };
+          const raf = webGlobal().requestAnimationFrame;
+          if (raf) s.rafId = raf(apply);
+          else apply();
+        },
+        onPointerUp: finishDrag,
+        onPointerCancel: finishDrag,
+        onLostPointerCapture: finishDrag,
+      },
+      <View style={[local.grip, { backgroundColor: colors.foregroundMuted }]} />,
+    );
+  }
+
   return (
     <View
-      {...drag.panHandlers}
+      {...(drag?.panHandlers ?? {})}
       accessible
       accessibilityLabel="调整运行区高度"
       accessibilityRole="adjustable"
@@ -62,7 +204,7 @@ export function ResizeHandle({ colors, height, min, max, set }: { colors: Colors
       <View style={[local.grip, { backgroundColor: colors.foregroundMuted }]} />
     </View>
   );
-}
+});
 
 const statusTone = (run: Run) => (run.status === "failed" ? "danger" : run.status === "success" ? "success" : rpc.live(run.status) ? "accent" : undefined);
 
@@ -85,7 +227,40 @@ function StreamBadge({ colors, state, terminal }: { colors: Colors; state: Plugi
   return terminal ? null : <Badge colors={colors} tone="warning">已断开</Badge>;
 }
 
-export function RunDock({
+const RunHistoryRow = memo(function RunHistoryRow({
+  colors,
+  run,
+  active,
+  tight,
+  onSelect,
+}: {
+  colors: Colors;
+  run: Run;
+  active: boolean;
+  tight: boolean;
+  onSelect(id: string): void;
+}) {
+  return (
+    <Choice colors={colors} active={active} onPress={() => onSelect(run.id)}>
+      {!tight ? (
+        <Icon
+          name={run.action === "sync" || run.operation === "probe" ? "RefreshCw" : run.action === "clean" ? "Trash2" : run.action === "run" ? "Play" : "Hammer"}
+          size={13}
+          color={rpc.live(run.status) ? colors.accent : colors.foregroundMuted}
+        />
+      ) : null}
+      <View style={local.historyLine}>
+        <Text numberOfLines={1} style={[styles.wrapText, styles.mono, local.historyName, { color: colors.foreground }]}>{runDisplayTitle(run)}</Text>
+        <View style={local.historyMeta}>
+          <LiveRunMeta colors={colors} sequence={run.sequence} status={run.status} startedAt={run.startedAt} endedAt={run.endedAt} />
+          <Badge colors={colors} tone={statusTone(run)}>{runActionLabel(run)} · {labels[run.status]}</Badge>
+        </View>
+      </View>
+    </Choice>
+  );
+});
+
+export const RunDock = memo(function RunDock({
   colors,
   workspaceId,
   height,
@@ -101,13 +276,14 @@ export function RunDock({
   busy,
   retry,
   stop,
-  nowMs,
   rememberedArtifacts,
   onlineDevice,
   onInstallArtifact,
   onRevealArtifact,
   onPinArtifact,
   onDeleteArtifact,
+  containerRef,
+  historyPaneRef,
 }: {
   colors: Colors;
   workspaceId: string;
@@ -124,15 +300,16 @@ export function RunDock({
   busy: boolean;
   retry(): void;
   stop(): void;
-  nowMs: number;
   rememberedArtifacts: RememberedArtifact[];
   onlineDevice?: AndroidDevice;
   onInstallArtifact(item: RememberedArtifact, launch: boolean): void;
   onRevealArtifact(item: RememberedArtifact): void;
   onPinArtifact(item: RememberedArtifact): void;
   onDeleteArtifact(item: RememberedArtifact): void;
+  containerRef?: RefObject<View | null>;
+  historyPaneRef?: RefObject<View | null>;
 }) {
-  const current = runs.find((run) => run.id === id);
+  const current = useMemo(() => runs.find((run) => run.id === id), [runs, id]);
   const [detailReconnect, setDetailReconnect] = useState(0);
   const views = useRef(new Map<string, OutputView>());
   useEffect(() => {
@@ -140,10 +317,11 @@ export function RunDock({
     for (const key of views.current.keys()) if (!kept.has(key)) views.current.delete(key);
   }, [runs]);
   const runsError = runsState.status === "error" ? errorMessage(runsState.error) : "";
+  const reconnectDetail = useCallback(() => setDetailReconnect((n) => n + 1), []);
 
   return (
-    <View style={[local.dock, { height }]}>
-      <View style={[styles.frame, { width: navWidth, borderColor: colors.border, backgroundColor: colors.surface1 }]}>
+    <View ref={containerRef} style={[local.dock, { height }]}>
+      <View ref={historyPaneRef} style={[styles.frame, { width: navWidth, borderColor: colors.border, backgroundColor: colors.surface1 }]}>
         <PaneHead colors={colors} bar>
           <View style={styles.inline}><Heading colors={colors}>运行记录</Heading><Badge colors={colors}>{runs.length}</Badge></View>
           {!tight ? <StreamBadge colors={colors} state={runsState} /> : null}
@@ -161,37 +339,38 @@ export function RunDock({
             </View>
           ) : null}
           {runs.length === 0 ? <Caption colors={colors}>{runsState.status === "connecting" ? "正在连接运行记录…" : "还没有运行记录。"}</Caption> : null}
-          {runs.map((run) => {
-            const elapsed = run.startedAt
-              ? (run.endedAt ? formatDurationShort(run.endedAt - run.startedAt) : formatElapsed(nowMs - run.startedAt))
-              : undefined;
-            return (
-              <Choice key={run.id} colors={colors} active={id === run.id} onPress={() => select(run.id)}>
-                {!tight ? (
-                  <Icon
-                    name={run.action === "sync" || run.operation === "probe" ? "RefreshCw" : run.action === "clean" ? "Trash2" : run.action === "run" ? "Play" : "Hammer"}
-                    size={13}
-                    color={rpc.live(run.status) ? colors.accent : colors.foregroundMuted}
-                  />
-                ) : null}
-                <View style={local.historyLine}>
-                  <Text numberOfLines={1} style={[styles.wrapText, styles.mono, local.historyName, { color: colors.foreground }]}>{runDisplayTitle(run)}</Text>
-                  <View style={local.historyMeta}>
-                    <Caption colors={colors}>#{run.sequence}{elapsed ? ` · ${elapsed}` : ""}</Caption>
-                    <Badge colors={colors} tone={statusTone(run)}>{runActionLabel(run)} · {labels[run.status]}</Badge>
-                  </View>
-                </View>
-              </Choice>
-            );
-          })}
+          {runs.map((run) => (
+            <RunHistoryRow
+              key={run.id}
+              colors={colors}
+              run={run}
+              active={id === run.id}
+              tight={tight}
+              onSelect={select}
+            />
+          ))}
         </Region>
       </View>
       {current ? (
         <RunDetail
           key={`${workspaceId}:${current.id}:${detailReconnect}`}
           run={current}
-          reconnect={() => setDetailReconnect((n) => n + 1)}
-          {...{ colors, workspaceId, height, tight, busy, retry, stop, tab, setTab, nowMs, rememberedArtifacts, onlineDevice, onInstallArtifact, onRevealArtifact, onPinArtifact, onDeleteArtifact }}
+          reconnect={reconnectDetail}
+          colors={colors}
+          workspaceId={workspaceId}
+          height={height}
+          tight={tight}
+          busy={busy}
+          retry={retry}
+          stop={stop}
+          tab={tab}
+          setTab={setTab}
+          rememberedArtifacts={rememberedArtifacts}
+          onlineDevice={onlineDevice}
+          onInstallArtifact={onInstallArtifact}
+          onRevealArtifact={onRevealArtifact}
+          onPinArtifact={onPinArtifact}
+          onDeleteArtifact={onDeleteArtifact}
           views={views.current}
         />
       ) : (
@@ -202,7 +381,7 @@ export function RunDock({
       )}
     </View>
   );
-}
+});
 
 function DetailTabs({ colors, tight, tab, setTab, artifactCount }: { colors: Colors; tight: boolean; tab: DetailTab; setTab(tab: DetailTab): void; artifactCount?: number }) {
   return (
@@ -215,7 +394,7 @@ function DetailTabs({ colors, tight, tab, setTab, artifactCount }: { colors: Col
 
 type DetailSnapshot = { run: Run; artifacts: Artifact[]; artifactsLimited: boolean };
 
-function RunDetail({
+const RunDetail = memo(function RunDetail({
   colors,
   workspaceId,
   height,
@@ -228,7 +407,6 @@ function RunDetail({
   tab,
   setTab,
   views,
-  nowMs,
   rememberedArtifacts,
   onlineDevice,
   onInstallArtifact,
@@ -248,7 +426,6 @@ function RunDetail({
   tab: DetailTab;
   setTab(tab: DetailTab): void;
   views: Map<string, OutputView>;
-  nowMs: number;
   rememberedArtifacts: RememberedArtifact[];
   onlineDevice?: AndroidDevice;
   onInstallArtifact(item: RememberedArtifact, launch: boolean): void;
@@ -299,9 +476,6 @@ function RunDetail({
   const failure = streamState.status === "error" ? errorMessage(streamState.error) : "";
   const disconnected = streamState.status === "closed" && !finished;
   const connecting = streamState.status === "connecting" && !detail;
-  const elapsed = run.startedAt
-    ? (run.endedAt ? formatDurationShort(run.endedAt - run.startedAt) : formatElapsed(nowMs - run.startedAt))
-    : undefined;
 
   const runRemembered = useMemo(
     () => rememberedArtifacts.filter((a) => a.runId === run.id || run.rememberedArtifactIds?.includes(a.id)),
@@ -315,20 +489,12 @@ function RunDetail({
         <DetailTabs {...{ colors, tight, tab, setTab, artifactCount }} />
         <View style={styles.inline}>
           {rpc.live(run.status) ? (
-            <Button
-              colors={colors}
-              small
-              danger
-              icon={tight ? undefined : "Square"}
-              label={run.status === "queued" ? "移出队列" : elapsed ? `停止 (${elapsed})` : "停止"}
-              disabled={busy || run.status === "stopping"}
-              onPress={stop}
-            />
+            <StopRunButton colors={colors} small tight={tight} run={run} disabled={busy} onPress={stop} />
           ) : null}
           {rpc.retryable(run.status) ? (
             <Button colors={colors} small icon={tight ? undefined : "RotateCcw"} label="重试" disabled={busy || run.endedAt === undefined} onPress={retry} />
           ) : null}
-          <Caption colors={colors}>#{run.sequence}{elapsed && !rpc.live(run.status) ? ` · ${elapsed}` : ""}</Caption>
+          <LiveRunMeta colors={colors} sequence={run.sequence} status={run.status} startedAt={run.startedAt} endedAt={run.endedAt} hideLiveElapsed />
           {!tight ? <StreamBadge colors={colors} state={streamState} terminal={finished} /> : null}
           {!tight ? <Badge colors={colors} tone={statusTone(run)}>{runActionLabel(run)} · {labels[run.status]}</Badge> : null}
         </View>
@@ -383,7 +549,7 @@ function RunDetail({
       )}
     </View>
   );
-}
+});
 
 const local = StyleSheet.create({
   handle: { minHeight: 13, flexShrink: 0, borderTopWidth: 1, borderBottomWidth: 1, alignItems: "center", justifyContent: "center" },

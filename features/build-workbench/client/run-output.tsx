@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { ScrollView as NativeScrollView } from "react-native";
@@ -13,8 +13,65 @@ import type { OutputView, PausedOutput } from "./output-state";
 
 const ERROR_LINE_PATTERN = /(?:^|\b)(?:error:|failure:|exception|failed\b|fatal:|e:\s+file:\/\/|unresolved reference|could not resolve|build failed)/iu;
 const WARN_LINE_PATTERN = /(?:^|\b)(?:warning:|warn\b|w:\s+file:\/\/)/iu;
+const LINES_PER_CHUNK = 40;
+const INITIAL_VISIBLE_LINES = 240;
+const LOG_FILTER_DEBOUNCE_MS = 120;
 
-export function RunOutput({ colors, run, rows, failure, disconnected, connecting, onReconnect, trimmed, height, tight, view }: {
+interface RenderedOutputChunk {
+  key: string;
+  label: string;
+  text: string;
+  lineCount: number;
+  tone?: "danger" | "warning";
+}
+
+function classifyTone(text: string): "danger" | "warning" | undefined {
+  if (ERROR_LINE_PATTERN.test(text)) return "danger";
+  if (WARN_LINE_PATTERN.test(text)) return "warning";
+  return undefined;
+}
+
+function splitGroupIntoChunks(group: Log): RenderedOutputChunk[] {
+  const lines = group.text.split("\n");
+  // Short groups stay as a single block to preserve exact text/newline formatting
+  if (lines.length <= LINES_PER_CHUNK) {
+    return [{
+      key: `${group.cursor}:0`,
+      label: group.stream,
+      text: group.text,
+      lineCount: Math.max(1, lines.length),
+      tone: classifyTone(group.text),
+    }];
+  }
+  const chunks: RenderedOutputChunk[] = [];
+  for (let start = 0; start < lines.length; start += LINES_PER_CHUNK) {
+    const slice = lines.slice(start, start + LINES_PER_CHUNK);
+    const text = slice.join("\n");
+    if (!text && start > 0) continue;
+    chunks.push({
+      key: `${group.cursor}:${start}`,
+      label: start === 0 ? group.stream : "",
+      text,
+      lineCount: Math.max(1, slice.length),
+      tone: classifyTone(text),
+    });
+  }
+  return chunks;
+}
+
+export const RunOutput = memo(function RunOutput({
+  colors,
+  run,
+  rows,
+  failure,
+  disconnected,
+  connecting,
+  onReconnect,
+  trimmed,
+  height,
+  tight,
+  view,
+}: {
   colors: Colors;
   run: Run;
   rows: Log[];
@@ -32,10 +89,26 @@ export function RunOutput({ colors, run, rows, failure, disconnected, connecting
   const [paused, setPaused] = useState<PausedOutput | undefined>(view.paused);
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [filterText, setFilterText] = useState("");
+  const [deferredFilter, setDeferredFilter] = useState("");
+  const [visibleLinesLimit, setVisibleLinesLimit] = useState(INITIAL_VISIBLE_LINES);
+
+  useEffect(() => {
+    if (!filterText) {
+      setDeferredFilter("");
+      return;
+    }
+    const timer = setTimeout(() => setDeferredFilter(filterText), LOG_FILTER_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [filterText]);
+
+  useEffect(() => {
+    setVisibleLinesLimit(INITIAL_VISIBLE_LINES);
+  }, [run.id, errorsOnly, deferredFilter]);
+
   const visible = useMemo(() => (paused ? pausedRows(paused.rows, rows) : rows), [paused, rows]);
   const groups = useMemo(() => outputGroups(visible), [visible]);
   const filteredGroups = useMemo(() => {
-    const query = filterText.trim().toLowerCase();
+    const query = deferredFilter.trim().toLowerCase();
     if (!errorsOnly && !query) return groups;
     return groups.flatMap((group) => {
       const lines = group.text.split("\n").filter((line) => {
@@ -45,7 +118,28 @@ export function RunOutput({ colors, run, rows, failure, disconnected, connecting
       });
       return lines.length ? [{ ...group, text: lines.join("\n") }] : [];
     });
-  }, [groups, errorsOnly, filterText]);
+  }, [groups, errorsOnly, deferredFilter]);
+
+  const allChunks = useMemo(() => filteredGroups.flatMap(splitGroupIntoChunks), [filteredGroups]);
+  const { visibleChunks, hiddenLines } = useMemo(() => {
+    let totalLines = 0;
+    for (const chunk of allChunks) totalLines += chunk.lineCount;
+    if (totalLines <= visibleLinesLimit || allChunks.length <= 1) {
+      return { visibleChunks: allChunks, hiddenLines: 0 };
+    }
+    let keptLines = 0;
+    let startIdx = allChunks.length;
+    for (let i = allChunks.length - 1; i >= 0; i--) {
+      const chunk = allChunks[i]!;
+      if (keptLines > 0 && keptLines + chunk.lineCount > visibleLinesLimit) break;
+      keptLines += chunk.lineCount;
+      startIdx = i;
+    }
+    return {
+      visibleChunks: allChunks.slice(startIdx),
+      hiddenLines: Math.max(0, totalLines - keptLines),
+    };
+  }, [allChunks, visibleLinesLimit]);
 
   const scroll = useRef<NativeScrollView>(null);
   const restore = useRef(!!view.paused);
@@ -54,28 +148,47 @@ export function RunOutput({ colors, run, rows, failure, disconnected, connecting
   const offset = useRef(0);
   useEffect(() => { if (view.paused) view.paused.rows = visible; }, [view, visible]);
 
-  const position = () => {
+  const position = useCallback(() => {
     if (viewport.current <= 0 || content.current <= 0) return;
     if (!view.paused) scroll.current?.scrollToEnd({ animated: false });
     else if (restore.current) {
       restore.current = false;
       scroll.current?.scrollTo({ y: Math.min(view.paused.offset, Math.max(0, content.current - viewport.current)), animated: false });
     }
-  };
-  const resume = () => {
+  }, [view]);
+
+  const resume = useCallback(() => {
     restore.current = false;
     view.paused = undefined;
     setPaused(undefined);
     position();
-  };
-  const copyLogs = () => {
+  }, [view, position]);
+
+  const copyLogs = useCallback(() => {
     const text = filteredGroups.map((g) => g.text).join("");
     if (!text) return;
     void copyText(text).then(
       () => toast.show("已复制运行日志", { variant: "success" }),
       () => toast.error("复制日志失败"),
     );
-  };
+  }, [filteredGroups, toast]);
+
+  const pauseForHistory = useCallback(() => {
+    if (!view.paused) {
+      view.paused = { offset: offset.current, rows: visible, trimmed };
+      setPaused(view.paused);
+    }
+  }, [view, visible, trimmed]);
+
+  const showEarlier = useCallback(() => {
+    pauseForHistory();
+    setVisibleLinesLimit((limit) => limit + INITIAL_VISIBLE_LINES);
+  }, [pauseForHistory]);
+
+  const showAll = useCallback(() => {
+    pauseForHistory();
+    setVisibleLinesLimit(Number.MAX_SAFE_INTEGER);
+  }, [pauseForHistory]);
 
   return (
     <View style={styles.pane}>
@@ -104,6 +217,11 @@ export function RunOutput({ colors, run, rows, failure, disconnected, connecting
                   autoCorrect={false}
                   style={[local.filterInput, { color: colors.foreground }]}
                 />
+                {filterText ? (
+                  <Pressable accessibilityRole="button" accessibilityLabel="清空日志筛选" onPress={() => setFilterText("")}>
+                    <Icon name="X" size={11} color={colors.foregroundMuted} />
+                  </Pressable>
+                ) : null}
               </View>
             ) : null}
             <Chip colors={colors} label="仅异常" active={errorsOnly} onPress={() => setErrorsOnly((v) => !v)} />
@@ -152,17 +270,17 @@ export function RunOutput({ colors, run, rows, failure, disconnected, connecting
         }}
       >
         {(paused?.trimmed ?? trimmed) ? <Caption colors={colors} tone="warning">较早的输出已截断。</Caption> : null}
-        {filteredGroups.length ? filteredGroups.map((group) => {
-          const isErr = ERROR_LINE_PATTERN.test(group.text);
-          const isWarn = !isErr && WARN_LINE_PATTERN.test(group.text);
-          return (
-            <OutputLine key={group.cursor} {...{ colors, tight }} label={group.stream} tone={isErr ? "danger" : isWarn ? "warning" : undefined}>
-              <Code colors={colors} tone={isErr ? "danger" : undefined}>{group.text}</Code>
-            </OutputLine>
-          );
-        }) : (
+        {hiddenLines > 0 ? (
+          <View style={local.earlierBar}>
+            <Button colors={colors} small icon="ChevronUp" label={`显示更早的日志（还有 ${hiddenLines} 行）`} onPress={showEarlier} />
+            <Button colors={colors} small muted label="显示全部" onPress={showAll} />
+          </View>
+        ) : null}
+        {visibleChunks.length ? visibleChunks.map((chunk) => (
+          <OutputChunkRow key={chunk.key} colors={colors} tight={tight} label={chunk.label} text={chunk.text} tone={chunk.tone} />
+        )) : (
           <Caption colors={colors}>
-            {errorsOnly || filterText.trim()
+            {errorsOnly || deferredFilter.trim()
               ? "没有匹配当前筛选条件的日志。"
               : connecting ? "正在连接实时输出…" : live(run.status) ? "等待输出…" : "没有输出"}
           </Caption>
@@ -187,16 +305,48 @@ export function RunOutput({ colors, run, rows, failure, disconnected, connecting
       </ScrollView>
     </View>
   );
-}
+});
 
-function OutputLine({ label, colors, tight, tone, children }: { label: string; colors: Colors; tight: boolean; tone?: "danger" | "warning"; children: ReactNode }) {
+const OutputChunkRow = memo(function OutputChunkRow({
+  colors,
+  tight,
+  label,
+  text,
+  tone,
+}: {
+  colors: Colors;
+  tight: boolean;
+  label: string;
+  text: string;
+  tone?: "danger" | "warning";
+}) {
+  return (
+    <OutputLine colors={colors} tight={tight} label={label} tone={tone}>
+      <Code colors={colors} tone={tone === "danger" ? "danger" : undefined}>{text}</Code>
+    </OutputLine>
+  );
+});
+
+const OutputLine = memo(function OutputLine({
+  label,
+  colors,
+  tight,
+  tone,
+  children,
+}: {
+  label: string;
+  colors: Colors;
+  tight: boolean;
+  tone?: "danger" | "warning";
+  children: ReactNode;
+}) {
   return (
     <View style={[local.line, tight && local.lineTight, tone && { borderLeftWidth: 2, borderLeftColor: tone === "danger" ? colors.statusDanger : colors.statusWarning, paddingLeft: 5 }]}>
       <View style={tight ? local.sourceTight : local.source}><Code colors={colors} muted>{label}</Code></View>
       <View style={local.message}>{children}</View>
     </View>
   );
-}
+});
 
 const local = StyleSheet.create({
   strip: { borderBottomWidth: 1, flexShrink: 0 },
@@ -204,10 +354,11 @@ const local = StyleSheet.create({
   controlsTight: { paddingHorizontal: 8 },
   disclosure: { minHeight: 30, justifyContent: "center", alignItems: "center", flexDirection: "row", gap: 3 },
   label: { fontSize: 12, lineHeight: 16 },
-  filterInputBox: { flexDirection: "row", alignItems: "center", gap: 4, borderWidth: 1, borderRadius: 4, paddingHorizontal: 6, height: 24, width: 124 },
+  filterInputBox: { flexDirection: "row", alignItems: "center", gap: 4, borderWidth: 1, borderRadius: 4, paddingHorizontal: 6, height: 24, width: 132 },
   filterInput: { flex: 1, minWidth: 0, fontSize: 11, padding: 0, includeFontPadding: false },
   command: { paddingHorizontal: 13, paddingBottom: 5, gap: 2 },
   output: { paddingHorizontal: 13, paddingVertical: 5, gap: 2 },
+  earlierBar: { flexDirection: "row", alignItems: "center", gap: 6, paddingBottom: 4 },
   line: { flexDirection: "row", alignItems: "flex-start", gap: 7 },
   lineTight: { gap: 5 },
   source: { width: 53 },
