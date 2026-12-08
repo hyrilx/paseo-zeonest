@@ -11,6 +11,7 @@
     "paseo-plugin.json",
     "OVERVIEW.md",
     "assets/icon.png",
+    "assets/usage-icons/*.svg",
     "index.client.tsx",
     "index.server.ts",
     "client/bundle.js",
