@@ -534,12 +534,6 @@ export const ResizeHandle = memo(function ResizeHandle({
   } | undefined>(undefined);
 
   useEffect(() => {
-    if (Platform.OS !== "web" || session.current) return;
-    const target = targetRef?.current as WebStyleTarget | null | undefined;
-    if (target?.style?.height) target.style.height = "";
-  }, [height, targetRef]);
-
-  useEffect(() => {
     return () => {
       const s = session.current;
       if (!s) return;
@@ -560,11 +554,7 @@ export const ResizeHandle = memo(function ResizeHandle({
       const finalValue = clampNumber(s.pending, latest.current.min, latest.current.max);
       const target = targetRef?.current as WebStyleTarget | null | undefined;
       if (s.directDom && target?.style) {
-        if (finalValue === latest.current.height) {
-          target.style.height = "";
-        } else {
-          target.style.height = `${finalValue}px`;
-        }
+        target.style.height = `${finalValue}px`;
       }
       latest.current.set(finalValue);
     };
@@ -719,12 +709,6 @@ export const VerticalResizeHandle = memo(function VerticalResizeHandle({
   } | undefined>(undefined);
 
   useEffect(() => {
-    if (Platform.OS !== "web" || session.current) return;
-    const target = targetRef?.current as WebStyleTarget | null | undefined;
-    if (target?.style?.[cssProp]) target.style[cssProp] = "";
-  }, [width, cssProp, targetRef]);
-
-  useEffect(() => {
     return () => {
       const s = session.current;
       if (!s) return;
@@ -745,11 +729,7 @@ export const VerticalResizeHandle = memo(function VerticalResizeHandle({
       const finalValue = clampNumber(s.pending, latest.current.min, latest.current.max);
       const target = targetRef?.current as WebStyleTarget | null | undefined;
       if (s.directDom && target?.style) {
-        if (finalValue === latest.current.width) {
-          target.style[latest.current.cssProp] = "";
-        } else {
-          target.style[latest.current.cssProp] = `${finalValue}px`;
-        }
+        target.style[latest.current.cssProp] = `${finalValue}px`;
       }
       latest.current.set(finalValue);
     };
