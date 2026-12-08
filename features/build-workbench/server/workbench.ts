@@ -13,6 +13,7 @@ import { finishCmake, prepareCmake } from "./cmake";
 import { GradleCache, type GradleScope, type NativeResult } from "./gradle-cache";
 import { gradleProbe, gradleTaskPriority, nativeTarget, parseXcodeProbe } from "./native-projects";
 import { digest, inside, missing, readBounded, resolveWithin, workspaceRoot } from "./paths";
+import { DirectoryStore } from "./directory-store";
 import { ConfigurationFieldError } from "./options";
 import { discoverProjects, type ProjectTarget } from "./projects";
 import { launch } from "./process";
@@ -58,7 +59,7 @@ const checksDocument = z.object({
 
 type State = z.infer<typeof document>;
 type Entry = z.infer<typeof entrySchema>;
-export type Workspace = { id: string; root: string };
+export type Workspace = { id: string; root: string; workspaceId?: string; directory?: string };
 export type WorkbenchOptions = { notifications?: PluginNotifications; batchMs?: number };
 export type RunDetailSnapshot = { run: Run; rows: Log[]; cursor: number; truncated: boolean; artifacts: Artifact[]; artifactsLimited: boolean };
 export type RunUpdate =
@@ -89,7 +90,7 @@ function actionVerb(item: Run): string {
   }
 }
 
-export function buildRunNotification(workspaceId: string, item: Run): PluginNotificationSendInput {
+export function buildRunNotification(target: string | Workspace, item: Run): PluginNotificationSendInput {
   const verb = actionVerb(item);
   const outcome = item.status === "success" ? "成功" : "失败";
   const project = item.configuration.target.project === "." ? "根目录" : item.configuration.target.project;
@@ -103,12 +104,22 @@ export function buildRunNotification(workspaceId: string, item: Run): PluginNoti
     .filter(Boolean)
     .join(" · ");
   const body = summary.length > 240 ? `${summary.slice(0, 237)}...` : summary;
+  const workspaceId = typeof target === "string" ? target : target.workspaceId ?? (!target.directory ? target.id : undefined);
+  const directory = typeof target === "string" ? undefined : target.directory;
   return {
     title: `${verb}${outcome}：${androidLabel}`,
     body,
     key: `build-workbench:${item.id}:${item.status}`,
-    open: { type: "workspace", workspaceId },
-    data: { kind: NOTIFICATION_KIND, workspaceId, runId: item.id },
+    open: directory
+      ? { type: "screen", screenId: "build-workbench-screen", params: { directory, runId: item.id } }
+      : workspaceId
+        ? { type: "workspace", workspaceId }
+        : undefined,
+    data: directory
+      ? { kind: NOTIFICATION_KIND, directory, runId: item.id }
+      : workspaceId
+        ? { kind: NOTIFICATION_KIND, workspaceId, runId: item.id }
+        : { kind: NOTIFICATION_KIND, runId: item.id },
   };
 }
 
@@ -221,6 +232,7 @@ export class Workbench {
   readonly #runChannels = new Map<string, RunChannel>();
   readonly #gradle: GradleCache;
   readonly #artifacts: ArtifactStore;
+  readonly #directories: DirectoryStore;
   readonly #notifications?: PluginNotifications;
   readonly #batchMs: number;
   #active = true;
@@ -230,9 +242,14 @@ export class Workbench {
   constructor(private readonly data: string, private readonly environment: NodeJS.ProcessEnv = process.env, options?: WorkbenchOptions) {
     this.#gradle = new GradleCache(join(data, "gradle-tasks"));
     this.#artifacts = new ArtifactStore(join(data, "artifacts"));
+    this.#directories = new DirectoryStore(data);
     this.#notifications = options?.notifications;
     this.#batchMs = Math.max(0, options?.batchMs ?? DEFAULT_BATCH_MS);
     this.#loadChecks();
+  }
+
+  get directories(): DirectoryStore {
+    return this.#directories;
   }
 
   accept = () => { if (!this.#active) throw new Error("构建工作台未启用或已停止"); };
@@ -948,10 +965,10 @@ export class Workbench {
     }
   }
 
-  #notifyFinished(workspaceId: string, item: Run) {
+  #notifyFinished(workspace: Workspace, item: Run) {
     if (!this.#active || !this.#notifications) return;
     if (item.status !== "success" && item.status !== "failed") return;
-    const payload = buildRunNotification(workspaceId, item);
+    const payload = buildRunNotification(workspace, item);
     try {
       void Promise.resolve(this.#notifications.send(payload)).catch(() => {
         // Notification failures must never affect build task state.
@@ -1316,7 +1333,7 @@ export class Workbench {
     if (jobIndex >= 0) this.#jobs.splice(jobIndex, 1);
     this.#emitRunState(job.workspace.id, job.entry, true);
     this.#emitRuns(job.workspace.id);
-    this.#notifyFinished(job.workspace.id, { ...job.entry.run });
+    this.#notifyFinished(job.workspace, { ...job.entry.run });
   }
 
   stop(w: Workspace, id: string) {

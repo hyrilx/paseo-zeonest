@@ -1,13 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { TextInput } from "react-native";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
-import type { PluginSubscriptionState, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import type { PluginSubscriptionState, PluginTab, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
 import { formatArguments, parseArguments } from "../shared/arguments";
 import * as rpc from "../shared/contracts";
-import type { ActionKind, AndroidDeviceSnapshot, AndroidSelection, Command, Configuration, RememberedArtifact, Run, Saved, Target } from "../shared/contracts";
+import type { ActionKind, AndroidDeviceSnapshot, AndroidSelection, Command, Configuration, RememberedArtifact, Run, Saved, Target, WorkbenchScope } from "../shared/contracts";
 import {
   Badge,
   Button,
@@ -99,14 +99,14 @@ function shortToolPill(candidate?: rpc.Candidate, loading?: boolean, verifying?:
   return name || "工具链";
 }
 
-function RunsSubscription({ workspaceId, onSnapshot, onStateChange }: {
-  workspaceId: string;
+function RunsSubscription({ scope, onSnapshot, onStateChange }: {
+  scope: WorkbenchScope;
   onSnapshot(runs: Run[]): void;
   onStateChange(state: PluginSubscriptionState): void;
 }) {
   const onSnapshotRef = useRef(onSnapshot);
   onSnapshotRef.current = onSnapshot;
-  const state = useSubscription(rpc.watchRuns, { workspaceId }, (event) => {
+  const state = useSubscription(rpc.watchRuns, scope, (event) => {
     onSnapshotRef.current(event.runs);
   });
   useEffect(() => {
@@ -120,11 +120,35 @@ export const buildPanelParams = z.object({
 });
 export type BuildPanelParams = z.infer<typeof buildPanelParams>;
 
-export function BuildPanel(props: PluginWorkspacePanelProps<BuildPanelParams>) {
-  return <Workbench key={JSON.stringify([props.host.id, props.workspaceId])} {...props} />;
+export interface BuildWorkbenchProps {
+  scope: WorkbenchScope;
+  scopeKey: string;
+  params?: BuildPanelParams;
+  revision?: number;
+  layout: PluginWorkspacePanelProps["layout"];
+  theme: PluginWorkspacePanelProps["theme"];
+  tab?: PluginTab;
+  toolbarPrefix?: ReactNode;
 }
 
-function Workbench({ workspaceId, params, revision, layout, theme: { colors }, tab }: PluginWorkspacePanelProps<BuildPanelParams>) {
+export function BuildPanel(props: PluginWorkspacePanelProps<BuildPanelParams>) {
+  const scope = useMemo<WorkbenchScope>(() => ({ workspaceId: props.workspaceId }), [props.workspaceId]);
+  const scopeKey = JSON.stringify([props.host.id, "ws", props.workspaceId]);
+  return (
+    <BuildWorkbench
+      key={scopeKey}
+      scope={scope}
+      scopeKey={scopeKey}
+      params={props.params}
+      revision={props.revision}
+      layout={props.layout}
+      theme={props.theme}
+      tab={props.tab}
+    />
+  );
+}
+
+export function BuildWorkbench({ scope, scopeKey, params, revision = 0, layout, theme: { colors }, tab, toolbarPrefix }: BuildWorkbenchProps) {
   const toast = useToast();
   const initialTabState = useRef<PersistedTabState>(readTabState(tab?.state)).current;
   const tabRef = useRef(tab);
@@ -154,7 +178,7 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
   const revealArtifact = useRpc(rpc.artifactReveal);
   const installArtifact = useRpc(rpc.artifactInstall);
 
-  const discovery = useDiscovery(workspaceId);
+  const discovery = useDiscovery(scope, scopeKey);
   const { refresh, replaceSaved } = discovery;
 
   const [runs, setRuns] = useState<Run[]>([]);
@@ -188,8 +212,8 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
   const autoVerifiedKeys = useRef(new Set<string>());
   const toolsCacheRef = useRef(new Map<string, CachedToolsEntry>());
   const previewCacheRef = useRef(new Map<string, CachedPreviewEntry>());
-  const aliveWorkspace = useRef(workspaceId);
-  aliveWorkspace.current = workspaceId;
+  const aliveScope = useRef(scopeKey);
+  aliveScope.current = scopeKey;
 
   const [preview, setPreview] = useState<{ selection: string; key: string; plan?: Plan; error?: string; field?: "options" | "artifacts" }>();
   const [confirmation, setConfirmation] = useState<{ key?: string; plan: Plan; id?: string }>();
@@ -297,22 +321,22 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
 
   // Load remembered artifacts
   const refreshArtifacts = useCallback(() => {
-    void getArtifactsList({ workspaceId }).then(
+    void getArtifactsList(scope).then(
       (list) => setRememberedArtifacts(list),
       () => { /* Non-fatal */ },
     );
-  }, [getArtifactsList, workspaceId]);
+  }, [getArtifactsList, scope]);
 
   useEffect(() => { refreshArtifacts(); }, [refreshArtifacts]);
 
   // Load Android devices when workspace has Android project or APK artifacts
   const refreshDevices = useCallback(() => {
     setDevicesLoading(true);
-    void getAndroidDevices({ workspaceId }).then(
+    void getAndroidDevices(scope).then(
       (snap) => setDevices(snap),
       () => { /* Ignore */ },
     ).finally(() => setDevicesLoading(false));
-  }, [getAndroidDevices, workspaceId]);
+  }, [getAndroidDevices, scope]);
 
   const hasApkArtifacts = useMemo(() => rememberedArtifacts.some((a) => a.kind === "apk"), [rememberedArtifacts]);
   useEffect(() => {
@@ -420,10 +444,10 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     setRunsReconnect((n) => n + 1);
   }, []);
 
-  const mountedWorkspace = useRef(workspaceId);
+  const mountedScope = useRef(scopeKey);
   useEffect(() => {
-    if (mountedWorkspace.current === workspaceId) return;
-    mountedWorkspace.current = workspaceId;
+    if (mountedScope.current === scopeKey) return;
+    mountedScope.current = scopeKey;
     completions.current = new ProbeCompletions();
     finishedSuccessIds.current = new Set();
     autoVerifiedKeys.current = new Set();
@@ -432,7 +456,7 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     setRuns([]);
     setRunId("");
     setRunsState({ status: "connecting" });
-  }, [workspaceId]);
+  }, [scopeKey]);
 
   const requestedRunId = params?.runId;
   useEffect(() => {
@@ -457,7 +481,7 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
       return;
     }
     let cancelled = false;
-    getTools({ workspaceId, target: selected }).then((value) => {
+    getTools({ ...scope, target: selected }).then((value) => {
       if (cancelled) return;
       if (toolsCacheRef.current.size >= MAX_TOOLS_CACHE) {
         const oldest = toolsCacheRef.current.keys().next();
@@ -472,32 +496,32 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
       setAvailable({ selection, key: toolsKey, error: errorMessage(error) });
     });
     return () => { cancelled = true; };
-  }, [selected, selection, getTools, workspaceId, toolsKey]);
+  }, [selected, selection, getTools, scope, toolsKey]);
 
   // Seamless auto-verify: verify compatible tool automatically in background so user never hits manual verify wall
   useEffect(() => {
     if (!selected || !actual || actual.version || actual.checkError || actual.gradleRuntime?.status === "incompatible" || verifyingRef.current || hasLiveRun || lock.current) return;
-    const autoKey = `${workspaceId}:${selection}:${actual.id}`;
+    const autoKey = `${scopeKey}:${selection}:${actual.id}`;
     if (autoVerifiedKeys.current.has(autoKey)) return;
     autoVerifiedKeys.current.add(autoKey);
-    const targetWorkspace = workspaceId;
+    const targetScopeKey = scopeKey;
     verifyingRef.current = true;
     setVerifying(true);
     setCheckError("");
-    void verify({ workspaceId, configuration: { target: selected, tool: actual.id, options: [], artifacts: [] } })
+    void verify({ ...scope, configuration: { target: selected, tool: actual.id, options: [], artifacts: [] } })
       .then(() => {
-        if (aliveWorkspace.current === targetWorkspace) reloadTools((n) => n + 1);
+        if (aliveScope.current === targetScopeKey) reloadTools((n) => n + 1);
       }, (error) => {
-        if (aliveWorkspace.current === targetWorkspace) {
+        if (aliveScope.current === targetScopeKey) {
           setCheckError(errorMessage(error));
           reloadTools((n) => n + 1);
         }
       })
       .finally(() => {
         verifyingRef.current = false;
-        if (aliveWorkspace.current === targetWorkspace) setVerifying(false);
+        if (aliveScope.current === targetScopeKey) setVerifying(false);
       });
-  }, [selected, actual, workspaceId, selection, hasLiveRun, verify]);
+  }, [selected, actual, scope, scopeKey, selection, hasLiveRun, verify]);
 
   // Fetch debounced command preview (reuse cache for unchanged planKey)
   useEffect(() => {
@@ -509,7 +533,7 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     }
     let cancelled = false;
     const timer = setTimeout(() => {
-      void getPreview({ workspaceId, configuration }).then((result) => {
+      void getPreview({ ...scope, configuration }).then((result) => {
         if (cancelled) return;
         const entry: CachedPreviewEntry = result.kind === "invalid"
           ? { error: result.message, field: result.field }
@@ -525,7 +549,7 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
       });
     }, 180);
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [configuration, planKey, selection, actual?.gradleRuntime?.status, getPreview, workspaceId]);
+  }, [configuration, planKey, selection, actual?.gradleRuntime?.status, getPreview, scope]);
 
   const perform = useCallback((task: () => Promise<void>, onError?: (message: string) => void) => {
     if (lock.current) return;
@@ -578,20 +602,20 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     if (!nextConfig) return;
     // Ensure tool is verified automatically before starting
     if (!act.version) {
-      await verify({ workspaceId, configuration: { target: sel, tool: act.id, options: [], artifacts: [] } });
+      await verify({ ...scope, configuration: { target: sel, tool: act.id, options: [], artifacts: [] } });
       reloadTools((n) => n + 1);
     }
-    const freshPreview = await getPreview({ workspaceId, configuration: nextConfig });
+    const freshPreview = await getPreview({ ...scope, configuration: nextConfig });
     if (freshPreview.kind === "invalid") {
       throw new Error(freshPreview.message);
     }
-    const result = await start({ workspaceId, configuration: nextConfig, fingerprint: freshPreview.fingerprint });
+    const result = await start({ ...scope, configuration: nextConfig, fingerprint: freshPreview.fingerprint });
     if (result.kind === "changed") {
       setConfirmation({ key: pKey, plan: result });
       return;
     }
     submitted(result.run);
-  }, [workspaceId, verify, getPreview, start, submitted]);
+  }, [scope, verify, getPreview, start, submitted]);
 
   const handleRunAction = useCallback((actionKind?: ActionKind) => {
     perform(() => executeAction(actionKind));
@@ -600,12 +624,12 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
   const submitConfirmed = useCallback(async (next: Plan, id?: string) => {
     const { configuration: cfg, planKey: pKey } = latestRef.current;
     const result = id
-      ? await retry({ workspaceId, id, fingerprint: next.fingerprint })
-      : cfg && await start({ workspaceId, configuration: cfg, fingerprint: next.fingerprint });
+      ? await retry({ ...scope, id, fingerprint: next.fingerprint })
+      : cfg && await start({ ...scope, configuration: cfg, fingerprint: next.fingerprint });
     if (!result) return;
     if (result.kind === "changed") { setConfirmation({ key: pKey, plan: result, id }); return; }
     submitted(result.run);
-  }, [workspaceId, retry, start, submitted]);
+  }, [scope, retry, start, submitted]);
 
   const changeDraft = useCallback((update: Partial<typeof blank>) => {
     if (lock.current) return;
@@ -650,27 +674,27 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     setCheckError("");
     perform(async () => {
       try {
-        await verify({ workspaceId, configuration: { target: sel, tool: tId, options: [], artifacts: [] } });
+        await verify({ ...scope, configuration: { target: sel, tool: tId, options: [], artifacts: [] } });
         toast.show("工具链检查通过", { variant: "success" });
       } finally {
         reloadTools((n) => n + 1);
       }
     }, setCheckError);
-  }, [perform, verify, workspaceId, toast]);
+  }, [perform, verify, scope, toast]);
 
   const retryRun = useCallback(() => {
     const cur = latestRef.current.current;
     if (!cur) return;
     perform(async () => {
-      const result = await retry({ workspaceId, id: cur.id });
+      const result = await retry({ ...scope, id: cur.id });
       if (result.kind === "started") submitted(result.run);
       else { setConfirmation({ id: cur.id, plan: result }); setCompactArea("config"); }
     });
-  }, [perform, retry, workspaceId, submitted]);
+  }, [perform, retry, scope, submitted]);
 
   const handleStopRun = useCallback((id: string) => {
-    perform(async () => { await stop({ workspaceId, id }); });
-  }, [perform, stop, workspaceId]);
+    perform(async () => { await stop({ ...scope, id }); });
+  }, [perform, stop, scope]);
 
   const handleStopSelectedRun = useCallback(() => {
     const id = latestRef.current.runId;
@@ -691,17 +715,17 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
 
   const handleLaunchEmulator = useCallback((avd: string) => {
     perform(async () => {
-      const res = await launchEmulator({ workspaceId, avd });
+      const res = await launchEmulator({ ...scope, avd });
       toast.show(res.message, { variant: "info" });
     });
-  }, [perform, launchEmulator, workspaceId, toast]);
+  }, [perform, launchEmulator, scope, toast]);
 
   const handleStopAndroidApp = useCallback((deviceSerial: string, applicationId: string) => {
     perform(async () => {
-      const res = await stopAndroidApp({ workspaceId, deviceSerial, applicationId });
+      const res = await stopAndroidApp({ ...scope, deviceSerial, applicationId });
       toast.show(res.message, { variant: "success" });
     });
-  }, [perform, stopAndroidApp, workspaceId, toast]);
+  }, [perform, stopAndroidApp, scope, toast]);
 
   const handleInstallArtifact = useCallback((item: RememberedArtifact, launchApp: boolean) => {
     const device = latestRef.current.onlineDevice;
@@ -710,34 +734,34 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
       return;
     }
     perform(async () => {
-      const res = await installArtifact({ workspaceId, id: item.id, deviceSerial: device.serial, launch: launchApp });
+      const res = await installArtifact({ ...scope, id: item.id, deviceSerial: device.serial, launch: launchApp });
       submitted(res.run);
       toast.show(launchApp ? `正在安装并启动 ${item.name}` : `正在安装 ${item.name}`, { variant: "info" });
     });
-  }, [perform, installArtifact, workspaceId, submitted, toast]);
+  }, [perform, installArtifact, scope, submitted, toast]);
 
   const handleRevealArtifact = useCallback((item: RememberedArtifact) => {
     perform(async () => {
-      const res = await revealArtifact({ workspaceId, id: item.id });
+      const res = await revealArtifact({ ...scope, id: item.id });
       if (!res.revealed) toast.show(`产物位置：${res.path}`, { variant: "info" });
     });
-  }, [perform, revealArtifact, workspaceId, toast]);
+  }, [perform, revealArtifact, scope, toast]);
 
   const handlePinArtifact = useCallback((item: RememberedArtifact) => {
     perform(async () => {
-      const next = await updateArtifact({ workspaceId, id: item.id, pinned: !item.pinned });
+      const next = await updateArtifact({ ...scope, id: item.id, pinned: !item.pinned });
       setRememberedArtifacts(next);
       toast.show(item.pinned ? "已取消固定" : "已固定该产物（不会被自动淘汰）", { variant: "success" });
     });
-  }, [perform, updateArtifact, workspaceId, toast]);
+  }, [perform, updateArtifact, scope, toast]);
 
   const handleDeleteArtifact = useCallback((item: RememberedArtifact) => {
     perform(async () => {
-      const next = await deleteArtifact({ workspaceId, id: item.id });
+      const next = await deleteArtifact({ ...scope, id: item.id });
       setRememberedArtifacts(next);
       toast.show("已删除产物记录", { variant: "info" });
     });
-  }, [perform, deleteArtifact, workspaceId, toast]);
+  }, [perform, deleteArtifact, scope, toast]);
 
   const setOptions = useCallback((value: string) => changeDraft({ options: value, optionsTouched: true }), [changeDraft]);
   const setArtifactsDraft = useCallback((value: string) => changeDraft({ artifacts: value }), [changeDraft]);
@@ -754,21 +778,21 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     perform(async () => {
       const cfg = latestRef.current.configuration;
       if (!cfg) return;
-      replaceSaved(await save({ workspaceId, configuration: { ...cfg, name } }));
+      replaceSaved(await save({ ...scope, configuration: { ...cfg, name } }));
       setDraft((old) => ({ ...old, named: name, initialPresetName: name }));
       setPresetResetKey((n) => n + 1);
       toast.show(`已保存配置「${name}」`, { variant: "success" });
     });
-  }, [perform, save, workspaceId, replaceSaved, toast]);
+  }, [perform, save, scope, replaceSaved, toast]);
 
   const handleDeletePreset = useCallback(() => {
     const named = latestRef.current.draftNamed;
     if (!named) return;
     perform(async () => {
-      replaceSaved(await remove({ workspaceId, name: named }));
+      replaceSaved(await remove({ ...scope, name: named }));
       setDraft((old) => ({ ...old, named: "" }));
     });
-  }, [perform, remove, workspaceId, replaceSaved]);
+  }, [perform, remove, scope, replaceSaved]);
 
   const handleShowAllTargets = useCallback(() => showOnlyNew(false), []);
   const showNew = useCallback(() => {
@@ -782,21 +806,21 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
   const handleRefreshTools = useCallback(() => {
     setCheckError("");
     const { selection: sel, actual: act } = latestRef.current;
-    if (act) autoVerifiedKeys.current.delete(`${workspaceId}:${sel}:${act.id}`);
+    if (act) autoVerifiedKeys.current.delete(`${scopeKey}:${sel}:${act.id}`);
     reloadTools((n) => n + 1);
-  }, [workspaceId]);
+  }, [scopeKey]);
 
   const handleSelectTool = useCallback((id: string) => {
     const { selected: sel, tool: currentToolId } = latestRef.current;
     if (!sel || id === currentToolId) return;
     setCheckError("");
     perform(async () => {
-      await selectTool({ workspaceId, target: sel, tool: id });
+      await selectTool({ ...scope, target: sel, tool: id });
       toolsCacheRef.current.clear();
       setDraft((old) => ({ ...old, tool: id }));
       setConfirmation(undefined);
     }, setCheckError);
-  }, [perform, selectTool, workspaceId]);
+  }, [perform, selectTool, scope]);
 
   const refreshLabel = discovery.busy ? "正在刷新目标" : discovery.failure ? "重试刷新" : "刷新目标";
   const newAvailable = !discovery.busy && !discovery.failure && !viewingNew && all.some((target) => newIds.has(rpc.targetId(target)));
@@ -826,17 +850,27 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
       style={[local.root, { backgroundColor: colors.surface0 }]}
       onLayout={({ nativeEvent: { layout: size } }) => setSize((old) => (old.width === size.width && old.height === size.height ? old : { width: size.width, height: size.height }))}
     >
-      <RunsSubscription key={`${workspaceId}:${runsReconnect}`} workspaceId={workspaceId} onSnapshot={handleRunsSnapshot} onStateChange={setRunsState} />
+      <RunsSubscription key={`${scopeKey}:${runsReconnect}`} scope={scope} onSnapshot={handleRunsSnapshot} onStateChange={setRunsState} />
 
       {/* Top Command Bar */}
       <View style={[local.toolbar, tight && local.toolbarTight, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
         <View style={[styles.inline, local.breadcrumb]}>
-          <Icon name={selected?.adapter === "android" ? "Smartphone" : "Hammer"} size={14} color={colors.accent} />
-          <Text numberOfLines={1} style={[styles.label, local.stack, { color: colors.foregroundMuted }]}>{stack}</Text>
-          {breadcrumbName ? (
+          {toolbarPrefix ? (
             <>
-              <Icon name="ChevronRight" size={13} color={colors.foregroundMuted} />
-              <Text numberOfLines={1} style={[styles.mono, local.breadcrumbName, { color: colors.foreground }]}>{breadcrumbName}</Text>
+              {toolbarPrefix}
+              {!tight ? <View style={[local.toolbarDivider, { backgroundColor: colors.border }]} /> : null}
+            </>
+          ) : null}
+          {!toolbarPrefix || !tight ? (
+            <>
+              <Icon name={selected?.adapter === "android" ? "Smartphone" : "Hammer"} size={14} color={colors.accent} />
+              <Text numberOfLines={1} style={[styles.label, local.stack, { color: colors.foregroundMuted }]}>{stack}</Text>
+              {breadcrumbName ? (
+                <>
+                  <Icon name="ChevronRight" size={13} color={colors.foregroundMuted} />
+                  <Text numberOfLines={1} style={[styles.mono, local.breadcrumbName, { color: colors.foreground }]}>{breadcrumbName}</Text>
+                </>
+              ) : null}
             </>
           ) : null}
         </View>
@@ -1191,7 +1225,8 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
       <ResizeHandle colors={colors} height={dock} min={minDock} max={maxDock} set={setDockHeight} targetRef={dockPaneRef} />
       <RunDock
         colors={colors}
-        workspaceId={workspaceId}
+        scope={scope}
+        scopeKey={scopeKey}
         height={dock}
         navWidth={compact ? navWidth : navWidth + 7}
         tight={tight}
@@ -1220,8 +1255,9 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
 
 const local = StyleSheet.create({
   root: { flex: 1, minHeight: 0, minWidth: 0, overflow: "hidden" },
-  toolbar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, paddingHorizontal: 12, paddingVertical: 5, minHeight: 46, flexShrink: 0, borderBottomWidth: 1 },
+  toolbar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, paddingHorizontal: 12, paddingVertical: 5, minHeight: 46, flexShrink: 0, borderBottomWidth: 1, flexWrap: "wrap" },
   toolbarTight: { paddingHorizontal: 7, gap: 6 },
+  toolbarDivider: { width: 1, height: 18, flexShrink: 0 },
   breadcrumb: { flex: 1 },
   stack: { flexShrink: 0 },
   breadcrumbName: { flexShrink: 1, minWidth: 0, fontWeight: "700" },

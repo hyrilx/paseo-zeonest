@@ -5,7 +5,7 @@ import { useSubscription } from "@getpaseo/plugin/client";
 import type { PluginSubscriptionState } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import * as rpc from "../shared/contracts";
-import type { AndroidDevice, Artifact, Log, RememberedArtifact, Run } from "../shared/contracts";
+import type { AndroidDevice, Artifact, Log, RememberedArtifact, Run, WorkbenchScope } from "../shared/contracts";
 import {
   Badge,
   Button,
@@ -262,7 +262,8 @@ const RunHistoryRow = memo(function RunHistoryRow({
 
 export const RunDock = memo(function RunDock({
   colors,
-  workspaceId,
+  scope,
+  scopeKey,
   height,
   navWidth,
   tight,
@@ -286,7 +287,8 @@ export const RunDock = memo(function RunDock({
   historyPaneRef,
 }: {
   colors: Colors;
-  workspaceId: string;
+  scope: WorkbenchScope;
+  scopeKey: string;
   height: number;
   navWidth: number;
   tight: boolean;
@@ -353,11 +355,12 @@ export const RunDock = memo(function RunDock({
       </View>
       {current ? (
         <RunDetail
-          key={`${workspaceId}:${current.id}:${detailReconnect}`}
+          key={`${scopeKey}:${current.id}:${detailReconnect}`}
           run={current}
           reconnect={reconnectDetail}
           colors={colors}
-          workspaceId={workspaceId}
+          scope={scope}
+          scopeKey={scopeKey}
           height={height}
           tight={tight}
           busy={busy}
@@ -396,7 +399,8 @@ type DetailSnapshot = { run: Run; artifacts: Artifact[]; artifactsLimited: boole
 
 const RunDetail = memo(function RunDetail({
   colors,
-  workspaceId,
+  scope,
+  scopeKey,
   height,
   tight,
   run: current,
@@ -415,7 +419,8 @@ const RunDetail = memo(function RunDetail({
   onDeleteArtifact,
 }: {
   colors: Colors;
-  workspaceId: string;
+  scope: WorkbenchScope;
+  scopeKey: string;
   height: number;
   tight: boolean;
   run: Run;
@@ -439,17 +444,18 @@ const RunDetail = memo(function RunDetail({
   const [detail, setDetail] = useState<DetailSnapshot>();
   const [rows, setRows] = useState<Log[]>([]);
   const [trimmed, setTrimmed] = useState(false);
-  const mountedKey = useRef(`${workspaceId}:${id}`);
+  const mountedKey = useRef(`${scopeKey}:${id}`);
   useEffect(() => {
-    const nextKey = `${workspaceId}:${id}`;
+    const nextKey = `${scopeKey}:${id}`;
     if (mountedKey.current === nextKey) return;
     mountedKey.current = nextKey;
     setDetail(undefined);
     setRows([]);
     setTrimmed(false);
-  }, [workspaceId, id]);
+  }, [scopeKey, id]);
 
-  const streamState = useSubscription(rpc.watchRun, { workspaceId, id }, (event) => {
+  const runInput = useMemo(() => ({ ...scope, id }), [scope, id]);
+  const streamState = useSubscription(rpc.watchRun, runInput, (event) => {
     if (event.kind === "snapshot") {
       setDetail({ run: event.run, artifacts: event.artifacts, artifactsLimited: event.artifactsLimited });
       setRows(event.rows.slice(-2000));

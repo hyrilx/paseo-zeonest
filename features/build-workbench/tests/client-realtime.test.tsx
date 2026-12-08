@@ -10,6 +10,9 @@ import type {
   PluginNotificationOpenContext,
   PluginNotificationOpenHandler,
   PluginPanelParamsSchema,
+  PluginScreenContribution,
+  PluginScreenProps,
+  PluginSidebarItemContribution,
   PluginSubscriptionHandle,
   PluginWorkspacePanelContribution,
   PluginWorkspacePanelProps,
@@ -24,6 +27,7 @@ const compiled = await build({
     contents: `
       export { default as contribute } from "./index";
       export { BuildPanel } from "./panel.tsx";
+      export { BuildScreen } from "./screen.tsx";
       export { PluginRpcProvider } from "@getpaseo/plugin/client/host";
     `,
     resolveDir: new URL("../client", import.meta.url).pathname,
@@ -71,6 +75,7 @@ const compiled = await build({
               ModalBase.Content = component("ModalContent");
               export const Modal = ModalBase;
               export const ScrollView = component("ScrollView");
+              export const SidebarRow = component("SidebarRow");
               export const TextInput = component("TextInput");
               export const copyText = async () => {};
               export const useToast = () => ({ show() {}, error() {} });
@@ -86,6 +91,7 @@ const loaded = {
   exports: {} as {
     contribute(client: PluginClientContext): () => void;
     BuildPanel: React.ComponentType<PluginWorkspacePanelProps>;
+    BuildScreen: React.ComponentType<PluginScreenProps>;
     PluginRpcProvider: React.ComponentType<{
       children: React.ReactNode;
       invoke(method: string, input: unknown): Promise<unknown>;
@@ -94,7 +100,7 @@ const loaded = {
   },
 };
 new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, loaded, loaded.exports);
-const { contribute, BuildPanel, PluginRpcProvider } = loaded.exports;
+const { contribute, BuildPanel, BuildScreen, PluginRpcProvider } = loaded.exports;
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const theme: PluginWorkspacePanelProps["theme"] = {
@@ -219,7 +225,23 @@ function createRpcHarness() {
 }
 
 function allText(root: ReactTestRenderer) {
-  return JSON.stringify(root.toJSON());
+  const parts: string[] = [];
+  const walk = (node: unknown) => {
+    if (typeof node === "string" || typeof node === "number") {
+      parts.push(String(node));
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    if (node && typeof node === "object" && "children" in node) {
+      const children = (node as { children?: unknown[] | null }).children;
+      if (Array.isArray(children)) for (const child of children) walk(child);
+    }
+  };
+  walk(root.toJSON());
+  return JSON.stringify(parts.join(" "));
 }
 
 function findButton(root: ReactTestRenderer, label: string) {
@@ -251,12 +273,15 @@ async function mount(t: TestContext, element: React.ReactElement) {
   return root;
 }
 
-test("client/index.ts registers onNotificationOpen, navigates on matching payloads, handles layout errors, and cleans up", async () => {
+test("client/index.ts registers workspace panel, sidebar screen, commands, onNotificationOpen, and cleans up", async () => {
   const panels: Array<PluginWorkspacePanelContribution | PluginWorkspacePanelContribution<string, PluginPanelParamsSchema>> = [];
+  const screens: PluginScreenContribution[] = [];
+  const sidebarItems: PluginSidebarItemContribution[] = [];
   const handlers: PluginNotificationOpenHandler[] = [];
   const removed: string[] = [];
   const layoutOpens: Array<{ workspaceId: string; target: unknown; options: unknown }> = [];
   const workspaceNavs: Array<{ workspaceId: string }> = [];
+  const screenOpens: Array<{ screenId: string; params?: Record<string, string> }> = [];
   let layoutShouldThrow = false;
 
   const client = {
@@ -266,9 +291,21 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
         removed.push("panel");
       };
     },
-    addCommandCenterItem() {
+    addScreen(contribution: PluginScreenContribution) {
+      screens.push(contribution);
       return () => {
-        removed.push("command");
+        removed.push("screen");
+      };
+    },
+    addSidebarHeaderItem(contribution: PluginSidebarItemContribution) {
+      sidebarItems.push(contribution);
+      return () => {
+        removed.push("sidebar");
+      };
+    },
+    addCommandCenterItem(contribution: { id: string }) {
+      return () => {
+        removed.push(`command:${contribution.id}`);
       };
     },
     onNotificationOpen(handler: PluginNotificationOpenHandler) {
@@ -293,12 +330,19 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
   assert.equal(panels[0]?.id, "build-workbench");
   assert.ok(panels[0]?.params, "build-workbench panel must declare Zod params schema");
   assert.equal(panels[0]?.params?.safeParse({}).success, true, "params schema must accept {} for parameterless launchers");
+  assert.equal(screens.length, 1);
+  assert.equal(screens[0]?.id, "build-workbench-screen");
+  assert.equal(sidebarItems.length, 1);
+  assert.equal(sidebarItems[0]?.id, "build-workbench-sidebar");
   assert.equal(handlers.length, 1);
 
   const runId = randomUUID();
   const makeContext = (data: Record<string, unknown> | undefined): PluginNotificationOpenContext =>
     ({
       event: { type: "opened", notificationId: "n-1", data },
+      openScreen(input: { screenId: string; params?: Record<string, string> }) {
+        screenOpens.push(input);
+      },
       navigation: {
         openAgent() {},
         openWorkspace(input: { workspaceId: string }) {
@@ -313,13 +357,20 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
   await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-1", runId: "not-a-uuid" }));
   assert.deepEqual(layoutOpens, []);
   assert.deepEqual(workspaceNavs, []);
+  assert.deepEqual(screenOpens, []);
 
-  // Matching notification opens panel with params.runId and workspace.
+  // Matching workspace notification opens panel with params.runId and workspace.
   await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-1", runId }));
   assert.deepEqual(layoutOpens, [
     { workspaceId: "ws-1", target: { panelId: "build-workbench", params: { runId } }, options: { intent: "reveal" } },
   ]);
   assert.deepEqual(workspaceNavs, [{ workspaceId: "ws-1" }]);
+
+  // Matching directory notification opens sidebar screen with params.directory & params.runId.
+  await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, directory: "/tmp/app", runId }));
+  assert.deepEqual(screenOpens, [
+    { screenId: "build-workbench-screen", params: { directory: "/tmp/app", runId } },
+  ]);
 
   // Layout error still falls through to navigation.openWorkspace.
   layoutShouldThrow = true;
@@ -329,13 +380,21 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
   // Cleanup runs in reverse order, is idempotent, and blocks post-cleanup events.
   stop();
   stop();
-  assert.deepEqual(removed, ["notification", "command", "panel"]);
+  assert.deepEqual(removed, [
+    "notification",
+    "command:build-workbench-open-screen",
+    "command:build-workbench-open",
+    "sidebar",
+    "screen",
+    "panel",
+  ]);
   layoutShouldThrow = false;
   await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-3", runId }));
   assert.equal(layoutOpens.length, 1);
   assert.equal(workspaceNavs.length, 2);
 
-  // Partial registration failure rolls back previously registered panel.
+  // Partial registration failure rolls back previously registered contributions.
+  removed.length = 0;
   assert.throws(() =>
     contribute({
       ...client,
@@ -344,7 +403,13 @@ test("client/index.ts registers onNotificationOpen, navigates on matching payloa
       },
     } as unknown as PluginClientContext),
   );
-  assert.deepEqual(removed, ["notification", "command", "panel", "command", "panel"]);
+  assert.deepEqual(removed, [
+    "command:build-workbench-open-screen",
+    "command:build-workbench-open",
+    "sidebar",
+    "screen",
+    "panel",
+  ]);
 });
 
 test("BuildPanel and RunDock use useSubscription for real-time runs, incremental logs, state badges, reconnect, and resets", async (t) => {
@@ -358,6 +423,8 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
   const titles: Array<string | null> = [];
   const stopClient = contribute({
     addWorkspacePanel: () => () => {},
+    addScreen: () => () => {},
+    addSidebarHeaderItem: () => () => {},
     addCommandCenterItem: () => () => {},
     onNotificationOpen: (handler: PluginNotificationOpenHandler) => {
       notificationHandler = handler;
@@ -932,4 +999,155 @@ test("BuildPanel optimizes large target lists, large log streams, hidden modal z
     showAllBtn.props.onPress();
   });
   assert.match(allText(root), /log-line-001/u, "expanding earlier output must reveal initial lines");
+});
+
+test("BuildScreen supports selecting projects or system paths and restores last directory on re-entry", async (t) => {
+  let savedDirectory: string | undefined;
+  const discoverCalls: Array<{ workspaceId?: string; directory?: string }> = [];
+  const subs: ActiveSub[] = [];
+
+  const invoke = async (method: string, input: unknown) => {
+    if (method === rpc.directoryState.name) {
+      return {
+        lastDirectory: savedDirectory,
+        lastDirectoryValid: Boolean(savedDirectory),
+        homePath: "/Users/dev",
+        recentDirectories: savedDirectory ? [{ path: savedDirectory, name: savedDirectory.split("/").pop()!, exists: true }] : [],
+        projects: [
+          { path: "/Users/dev/project-alpha", name: "project-alpha", kind: "project", projectKind: "git", exists: true },
+        ],
+      } satisfies rpc.DirectoryStateResult;
+    }
+    if (method === rpc.selectDirectory.name) {
+      const dir = (input as { directory: string }).directory;
+      savedDirectory = dir;
+      return {
+        directory: dir,
+        name: dir.split("/").pop()!,
+        recentDirectories: [{ path: dir, name: dir.split("/").pop()!, exists: true }],
+      } satisfies rpc.SelectDirectoryResult;
+    }
+    if (method === rpc.browseDirectory.name) {
+      return {
+        currentPath: "/Users/dev/custom-folder",
+        parentPath: "/Users/dev",
+        homePath: "/Users/dev",
+        breadcrumbs: [
+          { name: "/", path: "/" },
+          { name: "Users", path: "/Users" },
+          { name: "dev", path: "/Users/dev" },
+          { name: "custom-folder", path: "/Users/dev/custom-folder" },
+        ],
+        entries: [
+          { name: "mobile-app", path: "/Users/dev/custom-folder/mobile-app", hasProjectMarker: true },
+        ],
+        truncated: false,
+      } satisfies rpc.BrowseDirectoryResult;
+    }
+    if (method === rpc.discover.name) {
+      discoverCalls.push(input as { workspaceId?: string; directory?: string });
+      return {
+        targets: [{ adapter: "npm", project: ".", name: "build", source: "package.json", outputs: ["dist"] }],
+        notices: [],
+        configurations: [],
+      };
+    }
+    if (method === rpc.artifactsList.name) return [];
+    if (method === rpc.tools.name) {
+      return {
+        candidates: [{ id: "npm-1", label: "npm", paths: ["/usr/bin/npm"], requirement: "npm", version: "11.0.0" }],
+        requirement: "npm",
+        issues: [],
+        selected: "npm-1",
+      };
+    }
+    if (method === rpc.preview.name) {
+      return {
+        kind: "ready",
+        command: {
+          cwd: ".",
+          argv: ["npm", "run", "build"],
+          source: "package.json",
+          tool: { id: "npm-1", label: "npm", paths: ["/usr/bin/npm"], requirement: "npm", version: "11.0.0" },
+        },
+        fingerprint: "e".repeat(64),
+      };
+    }
+    throw new Error(`unexpected rpc call: ${method}`);
+  };
+
+  const subscribe: PluginSubscribe = (method, input, observer) => {
+    const entry: ActiveSub = {
+      method,
+      input,
+      observer,
+      released: false,
+      resolveReady() {},
+      rejectReady() {},
+      emit(event) { if (!entry.released) observer.event(event); },
+      close(error) { if (!entry.released) observer.closed(error); },
+    };
+    subs.push(entry);
+    const release = () => { entry.released = true; };
+    return Object.assign(release, { ready: Promise.resolve(), release: async () => { entry.released = true; } }) as PluginSubscriptionHandle;
+  };
+
+  const screenProps: PluginScreenProps = {
+    host: { id: "host-build-screen-1", label: "Local" },
+    layout: { compact: false, platform: "web" },
+    theme,
+    params: {},
+    openScreen() {},
+  };
+
+  // First visit: no saved directory -> landing card shows project-alpha and Browse button
+  const firstMount = await mount(
+    t,
+    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+      <BuildScreen {...screenProps} />
+    </PluginRpcProvider>,
+  );
+  for (let i = 0; i < 4; i++) {
+    await act(async () => { await Promise.resolve(); });
+  }
+  const landingText = allText(firstMount);
+  assert.match(landingText, /project-alpha/u);
+  assert.match(landingText, /浏览系统路径/u);
+
+  // Open picker on system browse tab and select a system directory
+  const browseBtn = findButton(firstMount, "浏览系统路径");
+  assert.ok(browseBtn);
+  await act(async () => {
+    browseBtn.props.onPress();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.match(allText(firstMount), /mobile-app/u);
+
+  const pickCurrentBtn = findButton(firstMount, "选择当前目录");
+  assert.ok(pickCurrentBtn);
+  await act(async () => {
+    pickCurrentBtn.props.onPress();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  assert.equal(savedDirectory, "/Users/dev/custom-folder");
+  assert.ok(discoverCalls.some((c) => c.directory === "/Users/dev/custom-folder" && !c.workspaceId));
+  assert.ok(subs.some((s) => s.method === rpc.watchRuns.name && (s.input as { directory?: string }).directory === "/Users/dev/custom-folder"));
+  assert.match(allText(firstMount), /custom-folder/u);
+
+  // Re-entering on a fresh host id with persisted lastDirectory restores directly into workbench
+  const secondMount = await mount(
+    t,
+    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+      <BuildScreen {...screenProps} host={{ id: "host-build-screen-2", label: "Local" }} />
+    </PluginRpcProvider>,
+  );
+  for (let i = 0; i < 4; i++) {
+    await act(async () => { await Promise.resolve(); });
+  }
+  assert.match(allText(secondMount), /custom-folder/u);
+  assert.ok(discoverCalls.filter((c) => c.directory === "/Users/dev/custom-folder").length >= 2);
 });

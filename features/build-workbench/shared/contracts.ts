@@ -170,9 +170,53 @@ export const androidDeviceSnapshot = z.object({
 });
 
 export const log = z.object({ cursor: z.number().int().nonnegative(), stream: z.enum(["stdout", "stderr"]), text: z.string() });
-export const scope = z.object({ workspaceId: z.string().min(1).max(256) });
+const workspaceIdField = z.string().min(1).max(256);
+const directoryPathField = z.string().min(1).max(2048);
+export const scope = z.object({
+  workspaceId: workspaceIdField.optional(),
+  directory: directoryPathField.optional(),
+});
 export const planInput = scope.extend({ configuration: config });
 export const runInput = scope.extend({ id: z.uuid() });
+export const recentDirectoryEntry = z.object({
+  path: directoryPathField,
+  name: z.string().min(1).max(256),
+  exists: z.boolean(),
+});
+export const projectDirectoryEntry = z.object({
+  path: directoryPathField,
+  name: z.string().min(1).max(256),
+  projectName: z.string().max(256).optional(),
+  kind: z.enum(["project", "workspace"]),
+  projectKind: z.enum(["git", "non_git", "directory"]).optional(),
+  workspaceId: workspaceIdField.optional(),
+  exists: z.boolean(),
+});
+export const directoryStateResult = z.object({
+  lastDirectory: directoryPathField.optional(),
+  lastDirectoryValid: z.boolean(),
+  homePath: directoryPathField,
+  recentDirectories: z.array(recentDirectoryEntry),
+  projects: z.array(projectDirectoryEntry),
+});
+export const selectDirectoryResult = z.object({
+  directory: directoryPathField,
+  name: z.string().min(1).max(256),
+  recentDirectories: z.array(recentDirectoryEntry),
+});
+export const browseDirectoryEntry = z.object({
+  name: z.string().min(1).max(512),
+  path: directoryPathField,
+  hasProjectMarker: z.boolean().optional(),
+});
+export const browseDirectoryResult = z.object({
+  currentPath: directoryPathField,
+  parentPath: directoryPathField.nullable(),
+  homePath: directoryPathField,
+  breadcrumbs: z.array(z.object({ name: z.string().min(1).max(512), path: directoryPathField })),
+  entries: z.array(browseDirectoryEntry),
+  truncated: z.boolean(),
+});
 const submitted = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("started"), run }),
   z.object({ kind: z.literal("changed"), command, fingerprint: z.string() }),
@@ -250,6 +294,13 @@ export const artifactInstall = rpc("artifact-install", scope.extend({
   run,
 }));
 
+export const directoryState = rpc("directory-state", z.object({}), directoryStateResult);
+export const selectDirectory = rpc("select-directory", z.object({ directory: directoryPathField }), selectDirectoryResult);
+export const browseDirectory = rpc("browse-directory", z.object({
+  path: z.string().max(2048).optional(),
+  showHidden: z.boolean().optional(),
+}), browseDirectoryResult);
+
 export const runsEvent = z.object({
   kind: z.literal("snapshot"),
   runs: z.array(run),
@@ -283,9 +334,18 @@ export const watchRun = subscription("run", runInput, runEvent);
 export const NOTIFICATION_KIND = "build-workbench-run" as const;
 export const notificationData = z.object({
   kind: z.literal(NOTIFICATION_KIND),
-  workspaceId: scope.shape.workspaceId,
+  workspaceId: workspaceIdField.optional(),
+  directory: directoryPathField.optional(),
   runId: z.uuid(),
 });
+
+export type WorkbenchScope = z.infer<typeof scope>;
+export type RecentDirectoryEntry = z.infer<typeof recentDirectoryEntry>;
+export type ProjectDirectoryEntry = z.infer<typeof projectDirectoryEntry>;
+export type DirectoryStateResult = z.infer<typeof directoryStateResult>;
+export type SelectDirectoryResult = z.infer<typeof selectDirectoryResult>;
+export type BrowseDirectoryEntry = z.infer<typeof browseDirectoryEntry>;
+export type BrowseDirectoryResult = z.infer<typeof browseDirectoryResult>;
 
 export type Adapter = z.infer<typeof adapter>;
 export type ActionKind = z.infer<typeof actionKind>;

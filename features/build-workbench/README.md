@@ -2,9 +2,11 @@
 
 在工作区发现构建目标、选择工具链，并查看独立的实时输出和可复用构建产物。
 
-功能默认关闭。启用后，可从 Paseo 工作区 tab 栏的「＋」或 Command Center 搜索「工作台：构建」打开。打开时自动定位首选目标（优先 Android 或可直接构建的项目）并在后台静默验证兼容工具链；关闭 tab 不会停止任务，重开后自动恢复上次选中的目标、Android 模块/变体与运行区高度。运行记录列表与单次运行详情/增量日志通过 Paseo 原生实时订阅（`defineSubscription` / `useSubscription`）推送，无需定时轮询，支持日志关键字筛选、仅看异常与一键复制日志；构建或同步任务进入成功/失败终态时发送 Paseo 原生通知（主动停止不通知），点击通知直达对应工作区与运行记录。
+功能默认关闭。启用后，既可从 Paseo 工作区 tab 栏的「＋」或工作区 Command Center 打开（绑定当前工作区），也可从**侧边栏「工作台：构建」入口**或全局 Command Center 打开独立页面。侧边栏独立页面与工作区面板共用同一构建工作台界面，并在顶部工具栏新增**目录选择器**：支持选择已有 Paseo 项目/工作区目录或浏览/输入本地系统路径，每次选择都会在宿主端持久化保存（`PASEO_HOME/zeonest/build-workbench/screen-state.json`），重复进入时自动恢复上次路径。打开时自动定位首选目标（优先 Android 或可直接构建的项目）并在后台静默验证兼容工具链；关闭 tab 不会停止任务，重开后自动恢复上次选中的目标、Android 模块/变体与运行区高度。运行记录列表与单次运行详情/增量日志通过 Paseo 原生实时订阅（`defineSubscription` / `useSubscription`）推送，无需定时轮询，支持日志关键字筛选、仅看异常与一键复制日志；构建或同步任务进入成功/失败终态时发送 Paseo 原生通知（主动停止不通知），点击通知直达对应工作区或侧边栏页面与运行记录。
 
-## 核心能力（0.4.1）
+## 核心能力（0.5.0）
+
+- **侧边栏独立页面与目录选择器**：新增侧边栏入口（由 Zeonest 折叠卷轴区统一收口，支持常驻外部与排序），打开后进入与工作区面板完全一致的构建工作台界面；顶部新增目录选择器弹窗，支持按名称/路径搜索切换已有 Paseo 项目与工作区，或通过系统路径浏览器（面包屑导航、主目录/上一级、隐藏目录开关、直接输入 `~/` 或绝对路径）选择任意本地目录，并持久化保存上次路径与最近记录，重复进入自动恢复。
 
 - **Android Gradle 专享工作台**：自动静态解析 `settings.gradle(.kts)`、`build.gradle(.kts)`、`gradle/libs.versions.toml`、`includeBuild`/`buildSrc` 约定插件（支持预编译脚本插件与 `gradlePlugin` 类插件）及 `AndroidManifest.xml`，打开即展示 Android App/Library 模块、Flavor × BuildType 变体（Variant）、`applicationId`、启动 Activity 与 `compileSdk`。无需在数百个 Gradle 任务中大海捞针，直接选择 `Module`、`Variant`、`APK / AAB / AAR` 和运行设备，即可一键执行 **Build**、**Run**（构建并经 `adb` 自动安装与启动）、**Sync**、**Clean** 与 **Stop**（含动态计时与 `adb force-stop` 停止设备上的应用）。
 - **自动识别 Android SDK 与设备/模拟器**：自动按 `local.properties` → `ANDROID_HOME` → `ANDROID_SDK_ROOT` → macOS/Linux 默认路径定位 Android SDK，构建时自动注入缺失的 `ANDROID_HOME`；列出已连接 ADB 设备与可用 AVD，支持直接启动 Android 模拟器。

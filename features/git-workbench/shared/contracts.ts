@@ -2,6 +2,13 @@ import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 const workspaceId = z.string().min(1).max(256);
+const directoryPath = z.string().min(1).max(2048);
+export const targetScopeSchema = z.object({
+  workspaceId: workspaceId.optional(),
+  directory: directoryPath.optional(),
+});
+export type GitTargetScope = z.infer<typeof targetScopeSchema>;
+const targetScope = targetScopeSchema.shape;
 const relPath = z.string().min(1).max(2048);
 const refName = z.string().min(1).max(512);
 
@@ -198,23 +205,98 @@ export const consoleLogResultSchema = z.object({
 });
 export type GitConsoleLogResult = z.infer<typeof consoleLogResultSchema>;
 
+export const recentDirectoryEntrySchema = z.object({
+  path: directoryPath,
+  name: z.string().min(1).max(256),
+  exists: z.boolean(),
+  isGitRepo: z.boolean().optional(),
+});
+export type RecentDirectoryEntry = z.infer<typeof recentDirectoryEntrySchema>;
+
+export const projectDirectoryEntrySchema = z.object({
+  path: directoryPath,
+  name: z.string().min(1).max(256),
+  projectName: z.string().max(256).optional(),
+  kind: z.enum(["project", "workspace"]),
+  projectKind: z.enum(["git", "non_git", "directory"]).optional(),
+  workspaceId: workspaceId.optional(),
+  exists: z.boolean(),
+  isGitRepo: z.boolean().optional(),
+});
+export type ProjectDirectoryEntry = z.infer<typeof projectDirectoryEntrySchema>;
+
+export const directoryStateResultSchema = z.object({
+  lastDirectory: directoryPath.optional(),
+  lastDirectoryValid: z.boolean(),
+  homePath: directoryPath,
+  recentDirectories: z.array(recentDirectoryEntrySchema),
+  projects: z.array(projectDirectoryEntrySchema),
+});
+export type DirectoryStateResult = z.infer<typeof directoryStateResultSchema>;
+
+export const selectDirectoryResultSchema = z.object({
+  directory: directoryPath,
+  name: z.string().min(1).max(256),
+  recentDirectories: z.array(recentDirectoryEntrySchema),
+});
+export type SelectDirectoryResult = z.infer<typeof selectDirectoryResultSchema>;
+
+export const browseDirectoryEntrySchema = z.object({
+  name: z.string().min(1).max(512),
+  path: directoryPath,
+  isGitRepo: z.boolean().optional(),
+});
+export type BrowseDirectoryEntry = z.infer<typeof browseDirectoryEntrySchema>;
+
+export const browseDirectoryResultSchema = z.object({
+  currentPath: directoryPath,
+  parentPath: directoryPath.nullable(),
+  homePath: directoryPath,
+  breadcrumbs: z.array(z.object({ name: z.string().min(1).max(512), path: directoryPath })),
+  entries: z.array(browseDirectoryEntrySchema),
+  truncated: z.boolean(),
+});
+export type BrowseDirectoryResult = z.infer<typeof browseDirectoryResultSchema>;
+
+// Directory selection & persistence (Sidebar Screen)
+export const directoryStateRpc = defineRpc({
+  name: "git-workbench.directory-state",
+  input: z.object({}),
+  output: directoryStateResultSchema,
+});
+
+export const selectDirectoryRpc = defineRpc({
+  name: "git-workbench.select-directory",
+  input: z.object({ directory: directoryPath }),
+  output: selectDirectoryResultSchema,
+});
+
+export const browseDirectoryRpc = defineRpc({
+  name: "git-workbench.browse-directory",
+  input: z.object({
+    path: z.string().max(2048).optional(),
+    showHidden: z.boolean().optional(),
+  }),
+  output: browseDirectoryResultSchema,
+});
+
 // Queries
 export const statusRpc = defineRpc({
   name: "git-workbench.status",
-  input: z.object({ workspaceId }),
+  input: z.object({ ...targetScope }),
   output: repoStatusSchema,
 });
 
 export const branchesRpc = defineRpc({
   name: "git-workbench.branches",
-  input: z.object({ workspaceId }),
+  input: z.object({ ...targetScope }),
   output: branchListSchema,
 });
 
 export const logRpc = defineRpc({
   name: "git-workbench.log",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     ref: refName.optional(),
     all: z.boolean().optional(),
     limit: z.number().int().min(1).max(300).optional(),
@@ -231,7 +313,7 @@ export const logRpc = defineRpc({
 export const diffRpc = defineRpc({
   name: "git-workbench.diff",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     scope: z.enum(["unstaged", "staged", "untracked", "conflicted"]),
     path: relPath,
     ignoreWhitespace: z.boolean().optional(),
@@ -242,7 +324,7 @@ export const diffRpc = defineRpc({
 export const commitDetailRpc = defineRpc({
   name: "git-workbench.commit-detail",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     hash: refName,
     path: relPath.optional(),
     ignoreWhitespace: z.boolean().optional(),
@@ -253,7 +335,7 @@ export const commitDetailRpc = defineRpc({
 export const compareRpc = defineRpc({
   name: "git-workbench.compare",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     baseRef: refName,
     targetRef: refName,
     path: relPath.optional(),
@@ -264,14 +346,14 @@ export const compareRpc = defineRpc({
 
 export const stashesRpc = defineRpc({
   name: "git-workbench.stashes",
-  input: z.object({ workspaceId }),
+  input: z.object({ ...targetScope }),
   output: stashListSchema,
 });
 
 export const stashDetailRpc = defineRpc({
   name: "git-workbench.stash-detail",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     ref: refName,
     path: relPath.optional(),
     ignoreWhitespace: z.boolean().optional(),
@@ -282,14 +364,14 @@ export const stashDetailRpc = defineRpc({
 // Mutations
 export const initRepoRpc = defineRpc({
   name: "git-workbench.init-repo",
-  input: z.object({ workspaceId }),
+  input: z.object({ ...targetScope }),
   output: actionMessageSchema,
 });
 
 export const stageRpc = defineRpc({
   name: "git-workbench.stage",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     paths: z.union([z.literal("all"), z.array(relPath).min(1).max(500)]),
   }),
   output: actionMessageSchema,
@@ -298,7 +380,7 @@ export const stageRpc = defineRpc({
 export const unstageRpc = defineRpc({
   name: "git-workbench.unstage",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     paths: z.union([z.literal("all"), z.array(relPath).min(1).max(500)]),
   }),
   output: actionMessageSchema,
@@ -307,7 +389,7 @@ export const unstageRpc = defineRpc({
 export const discardRpc = defineRpc({
   name: "git-workbench.discard",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     paths: z.array(relPath).max(500).optional(),
     untracked: z.boolean().optional(),
     items: z
@@ -327,7 +409,7 @@ export const discardRpc = defineRpc({
 export const applyHunkRpc = defineRpc({
   name: "git-workbench.apply-hunk",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     patch: z.string().min(1).max(512 * 1024),
     mode: z.enum(["stage", "unstage", "revert", "revert-staged"]),
   }),
@@ -337,7 +419,7 @@ export const applyHunkRpc = defineRpc({
 export const resolveConflictRpc = defineRpc({
   name: "git-workbench.resolve-conflict",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     path: relPath,
     strategy: z.enum(["ours", "theirs", "mark-resolved"]),
   }),
@@ -347,7 +429,7 @@ export const resolveConflictRpc = defineRpc({
 export const commitRpc = defineRpc({
   name: "git-workbench.commit",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     message: z.string().min(1).max(16384),
     amend: z.boolean().optional(),
     stageAll: z.boolean().optional(),
@@ -360,7 +442,7 @@ export const commitRpc = defineRpc({
 export const fetchRpc = defineRpc({
   name: "git-workbench.fetch",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     remote: refName.optional(),
     prune: z.boolean().optional(),
   }),
@@ -370,7 +452,7 @@ export const fetchRpc = defineRpc({
 export const pullRpc = defineRpc({
   name: "git-workbench.pull",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     remote: refName.optional(),
     rebase: z.boolean().optional(),
     noVerify: z.boolean().optional(),
@@ -381,7 +463,7 @@ export const pullRpc = defineRpc({
 export const pushRpc = defineRpc({
   name: "git-workbench.push",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     remote: refName.optional(),
     branch: refName.optional(),
     setUpstream: z.boolean().optional(),
@@ -394,7 +476,7 @@ export const pushRpc = defineRpc({
 export const checkoutRpc = defineRpc({
   name: "git-workbench.checkout",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     ref: refName,
     createBranch: refName.optional(),
     trackRemote: z.boolean().optional(),
@@ -406,7 +488,7 @@ export const checkoutRpc = defineRpc({
 export const createBranchRpc = defineRpc({
   name: "git-workbench.create-branch",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     name: refName,
     startPoint: refName.optional(),
     checkout: z.boolean().optional(),
@@ -418,7 +500,7 @@ export const createBranchRpc = defineRpc({
 export const deleteBranchRpc = defineRpc({
   name: "git-workbench.delete-branch",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     name: refName,
     force: z.boolean().optional(),
   }),
@@ -428,7 +510,7 @@ export const deleteBranchRpc = defineRpc({
 export const renameBranchRpc = defineRpc({
   name: "git-workbench.rename-branch",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     oldName: refName,
     newName: refName,
   }),
@@ -438,7 +520,7 @@ export const renameBranchRpc = defineRpc({
 export const mergeRpc = defineRpc({
   name: "git-workbench.merge",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     sourceRef: refName.optional(),
     noFastForward: z.boolean().optional(),
     noVerify: z.boolean().optional(),
@@ -450,7 +532,7 @@ export const mergeRpc = defineRpc({
 export const rebaseRpc = defineRpc({
   name: "git-workbench.rebase",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     ontoRef: refName.optional(),
     noVerify: z.boolean().optional(),
     action: z.enum(["start", "continue", "abort", "skip"]).optional(),
@@ -461,7 +543,7 @@ export const rebaseRpc = defineRpc({
 export const cherryPickRpc = defineRpc({
   name: "git-workbench.cherry-pick",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     hash: refName.optional(),
     noVerify: z.boolean().optional(),
     action: z.enum(["start", "continue", "abort"]).optional(),
@@ -472,7 +554,7 @@ export const cherryPickRpc = defineRpc({
 export const revertCommitRpc = defineRpc({
   name: "git-workbench.revert-commit",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     hash: refName.optional(),
     noVerify: z.boolean().optional(),
     action: z.enum(["start", "continue", "abort"]).optional(),
@@ -483,7 +565,7 @@ export const revertCommitRpc = defineRpc({
 export const resetRpc = defineRpc({
   name: "git-workbench.reset",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     ref: refName,
     mode: z.enum(["soft", "mixed", "hard"]),
   }),
@@ -493,7 +575,7 @@ export const resetRpc = defineRpc({
 export const stashSaveRpc = defineRpc({
   name: "git-workbench.stash-save",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     message: z.string().max(512).optional(),
     includeUntracked: z.boolean().optional(),
   }),
@@ -503,7 +585,7 @@ export const stashSaveRpc = defineRpc({
 export const stashActionRpc = defineRpc({
   name: "git-workbench.stash-action",
   input: z.object({
-    workspaceId,
+    ...targetScope,
     ref: refName,
     action: z.enum(["apply", "pop", "drop"]),
   }),
@@ -513,19 +595,19 @@ export const stashActionRpc = defineRpc({
 // Git Console (Command history & output)
 export const consoleLogRpc = defineRpc({
   name: "git-workbench.console-log",
-  input: z.object({ workspaceId }),
+  input: z.object({ ...targetScope }),
   output: consoleLogResultSchema,
 });
 
 export const consoleClearRpc = defineRpc({
   name: "git-workbench.console-clear",
-  input: z.object({ workspaceId }),
+  input: z.object({ ...targetScope }),
   output: actionMessageSchema,
 });
 
 // Real-time repository change subscription
 export const watchRepoSub = defineSubscription({
   name: "git-workbench.watch-repo",
-  input: z.object({ workspaceId }),
+  input: z.object({ ...targetScope }),
   event: repoWatchEventSchema,
 });
