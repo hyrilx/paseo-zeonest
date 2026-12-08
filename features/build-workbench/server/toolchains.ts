@@ -106,20 +106,25 @@ function xcodeExecutables(env: NodeJS.ProcessEnv) {
 
 const xcodeDeveloperDir = (executable: string) => dirname(dirname(dirname(executable)));
 
-export function toolIssues(t: ProjectTarget, env: NodeJS.ProcessEnv, root?: string) {
+export function toolIssues(
+  t: ProjectTarget,
+  env: NodeJS.ProcessEnv,
+  root?: string,
+  resolved?: { hasCandidates?: boolean; hasAndroidSdk?: boolean },
+) {
   const issues: string[] = [];
   if (t.blocked) issues.push(t.blocked);
   if (t.requirements.rustIssue) issues.push(t.requirements.rustIssue);
-  if (t.requirements.rustPath && !rustPairs(t, env).length) issues.push(`Rust 路径固定到 ${t.requirements.rustPath}，其中未找到 Cargo 和 rustc。`);
-  if (t.requirements.rustChannel && !rustPairs(t, env).length) issues.push(`未安装项目固定的 Rust 工具链：${t.requirements.rustChannel}。`);
-  if (t.xcode && !xcodeExecutables(env).length) issues.push("没有找到完整 Xcode；仅安装 Command Line Tools 无法执行 xcodebuild 构建。");
-  if (t.gradle && !t.gradle.wrapper && !installedExecutables("gradle", env).length) issues.push("未找到 Gradle Wrapper 或已安装的 Gradle。");
-  if (t.tauri && !t.tauri.manager) {
+  if (t.requirements.rustPath && !resolved?.hasCandidates && !rustPairs(t, env).length) issues.push(`Rust 路径固定到 ${t.requirements.rustPath}，其中未找到 Cargo 和 rustc。`);
+  if (t.requirements.rustChannel && !resolved?.hasCandidates && !rustPairs(t, env).length) issues.push(`未安装项目固定的 Rust 工具链：${t.requirements.rustChannel}。`);
+  if (t.xcode && !resolved?.hasCandidates && !xcodeExecutables(env).length) issues.push("没有找到完整 Xcode；仅安装 Command Line Tools 无法执行 xcodebuild 构建。");
+  if (t.gradle && !t.gradle.wrapper && !resolved?.hasCandidates && !installedExecutables("gradle", env).length) issues.push("未找到 Gradle Wrapper 或已安装的 Gradle。");
+  if (t.tauri && !t.tauri.manager && !resolved?.hasCandidates) {
     const rustCli = executables("cargo-tauri", { PATH: join(env.CARGO_HOME ?? join(env.HOME ?? homedir(), ".cargo"), "bin") })[0] ?? installedExecutables("cargo-tauri", env)[0];
     if (!rustCli) issues.push("未找到 cargo-tauri CLI（请安装 cargo install tauri-cli 或在前端项目中声明 @tauri-apps/cli）。");
   }
   const jsManager = t.tauri?.manager ?? (t.adapter === "npm" || t.adapter === "pnpm" ? t.adapter : undefined);
-  if (jsManager) {
+  if (jsManager && !resolved?.hasCandidates) {
     if (!installedExecutables("node", env, t.requirements.miseNode).length && blockedOnlyByShims("node", env)) {
       issues.push("仅在 PATH 中发现通过 shims 代理的 node；请安装独立版本或使用 nvm/fnm/Volta/Homebrew/mise 的真实安装目录。");
     }
@@ -127,7 +132,7 @@ export function toolIssues(t: ProjectTarget, env: NodeJS.ProcessEnv, root?: stri
       issues.push(`仅在 PATH 中发现通过 shims/corepack 代理的 ${jsManager}；请安装独立的 ${jsManager}（如 Homebrew、pnpm standalone 或版本管理器真实安装）。`);
     }
   }
-  if (t.adapter === "android" && !detectAndroidSdk(env, root, t.project)) {
+  if (t.adapter === "android" && !resolved?.hasAndroidSdk && !detectAndroidSdk(env, root, t.project)) {
     const defaultSdkHint = process.platform === "darwin" ? "~/Library/Android/sdk" : "~/Android/Sdk";
     issues.push(`未检测到 Android SDK（请设置 ANDROID_HOME、配置 local.properties 或安装至 ${defaultSdkHint}）。`);
   }

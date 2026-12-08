@@ -3,12 +3,27 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { TextInput } from "react-native";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import type { PluginSubscriptionState, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { Icon, Loading, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
 import { formatArguments, parseArguments } from "../shared/arguments";
 import * as rpc from "../shared/contracts";
 import type { ActionKind, AndroidDeviceSnapshot, AndroidSelection, Command, Configuration, RememberedArtifact, Run, Saved, Target } from "../shared/contracts";
-import { Badge, Button, Caption, Chip, Choice, CommandPreview, Field, Heading, Notice, PaneHead, Region, Tab, Tabs, errorMessage, formatElapsed, formatRelativeTime, styles } from "./panel-ui.tsx";
+import {
+  Badge,
+  Button,
+  Caption,
+  CommandPreview,
+  Heading,
+  Notice,
+  PaneHead,
+  Region,
+  StopRunButton,
+  Tab,
+  Tabs,
+  VerticalResizeHandle,
+  errorMessage,
+  styles,
+} from "./panel-ui.tsx";
 import { ResizeHandle, RunDock } from "./run-dock.tsx";
 import type { DetailTab } from "./run-dock.tsx";
 import { defaultTool, limitDock, ProbeCompletions } from "./workbench-state";
@@ -19,22 +34,11 @@ import { ToolchainModal, type ToolList } from "./toolchain-modal.tsx";
 import { ArtifactsPane, ArtifactCard } from "./artifacts-pane.tsx";
 import { AndroidDeck } from "./android-deck.tsx";
 import { BuildOptionsSection } from "./build-options-section.tsx";
+import { ADAPTER_LABELS, SavedConfigsPane, TargetsPane, projectLabel } from "./targets-pane.tsx";
 
 type Plan = { command: Command; fingerprint: string };
 type NavTab = "targets" | "artifacts" | "saved";
 type CompactArea = "targets" | "config" | "artifacts";
-
-const family: Record<rpc.Adapter, string> = {
-  android: "Android",
-  npm: "npm",
-  pnpm: "pnpm",
-  cargo: "Cargo",
-  cmake: "CMake",
-  tauri: "Tauri",
-  gradle: "Gradle",
-  xcode: "Xcode",
-};
-const projectLabel = (target: rpc.TargetKey) => `${family[target.adapter]} · ${target.project === "." ? "根目录" : target.project}`;
 
 function optionInput(text: string) {
   try {
@@ -47,7 +51,7 @@ function optionInput(text: string) {
 const blank = {
   options: "",
   artifacts: "",
-  name: "",
+  initialPresetName: "",
   named: "",
   tool: undefined as string | undefined,
   optionsTouched: false,
@@ -57,15 +61,24 @@ type PersistedTabState = {
   selection?: string;
   android?: AndroidSelection;
   dockHeight?: number;
+  sidebarWidth?: number;
 };
+
+type CachedToolsEntry = { value?: ToolList; error?: string };
+type CachedPreviewEntry = { plan?: Plan; error?: string; field?: "options" | "artifacts" };
+
+const MAX_TOOLS_CACHE = 64;
+const MAX_PREVIEW_CACHE = 48;
+const TAB_STATE_DEBOUNCE_MS = 320;
 
 function readTabState(raw: unknown): PersistedTabState {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const obj = raw as Record<string, unknown>;
   const selection = typeof obj.selection === "string" ? obj.selection : undefined;
   const dockHeight = typeof obj.dockHeight === "number" && Number.isFinite(obj.dockHeight) ? obj.dockHeight : undefined;
+  const sidebarWidth = typeof obj.sidebarWidth === "number" && Number.isFinite(obj.sidebarWidth) ? obj.sidebarWidth : undefined;
   const parsedAndroid = rpc.androidSelection.safeParse(obj.android);
-  return { selection, dockHeight, android: parsedAndroid.success ? parsedAndroid.data : undefined };
+  return { selection, dockHeight, sidebarWidth, android: parsedAndroid.success ? parsedAndroid.data : undefined };
 }
 
 function shortToolPill(candidate?: rpc.Candidate, loading?: boolean, verifying?: boolean): string {
@@ -91,8 +104,10 @@ function RunsSubscription({ workspaceId, onSnapshot, onStateChange }: {
   onSnapshot(runs: Run[]): void;
   onStateChange(state: PluginSubscriptionState): void;
 }) {
+  const onSnapshotRef = useRef(onSnapshot);
+  onSnapshotRef.current = onSnapshot;
   const state = useSubscription(rpc.watchRuns, { workspaceId }, (event) => {
-    onSnapshot(event.runs);
+    onSnapshotRef.current(event.runs);
   });
   useEffect(() => {
     onStateChange(state);
@@ -118,6 +133,7 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     selection: initialTabState.selection ?? null,
     android: initialTabState.android ?? null,
     dockHeight: initialTabState.dockHeight ?? null,
+    sidebarWidth: initialTabState.sidebarWidth ?? null,
   }));
 
   const getTools = useRpc(rpc.tools);
@@ -139,7 +155,7 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
   const installArtifact = useRpc(rpc.artifactInstall);
 
   const discovery = useDiscovery(workspaceId);
-  const { refresh } = discovery;
+  const { refresh, replaceSaved } = discovery;
 
   const [runs, setRuns] = useState<Run[]>([]);
   const [runsState, setRunsState] = useState<PluginSubscriptionState>({ status: "connecting" });
@@ -151,12 +167,12 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
   const connection = runsState.status === "error" ? errorMessage(runsState.error) : "";
 
   const [selection, select] = useState(initialTabState.selection ?? "");
-  const [search, setSearch] = useState("");
-  const [adapterFilter, setAdapterFilter] = useState<rpc.Adapter | "all">("all");
   const [onlyNew, showOnlyNew] = useState(false);
+  const [resetFilterToken, setResetFilterToken] = useState(0);
   const [nav, setNav] = useState<NavTab>("targets");
   const [compactArea, setCompactArea] = useState<CompactArea>("config");
   const [draft, setDraft] = useState(blank);
+  const [presetResetKey, setPresetResetKey] = useState(0);
   const [androidSel, setAndroidSel] = useState<AndroidSelection | undefined>(initialTabState.android);
   const [expandedArtifacts, setExpandedArtifacts] = useState(false);
   const [picker, setPicker] = useState("");
@@ -170,6 +186,8 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
   const [verifying, setVerifying] = useState(false);
   const verifyingRef = useRef(false);
   const autoVerifiedKeys = useRef(new Set<string>());
+  const toolsCacheRef = useRef(new Map<string, CachedToolsEntry>());
+  const previewCacheRef = useRef(new Map<string, CachedPreviewEntry>());
   const aliveWorkspace = useRef(workspaceId);
   aliveWorkspace.current = workspaceId;
 
@@ -185,19 +203,37 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
 
   const [{ width, height }, setSize] = useState({ width: 0, height: 0 });
   const [dockHeight, setDockHeight] = useState<number | undefined>(initialTabState.dockHeight);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [sidebarWidth, setSidebarWidth] = useState<number | undefined>(initialTabState.sidebarWidth);
+
+  // Direct DOM refs for zero-rerender 60/120fps splitter dragging on web
+  const sidebarPaneRef = useRef<View | null>(null);
+  const dockPaneRef = useRef<View | null>(null);
+  const dockHistoryPaneRef = useRef<View | null>(null);
 
   const compact = layout.compact || (width > 0 && width <= 860);
   const tight = width > 0 && width <= 530;
-  const navWidth = compact ? Math.max(114, Math.min(180, Math.round(width * 0.36))) : Math.max(242, Math.min(340, Math.round(width * 0.27)));
+  const minSidebar = 210;
+  const maxSidebar = width > 0 ? Math.max(minSidebar, Math.min(480, Math.floor(width * 0.48))) : 420;
+  const defaultNavWidth = Math.max(242, Math.min(340, Math.round(width * 0.27)));
+  const navWidth = compact
+    ? Math.max(114, Math.min(180, Math.round(width * 0.36)))
+    : limitDock(sidebarWidth ?? defaultNavWidth, minSidebar, maxSidebar);
   const upperAndDock = Math.max(0, height - 54 - (compact ? 37 : 0));
   const minDock = Math.min(116, Math.floor(upperAndDock * 0.45));
   const maxDock = Math.max(minDock, Math.min(Math.floor(upperAndDock * 0.68), upperAndDock - 150));
   const dock = limitDock(dockHeight ?? (height <= 560 ? 132 : limitDock(Math.round(height * 0.33), 168, 300)), minDock, maxDock);
 
   const all = useMemo(() => discovery.result?.targets ?? [], [discovery.result]);
+  const notices = useMemo(() => discovery.result?.notices ?? [], [discovery.result]);
   const hasAndroid = useMemo(() => all.some((t) => t.adapter === "android"), [all]);
-  const selected = all.find((item) => rpc.targetId(item) === selection);
+  const selected = useMemo(() => all.find((item) => rpc.targetId(item) === selection), [all, selection]);
+  const stackNames = useMemo(() => {
+    const stacks = new Set<rpc.Adapter>();
+    for (const target of all) stacks.add(target.adapter);
+    return [...stacks].map((s) => ADAPTER_LABELS[s]);
+  }, [all]);
+  const newIds = useMemo(() => new Set(discovery.feedback?.added), [discovery.feedback]);
+  const viewingNew = useMemo(() => onlyNew && all.some((target) => newIds.has(rpc.targetId(target))), [onlyNew, all, newIds]);
 
   // Auto-select best initial target so the workbench opens directly into an actionable deck
   useEffect(() => {
@@ -229,22 +265,26 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     };
   }, [selected, androidSel, devices]);
 
-  // Persist tab state only when serialized values actually change (avoid tab reference feedback loop)
+  // Persist tab state debounced so rapid resizes/switches never spam the host layout store
   useEffect(() => {
     const next = {
       selection: selection || null,
       android: effectiveAndroidSel ?? null,
       dockHeight: dockHeight ?? null,
+      sidebarWidth: sidebarWidth ?? null,
     };
     const serialized = JSON.stringify(next);
     if (serialized === lastSavedTabState.current) return;
-    lastSavedTabState.current = serialized;
-    try {
-      tabRef.current?.setState(next);
-    } catch { /* Host tab persistence is best-effort. */ }
-  }, [selection, effectiveAndroidSel, dockHeight]);
+    const timer = setTimeout(() => {
+      if (serialized === lastSavedTabState.current) return;
+      lastSavedTabState.current = serialized;
+      try {
+        tabRef.current?.setState(next);
+      } catch { /* Host tab persistence is best-effort. */ }
+    }, TAB_STATE_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [selection, effectiveAndroidSel, dockHeight, sidebarWidth]);
 
-  // Live 1s elapsed timer only when at least one run is active
   const hasLiveRun = useMemo(() => runs.some((r) => rpc.live(r.status)), [runs]);
   const latestRunStatus = runs[0]?.status;
   const setTabTitle = tab?.setTitle;
@@ -254,12 +294,6 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     else if (latestRunStatus === "failed") setTabTitle("工作台：构建失败");
     else setTabTitle(null);
   }, [setTabTitle, hasLiveRun, latestRunStatus]);
-  useEffect(() => {
-    if (!hasLiveRun) return;
-    setNowMs(Date.now());
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [hasLiveRun]);
 
   // Load remembered artifacts
   const refreshArtifacts = useCallback(() => {
@@ -296,12 +330,15 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
   const tools = currentTools?.value;
   const toolsLoading = !!selected && !exactTools;
   const tool = draft.tool ?? (automaticTool?.selection === selection ? automaticTool.id : tools ? defaultTool(tools.candidates, tools.selected) : "");
-  const actual = tools?.candidates.find((item) => item.id === tool);
+  const actual = useMemo(() => tools?.candidates.find((item) => item.id === tool), [tools, tool]);
   const suggestedOptions = actual?.probeOptions?.length ? formatArguments(actual.probeOptions) : "";
   const options = draft.optionsTouched ? draft.options : suggestedOptions;
   const parsed = useMemo(() => optionInput(options), [options]);
   const artifacts = useMemo(() => draft.artifacts.split("\n").map((line) => line.trim()).filter(Boolean), [draft.artifacts]);
-  const artifactError = !rpc.config.shape.artifacts.safeParse(artifacts).success ? "最多 8 条产物路径，每条不超过 1024 字符。" : undefined;
+  const artifactError = useMemo(
+    () => (!rpc.config.shape.artifacts.safeParse(artifacts).success ? "最多 8 条产物路径，每条不超过 1024 字符。" : undefined),
+    [artifacts],
+  );
 
   const buildConfiguration = useCallback((actionOverride?: ActionKind): Configuration | undefined => {
     if (!selected || !actual || !parsed.argv || artifactError) return undefined;
@@ -317,14 +354,14 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
   }, [selected, actual, parsed.argv, artifactError, tool, artifacts, effectiveAndroidSel]);
 
   const configuration = useMemo(() => buildConfiguration(), [buildConfiguration]);
-  const planKey = configuration && JSON.stringify([toolsKey, configuration]);
+  const planKey = useMemo(() => (configuration ? JSON.stringify([toolsKey, configuration]) : undefined), [toolsKey, configuration]);
   const currentPreview = preview?.key === planKey ? preview : undefined;
   const plan = currentPreview?.plan;
   const displayPlan = currentPreview?.plan ?? (preview?.selection === selection ? preview.plan : undefined);
   const pathError = artifactError ?? (currentPreview?.field === "artifacts" ? currentPreview.error : undefined);
   const previewError = currentPreview?.field ? undefined : currentPreview?.error;
   const confirm = confirmation && (confirmation.id ? confirmation.id === runId : confirmation.key === planKey && !!planKey) ? confirmation : undefined;
-  const current = runs.find((row) => row.id === runId);
+  const current = useMemo(() => runs.find((row) => row.id === runId), [runs, runId]);
 
   const activeRunForTarget = useMemo(() => {
     if (!selected) return undefined;
@@ -390,6 +427,8 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     completions.current = new ProbeCompletions();
     finishedSuccessIds.current = new Set();
     autoVerifiedKeys.current = new Set();
+    toolsCacheRef.current.clear();
+    previewCacheRef.current.clear();
     setRuns([]);
     setRunId("");
     setRunsState({ status: "connecting" });
@@ -405,16 +444,33 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
 
   useEffect(() => { if (pathError) setExpandedArtifacts(true); }, [pathError]);
 
-  // Fetch tools for selected target
+  // Fetch tools for selected target (reuse in-memory cache within same discovery/tool revision)
   useEffect(() => {
     if (!selected) return;
+    const cached = toolsCacheRef.current.get(toolsKey);
+    if (cached) {
+      setAvailable({ selection, key: toolsKey, value: cached.value, error: cached.error });
+      if (cached.value) {
+        const id = defaultTool(cached.value.candidates, cached.value.selected);
+        if (id) setAutomaticTool((old) => (old?.selection === selection ? old : { selection, id }));
+      }
+      return;
+    }
     let cancelled = false;
     getTools({ workspaceId, target: selected }).then((value) => {
       if (cancelled) return;
+      if (toolsCacheRef.current.size >= MAX_TOOLS_CACHE) {
+        const oldest = toolsCacheRef.current.keys().next();
+        if (!oldest.done) toolsCacheRef.current.delete(oldest.value);
+      }
+      toolsCacheRef.current.set(toolsKey, { value });
       setAvailable({ selection, key: toolsKey, value });
       const id = defaultTool(value.candidates, value.selected);
       if (id) setAutomaticTool((old) => (old?.selection === selection ? old : { selection, id }));
-    }, (error) => { if (!cancelled) setAvailable({ selection, key: toolsKey, error: errorMessage(error) }); });
+    }, (error) => {
+      if (cancelled) return;
+      setAvailable({ selection, key: toolsKey, error: errorMessage(error) });
+    });
     return () => { cancelled = true; };
   }, [selected, selection, getTools, workspaceId, toolsKey]);
 
@@ -443,41 +499,86 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
       });
   }, [selected, actual, workspaceId, selection, hasLiveRun, verify]);
 
-  // Fetch debounced command preview
+  // Fetch debounced command preview (reuse cache for unchanged planKey)
   useEffect(() => {
     if (!configuration || !planKey || actual?.gradleRuntime?.status === "incompatible") return;
+    const cached = previewCacheRef.current.get(planKey);
+    if (cached) {
+      setPreview({ selection, key: planKey, ...cached });
+      return;
+    }
     let cancelled = false;
     const timer = setTimeout(() => {
       void getPreview({ workspaceId, configuration }).then((result) => {
-        if (!cancelled) setPreview(result.kind === "invalid" ? { selection, key: planKey, error: result.message, field: result.field } : { selection, key: planKey, plan: result });
-      }, (error) => { if (!cancelled) setPreview({ selection, key: planKey, error: errorMessage(error) }); });
+        if (cancelled) return;
+        const entry: CachedPreviewEntry = result.kind === "invalid"
+          ? { error: result.message, field: result.field }
+          : { plan: result };
+        if (previewCacheRef.current.size >= MAX_PREVIEW_CACHE) {
+          const oldest = previewCacheRef.current.keys().next();
+          if (!oldest.done) previewCacheRef.current.delete(oldest.value);
+        }
+        previewCacheRef.current.set(planKey, entry);
+        setPreview({ selection, key: planKey, ...entry });
+      }, (error) => {
+        if (!cancelled) setPreview({ selection, key: planKey, error: errorMessage(error) });
+      });
     }, 180);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [configuration, planKey, selection, actual?.gradleRuntime?.status, getPreview, workspaceId]);
 
-  function perform(task: () => Promise<void>, onError = (message: string) => { setActionError(message); setCompactArea("config"); }) {
+  const perform = useCallback((task: () => Promise<void>, onError?: (message: string) => void) => {
     if (lock.current) return;
     lock.current = true;
     setBusy(true);
     setActionError("");
-    void task().catch((error) => onError(errorMessage(error))).finally(() => { lock.current = false; setBusy(false); });
-  }
+    const handleErr = onError ?? ((message: string) => { setActionError(message); setCompactArea("config"); });
+    void task().catch((error) => handleErr(errorMessage(error))).finally(() => { lock.current = false; setBusy(false); });
+  }, []);
 
-  function submitted(run: Run) {
+  const submitted = useCallback((run: Run) => {
     completions.current.watch(run);
     setRuns((rows) => [run, ...rows.filter((row) => row.id !== run.id)]);
     setConfirmation(undefined);
     setRunId(run.id);
     setDetailTab("output");
-  }
+  }, []);
 
-  async function executeAction(actionKind?: ActionKind) {
-    if (!selected || !actual) return;
-    const nextConfig = buildConfiguration(actionKind);
+  const latestRef = useRef({
+    selected,
+    selection,
+    actual,
+    tool,
+    buildConfiguration,
+    configuration,
+    planKey,
+    current,
+    runId,
+    draftNamed: draft.named,
+    onlineDevice,
+  });
+  latestRef.current = {
+    selected,
+    selection,
+    actual,
+    tool,
+    buildConfiguration,
+    configuration,
+    planKey,
+    current,
+    runId,
+    draftNamed: draft.named,
+    onlineDevice,
+  };
+
+  const executeAction = useCallback(async (actionKind?: ActionKind) => {
+    const { selected: sel, actual: act, buildConfiguration: buildCfg, planKey: pKey } = latestRef.current;
+    if (!sel || !act) return;
+    const nextConfig = buildCfg(actionKind);
     if (!nextConfig) return;
     // Ensure tool is verified automatically before starting
-    if (!actual.version) {
-      await verify({ workspaceId, configuration: { target: selected, tool: actual.id, options: [], artifacts: [] } });
+    if (!act.version) {
+      await verify({ workspaceId, configuration: { target: sel, tool: act.id, options: [], artifacts: [] } });
       reloadTools((n) => n + 1);
     }
     const freshPreview = await getPreview({ workspaceId, configuration: nextConfig });
@@ -486,34 +587,40 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     }
     const result = await start({ workspaceId, configuration: nextConfig, fingerprint: freshPreview.fingerprint });
     if (result.kind === "changed") {
-      setConfirmation({ key: planKey, plan: result });
+      setConfirmation({ key: pKey, plan: result });
       return;
     }
     submitted(result.run);
-  }
+  }, [workspaceId, verify, getPreview, start, submitted]);
 
-  async function submitConfirmed(next: Plan, id?: string) {
+  const handleRunAction = useCallback((actionKind?: ActionKind) => {
+    perform(() => executeAction(actionKind));
+  }, [perform, executeAction]);
+
+  const submitConfirmed = useCallback(async (next: Plan, id?: string) => {
+    const { configuration: cfg, planKey: pKey } = latestRef.current;
     const result = id
       ? await retry({ workspaceId, id, fingerprint: next.fingerprint })
-      : configuration && await start({ workspaceId, configuration, fingerprint: next.fingerprint });
+      : cfg && await start({ workspaceId, configuration: cfg, fingerprint: next.fingerprint });
     if (!result) return;
-    if (result.kind === "changed") { setConfirmation({ key: planKey, plan: result, id }); return; }
+    if (result.kind === "changed") { setConfirmation({ key: pKey, plan: result, id }); return; }
     submitted(result.run);
-  }
+  }, [workspaceId, retry, start, submitted]);
 
-  function changeDraft(update: Partial<typeof blank>) {
+  const changeDraft = useCallback((update: Partial<typeof blank>) => {
     if (lock.current) return;
     setDraft((old) => ({ ...old, ...update }));
     setConfirmation(undefined);
     setActionError("");
-  }
+  }, []);
 
-  function openTarget(target: Target | Saved["target"], saved?: Saved) {
+  const openTarget = useCallback((target: Target | Saved["target"], saved?: Saved) => {
     if (lock.current) return;
-    if (!saved && selection === rpc.targetId(target)) { setCompactArea("config"); return; }
-    if (selection !== rpc.targetId(target)) setAutomaticTool(undefined);
+    const targetKey = rpc.targetId(target);
+    if (!saved && latestRef.current.selection === targetKey) { setCompactArea("config"); return; }
+    if (latestRef.current.selection !== targetKey) setAutomaticTool(undefined);
     setPicker("");
-    select(rpc.targetId(target));
+    select(targetKey);
     setCheckError("");
     setActionError("");
     setConfirmation(undefined);
@@ -521,119 +628,180 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
       tool: saved.tool,
       options: formatArguments(saved.options),
       artifacts: saved.artifacts.join("\n"),
-      name: saved.name,
+      initialPresetName: saved.name,
       named: saved.name,
       optionsTouched: true,
     } : blank);
+    setPresetResetKey((n) => n + 1);
     if (saved?.android) setAndroidSel(saved.android);
     setExpandedArtifacts(false);
-    if (saved) setSearch("");
+    if (saved) setResetFilterToken((n) => n + 1);
     if (saved || !("operation" in target) || target.operation !== "probe") showOnlyNew(false);
     setCompactArea("config");
-  }
+  }, []);
 
-  function checkToolManually() {
-    if (!selected || !actual) return;
+  const handleSelectTarget = useCallback((target: Target) => {
+    openTarget(target);
+  }, [openTarget]);
+
+  const checkToolManually = useCallback(() => {
+    const { selected: sel, actual: act, tool: tId } = latestRef.current;
+    if (!sel || !act) return;
     setCheckError("");
     perform(async () => {
       try {
-        await verify({ workspaceId, configuration: { target: selected, tool, options: [], artifacts: [] } });
+        await verify({ workspaceId, configuration: { target: sel, tool: tId, options: [], artifacts: [] } });
         toast.show("工具链检查通过", { variant: "success" });
       } finally {
         reloadTools((n) => n + 1);
       }
     }, setCheckError);
-  }
+  }, [perform, verify, workspaceId, toast]);
 
-  function retryRun() {
-    if (!current) return;
+  const retryRun = useCallback(() => {
+    const cur = latestRef.current.current;
+    if (!cur) return;
     perform(async () => {
-      const result = await retry({ workspaceId, id: current.id });
+      const result = await retry({ workspaceId, id: cur.id });
       if (result.kind === "started") submitted(result.run);
-      else { setConfirmation({ id: current.id, plan: result }); setCompactArea("config"); }
+      else { setConfirmation({ id: cur.id, plan: result }); setCompactArea("config"); }
     });
-  }
+  }, [perform, retry, workspaceId, submitted]);
 
-  function handleStopRun(id: string) {
+  const handleStopRun = useCallback((id: string) => {
     perform(async () => { await stop({ workspaceId, id }); });
-  }
+  }, [perform, stop, workspaceId]);
 
-  function handleLaunchEmulator(avd: string) {
+  const handleStopSelectedRun = useCallback(() => {
+    const id = latestRef.current.runId;
+    if (id) handleStopRun(id);
+  }, [handleStopRun]);
+
+  const handleSelectRun = useCallback((id: string) => {
+    if (!lock.current) {
+      setRunId(id);
+      setConfirmation(undefined);
+    }
+  }, []);
+
+  const handleOpenRun = useCallback((id: string) => {
+    setRunId(id);
+    setDetailTab("output");
+  }, []);
+
+  const handleLaunchEmulator = useCallback((avd: string) => {
     perform(async () => {
       const res = await launchEmulator({ workspaceId, avd });
       toast.show(res.message, { variant: "info" });
     });
-  }
+  }, [perform, launchEmulator, workspaceId, toast]);
 
-  function handleStopAndroidApp(deviceSerial: string, applicationId: string) {
+  const handleStopAndroidApp = useCallback((deviceSerial: string, applicationId: string) => {
     perform(async () => {
       const res = await stopAndroidApp({ workspaceId, deviceSerial, applicationId });
       toast.show(res.message, { variant: "success" });
     });
-  }
+  }, [perform, stopAndroidApp, workspaceId, toast]);
 
-  function handleInstallArtifact(item: RememberedArtifact, launchApp: boolean) {
-    if (!onlineDevice) {
+  const handleInstallArtifact = useCallback((item: RememberedArtifact, launchApp: boolean) => {
+    const device = latestRef.current.onlineDevice;
+    if (!device) {
       toast.error("请先连接 Android 设备或启动模拟器");
       return;
     }
     perform(async () => {
-      const res = await installArtifact({ workspaceId, id: item.id, deviceSerial: onlineDevice.serial, launch: launchApp });
+      const res = await installArtifact({ workspaceId, id: item.id, deviceSerial: device.serial, launch: launchApp });
       submitted(res.run);
       toast.show(launchApp ? `正在安装并启动 ${item.name}` : `正在安装 ${item.name}`, { variant: "info" });
     });
-  }
+  }, [perform, installArtifact, workspaceId, submitted, toast]);
 
-  function handleRevealArtifact(item: RememberedArtifact) {
+  const handleRevealArtifact = useCallback((item: RememberedArtifact) => {
     perform(async () => {
       const res = await revealArtifact({ workspaceId, id: item.id });
       if (!res.revealed) toast.show(`产物位置：${res.path}`, { variant: "info" });
     });
-  }
+  }, [perform, revealArtifact, workspaceId, toast]);
 
-  function handlePinArtifact(item: RememberedArtifact) {
+  const handlePinArtifact = useCallback((item: RememberedArtifact) => {
     perform(async () => {
       const next = await updateArtifact({ workspaceId, id: item.id, pinned: !item.pinned });
       setRememberedArtifacts(next);
       toast.show(item.pinned ? "已取消固定" : "已固定该产物（不会被自动淘汰）", { variant: "success" });
     });
-  }
+  }, [perform, updateArtifact, workspaceId, toast]);
 
-  function handleDeleteArtifact(item: RememberedArtifact) {
+  const handleDeleteArtifact = useCallback((item: RememberedArtifact) => {
     perform(async () => {
       const next = await deleteArtifact({ workspaceId, id: item.id });
       setRememberedArtifacts(next);
       toast.show("已删除产物记录", { variant: "info" });
     });
-  }
+  }, [perform, deleteArtifact, workspaceId, toast]);
 
-  const view = useMemo(() => {
-    const ids = new Set(discovery.feedback?.added);
-    const stacks = new Set<rpc.Adapter>();
-    const buildProjects = new Set(all.filter((item) => !item.operation).map(projectLabel));
-    const groups = new Map<string, Target[]>();
-    const viewingNew = onlyNew && all.some((target) => ids.has(rpc.targetId(target)));
-    const query = search.trim().toLowerCase();
-    for (const target of all) {
-      stacks.add(target.adapter);
-      if (adapterFilter !== "all" && target.adapter !== adapterFilter) continue;
-      const group = projectLabel(target);
-      if (viewingNew && !ids.has(rpc.targetId(target))) continue;
-      if (!`${group} ${target.name} ${target.source}`.toLowerCase().includes(query)) continue;
-      const rows = groups.get(group) ?? [];
-      rows.push(target);
-      groups.set(group, rows);
-    }
-    return { ids, adapters: [...stacks], stacks: [...stacks].map((s) => family[s]), buildProjects, groups, viewingNew };
-  }, [all, search, onlyNew, adapterFilter, discovery.feedback]);
+  const setOptions = useCallback((value: string) => changeDraft({ options: value, optionsTouched: true }), [changeDraft]);
+  const setArtifactsDraft = useCallback((value: string) => changeDraft({ artifacts: value }), [changeDraft]);
+  const handleToggleArtifacts = useCallback(() => setExpandedArtifacts((open) => !open), []);
+  const handleOpenOptionPicker = useCallback(() => setPicker(latestRef.current.selection), []);
+  const handleCloseOptionPicker = useCallback(() => setPicker(""), []);
+  const handleApplyOptionPicker = useCallback((nextOptions: string) => {
+    setOptions(nextOptions);
+    setPicker("");
+    requestAnimationFrame(() => argsInput.current?.focus());
+  }, [setOptions]);
 
-  const setOptions = (value: string) => changeDraft({ options: value, optionsTouched: true });
-  const nameError = draft.name.trim().length > 64 ? "配置名称最多 64 个字符。" : undefined;
+  const handleSavePreset = useCallback((name: string) => {
+    perform(async () => {
+      const cfg = latestRef.current.configuration;
+      if (!cfg) return;
+      replaceSaved(await save({ workspaceId, configuration: { ...cfg, name } }));
+      setDraft((old) => ({ ...old, named: name, initialPresetName: name }));
+      setPresetResetKey((n) => n + 1);
+      toast.show(`已保存配置「${name}」`, { variant: "success" });
+    });
+  }, [perform, save, workspaceId, replaceSaved, toast]);
+
+  const handleDeletePreset = useCallback(() => {
+    const named = latestRef.current.draftNamed;
+    if (!named) return;
+    perform(async () => {
+      replaceSaved(await remove({ workspaceId, name: named }));
+      setDraft((old) => ({ ...old, named: "" }));
+    });
+  }, [perform, remove, workspaceId, replaceSaved]);
+
+  const handleShowAllTargets = useCallback(() => showOnlyNew(false), []);
+  const showNew = useCallback(() => {
+    setResetFilterToken((n) => n + 1);
+    showOnlyNew(true);
+    setNav("targets");
+    setCompactArea("targets");
+  }, []);
+
+  const handleCloseToolchain = useCallback(() => setToolchainOpen(false), []);
+  const handleRefreshTools = useCallback(() => {
+    setCheckError("");
+    const { selection: sel, actual: act } = latestRef.current;
+    if (act) autoVerifiedKeys.current.delete(`${workspaceId}:${sel}:${act.id}`);
+    reloadTools((n) => n + 1);
+  }, [workspaceId]);
+
+  const handleSelectTool = useCallback((id: string) => {
+    const { selected: sel, tool: currentToolId } = latestRef.current;
+    if (!sel || id === currentToolId) return;
+    setCheckError("");
+    perform(async () => {
+      await selectTool({ workspaceId, target: sel, tool: id });
+      toolsCacheRef.current.clear();
+      setDraft((old) => ({ ...old, tool: id }));
+      setConfirmation(undefined);
+    }, setCheckError);
+  }, [perform, selectTool, workspaceId]);
+
   const refreshLabel = discovery.busy ? "正在刷新目标" : discovery.failure ? "重试刷新" : "刷新目标";
-  const newAvailable = !discovery.busy && !discovery.failure && !view.viewingNew && all.some((target) => view.ids.has(rpc.targetId(target)));
-  const showNew = () => { setSearch(""); setAdapterFilter("all"); showOnlyNew(true); setNav("targets"); setCompactArea("targets"); };
+  const newAvailable = !discovery.busy && !discovery.failure && !viewingNew && all.some((target) => newIds.has(rpc.targetId(target)));
   const primaryShowsNew = newAvailable && !!selected?.operation && !blocked && !confirm;
-  const stack = selected ? family[selected.adapter] : view.stacks.join(" / ") || "构建工作台";
+  const stack = selected ? ADAPTER_LABELS[selected.adapter] : stackNames.join(" / ") || "构建工作台";
 
   const breadcrumbName = selected?.adapter === "android" && effectiveAndroidSel
     ? `${effectiveAndroidSel.module} · ${effectiveAndroidSel.variant}`
@@ -652,8 +820,6 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
     if (!selected) return [];
     return rememberedArtifacts.filter((a) => a.adapter === selected.adapter && a.project === selected.project && (selected.adapter === "android" || a.targetName === selected.name)).slice(0, 3);
   }, [rememberedArtifacts, selected]);
-
-  const activeElapsedMs = activeRunForTarget?.startedAt ? Math.max(0, nowMs - activeRunForTarget.startedAt) : 0;
 
   return (
     <View
@@ -698,12 +864,11 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
           ) : null}
 
           {compact && compactArea !== "config" && activeRunForTarget ? (
-            <Button
+            <StopRunButton
               colors={colors}
-              danger
-              icon="Square"
-              label={tight ? formatElapsed(activeElapsedMs) : `停止 (${formatElapsed(activeElapsedMs)})`}
-              disabled={busy || activeRunForTarget.status === "stopping"}
+              run={activeRunForTarget}
+              compactLabel={tight}
+              disabled={busy}
               onPress={() => handleStopRun(activeRunForTarget.id)}
             />
           ) : primaryShowsNew ? (
@@ -721,7 +886,7 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
               icon={selected.operation ? "RefreshCw" : "Play"}
               label={selected.operation ? "Sync" : "构建"}
               disabled={!!blocked || !!confirm}
-              onPress={() => perform(() => executeAction(selected.operation ? "sync" : "build"))}
+              onPress={() => handleRunAction(selected.operation ? "sync" : "build")}
             />
           ) : null}
         </View>
@@ -742,9 +907,10 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
       <View style={local.upper}>
         {/* Left Navigation Column (Desktop) / Targets & Artifacts Pane (Compact) */}
         <View
+          ref={sidebarPaneRef}
           style={[
             styles.pane,
-            !compact && [styles.frame, { flexBasis: navWidth, flexGrow: 0, flexShrink: 0 }],
+            !compact && { flexBasis: navWidth, flexGrow: 0, flexShrink: 0 },
             { borderColor: colors.border, backgroundColor: colors.surface1 },
             compact && compactArea === "config" && local.hidden,
           ]}
@@ -774,76 +940,48 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
               onReveal={handleRevealArtifact}
               onPin={handlePinArtifact}
               onDelete={handleDeleteArtifact}
-              onOpenRun={(id) => { setRunId(id); setDetailTab("output"); }}
+              onOpenRun={handleOpenRun}
             />
           ) : nav === "targets" ? (
-            <>
-              <View style={local.search}>
-                <Field colors={colors} label="搜索任务或路径" hideLabel icon="Search" clearable value={search} set={setSearch} placeholder="搜索目标、模块或路径" />
-                {view.adapters.length > 1 ? (
-                  <View style={styles.actions}>
-                    <Chip colors={colors} label="全部" active={adapterFilter === "all"} onPress={() => setAdapterFilter("all")} />
-                    {view.adapters.map((ad) => (
-                      <Chip key={ad} colors={colors} label={family[ad]} active={adapterFilter === ad} onPress={() => setAdapterFilter(ad)} />
-                    ))}
-                  </View>
-                ) : null}
-              </View>
-              <Region key={view.viewingNew ? "new" : "all"} label="目标列表" content={local.navContent}>
-                {discovery.busy && !discovery.result ? <Loading /> : null}
-                {discovery.failure ? <Notice colors={colors} tone="warning" title="目标刷新失败">{discovery.result ? "保留上次结果。\n" : ""}{discovery.failure}</Notice> : null}
-                {view.viewingNew ? <View style={styles.actions}><Button colors={colors} small label="显示全部目标" onPress={() => showOnlyNew(false)} /></View> : null}
-                {view.groups.size === 0 && discovery.result ? <Caption colors={colors}>没有匹配的目标。</Caption> : null}
-                {[...view.groups].map(([group, rows]) => (
-                  <View key={group} style={local.group}>
-                    <Text style={[styles.wrapText, local.groupLabel, { color: colors.foregroundMuted }]}>{group}</Text>
-                    {rows.map((target) => {
-                      const id = rpc.targetId(target);
-                      const isAndroidTarget = target.adapter === "android" && target.android;
-                      const appCount = isAndroidTarget ? target.android!.modules.filter((m) => m.kind === "application").length : 0;
-                      return (
-                        <Choice key={id} colors={colors} label={target.name} active={id === selection} disabled={busy} onPress={() => openTarget(target)}>
-                          <Icon name={isAndroidTarget ? "Smartphone" : target.operation ? "RefreshCw" : "Box"} size={14} color={colors.accent} />
-                          <View style={local.rowBody}>
-                            <Text style={[styles.wrapText, styles.mono, local.rowTitle, { color: colors.foreground }]}>
-                              {isAndroidTarget ? `${target.android!.defaultModule ?? "Android"} · ${target.android!.modules.length} 模块` : target.name}
-                            </Text>
-                            <Caption colors={colors}>
-                              {isAndroidTarget
-                                ? `${appCount} 个 App 模块${target.android!.syncedAt ? ` · 已同步` : ""}`
-                                : target.gradleSync?.syncedAt
-                                  ? `${target.source} · ${target.gradleSync.stale ? "建议重新 Sync" : `已同步 ${formatRelativeTime(target.gradleSync.syncedAt)}`}`
-                                  : target.source}
-                            </Caption>
-                          </View>
-                          {view.ids.has(id) ? <Badge colors={colors} tone="success" top>新</Badge>
-                            : isAndroidTarget && target.android!.stale ? <Badge colors={colors} tone="warning" top>变更</Badge>
-                              : target.gradleSync?.stale ? <Badge colors={colors} tone="warning" top>变更</Badge>
-                                : null}
-                        </Choice>
-                      );
-                    })}
-                  </View>
-                ))}
-                {discovery.result?.notices.map((msg, i) => <Caption key={i} colors={colors} tone="warning">{msg}</Caption>)}
-              </Region>
-            </>
+            <TargetsPane
+              colors={colors}
+              targets={all}
+              hasResult={!!discovery.result}
+              notices={notices}
+              busyDiscovery={discovery.busy}
+              discoveryFailure={discovery.failure}
+              newIds={newIds}
+              onlyNew={onlyNew}
+              resetFilterToken={resetFilterToken}
+              selection={selection}
+              busy={busy}
+              onShowAll={handleShowAllTargets}
+              onSelectTarget={handleSelectTarget}
+            />
           ) : (
-            <Region label="已保存配置列表" content={local.navContent}>
-              {discovery.saved.length ? discovery.saved.map((item) => (
-                <Choice key={item.name} colors={colors} active={draft.named === item.name} disabled={busy} onPress={() => openTarget(item.target, item)}>
-                  <Icon name="Save" size={14} color={colors.accent} />
-                  <View style={local.rowBody}>
-                    <Text style={[styles.wrapText, styles.label, local.rowTitle, { color: colors.foreground }]}>{item.name}</Text>
-                    <Caption colors={colors}>
-                      {projectLabel(item.target)} · {item.android ? `${item.android.module} (${item.android.variant})` : item.target.name}
-                    </Caption>
-                  </View>
-                </Choice>
-              )) : <Caption colors={colors}>没有保存的配置。在工作台配置中填入名称即可保存常用预设。</Caption>}
-            </Region>
+            <SavedConfigsPane
+              colors={colors}
+              saved={discovery.saved}
+              activeName={draft.named}
+              busy={busy}
+              onOpenSaved={openTarget}
+            />
           )}
         </View>
+
+        {!compact ? (
+          <VerticalResizeHandle
+            colors={colors}
+            width={navWidth}
+            min={minSidebar}
+            max={maxSidebar}
+            set={setSidebarWidth}
+            targetRef={sidebarPaneRef}
+            secondaryTargetRef={dockHistoryPaneRef}
+            secondaryOffset={7}
+            label="调整构建导航栏宽度"
+          />
+        ) : null}
 
         {/* Main Control Deck Column */}
         <View style={[styles.pane, compact && compactArea !== "config" && local.hidden]}>
@@ -901,17 +1039,16 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
                 onLaunchEmulator={handleLaunchEmulator}
                 onStopApp={handleStopAndroidApp}
                 activeRun={activeRunForTarget}
-                elapsedMs={activeElapsedMs}
                 busy={!action}
                 blocked={blocked}
-                onRunAction={(act) => perform(() => executeAction(act))}
+                onRunAction={handleRunAction}
                 onStopRun={handleStopRun}
                 rememberedArtifacts={rememberedArtifacts}
                 onInstallArtifact={handleInstallArtifact}
                 onRevealArtifact={handleRevealArtifact}
                 onPinArtifact={handlePinArtifact}
                 onDeleteArtifact={handleDeleteArtifact}
-                onOpenRun={(id) => { setRunId(id); setDetailTab("output"); }}
+                onOpenRun={handleOpenRun}
                 tight={tight}
               />
             ) : selected ? (
@@ -929,12 +1066,10 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
                 {/* Quick Lifecycle Action Bar (Consistent across all adapters!) */}
                 <View style={[local.actionBar, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
                   {activeRunForTarget ? (
-                    <Button
+                    <StopRunButton
                       colors={colors}
-                      danger
-                      icon="Square"
-                      label={`停止 (${formatElapsed(activeElapsedMs)})`}
-                      disabled={busy || activeRunForTarget.status === "stopping"}
+                      run={activeRunForTarget}
+                      disabled={busy}
                       onPress={() => handleStopRun(activeRunForTarget.id)}
                     />
                   ) : (
@@ -944,7 +1079,7 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
                       icon={selected.operation ? "RefreshCw" : "Hammer"}
                       label={selected.operation ? (selected.adapter === "cmake" ? "Configure" : "Sync") : "构建"}
                       disabled={!!blocked || !!confirm}
-                      onPress={() => perform(() => executeAction(selected.operation ? "sync" : "build"))}
+                      onPress={() => handleRunAction(selected.operation ? "sync" : "build")}
                     />
                   )}
                   {selected.supportsClean && !selected.operation ? (
@@ -953,7 +1088,7 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
                       icon="Trash2"
                       label="Clean"
                       disabled={!!blocked || !!confirm || !!activeRunForTarget}
-                      onPress={() => perform(() => executeAction("clean"))}
+                      onPress={() => handleRunAction("clean")}
                     />
                   ) : null}
                 </View>
@@ -977,7 +1112,7 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
                         onReveal={handleRevealArtifact}
                         onPin={handlePinArtifact}
                         onDelete={handleDeleteArtifact}
-                        onOpenRun={(id) => { setRunId(id); setDetailTab("output"); }}
+                        onOpenRun={handleOpenRun}
                       />
                     ))}
                   </View>
@@ -998,30 +1133,20 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
                 suggestedOptions={selected.adapter === "android" ? undefined : suggestedOptions}
                 onChangeOptions={setOptions}
                 argsInput={argsInput}
-                onOpenOptionPicker={() => setPicker(selection)}
-                presetName={draft.name}
+                onOpenOptionPicker={handleOpenOptionPicker}
+                initialPresetName={draft.initialPresetName}
+                presetResetKey={presetResetKey}
                 presetPlaceholder={selected.adapter === "android" ? "如：App Debug 离线" : "如：本地 Release"}
-                presetNameError={nameError}
-                onChangePresetName={(value) => changeDraft({ name: value })}
-                canSavePreset={action && !!plan && !!configuration && !!draft.name.trim() && !nameError}
-                onSavePreset={() => perform(async () => {
-                  if (!configuration) return;
-                  const name = draft.name.trim();
-                  discovery.replaceSaved(await save({ workspaceId, configuration: { ...configuration, name } }));
-                  setDraft((old) => ({ ...old, named: name, name }));
-                  toast.show(`已保存配置「${name}」`, { variant: "success" });
-                })}
+                canSavePresetBase={action && !!plan && !!configuration}
+                onSavePreset={handleSavePreset}
                 savedPresetName={draft.named}
-                onDeletePreset={draft.named ? () => perform(async () => {
-                  discovery.replaceSaved(await remove({ workspaceId, name: draft.named }));
-                  setDraft((old) => ({ ...old, named: "" }));
-                }) : undefined}
+                onDeletePreset={draft.named ? handleDeletePreset : undefined}
                 artifactsDraft={draft.artifacts}
                 artifactsCount={artifacts.length}
                 artifactsError={pathError}
                 expandedArtifacts={expandedArtifacts}
-                onToggleArtifacts={() => setExpandedArtifacts((open) => !open)}
-                onChangeArtifacts={(value) => changeDraft({ artifacts: value })}
+                onToggleArtifacts={handleToggleArtifacts}
+                onChangeArtifacts={setArtifactsDraft}
                 planCommand={displayPlan?.command}
                 busy={!action}
                 tight={tight}
@@ -1031,58 +1156,44 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
         </View>
       </View>
 
-      {/* Modals */}
+      {/* Modals (zero-mount when closed) */}
       {selected && picker === selection && allCommonOptions.length > 4 ? (
         <OptionPicker
           key={selection}
           colors={colors}
           target={selected}
-          context={`${family[selected.adapter]} · ${selected.operation ? "同步" : "构建"}`}
+          context={`${ADAPTER_LABELS[selected.adapter]} · ${selected.operation ? "同步" : "构建"}`}
           currentOptions={options}
-          close={() => setPicker("")}
-          apply={(nextOptions) => {
-            setOptions(nextOptions);
-            setPicker("");
-            requestAnimationFrame(() => argsInput.current?.focus());
-          }}
+          close={handleCloseOptionPicker}
+          apply={handleApplyOptionPicker}
         />
       ) : null}
 
-      <ToolchainModal
-        open={toolchainOpen}
-        close={() => setToolchainOpen(false)}
-        colors={colors}
-        tools={tools}
-        toolId={tool}
-        actual={actual}
-        error={currentTools?.error}
-        checkError={checkError}
-        busy={busy}
-        verifying={verifying}
-        onRefresh={() => {
-          setCheckError("");
-          if (actual) autoVerifiedKeys.current.delete(`${workspaceId}:${selection}:${actual.id}`);
-          reloadTools((n) => n + 1);
-        }}
-        onVerify={checkToolManually}
-        onSelect={(id) => {
-          if (!selected || id === tool) return;
-          setCheckError("");
-          perform(async () => {
-            await selectTool({ workspaceId, target: selected, tool: id });
-            setDraft((old) => ({ ...old, tool: id }));
-            setConfirmation(undefined);
-          }, setCheckError);
-        }}
-      />
+      {toolchainOpen ? (
+        <ToolchainModal
+          open={toolchainOpen}
+          close={handleCloseToolchain}
+          colors={colors}
+          tools={tools}
+          toolId={tool}
+          actual={actual}
+          error={currentTools?.error}
+          checkError={checkError}
+          busy={busy}
+          verifying={verifying}
+          onRefresh={handleRefreshTools}
+          onVerify={checkToolManually}
+          onSelect={handleSelectTool}
+        />
+      ) : null}
 
       {/* Resizable Bottom Run Dock */}
-      <ResizeHandle colors={colors} height={dock} min={minDock} max={maxDock} set={setDockHeight} />
+      <ResizeHandle colors={colors} height={dock} min={minDock} max={maxDock} set={setDockHeight} targetRef={dockPaneRef} />
       <RunDock
         colors={colors}
         workspaceId={workspaceId}
         height={dock}
-        navWidth={navWidth}
+        navWidth={compact ? navWidth : navWidth + 7}
         tight={tight}
         runs={runs}
         id={runId}
@@ -1091,16 +1202,17 @@ function Workbench({ workspaceId, params, revision, layout, theme: { colors }, t
         runsState={runsState}
         reconnectRuns={reconnectRuns}
         busy={!action}
-        nowMs={nowMs}
         rememberedArtifacts={rememberedArtifacts}
         onlineDevice={onlineDevice}
-        select={(id) => { if (!lock.current) { setRunId(id); setConfirmation(undefined); } }}
+        select={handleSelectRun}
         retry={retryRun}
-        stop={() => handleStopRun(runId)}
+        stop={handleStopSelectedRun}
         onInstallArtifact={handleInstallArtifact}
         onRevealArtifact={handleRevealArtifact}
         onPinArtifact={handlePinArtifact}
         onDeleteArtifact={handleDeleteArtifact}
+        containerRef={dockPaneRef}
+        historyPaneRef={dockHistoryPaneRef}
       />
     </View>
   );
@@ -1118,12 +1230,7 @@ const local = StyleSheet.create({
   statusDot: { width: 7, height: 7, borderRadius: 4, flexShrink: 0 },
   upper: { flex: 1, minHeight: 0, flexDirection: "row" },
   hidden: { display: "none" },
-  search: { padding: 8, gap: 6 },
-  navContent: { paddingHorizontal: 6, paddingTop: 2, paddingBottom: 10 },
-  group: { gap: 2, marginBottom: 4 },
-  groupLabel: { fontSize: 11, fontWeight: "700", paddingHorizontal: 6, paddingTop: 3, paddingBottom: 2 },
   rowBody: { flex: 1, minWidth: 0, gap: 1 },
-  rowTitle: { fontWeight: "700", lineHeight: 17 },
   editor: { padding: 12, gap: 10 },
   editorTight: { padding: 8, gap: 8 },
   genericDeck: { gap: 10 },

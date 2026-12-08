@@ -1,8 +1,10 @@
-import type { ReactNode, Ref } from "react";
-import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { createElement, memo, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode, Ref, RefObject } from "react";
+import { PanResponder, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { StyleProp, TextInput as NativeTextInput, ViewStyle } from "react-native";
 import type { PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { live } from "../shared/contracts";
 import type { ActionKind, Command, Run } from "../shared/contracts";
 import { formatArguments } from "../shared/arguments";
 
@@ -83,6 +85,295 @@ export function formatRelativeTime(timestamp?: number): string {
   const days = Math.floor(hours / 24);
   return `${days} 天前`;
 }
+
+export function useLiveElapsed(startedAt?: number, active?: boolean): number {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active || startedAt === undefined) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active, startedAt]);
+  if (startedAt === undefined) return 0;
+  return Math.max(0, nowMs - startedAt);
+}
+
+export const LiveRunMeta = memo(function LiveRunMeta({
+  colors,
+  sequence,
+  status,
+  startedAt,
+  endedAt,
+  hideLiveElapsed,
+}: {
+  colors: Colors;
+  sequence: number;
+  status: Run["status"];
+  startedAt?: number;
+  endedAt?: number;
+  hideLiveElapsed?: boolean;
+}) {
+  const isLive = live(status) && endedAt === undefined && !hideLiveElapsed;
+  const liveMs = useLiveElapsed(startedAt, isLive);
+  const elapsed = startedAt !== undefined
+    ? (endedAt !== undefined
+      ? formatDurationShort(endedAt - startedAt)
+      : isLive
+        ? formatElapsed(liveMs)
+        : undefined)
+    : undefined;
+  return <Caption colors={colors}>#{sequence}{elapsed ? ` · ${elapsed}` : ""}</Caption>;
+});
+
+export const StopRunButton = memo(function StopRunButton({
+  colors,
+  run,
+  disabled,
+  small,
+  tight,
+  compactLabel,
+  onPress,
+}: {
+  colors: Colors;
+  run: Run;
+  disabled?: boolean;
+  small?: boolean;
+  tight?: boolean;
+  compactLabel?: boolean;
+  onPress(): void;
+}) {
+  const isLive = live(run.status) && run.endedAt === undefined && run.status !== "queued";
+  const elapsedMs = useLiveElapsed(run.startedAt, isLive);
+  const elapsedText = run.startedAt !== undefined ? formatElapsed(elapsedMs) : undefined;
+  const label = run.status === "queued"
+    ? "移出队列"
+    : compactLabel && elapsedText
+      ? elapsedText
+      : elapsedText
+        ? `停止 (${elapsedText})`
+        : "停止";
+  return (
+    <Button
+      colors={colors}
+      small={small}
+      danger
+      icon={tight ? undefined : "Square"}
+      label={label}
+      disabled={disabled || run.status === "stopping"}
+      onPress={onPress}
+    />
+  );
+});
+
+export interface WebStyleTarget {
+  style?: Record<string, string>;
+  setAttribute?(name: string, value: string): void;
+}
+
+interface WebGlobal {
+  document?: { body?: { style?: Record<string, string> } };
+  requestAnimationFrame?: (cb: () => void) => number;
+  cancelAnimationFrame?: (id: number) => void;
+}
+
+export function webGlobal(): WebGlobal {
+  return globalThis as unknown as WebGlobal;
+}
+
+export function lockWebDragVisuals(cursor: "ns-resize" | "ew-resize"): () => void {
+  const bodyStyle = webGlobal().document?.body?.style;
+  if (!bodyStyle) return () => {};
+  const prevCursor = bodyStyle.cursor ?? "";
+  const prevUserSelect = bodyStyle.userSelect ?? "";
+  bodyStyle.cursor = cursor;
+  bodyStyle.userSelect = "none";
+  return () => {
+    bodyStyle.cursor = prevCursor;
+    bodyStyle.userSelect = prevUserSelect;
+  };
+}
+
+export const VerticalResizeHandle = memo(function VerticalResizeHandle({
+  colors,
+  width,
+  min,
+  max,
+  set,
+  targetRef,
+  secondaryTargetRef,
+  secondaryOffset = 0,
+  label = "调整侧边栏宽度",
+}: {
+  colors: Colors;
+  width: number;
+  min: number;
+  max: number;
+  set(value: number): void;
+  targetRef?: RefObject<unknown>;
+  secondaryTargetRef?: RefObject<unknown>;
+  secondaryOffset?: number;
+  label?: string;
+}) {
+  const origin = useRef(width);
+  const latest = useRef({ width, min, max, set, secondaryOffset });
+  latest.current = { width, min, max, set, secondaryOffset };
+
+  const clamp = (value: number) => Math.max(latest.current.min, Math.min(latest.current.max, value));
+  const resize = (value: number) => latest.current.set(clamp(value));
+  const drag = useMemo(
+    () =>
+      Platform.OS === "web"
+        ? undefined
+        : PanResponder.create({
+            onStartShouldSetPanResponder: () => true,
+            onPanResponderGrant: () => { origin.current = latest.current.width; },
+            onPanResponderMove: (_, gesture) => resize(origin.current + gesture.dx),
+          }),
+    [],
+  );
+
+  const session = useRef<{
+    x: number;
+    width: number;
+    pending: number;
+    rafId?: number;
+    directDom: boolean;
+    handleEl?: WebStyleTarget;
+    unlockBody?: () => void;
+  } | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      const s = session.current;
+      if (!s) return;
+      if (s.rafId !== undefined) webGlobal().cancelAnimationFrame?.(s.rafId);
+      s.unlockBody?.();
+      session.current = undefined;
+    };
+  }, []);
+
+  if (Platform.OS === "web") {
+    const applyDomWidth = (v: number) => {
+      const primary = targetRef?.current as WebStyleTarget | null | undefined;
+      if (primary?.style) primary.style.flexBasis = `${v}px`;
+      const secondary = secondaryTargetRef?.current as WebStyleTarget | null | undefined;
+      if (secondary?.style) secondary.style.width = `${v + latest.current.secondaryOffset}px`;
+    };
+
+    const finishDrag = () => {
+      const s = session.current;
+      if (!s) return;
+      session.current = undefined;
+      if (s.rafId !== undefined) webGlobal().cancelAnimationFrame?.(s.rafId);
+      if (s.handleEl?.style) s.handleEl.style.background = colors.surface1;
+      s.unlockBody?.();
+      const finalValue = clamp(s.pending);
+      if (s.directDom) applyDomWidth(finalValue);
+      latest.current.set(finalValue);
+    };
+
+    return createElement(
+      "div",
+      {
+        "aria-label": label,
+        "aria-valuemin": min,
+        "aria-valuemax": max,
+        "aria-valuenow": width,
+        role: "separator" as const,
+        tabIndex: 0 as const,
+        "aria-orientation": "vertical" as const,
+        style: {
+          width: 7,
+          minWidth: 7,
+          flexShrink: 0,
+          cursor: "ew-resize",
+          touchAction: "none",
+          boxSizing: "border-box",
+          display: "grid",
+          placeItems: "center",
+          background: colors.surface1,
+          borderInline: `1px solid ${colors.border}`,
+        },
+        onKeyDown: (event: { key: string; shiftKey: boolean; preventDefault(): void; stopPropagation(): void }) => {
+          const step = event.shiftKey ? 48 : 16;
+          const next = { ArrowRight: width + step, ArrowLeft: width - step, Home: min, End: max }[event.key];
+          if (next !== undefined) {
+            event.preventDefault();
+            event.stopPropagation();
+            resize(next);
+          }
+        },
+        onPointerDown: (event: {
+          button: number;
+          pointerId: number;
+          clientX: number;
+          currentTarget: WebStyleTarget & { focus(): void; setPointerCapture(id: number): void };
+          preventDefault(): void;
+        }) => {
+          if (event.button !== 0) return;
+          event.currentTarget.focus();
+          event.currentTarget.setPointerCapture(event.pointerId);
+          const primary = targetRef?.current as WebStyleTarget | null | undefined;
+          const directDom = Boolean(primary?.style);
+          if (event.currentTarget.style) event.currentTarget.style.background = colors.surface2;
+          session.current = {
+            x: event.clientX,
+            width,
+            pending: width,
+            directDom,
+            handleEl: event.currentTarget,
+            unlockBody: lockWebDragVisuals("ew-resize"),
+          };
+          event.preventDefault();
+        },
+        onPointerMove: (event: {
+          pointerId: number;
+          clientX: number;
+          currentTarget: WebStyleTarget & { hasPointerCapture(id: number): boolean };
+        }) => {
+          const s = session.current;
+          if (!s || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+          const next = clamp(s.width + (event.clientX - s.x));
+          if (next === s.pending) return;
+          s.pending = next;
+          if (s.rafId !== undefined) return;
+          const apply = () => {
+            s.rafId = undefined;
+            const v = s.pending;
+            if (s.directDom) {
+              applyDomWidth(v);
+              s.handleEl?.setAttribute?.("aria-valuenow", String(Math.round(v)));
+            } else {
+              latest.current.set(v);
+            }
+          };
+          const raf = webGlobal().requestAnimationFrame;
+          if (raf) s.rafId = raf(apply);
+          else apply();
+        },
+        onPointerUp: finishDrag,
+        onPointerCancel: finishDrag,
+        onLostPointerCapture: finishDrag,
+      },
+      <View style={[styles.verticalGrip, { backgroundColor: colors.foregroundMuted }]} />,
+    );
+  }
+
+  return (
+    <View
+      {...(drag?.panHandlers ?? {})}
+      accessible
+      accessibilityLabel={label}
+      accessibilityRole="adjustable"
+      accessibilityValue={{ min, max, now: width }}
+      accessibilityActions={[{ name: "increment" }, { name: "decrement" }]}
+      onAccessibilityAction={(event) => resize(width + (event.nativeEvent.actionName === "increment" ? 16 : -16))}
+      style={[styles.verticalHandle, { backgroundColor: colors.surface1, borderColor: colors.border }]}
+    >
+      <View style={[styles.verticalGrip, { backgroundColor: colors.foregroundMuted }]} />
+    </View>
+  );
+});
 
 export function Caption({ colors, children, tone }: { colors: Colors; children: ReactNode; tone?: Tone }) {
   return <Text selectable style={[styles.wrapText, { color: toneColor(colors, tone), lineHeight: 17, fontSize: 12 }]}>{children}</Text>;
@@ -366,4 +657,6 @@ export const styles = StyleSheet.create({
   button: { borderRadius: 5, borderWidth: 1, height: control, paddingHorizontal: 10, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5, flexShrink: 0 },
   smallButton: { height: 26, paddingHorizontal: 7 },
   iconButton: { width: 28, paddingHorizontal: 0 },
+  verticalHandle: { width: 7, minWidth: 7, flexShrink: 0, borderRightWidth: 1, alignItems: "center", justifyContent: "center" },
+  verticalGrip: { width: 2, height: 28, borderRadius: 2, opacity: 0.45 },
 });

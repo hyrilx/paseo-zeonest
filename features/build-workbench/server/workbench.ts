@@ -216,6 +216,7 @@ export class Workbench {
   readonly #probes = new Set<OwnedProcess>();
   readonly #jobs: Job[] = [];
   readonly #states = new Map<string, State>();
+  readonly #androidProjectDirs = new Map<string, { root: string; dir: string }>();
   readonly #runsSubscribers = new Map<string, Set<RunsSubscriber>>();
   readonly #runChannels = new Map<string, RunChannel>();
   readonly #gradle: GradleCache;
@@ -330,15 +331,25 @@ export class Workbench {
   #discovery(w: Workspace) {
     const result = discoverProjects(w.root);
     const ranked: { target: ProjectTarget; priority: number }[] = [];
-    const sdk = detectAndroidSdk(this.environment, w.root, ".");
+    let rootSdk: ReturnType<typeof detectAndroidSdk> | undefined;
+    let rootSdkChecked = false;
+    const getRootSdk = () => {
+      if (!rootSdkChecked) {
+        rootSdkChecked = true;
+        rootSdk = detectAndroidSdk(this.environment, w.root, ".");
+      }
+      return rootSdk;
+    };
+    let androidDir: string | undefined;
 
     for (const t of result.targets) {
       if (t.adapter === "android" && t.android) {
+        if (androidDir === undefined) androidDir = t.project;
         const probes = this.#nativeResults(w, t);
         const syncedTasks = probes.flatMap((p) => p.names);
         const latestSync = probes.find((p) => p.syncedAt !== undefined);
         const stale = probes.length > 0 && probes.every((p) => p.stale);
-        const projectSdk = detectAndroidSdk(this.environment, w.root, t.project) ?? sdk;
+        const projectSdk = t.project === "." ? getRootSdk() : (detectAndroidSdk(this.environment, w.root, t.project) ?? getRootSdk());
         const enriched: ProjectTarget = {
           ...t,
           android: {
@@ -406,6 +417,7 @@ export class Workbench {
     }
     result.targets = ranked.slice(0, WORKSPACE_TARGET_LIMIT).map((item) => item.target);
     result.notices = [...new Set(result.notices)].slice(0, 32);
+    this.#androidProjectDirs.set(w.id, { root: w.root, dir: androidDir ?? "." });
     return result;
   }
 
@@ -442,12 +454,18 @@ export class Workbench {
       ? state.tools.gradle
       : undefined;
     const savedTool = state.tools[t.adapter] ?? mirrored;
-    return { candidates, requirement: requirement(t), issues: toolIssues(t, this.environment, w.root), selected: savedTool };
+    const hasAndroidSdk = candidates.some((c) => !!c.androidSdk);
+    return {
+      candidates,
+      requirement: requirement(t),
+      issues: toolIssues(t, this.environment, w.root, { hasCandidates: candidates.length > 0, hasAndroidSdk }),
+      selected: savedTool,
+    };
   }
 
   selectTool(w: Workspace, key: TargetKey, id: string) {
     const t = this.#lookup(w, key);
-    const { candidates } = this.tools(w, key);
+    const candidates = toolchains(t, this.environment, this.#cache(w, t), w.root).map(({ candidate }) => candidate);
     if (!candidates.some((tool) => tool.id === id)) throw new Error("所选工具不在工作区候选列表中");
     const state = this.#state(w.id);
     state.tools[key.adapter] = id;
@@ -625,6 +643,8 @@ export class Workbench {
 
   // --- Android devices & emulators ---
   #androidProjectDir(w: Workspace) {
+    const cached = this.#androidProjectDirs.get(w.id);
+    if (cached && cached.root === w.root) return cached.dir;
     const androidTarget = this.#discovery(w).targets.find((t) => t.adapter === "android");
     return androidTarget?.project ?? ".";
   }
