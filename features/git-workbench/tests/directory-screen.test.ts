@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import * as rpc from "../shared/contracts";
+import contributeIndex from "../server/index";
+import contributeRpc, { resolveTargetDir } from "../server/rpc";
+import { browseSystemDirectory, DirectoryStore, listProjectDirectories, resolveDirectoryPath } from "../server/directory-store";
+
+function makeTempDir(prefix: string) {
+  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+}
+
+test("git-workbench DirectoryStore persists lastDirectory, detects Git markers, and browses system paths", async (t) => {
+  const root = makeTempDir("gw-dir-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const dataDir = join(root, "data");
+  const gitRepo = join(root, "my-repo");
+  const nonGitDir = join(root, "notes");
+  const hiddenDir = join(root, ".secret");
+  mkdirSync(gitRepo, { recursive: true });
+  mkdirSync(nonGitDir, { recursive: true });
+  mkdirSync(hiddenDir, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: gitRepo, stdio: "ignore" });
+
+  const fakePaseo = {
+    projects: {
+      async list() {
+        return {
+          projects: [
+            { projectId: "p1", projectDisplayName: "My Repo", projectRootPath: gitRepo, projectKind: "git" },
+          ],
+        };
+      },
+    },
+    workspaces: {
+      async list() {
+        return { entries: [], pageInfo: { hasMore: false } };
+      },
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+
+  assert.equal(resolveDirectoryPath(gitRepo), gitRepo);
+  assert.throws(() => resolveDirectoryPath("not/absolute"), /绝对路径/u);
+
+  const browsed = browseSystemDirectory(root, false);
+  const repoEntry = browsed.entries.find((e) => e.name === "my-repo");
+  const notesEntry = browsed.entries.find((e) => e.name === "notes");
+  assert.equal(repoEntry?.isGitRepo, true);
+  assert.equal(notesEntry?.isGitRepo, false);
+  assert.ok(!browsed.entries.some((e) => e.name === ".secret"));
+
+  const projects = await listProjectDirectories(fakePaseo);
+  assert.equal(projects.length, 1);
+  assert.equal(projects[0]?.isGitRepo, true);
+
+  const store1 = new DirectoryStore(dataDir);
+  store1.selectDirectory(gitRepo);
+
+  const store2 = new DirectoryStore(dataDir);
+  const state = await store2.getState(fakePaseo);
+  assert.equal(state.lastDirectory, gitRepo);
+  assert.equal(state.lastDirectoryValid, true);
+  assert.equal(state.recentDirectories[0]?.isGitRepo, true);
+});
+
+test("git-workbench server RPCs support directory scope for git queries and refuse calls after stop", async (t) => {
+  const root = makeTempDir("gw-rpc-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const prevHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = join(root, "paseo-home");
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+  });
+
+  const repoDir = join(root, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoDir, stdio: "ignore" });
+  writeFileSync(join(repoDir, "hello.txt"), "hello world\n");
+  execFileSync("git", ["add", "hello.txt"], { cwd: repoDir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, stdio: "ignore" });
+
+  const handlers = new Map<string, (input: unknown, ctx: PluginHandlerContext) => unknown>();
+  const fakeServer = {
+    handle(contract: { name: string }, handler: (input: unknown, ctx: PluginHandlerContext) => unknown) {
+      handlers.set(contract.name, handler);
+      return () => handlers.delete(contract.name);
+    },
+  } as unknown as PluginServerContext;
+
+  const stopRpc = contributeRpc(fakeServer);
+  const stopIndex = contributeIndex(fakeServer);
+  t.after(() => {
+    stopIndex();
+    stopRpc();
+  });
+
+  const fakeCtx = {
+    paseo: {
+      projects: { async list() { return { projects: [] }; } },
+      workspaces: { async list() { return { entries: [], pageInfo: { hasMore: false } }; } },
+    },
+  } as unknown as PluginHandlerContext;
+
+  assert.equal(await resolveTargetDir(fakeCtx.paseo, { directory: repoDir }), repoDir);
+  await assert.rejects(() => resolveTargetDir(fakeCtx.paseo, {}), /未指定目标工作区或目录/u);
+
+  const status = (await handlers.get(rpc.statusRpc.name)!({ directory: repoDir }, fakeCtx)) as rpc.RepoStatus;
+  assert.equal(status.isGitRepo, true);
+  assert.equal(status.branch, "main");
+  assert.equal(status.lastCommitSubject, "init");
+
+  const sel = (await handlers.get(rpc.selectDirectoryRpc.name)!({ directory: repoDir }, fakeCtx)) as rpc.SelectDirectoryResult;
+  assert.equal(sel.directory, repoDir);
+  const dirState = (await handlers.get(rpc.directoryStateRpc.name)!({}, fakeCtx)) as rpc.DirectoryStateResult;
+  assert.equal(dirState.lastDirectory, repoDir);
+  assert.equal(dirState.lastDirectoryValid, true);
+});

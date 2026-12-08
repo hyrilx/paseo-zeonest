@@ -1,8 +1,8 @@
 {
   "id": "build-workbench",
   "name": "工作台：构建",
-  "description": "在工作区发现并构建 Android、Gradle、Cargo、CMake、Tauri、npm/pnpm 与 Xcode 项目，支持变体直选与产物复用。",
-  "version": "0.4.1",
+  "description": "在工作区或侧边栏发现并构建 Android、Gradle、Cargo、CMake、Tauri、npm/pnpm 与 Xcode 项目，支持目录记忆与产物复用。",
+  "version": "0.5.0",
   "tags": [
     "开发构建",
     "通用",

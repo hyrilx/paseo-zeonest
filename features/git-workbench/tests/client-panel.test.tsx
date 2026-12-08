@@ -6,6 +6,7 @@ import React from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import type {
   PluginClientContext,
+  PluginScreenProps,
   PluginSubscriptionHandle,
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
@@ -18,6 +19,7 @@ const compiled = await build({
     contents: `
       export { default as contribute } from "./index";
       export { GitPanel } from "./panel.tsx";
+      export { GitScreen } from "./screen.tsx";
       export { PluginRpcProvider, PluginWorkspaceLayoutProvider } from "@getpaseo/plugin/client/host";
     `,
     resolveDir: new URL("../client", import.meta.url).pathname,
@@ -77,6 +79,7 @@ const compiled = await build({
               ModalBase.Content = component("ModalContent");
               export const Modal = ModalBase;
               export const ScrollView = component("ScrollView");
+              export const SidebarRow = component("SidebarRow");
               export const TextInput = component("TextInput");
               export const copyText = async () => {};
               export const useToast = () => ({ show() {}, error() {} });
@@ -92,6 +95,7 @@ const loaded = {
   exports: {} as {
     contribute(client: PluginClientContext): () => void;
     GitPanel: React.ComponentType<PluginWorkspacePanelProps>;
+    GitScreen: React.ComponentType<PluginScreenProps>;
     PluginRpcProvider: React.ComponentType<{
       children?: React.ReactNode;
       invoke(method: string, input: unknown): Promise<unknown>;
@@ -104,7 +108,7 @@ const loaded = {
   },
 };
 new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, loaded, loaded.exports);
-const { contribute, GitPanel, PluginRpcProvider, PluginWorkspaceLayoutProvider } = loaded.exports;
+const { contribute, GitPanel, GitScreen, PluginRpcProvider, PluginWorkspaceLayoutProvider } = loaded.exports;
 
 const fakeLayoutSource = {
   layout(workspaceId: string) {
@@ -186,13 +190,21 @@ const noopSubscribe: PluginSubscribe = () =>
 
 const flush = () => new Promise((r) => setTimeout(r, 20));
 
-test("client/index.ts registers workspace panel, command center item, and cleans up", () => {
+test("client/index.ts registers workspace panel, sidebar screen, command center items, action, and cleans up", () => {
   const registered: string[] = [];
   const cleaned: string[] = [];
   const client = {
     addWorkspacePanel(spec: { id: string }) {
       registered.push(`panel:${spec.id}`);
       return () => cleaned.push(`panel:${spec.id}`);
+    },
+    addScreen(spec: { id: string }) {
+      registered.push(`screen:${spec.id}`);
+      return () => cleaned.push(`screen:${spec.id}`);
+    },
+    addSidebarHeaderItem(spec: { id: string }) {
+      registered.push(`sidebar:${spec.id}`);
+      return () => cleaned.push(`sidebar:${spec.id}`);
     },
     addCommandCenterItem(spec: { id: string }) {
       registered.push(`cmd:${spec.id}`);
@@ -205,9 +217,23 @@ test("client/index.ts registers workspace panel, command center item, and cleans
   } as unknown as PluginClientContext;
 
   const stop = contribute(client);
-  assert.deepEqual(registered, ["panel:git-workbench", "cmd:git-workbench-open", "action:git-workbench-refresh"]);
+  assert.deepEqual(registered, [
+    "panel:git-workbench",
+    "screen:git-workbench-screen",
+    "sidebar:git-workbench-sidebar",
+    "cmd:git-workbench-open",
+    "cmd:git-workbench-open-screen",
+    "action:git-workbench-refresh",
+  ]);
   stop();
-  assert.deepEqual(cleaned, ["action:git-workbench-refresh", "cmd:git-workbench-open", "panel:git-workbench"]);
+  assert.deepEqual(cleaned, [
+    "action:git-workbench-refresh",
+    "cmd:git-workbench-open-screen",
+    "cmd:git-workbench-open",
+    "sidebar:git-workbench-sidebar",
+    "screen:git-workbench-screen",
+    "panel:git-workbench",
+  ]);
 });
 
 test("GitPanel renders non-git initialization view cleanly", async () => {
@@ -567,5 +593,146 @@ test("GitPanel scopes working-tree mutations and decouples log filter typing fro
   assert.equal(methodCounts.get(rpc.stashesRpc.name), beforeFilter.stashes);
   assert.equal(methodCounts.get(rpc.logRpc.name), beforeFilter.log + 1);
 
+  act(() => renderer.unmount());
+});
+
+test("GitScreen selects project/system directories without WorkspaceLayoutProvider, keeps selector on non-git dirs, and restores last path", async () => {
+  let savedDirectory: string | undefined;
+  const statusCalls: Array<{ workspaceId?: string; directory?: string }> = [];
+
+  const invoke = async (method: string, input: unknown) => {
+    if (method === rpc.directoryStateRpc.name) {
+      return {
+        lastDirectory: savedDirectory,
+        lastDirectoryValid: Boolean(savedDirectory),
+        homePath: "/Users/dev",
+        recentDirectories: savedDirectory ? [{ path: savedDirectory, name: savedDirectory.split("/").pop()!, exists: true, isGitRepo: savedDirectory.includes("repo") }] : [],
+        projects: [
+          { path: "/Users/dev/demo-repo", name: "demo-repo", kind: "project", projectKind: "git", exists: true, isGitRepo: true },
+          { path: "/Users/dev/plain-dir", name: "plain-dir", kind: "project", projectKind: "non_git", exists: true, isGitRepo: false },
+        ],
+      } satisfies rpc.DirectoryStateResult;
+    }
+    if (method === rpc.selectDirectoryRpc.name) {
+      const dir = (input as { directory: string }).directory;
+      savedDirectory = dir;
+      return {
+        directory: dir,
+        name: dir.split("/").pop()!,
+        recentDirectories: [{ path: dir, name: dir.split("/").pop()!, exists: true, isGitRepo: dir.includes("repo") }],
+      } satisfies rpc.SelectDirectoryResult;
+    }
+    if (method === rpc.browseDirectoryRpc.name) {
+      return {
+        currentPath: "/Users/dev/plain-dir",
+        parentPath: "/Users/dev",
+        homePath: "/Users/dev",
+        breadcrumbs: [
+          { name: "/", path: "/" },
+          { name: "Users", path: "/Users" },
+          { name: "dev", path: "/Users/dev" },
+          { name: "plain-dir", path: "/Users/dev/plain-dir" },
+        ],
+        entries: [],
+        truncated: false,
+      } satisfies rpc.BrowseDirectoryResult;
+    }
+    if (method === rpc.statusRpc.name) {
+      const scope = input as { workspaceId?: string; directory?: string };
+      statusCalls.push(scope);
+      const isRepo = scope.directory === "/Users/dev/demo-repo";
+      return {
+        isGitRepo: isRepo,
+        repoRoot: isRepo ? scope.directory : undefined,
+        branch: isRepo ? "main" : undefined,
+        headOid: isRepo ? "abcdef1234567" : undefined,
+        detached: false,
+        unborn: false,
+        ahead: 0,
+        behind: 0,
+        operationState: "none",
+        staged: [],
+        unstaged: [],
+        untracked: [],
+        conflicted: [],
+        remotes: isRepo ? ["origin"] : [],
+      } satisfies rpc.RepoStatus;
+    }
+    if (method === rpc.branchesRpc.name) return { local: [], remote: [], tags: [] };
+    if (method === rpc.stashesRpc.name) return { stashes: [] };
+    if (method === rpc.consoleLogRpc.name) return { entries: [] };
+    if (method === rpc.logRpc.name) return { commits: [], hasMore: false };
+    return { message: "ok" };
+  };
+
+  const screenProps: PluginScreenProps = {
+    host: { id: "host-git-screen-1", label: "Local" },
+    layout: { compact: false, platform: "web" },
+    theme,
+    params: {},
+    openScreen() {},
+  };
+
+  // Notice: NO PluginWorkspaceLayoutProvider mounted — GitScreen must work standalone!
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(
+      React.createElement(
+        PluginRpcProvider,
+        { subscribe: noopSubscribe, invoke },
+        React.createElement(GitScreen, screenProps),
+      ),
+    );
+    await flush();
+  });
+
+  // First visit renders landing selection with existing projects
+  assert.match(collectText(renderer), /demo-repo/);
+  assert.match(collectText(renderer), /浏览系统路径/);
+
+  // Click non-git project directory: directory selector must stay visible above non-git card
+  const plainBtn = renderer.root.findAll(
+    (node) => typeof node.type === "string" && (node.type as string) === "Pressable" && node.findAll((c) => c.children.includes("plain-dir")).length > 0,
+  )[0]!;
+  await act(async () => {
+    plainBtn.props.onPress();
+    await flush();
+  });
+
+  assert.equal(savedDirectory, "/Users/dev/plain-dir");
+  assert.match(collectText(renderer), /当前目录尚未初始化 Git 仓库/);
+  const switchPill = renderer.root.find(
+    (node) => typeof node.props?.accessibilityLabel === "string" && node.props.accessibilityLabel.includes("点击切换目录"),
+  );
+  assert.ok(switchPill, "directory selector pill must stay accessible in non-git directory state");
+
+  // Open picker and switch to demo-repo
+  await act(async () => {
+    switchPill.props.onPress();
+    await flush();
+  });
+  const repoBtn = renderer.root.find((node) => node.props?.accessibilityLabel === "选择项目目录 demo-repo");
+  await act(async () => {
+    repoBtn.props.onPress();
+    await flush();
+  });
+  assert.equal(savedDirectory, "/Users/dev/demo-repo");
+  assert.ok(statusCalls.some((c) => c.directory === "/Users/dev/demo-repo" && !c.workspaceId));
+  assert.match(collectText(renderer), /main/);
+  act(() => renderer.unmount());
+
+  // Re-entry with persisted lastDirectory restores /Users/dev/demo-repo automatically
+  await act(async () => {
+    renderer = create(
+      React.createElement(
+        PluginRpcProvider,
+        { subscribe: noopSubscribe, invoke },
+        React.createElement(GitScreen, { ...screenProps, host: { id: "host-git-screen-2", label: "Local" } }),
+      ),
+    );
+    await flush();
+  });
+  assert.match(collectText(renderer), /demo-repo/);
+  assert.match(collectText(renderer), /main/);
   act(() => renderer.unmount());
 });

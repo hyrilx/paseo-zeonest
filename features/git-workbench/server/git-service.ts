@@ -18,6 +18,7 @@ import type {
   StashList,
 } from "../shared/contracts";
 import { parseUnifiedDiff } from "../shared/diff-parser";
+import { DirectoryStore } from "./directory-store";
 import {
   cleanGitError,
   GitCommandError,
@@ -103,6 +104,11 @@ export class GitService {
   private readonly headCommitCache = new Map<string, { subject?: string; body?: string }>();
   private readonly remotesCache = new Map<string, CachedRemotes>();
   private readonly commitDetailCache = new Map<string, { commit: CommitItem; files: FileChange[] }>();
+  readonly directories: DirectoryStore;
+
+  constructor(options?: { dataDir?: string }) {
+    this.directories = new DirectoryStore(options?.dataDir);
+  }
 
   accept() {
     if (this.closed) throw new Error("Git 工作台已停止");
