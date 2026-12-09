@@ -84,7 +84,7 @@ npm run feature:new -- prompt-tools \
 
 在仓库根目录的 `.author` 中写一行作者名，即可省略 `--author`。脚手架优先使用 `.author` 去掉首尾空白后的内容；文件不存在或为空时才使用 `--author`。`.author` 不提交到 Git。
 
-脚手架在 `features/prompt-tools/` 创建贡献入口、README、基础测试和可选配置页 / 同步 RPC 模板，功能元数据在 `feature.json` 中维护。单端功能用 `--runtime client` 或 `--runtime server`，无配置页省略 `--settings`，无业务 RPC 省略 `--rpc`。实现业务与测试后运行 `npm run check`。
+脚手架在 `features/prompt-tools/` 创建贡献入口、README、`docs/spec.md` 契约骨架、基础测试和可选配置页 / 同步 RPC 模板，功能元数据在 `feature.json` 中维护。单端功能用 `--runtime client` 或 `--runtime server`，无配置页省略 `--settings`，无业务 RPC 省略 `--rpc`。实现业务与测试后运行 `npm run check`。
 
 子功能使用 Paseo 原生 context 和 cleanup，代码与测试集中在 `features/<id>/`。配置页可选复用 `kit/client` 提供的无状态草稿与动作条积木以统一保存/放弃/恢复默认/重新读取交互。构建自动扫描并完成静态组合，接入规则见[子功能规范](docs/features.md)。
 
@@ -93,12 +93,13 @@ npm run feature:new -- prompt-tools \
 ```bash
 npm run docs:features             # 更新 README 功能目录，随功能提交
 npm run docs:features -- --check  # 仅检查目录是否同步
+npm run docs:check                # 校验 ADR 索引、子功能 spec.md 契约结构与文档相对链接
 npm run build                     # 运行端类型/源码边界校验、双端构建与产物检查（不修改 README）
 npm run typecheck                 # 分端（shared/client/server）、内存静态接线与测试类型检查
 npm test                          # 递归运行单元测试（不含耗时打包测试），支持过滤：npm test -- ui
 npm run test:package              # 单独运行源码准备与预构建包集成测试
 npm run bundle:check              # 检查已构建产物的原生入口图和 external
-npm run check                     # 全量校验：typecheck + README 同步 + 全量测试 + 打包测试 + 构建
+npm run check                     # 全量校验：typecheck + README 同步 + 文档契约校验 + 全量测试 + 打包测试 + 构建
 ```
 
 ## 源码导航
@@ -112,6 +113,7 @@ npm run check                     # 全量校验：typecheck + README 同步 + �
 | `client/bundle.js`、`server/bundle.js` | 构建生成的双端 bundle |
 | `tools/` | 扫描、脚手架、构建与验证工具 |
 | `tests/` | 壳、积木、工具与打包集成测试 |
-| `.agents/skills/` | 壳、子功能与 Git 协作维护指南 |
+| `docs/adr/` | 仓库级架构决策记录（壳、配置积木、工具链与 SDK 边界） |
+| `.agents/` | 仓库原生开发技能（`skills/zeonest-*`）与上游技能内化溯源账本（`UPSTREAM.md`） |
 
-进一步阅读：[架构](docs/architecture.md)、[子功能接入](docs/features.md)、[开发与验证](docs/development.md)、[代理开发约定](AGENTS.md)。
+进一步阅读：[架构](docs/architecture.md)、[架构决策记录](docs/adr/README.md)、[子功能接入](docs/features.md)、[开发与验证](docs/development.md)、[代理开发约定](AGENTS.md)。

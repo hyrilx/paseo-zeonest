@@ -5,24 +5,32 @@ description: 在 Zeonest 仓库新增、修改或移除静态集成的 Paseo 子
 
 # Zeonest 子功能开发
 
-先读仓库根目录的 `AGENTS.md`、`docs/architecture.md`、`docs/features.md` 和 `docs/development.md`。本 skill 所在目录向上三级为仓库根目录。
+先读仓库根目录的 `AGENTS.md`、`docs/architecture.md`、`docs/adr/README.md`、`docs/features.md`、`docs/development.md`，以及目标功能的 `features/<id>/docs/spec.md`（若已建档）。本 skill 所在目录向上三级为仓库根目录。
 
-开始修改前，必须加载并遵循 [Git 协作技能](../zeonest-git/SKILL.md)，先确定任务分支和独立 worktree；每轮有改动的对话独立提交，获授权合入主干时将整个任务 squash 为一个提交，默认推送 `main` 并同步开发分支，清理临时集成分支与 Git 自建 worktree。
+开始修改前，必须加载并遵循 [Git 协作技能](../zeonest-git/SKILL.md)，先确定任务分支和独立 worktree；每轮有改动的对话独立提交，获授权合入主干时先完成契约消化再将整个任务 squash 为一个提交，默认推送 `main` 并同步开发分支，清理临时集成分支与 Git 自建 worktree。
 
 ## 工作方式
 
-1. 确定实际需求、运行端、是否需要配置/业务 RPC 及数据访问。缺少影响行为的决定时先询问。
+1. **契约先行与分级分流**：
+   - **L0 微改**（文案、局部样式、不改契约与状态机的明确小修）：动代码前先核对 `features/<id>/docs/spec.md`（若存在）中的核心不变量防回归；若修复暴露新边界，顺手补充一条绑定测试的不变量。
+   - **L1 新增子功能 / 行为重构 / 配置与 RPC 协议变更**：编码前必须加载 [需求对齐与契约技能](../zeonest-spec/SKILL.md)，完成设计树前沿拷问并落盘/更新 `features/<id>/docs/spec.md`（对尚无 `docs/spec.md` 的存量功能执行**触碰即建档**）；未达成契约共识前不写业务代码。
+   - 排查棘手故障、偶发竞态、性能退化或梳理存量重型功能重构点时，加载 [疑难排障与架构深潜技能](../zeonest-diagnose/SKILL.md)。
 2. 探索正在修改的子功能、调用关系及已有测试时，若当前上下文提供 CodeGraph 相关技能或工具，应先确认索引就绪（缺索引则主动初始化）并优先通过其定位源码与影响面，再按需读取待修改文件，避免直接逐文件通读或大范围 `grep`；不把原生配置注册误放入可关闭业务入口。
 3. 新功能使用脚手架：
    `npm run feature:new -- <id> --name "名称" --description "说明。" [--author "作者"] [--runtime client|server|both] [--settings] [--rpc] --tag <领域> --tag <生态> [--tag <入口>]`。
-   作者优先取仓库根目录 `.author`；文件不存在或为空时须传 `--author`。脚手架只在 `features/<id>/` 生成接入、README 与基础测试，不改壳或根入口。
+   作者优先取仓库根目录 `.author`；文件不存在或为空时须传 `--author`。脚手架只在 `features/<id>/` 生成接入、README、`docs/spec.md` 契约骨架与基础测试，不改壳或根入口。
    - **元信息强校验**：`description` 须为单行中文陈述句（20～80 字，推荐 35～58 字，以 `。` 结尾，说明入口/用途/核心亮点，避免裸黑话）；`tags` 须从受控词表（见 `docs/features.md` 与 `tools/features.mjs`）按 `[领域, 生态, 入口?]` 顺序选 2～3 个。**若现有词表确实无法准确描述新功能，不得硬凑不贴切的标签，应主动向用户提出扩充/更新受控词表**，确认后再同步更新 `tools/features.mjs`、`docs/features.md` 与测试。
-4. 所有手写实现内聚于 `features/<id>/{client,server,shared}`，设计稿或原型放 `features/<id>/docs/`（不放在仓库根 `spec/`）。直接使用锁定 0.20.0 原生 SDK，不依赖壳内部 helper 或其他功能；遵守分端类型与源码边界（`shared` 禁用 Node/React，`client` 禁用 Node，`server` 禁用 React）。静态 SVG 使用本功能类型声明和既有文本打包。不要创建功能独立 package.json/构建/安装树。
+4. 所有手写实现内聚于 `features/<id>/{client,server,shared}`，活体契约放 `features/<id>/docs/spec.md`，历史原型归档至 `features/<id>/docs/archive/`（不放在仓库根 `spec/`）。直接使用锁定 0.20.0 原生 SDK，不依赖壳内部 helper 或其他功能；遵守分端类型与源码边界（`shared` 禁用 Node/React，`client` 禁用 Node，`server` 禁用 React）。静态 SVG 使用本功能类型声明和既有文本打包。不要创建功能独立 package.json/构建/安装树。
 5. 配置由功能自行定义及渲染，壳只展示元信息、控制业务启停、路由原生设置页（并透明支持 `openSettings("<own-settings-id>")` 直达）。使用原生 `useSettings` 的配置页**推荐按需复用 `../../../kit/client`（`useDraftSettings`、`SettingsStateGate`、`SettingsActionBar`）**，统一保存/放弃修改/恢复默认/重新读取与冲突反馈；不重复渲染大标题或外层 `ScrollView`。不使用 `useSettings` 的配置页完全保持原生自由。
 6. 不做顶层业务副作用。业务 RPC 放在 `server/rpc.ts(x)` 同步 `handle`（可通过 `--rpc` 生成守卫模板），未启用/启动失败/cleanup 后均拒绝执行；业务 hooks/监听放在 `server/index.ts(x)`。
-7. 在 `features/<id>/README.md` 记录行为、配置生效方式、文件/网络/凭据访问及验证方法，更新功能版本并运行 `npm run docs:features` 更新根 README 目录。
-8. 运行 `npm run check` 和 `npm pack --dry-run --ignore-scripts`（有 LSP 工具时检查变更文件，否则以 `npm run typecheck` 为准）。新增可打包第三方库放在根 `devDependencies` 并同步 lockfile，宿主库保持 external。
-9. 修改现有功能时保持不相关功能与壳不变；删除功能只需移除 `features/<id>/` 并运行 `npm run docs:features` 与 `npm run check`。
+7. **公开接缝垂直切片 TDD**：在 `docs/spec.md` 约定的最高公开接缝（Seam）上按垂直切片循环推进——先写一条针对外部可观测行为的失败测试（`npm test -- <功能或测试路径>` 跑红），再写最小实现使其变绿；拒绝耦合私有内部结构或写同义反复断言。
+8. **双轨文档同步**：
+   - `features/<id>/docs/spec.md`（面向 Agent 与维护者）：维护领域术语/非目标、分端与宿主契约、绑定测试文件相对链接的核心不变量及否决决策表（控制在 80～220 行）。
+   - `features/<id>/README.md`（纯用户与运维视角）：记录入口行为、配置生效方式、文件/网络/凭据访问及验证命令（不堆砌单轮开发日志或易漂移的硬编码宿主版本号），更新功能版本并运行 `npm run docs:features` 更新根 README 目录。
+9. **全量校验与提交前双轴自审**：运行 `npm run check`（含 `docs:check`）和 `npm pack --dry-run --ignore-scripts`（有 LSP 工具时检查变更文件，否则以 `npm run typecheck` 为准）。新增可打包第三方库放在根 `devDependencies` 并同步 lockfile，宿主库保持 external。提交前对本轮 diff 独立核查两轴（复杂改动可派两个并行只读子 Agent 分轴审查）：
+   - **规范轴（Standards）**：分端边界、RPC 守卫、cleanup 倒序幂等、`kit/client` 约定，以及常见代码坏味道（命名晦涩、重复逻辑、散弹式修改、过度预设通用性）；
+   - **契约轴（Spec）**：逐条对照 `docs/spec.md` 确认无漏项、无越出 `Non-Goals` 的擅自扩权，且新增红线已绑定有效测试。
+10. 修改现有功能时保持不相关功能与壳不变；删除功能只需移除 `features/<id>/` 并运行 `npm run docs:features` 与 `npm run check`。
 
 ## 预览宿主与 UI 视觉验收
 

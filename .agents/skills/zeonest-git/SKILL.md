@@ -5,13 +5,13 @@ description: 在 Zeonest 仓库进行任何源码、测试、文档、技能或�
 
 # Zeonest Git 协作
 
-本 skill 适用于所有仓库修改，包括其他 skill 的维护。先读 `AGENTS.md`、`README.md`、`docs/architecture.md` 和 `docs/development.md`。本 skill 所在目录向上三级为仓库根目录。
+本 skill 适用于所有仓库修改，包括其他 skill 的维护。先读 `AGENTS.md`、`README.md`、`docs/architecture.md`、`docs/adr/README.md` 和 `docs/development.md`。本 skill 所在目录向上三级为仓库根目录。
 
 ## 分支与轮次规范
 
 - 分支前缀：`feature/<主题>`（新功能）、`bugfix/<主题>`（修复）、`doc/<主题>`（文档与技能）、`chore/<主题>`（工具/依赖/维护）。主题使用简短英文 kebab-case，不直接在 `main` 开发或提交。
 - 同一任务续做沿用原任务分支和 worktree；已 squash 合并的任务若需后续修改，从最新 `main` 新建分支。
-- 每轮有仓库改动时创建恰好一个独立提交；不用 `commit --amend` 覆盖前一轮提交，也不在开发分支提前压缩历史。纯讨论或只读检查不创建空提交。
+- 每轮有仓库改动时创建恰好一个独立提交；不用 `commit --amend` 覆盖前一轮提交，也不在开发分支提前压缩历史。纯讨论或只读检查不创建空提交。开发分支多轮迭代期间允许在 `features/<id>/docs/_plan.md`（或 `docs/adr/_plan.md`）维护临时实施切片并随开发分支提交，但合入 `main` 前必须消化删除。
 - 提交标题使用 `<type>(<scope>): <说明>`（`feat`/`fix`/`docs`/`chore`），正文记录验证结果与阻塞。
 - 仅在用户明确授权「合入主干」后才执行 squash 合并与推送 `main`（默认同时同步开发分支最终 tip）；删除**开发分支**仍需另行授权。
 
@@ -42,23 +42,27 @@ git branch -vv
 3. 需要端到端或视觉验收时，先创建本地提交，再按 [开发与验证：真实 Paseo 验收](../../../docs/development.md#真实-paseo-验收) 在独立预览宿主按 `HEAD` SHA 更新并复验。若同一轮内预览验收发现问题，修复后可更新**本轮**未推送提交（严禁改写前一轮提交）再重新更新预览宿主复验。
 4. 提交后用 `git show --stat --oneline HEAD` 和 `git status --short --branch` 核实结果；交付回复写明分支名、worktree 路径、提交 SHA、验证与预览验收结果以及合并/推送状态。
 
-## 合入 main：一个任务保留一个 squash 节点
+## 合入 main：契约消化门禁与单节点 Squash
 
 用户明确授权合入主干且必要验证通过后执行：
 
-1. `git fetch origin`，核对 `main` 与 `origin/main` 一致并固定本次任务开发分支的 tip SHA；核对 `git log <main基线SHA>..<任务tipSHA>` 与差异只属于本任务。
-2. 在已确认干净的本任务 worktree（或临时集成 worktree）从该 `main` 基线切出本地临时集成分支 `chore/integrate-<主题>-<短标识>`（**不推送此临时分支到远端**）：
+1. **合入前契约消化与环境反哺核对（Distill & Retro Gate）**：
+   - **契约与决策回写**：确认本任务新增或变更的职责边界、核心不变量（须绑定测试文件相对链接）及非显然取舍已同步落盘至 `features/<id>/docs/spec.md` 或 `docs/adr/`，用户手册 `README.md` 与现行行为一致。
+   - **临时计划清零**：确认已将开发期 `_plan.md` / `_*.md` 临时过程稿消化完毕并从分支移除（`npm run docs:check` 会在 `main` 与 `chore/integrate-*` 分支强制阻断任何残留临时稿）。
+   - **环境反哺自检**：若本轮开发出现过导航盲区或重复踩坑，优先将可机械判定的固定模式规则（路径、结构、链接、语法边界）沉淀入 `tools/*.mjs` 与测试，而非堆叠口头说明。
+2. `git fetch origin`，核对 `main` 与 `origin/main` 一致并固定本次任务开发分支的 tip SHA；核对 `git log <main基线SHA>..<任务tipSHA>` 与差异只属于本任务。
+3. 在已确认干净的本任务 worktree（或临时集成 worktree）从该 `main` 基线切出本地临时集成分支 `chore/integrate-<主题>-<短标识>`（**不推送此临时分支到远端**）：
    ```bash
    git checkout -b chore/integrate-<主题>-<短标识> <main基线SHA>
    git merge --squash <任务tipSHA>
    ```
-   按语义解决冲突（如有），审查暂存内容并确认验证覆盖（文件树与基线未变时复用已有验证记录，有冲突或基线变动时补充验证），然后执行一次 `git commit` 生成单节点 squash 提交，确认 `git rev-list --count <main基线SHA>..HEAD` 为 `1`。
-3. 确认主工作区处于 `main` 且工作区与索引完全干净，在其上执行快进合并：
+   按语义解决冲突（如有），审查暂存内容并确认验证覆盖（文件树与基线未变时复用已有验证记录，有冲突或基线变动时补充运行 `npm run check`），然后执行一次 `git commit` 生成单节点 squash 提交（提交正文按 `Why`、`Decisions & Docs`、`Verification` 交代动机、关联的 `spec.md`/`ADR-NNNN` 路径与验收结果），确认 `git rev-list --count <main基线SHA>..HEAD` 为 `1`。
+4. 确认主工作区处于 `main` 且工作区与索引完全干净，在其上执行快进合并：
    ```bash
    git -C "$main_worktree" merge --ff-only <squash提交SHA>
    ```
    若期间 `main` 前进导致无法快进，基于新 `main` 重建 squash 候选，不 reset/强推/普通 merge。
-4. 推送开发分支最终 tip 与 `main`（优先原子推送）：
+5. 推送开发分支最终 tip 与 `main`（优先原子推送）：
    ```bash
    git -C "$main_worktree" push --atomic origin "$task_branch:refs/heads/$task_branch" main:refs/heads/main
    ```
