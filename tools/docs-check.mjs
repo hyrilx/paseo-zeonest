@@ -18,6 +18,7 @@ export const REQUIRED_SPEC_SECTIONS = Object.freeze([
 ]);
 
 export const MAX_SPEC_LINES = 220;
+export const MIN_ACTIVE_SPEC_LINES = 80;
 
 async function pathExists(target) {
   try {
@@ -157,6 +158,30 @@ function parseSectionMap(body) {
   return sections;
 }
 
+function extractTopLevelListItems(sectionMarkdown) {
+  const withoutFences = sectionMarkdown
+    .replace(/\r\n/g, "\n")
+    .replace(/^(?:`{3,}|~{3,})[^\n]*\n[\s\S]*?\n(?:`{3,}|~{3,})[ \t]*$/gm, "");
+  /** @type {string[]} */
+  const items = [];
+  let current = null;
+  for (const line of withoutFences.split("\n")) {
+    if (/^(?:[-*+]|\d+\.)[ \t]+/.test(line)) {
+      if (current !== null) items.push(current);
+      current = line;
+    } else if (current !== null) {
+      if (/^#{1,6}[ \t]+/.test(line)) {
+        items.push(current);
+        current = null;
+      } else {
+        current += "\n" + line;
+      }
+    }
+  }
+  if (current !== null) items.push(current);
+  return items;
+}
+
 async function validateAdrDirectory(root, filesToLinkCheck) {
   const adrDir = path.join(root, "docs", "adr");
   const indexFile = path.join(adrDir, "README.md");
@@ -275,7 +300,14 @@ async function validateAdrDirectory(root, filesToLinkCheck) {
   return records.size;
 }
 
-async function validateFeatureSpecs(root, expectedSdkBaseline, strictSdkBaseline, warnings, filesToLinkCheck) {
+async function validateFeatureSpecs(
+  root,
+  expectedSdkBaseline,
+  strictSdkBaseline,
+  forbidTempDrafts,
+  warnings,
+  filesToLinkCheck,
+) {
   const features = await loadFeatures(root);
   let specCount = 0;
 
@@ -326,6 +358,14 @@ async function validateFeatureSpecs(root, expectedSdkBaseline, strictSdkBaseline
     if (fields.status !== "draft" && fields.status !== "active") {
       throw new Error(`${relSpec}: frontmatter status must be "draft" or "active" (got ${JSON.stringify(fields.status)})`);
     }
+    if (forbidTempDrafts && fields.status === "draft") {
+      throw new Error(`${relSpec}: frontmatter status is still "draft"; finalize contract and set status: active before merging`);
+    }
+    if (fields.status === "active" && lineCount < MIN_ACTIVE_SPEC_LINES) {
+      warnings.push(
+        `${relSpec}: active spec has ${lineCount} lines (recommended ${MIN_ACTIVE_SPEC_LINES}..${MAX_SPEC_LINES} lines)`,
+      );
+    }
     if (!fields.sdkBaseline || !SEMVER.test(fields.sdkBaseline)) {
       throw new Error(`${relSpec}: frontmatter sdkBaseline must be a valid SemVer (got ${JSON.stringify(fields.sdkBaseline)})`);
     }
@@ -347,9 +387,19 @@ async function validateFeatureSpecs(root, expectedSdkBaseline, strictSdkBaseline
 
     const invariantSection = sections.get("核心不变量") ?? "";
     const invariantTargets = await validateMarkdownLinks(root, specPath, invariantSection);
+    const invariantItems = extractTopLevelListItems(invariantSection);
     const hasBoundTest = invariantTargets.some((target) => TEST_FILE.test(path.basename(target)));
-    if (!hasBoundTest) {
+    if (!hasBoundTest || invariantItems.length === 0) {
       throw new Error(`${relSpec}: "## 核心不变量" must bind at least one relative link to an existing *.test.ts(x) file`);
+    }
+    for (let itemIndex = 0; itemIndex < invariantItems.length; itemIndex += 1) {
+      const itemTargets = await validateMarkdownLinks(root, specPath, invariantItems[itemIndex]);
+      const itemHasTest = itemTargets.some((target) => TEST_FILE.test(path.basename(target)));
+      if (!itemHasTest) {
+        throw new Error(
+          `${relSpec}: invariant item #${itemIndex + 1} in "## 核心不变量" must bind at least one relative link to an existing *.test.ts(x) file`,
+        );
+      }
     }
 
     // Once a feature adopts docs/spec.md, all non-archived and non-temporary markdown files in its docs/ are active contracts.
@@ -410,6 +460,7 @@ export async function checkDocs(root = projectRoot, options = {}) {
     root,
     expectedSdkBaseline,
     strictSdkBaseline,
+    forbidTempDrafts,
     warnings,
     filesToLinkCheck,
   );

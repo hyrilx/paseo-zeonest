@@ -1,5 +1,7 @@
 # 工作台：构建设计
 
+> Status: Historical — 首版（SDK 0.15.4）设计草稿归档，现行有效契约见 [../spec.md](../spec.md)。
+
 在 Paseo 的 workspace 内发现构建目标、选择工具链并运行任务。每次运行都可以单独查看输出和产物、停止或重试。`build-workbench` 作为 Zeonest 的静态子功能交付，默认关闭。
 
 首版覆盖 npm/pnpm scripts、Cargo、CMake、Tauri、Gradle 和 Xcode，验收范围见下表。任务可以是项目已有的构建、编译、检查或其他有限时长的命令。首版不做 watch、PTY、调试、CI、依赖调度图或宿主工具安装器，也不提供自由输入的 shell 执行器。

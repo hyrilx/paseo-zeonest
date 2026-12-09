@@ -25,8 +25,8 @@ description: 在 Zeonest 仓库对齐需求、执行设计树拷问、设计深�
 ### 1. 环境事实自查（查事实归 Agent，做决定归用户）
 
 1. 先读 `AGENTS.md`、`docs/adr/README.md` 及目标 `features/<id>/docs/spec.md`（存在时）。
-2. 优先使用 CodeGraph（缺索引先在当前 worktree 初始化）摸清相关模块、调用链、既有设置/RPC 契约与测试接缝。
-3. **铁律**：凡能通过代码、配置、类型定义或命令行自行查明的环境事实，一律由 Agent 查清（必要时派只读子 Agent 检索），**绝不拿代码里能查到的事实反问用户**。
+2. 优先使用 CodeGraph（缺索引先在当前 worktree 初始化）摸清相关模块、调用链、既有设置/RPC 契约与测试接缝；若并行派无 shell 权限的只读 `research` 子 Agent 深挖源码，主 Agent 应先提取目标目录的 `codegraph` 结构树与 `git log` 演进摘要注入子 Agent 简报。
+3. **铁律**：凡能通过代码、配置、类型定义、单测或 Git 历史自行查明的环境事实，一律由 Agent 查清（必要时派只读子 Agent 检索），**绝不拿代码里能查到的事实反问用户**。对存量功能执行**逆向建档（Reverse-Spec）**或**触碰即建档现状梳理**时，`spec.md` 必须如实记录**现行真实边界**（若与最新 ADR 存在历史偏差，按现状落盘并在「决策与否决记录」注明待演进项，严禁把未实现的理想防线写成虚假的现行不变量；若某条既有代码防线暂缺单测直接断言，绑定最接近的同域测试文件并在交付报告单列测试盲区）。
 
 ### 2. 设计树前沿拷问（Frontier Grilling）
 
@@ -50,7 +50,7 @@ description: 在 Zeonest 仓库对齐需求、执行设计树拷问、设计深�
 2. **多轮/跨会话任务可选建临时 `_plan.md`**：
    - 若任务需拆分为多个垂直切片跨多轮提交或跨会话推进，可在任务 worktree 内创建 `features/<id>/docs/_plan.md`（壳层任务用 `docs/adr/_plan.md`）记录切片清单、待测接缝与已排除路径，允许随开发分支逐轮提交；
    - **合入 `main` 前必须将最终有效契约与取舍消化入 `spec.md` 或 `docs/adr/` 并删除 `_plan.md`**（`npm run docs:check` 会在 `main` 与 `chore/integrate-*` 分支上阻断任何 `_*.md` 临时文件）。
-3. **历史过程稿归档**：过期的早期原型或按轮次记账的旧文档移入 `features/<id>/docs/archive/`，并在文件头部标注 `Status: Historical`。
+3. **历史过程稿归档**：子功能一旦建立 `docs/spec.md`，`npm run docs:check` 会将该功能 `docs/` 下所有非 `archive/`、非 `_*.md` 文档纳入活跃契约链接强校验；因此首次建档时必须同步将过期的早期原型或按轮次记账的旧文档移入 `features/<id>/docs/archive/`，并在文件前 20 行内标注 `Status: Historical`（主干与集成分支同时阻断仍处于 `status: draft` 的未定稿 `spec.md`）。
 
 ## 参考规范
 
@@ -94,10 +94,11 @@ updated: YYYY-MM-DD
 - **分端入口与生命周期**：`client` / `server` / `shared` 职责切分、`server/rpc.ts` 同步预注册与未启用拒绝语义、cleanup 释放与异步迟到结果拦截规则。
 - **状态与持久化契约**：原生 `defineSettings`（schema 版本与 `{}` 默认值）或本地文件/子进程协议。
 - **界面与交互约束**（纯服务端功能写明“无客户端 UI”）：宽屏与 compact 适配、Popover 自管滚动与边距、冲突/异常反馈。
+- **公开测试接缝（Test Seams）**：与 [zeonest-feature](../zeonest-feature/SKILL.md) 衔接，指明本功能自动化测试驱动的最高公开接口接缝、覆盖范围及需预览宿主实测的边界。
 
 ## 核心不变量
 
-- 每条列死绝不可破坏的行为/安全/并发红线，并**使用相对链接绑定守护该红线的测试文件**，例如：未启用或停止后拒绝一切业务 RPC 调用（验证：[feature.test.ts](../tests/feature.test.ts)）。
+- 每条列死绝不可破坏的行为/安全/并发红线，且**每一条顶级列表项均须使用相对链接绑定守护该红线的测试文件**（由 `npm run docs:check` 逐条强制校验），例如：未启用或停止后拒绝一切业务 RPC 调用（验证：[feature.test.ts](../tests/feature.test.ts)）。
 
 ## 决策与否决记录
 

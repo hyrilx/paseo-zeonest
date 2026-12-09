@@ -1,5 +1,7 @@
 # 构建工作台：现状调查与交互提案
 
+> Status: Historical — 早期交互调查与 HTML 原型走查归档，现行有效契约见 [../spec.md](../spec.md)。
+
 调查基线：`feature/build-workbench-tab` 的 `c685d4e`。本轮只做调查和原型，未改动插件、运行协议或项目配置。用本分支 `Workbench` 在隔离副本重跑了两个项目；布局问题以用户反馈和本分支界面源码为依据。本机 Paseo 0.16.2 加载的是另一份 Zeonest checkout，本轮未重载，因此没有把原型或源码检查当成真实宿主的视觉验收。
 
 ## 问题记录
