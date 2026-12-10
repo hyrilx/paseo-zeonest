@@ -20,12 +20,13 @@
 | `npm run hooks:install` | 每次克隆后启用本仓库的 pre-commit hook，不改全局配置 |
 | `npm run docs:features` | 从 `feature.json` 更新 README 的功能目录生成区 |
 | `npm run docs:features -- --check` | 仅检查 README 功能目录是否同步，过期时失败且不写入 |
+| `npm run docs:check` | 校验 `docs/adr/` 索引、`features/<id>/docs/spec.md` 结构/测试链接与文档相对链接，阻断主干遗留临时计划 |
 | `npm run typecheck` | 运行分端（shared/client/server）、内存组合入口和测试的 TypeScript 检查 |
 | `npm test` | 递归运行单元测试（默认跳过耗时打包测试）；支持过滤参数如 `npm test -- ui` 或 `npm test -- tests/shell.test.ts` |
 | `npm run test:package` | 单独运行干净源码准备、打包与无依赖预构建包集成测试 |
 | `npm run build` | 运行端类型/源码边界/配置页 ID 唯一性校验，输出双端 bundle，检查原生入口图与 external（不修改 README） |
 | `npm run bundle:check` | 仅检查已构建的产物 |
-| `npm run check` | 全量校验：`typecheck` + `docs:features -- --check` + `test` + `test:package` + `build` |
+| `npm run check` | 全量校验：`typecheck` + `docs:features -- --check` + `docs:check` + `test` + `test:package` + `build` |
 | `npm pack --dry-run --ignore-scripts` | 已构建后审查包内容，不发布 |
 
 构建按功能 ID 稳定排序，校验目录/ID 匹配、六项元信息、`README.md` 存在、SemVer、标签、入口冲突、配置页 `id` 唯一性及至少一个业务入口。没有需人工维护的接线清单。`client/` 和 `server/` 是保留输出目录，构建时会删除重建；不在里面放手写文件。

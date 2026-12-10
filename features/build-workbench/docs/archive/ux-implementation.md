@@ -1,5 +1,7 @@
 # 构建工作台体验重构：实现与验收
 
+> Status: Historical — 早期轮次实现与原型对照归档，现行有效契约见 [../spec.md](../spec.md)。
+
 以 `main` 的 `c1908e4` 为基线，按顺序移植调查与原型提交 `2ed08a0`、`ee9e5fc`。原型和设计依据见 [体验调查](ux-review.md)；正式面板使用 Paseo 工作区贡献、React Native 和宿主主题。
 
 ## 交互与实现
