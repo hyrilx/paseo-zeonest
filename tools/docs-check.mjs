@@ -319,7 +319,9 @@ async function validateFeatureSpecs(
     }
 
     const docsDir = path.join(root, "features", id, "docs");
-    if (!(await pathExists(docsDir))) continue;
+    if (!(await pathExists(docsDir))) {
+      throw new Error(`features/${id}/docs/spec.md is required for every feature (missing features/${id}/docs/)`);
+    }
 
     const directEntries = await readdir(docsDir, { withFileTypes: true });
     for (const entry of directEntries) {
@@ -340,7 +342,9 @@ async function validateFeatureSpecs(
     }
 
     const hasSpec = directEntries.some((entry) => entry.isFile() && entry.name === "spec.md");
-    if (!hasSpec) continue;
+    if (!hasSpec) {
+      throw new Error(`features/${id}/docs/spec.md is required for every feature`);
+    }
 
     specCount += 1;
     const specPath = path.join(docsDir, "spec.md");
@@ -402,7 +406,7 @@ async function validateFeatureSpecs(
       }
     }
 
-    // Once a feature adopts docs/spec.md, all non-archived and non-temporary markdown files in its docs/ are active contracts.
+    // Every feature maintains docs/spec.md; all non-archived and non-temporary markdown files in its docs/ are active contracts.
     for (const docFile of await walkMarkdownFiles(docsDir)) {
       const relFromDocs = path.relative(docsDir, docFile).split(path.sep);
       if (relFromDocs[0] === "archive") continue;

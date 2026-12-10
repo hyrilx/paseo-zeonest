@@ -15,7 +15,7 @@
 }
 ```
 
-ID 使用小写 kebab-case，和目录名一致，不能使用保留的 `zeonest`。版本使用 SemVer，表示子功能版本，与插件整体版本无关；它是展示信息，不参与装载或依赖解析。名称、描述、作者非空，描述与标签均受构建期强校验。同时每个功能必须包含 `features/<id>/README.md`（构建期强制校验）。
+ID 使用小写 kebab-case，和目录名一致，不能使用保留的 `zeonest`。版本使用 SemVer，表示子功能版本，与插件整体版本无关；它是展示信息，不参与装载或依赖解析。名称、描述、作者非空，描述与标签均受构建期强校验。同时每个功能必须包含 `features/<id>/README.md`（构建期强制校验）与 `features/<id>/docs/spec.md`（由 `npm run docs:check` 与 `npm run check` 强制校验，编码前先读、契约变更先更）。
 
 功能集的卡片以 `name` 作为标题，`description` 放在标题下方，标签以可点击筛选胶囊展示；页面顶部同时提供按「生态 / 领域 / 入口」分组的标签筛选条，点击标签执行精确匹配（不占用搜索框，可与搜索词和运行状态叠加筛选）。宽屏并排展示两张卡片，窄屏为单列；只有提供配置页的功能才显示「配置」。
 
@@ -68,7 +68,7 @@ features/prompt-tools/
   server/rpc.ts          # 可选，启动时同步声明业务 RPC；关闭时拒绝执行业务
   shared/                # 可选，两端可用的普通值、schema、契约和类型
   docs/                  # 功能自身文档（不进入运行 bundle/包）
-    spec.md              # 面向 Agent 与维护者的活体契约、核心不变量（绑定测试）与否决决策
+    spec.md              # 面向 Agent 与维护者的活体契约、核心不变量（绑定测试）与否决决策（必填）
     archive/             # 可选，已归档的历史过程稿或原型（标注 Status: Historical）
   tests/                 # 功能自有测试，递归发现 *.test.ts(x)/js 等
     fixtures/            # 测试数据，不进入运行 bundle/包

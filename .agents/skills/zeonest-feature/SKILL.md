@@ -5,15 +5,15 @@ description: 在 Zeonest 仓库新增、修改或移除静态集成的 Paseo 子
 
 # Zeonest 子功能开发
 
-先读仓库根目录的 `AGENTS.md`、`docs/architecture.md`、`docs/adr/README.md`、`docs/features.md`、`docs/development.md`，以及目标功能的 `features/<id>/docs/spec.md`（若已建档）。本 skill 所在目录向上三级为仓库根目录。
+先读仓库根目录的 `AGENTS.md`、`docs/architecture.md`、`docs/adr/README.md`、`docs/features.md`、`docs/development.md`，以及目标功能的 `features/<id>/docs/spec.md`（所有子功能均须维护，编码前先读、契约变更先更）。本 skill 所在目录向上三级为仓库根目录。
 
 开始修改前，必须加载并遵循 [Git 协作技能](../zeonest-git/SKILL.md)，先确定任务分支和独立 worktree；每轮有改动的对话独立提交，获授权合入主干时先完成契约消化再将整个任务 squash 为一个提交，默认推送 `main` 并同步开发分支，清理临时集成分支与 Git 自建 worktree。
 
 ## 工作方式
 
 1. **契约先行与分级分流**：
-   - **L0 微改**（文案、局部样式、不改契约与状态机的明确小修）：动代码前先核对 `features/<id>/docs/spec.md`（若存在）中的核心不变量防回归；若修复暴露新边界，顺手补充一条绑定测试的不变量。
-   - **L1 新增子功能 / 行为重构 / 配置与 RPC 协议变更**：编码前必须加载 [需求对齐与契约技能](../zeonest-spec/SKILL.md)，完成设计树前沿拷问并落盘/更新 `features/<id>/docs/spec.md`（对尚无 `docs/spec.md` 的存量功能执行**触碰即建档**）；未达成契约共识前不写业务代码。
+   - **L0 微改**（文案、局部样式、不改契约与状态机的明确小修）：动代码前先核对 `features/<id>/docs/spec.md` 中的核心不变量防回归；若修复暴露新边界，顺手补充一条绑定测试的不变量。
+   - **L1 新增子功能 / 行为重构 / 配置与 RPC 协议变更**：编码前必须加载 [需求对齐与契约技能](../zeonest-spec/SKILL.md)，完成设计树前沿拷问并新建或更新 `features/<id>/docs/spec.md`；未达成契约共识前不写业务代码。
    - 排查棘手故障、偶发竞态、性能退化或梳理存量重型功能重构点时，加载 [疑难排障与架构深潜技能](../zeonest-diagnose/SKILL.md)。
 2. 探索正在修改的子功能、调用关系及已有测试时，若当前上下文提供 CodeGraph 相关技能或工具，应先确认索引就绪（缺索引则主动初始化）并优先通过其定位源码与影响面，再按需读取待修改文件，避免直接逐文件通读或大范围 `grep`；不把原生配置注册误放入可关闭业务入口。
 3. 新功能使用脚手架：

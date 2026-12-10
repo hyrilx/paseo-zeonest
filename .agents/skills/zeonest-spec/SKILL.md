@@ -1,6 +1,6 @@
 ---
 name: zeonest-spec
-description: 在 Zeonest 仓库对齐需求、执行设计树拷问、设计深模块接口，并编写或更新子功能活体契约（features/<id>/docs/spec.md）与全局架构决策记录（docs/adr/）。用于新增或重构子功能、修改配置/状态/RPC 契约、升级外壳或 Paseo SDK 前的上游决策收敛，以及存量功能的触碰即建档。
+description: 在 Zeonest 仓库对齐需求、执行设计树拷问、设计深模块接口，并编写或更新子功能活体契约（features/<id>/docs/spec.md）与全局架构决策记录（docs/adr/）。用于新增或重构子功能、修改配置/状态/RPC 契约、升级外壳或 Paseo SDK 前的上游决策收敛，所有子功能均须维护 docs/spec.md。
 ---
 
 # Zeonest 需求对齐与双层契约规范
@@ -14,9 +14,9 @@ description: 在 Zeonest 仓库对齐需求、执行设计树拷问、设计深�
 开始任务前先判定级别：
 
 - **L0 微改**（文案、局部样式微调、不改变契约/状态流转的明确小 Bug 修复）：
-  免除设计树拷问与临时计划；但**动代码前必须先读** [docs/adr/README.md](../../../docs/adr/README.md) 与目标功能 `features/<id>/docs/spec.md`（若已存在），核对既有核心不变量；若本次修复暴露了新的隐式边界，修复后顺手在 `spec.md` 补一条绑定回归测试的不变量。
+  免除设计树拷问与临时计划；但**动代码前必须先读** [docs/adr/README.md](../../../docs/adr/README.md) 与目标功能 `features/<id>/docs/spec.md`，核对既有核心不变量；若本次修复暴露了新的隐式边界，修复后顺手在 `spec.md` 补一条绑定回归测试的不变量。
 - **L1 子功能新增 / 行为重构 / 配置与 RPC 契约变更**：
-  **未完成本技能 Step 1～3 前严禁写业务代码**。若目标存量功能尚无 `features/<id>/docs/spec.md`，执行**触碰即建档（Touch-to-Spec）**：先逆向梳理现状并连同本次变更落盘首版 `docs/spec.md`，再开始改业务源码。
+  **未完成本技能 Step 1～3 前严禁写业务代码**。所有子功能均须维护 `features/<id>/docs/spec.md`（编码前先读、契约变更先更，受 `npm run docs:check` 全覆盖强门禁校验）：先新建或更新 `docs/spec.md` 收敛契约，再开始改业务源码。
 - **L2 外壳 / `kit/client` / 构建工具链 / Paseo SDK 升级**：
   完成设计树拷问（重大路线分歧可联动 `paseo-committee` 或 `paseo-advisor`）；凡同时满足「难逆转、无上下文反直觉、真实权衡」三条件的跨切面决策，先新增或替代 `docs/adr/NNNN-<slug>.md` 并同步 [docs/adr/README.md](../../../docs/adr/README.md) 与 [docs/architecture.md](../../../docs/architecture.md)。
 
@@ -24,9 +24,9 @@ description: 在 Zeonest 仓库对齐需求、执行设计树拷问、设计深�
 
 ### 1. 环境事实自查（查事实归 Agent，做决定归用户）
 
-1. 先读 `AGENTS.md`、`docs/adr/README.md` 及目标 `features/<id>/docs/spec.md`（存在时）。
+1. 先读 `AGENTS.md`、`docs/adr/README.md` 及目标 `features/<id>/docs/spec.md`（新增功能除外）。
 2. 优先使用 CodeGraph（缺索引先在当前 worktree 初始化）摸清相关模块、调用链、既有设置/RPC 契约与测试接缝；若并行派无 shell 权限的只读 `research` 子 Agent 深挖源码，主 Agent 应先提取目标目录的 `codegraph` 结构树与 `git log` 演进摘要注入子 Agent 简报。
-3. **铁律**：凡能通过代码、配置、类型定义、单测或 Git 历史自行查明的环境事实，一律由 Agent 查清（必要时派只读子 Agent 检索），**绝不拿代码里能查到的事实反问用户**。对存量功能执行**逆向建档（Reverse-Spec）**或**触碰即建档现状梳理**时，除源码与 `git log` 外，可按需只读回溯 Paseo 历史工作区/Agent 会话（`paseo ls -a -g`、`paseo logs <id>`）与 Antigravity 本地会话日志以还原被 Squash 抹平的用户原始痛点、交互问答拍板与否决理由；`spec.md` 必须如实记录**现行真实边界**（若与最新 ADR 存在历史偏差，按现状落盘并在「决策与否决记录」注明待演进项，严禁把未实现的理想防线写成虚假的现行不变量；若某条既有代码防线暂缺单测直接断言，绑定最接近的同域测试文件并在交付报告单列测试盲区）。
+3. **铁律**：凡能通过代码、配置、类型定义、单测或 Git 历史自行查明的环境事实，一律由 Agent 查清（必要时派只读子 Agent 检索），**绝不拿代码里能查到的事实反问用户**。对既有功能核对演进背景或回溯决策依据时，除源码与 `git log` 外，可按需只读回溯 Paseo 历史工作区/Agent 会话（`paseo ls -a -g`、`paseo logs <id>`）与 Antigravity 本地会话日志以还原被 Squash 抹平的用户原始痛点、交互问答拍板与否决理由；`spec.md` 必须如实记录**现行真实边界**（若与最新 ADR 存在历史偏差，按现状落盘并在「决策与否决记录」注明待演进项，严禁把未实现的理想防线写成虚假的现行不变量；若某条既有代码防线暂缺单测直接断言，绑定最接近的同域测试文件并在交付报告单列测试盲区）。
 
 ### 2. 设计树前沿拷问（Frontier Grilling）
 
@@ -50,7 +50,7 @@ description: 在 Zeonest 仓库对齐需求、执行设计树拷问、设计深�
 2. **多轮/跨会话任务可选建临时 `_plan.md`**：
    - 若任务需拆分为多个垂直切片跨多轮提交或跨会话推进，可在任务 worktree 内创建 `features/<id>/docs/_plan.md`（壳层任务用 `docs/adr/_plan.md`）记录切片清单、待测接缝与已排除路径，允许随开发分支逐轮提交；
    - **合入 `main` 前必须将最终有效契约与取舍消化入 `spec.md` 或 `docs/adr/` 并删除 `_plan.md`**（`npm run docs:check` 会在 `main` 与 `chore/integrate-*` 分支上阻断任何 `_*.md` 临时文件）。
-3. **历史过程稿归档**：子功能一旦建立 `docs/spec.md`，`npm run docs:check` 会将该功能 `docs/` 下所有非 `archive/`、非 `_*.md` 文档纳入活跃契约链接强校验；因此首次建档时必须同步将过期的早期原型或按轮次记账的旧文档移入 `features/<id>/docs/archive/`，并在文件前 20 行内标注 `Status: Historical`（主干与集成分支同时阻断仍处于 `status: draft` 的未定稿 `spec.md`）。
+3. **历史过程稿归档**：`npm run docs:check` 强制要求每个子功能都维护 `docs/spec.md`，并将功能 `docs/` 下所有非 `archive/`、非 `_*.md` 文档纳入活跃契约链接强校验；因此过期的早期原型或按轮次记账的旧文档必须移入 `features/<id>/docs/archive/`，并在文件前 20 行内标注 `Status: Historical`（主干与集成分支同时阻断仍处于 `status: draft` 的未定稿 `spec.md`）。
 
 ## 参考规范
 

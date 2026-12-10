@@ -57,7 +57,21 @@ test("repository baseline ADRs, skills, UPSTREAM ledger and links pass docs-chec
   const result = await checkDocs(projectRoot);
   assert.ok(result.adrCount >= 5);
   assert.ok(result.featureCount >= 13);
+  assert.equal(result.specCount, result.featureCount);
   assert.deepEqual(result.warnings, []);
+});
+
+test("docs-check requires docs/spec.md for every feature", async (t) => {
+  const root = await docsFixture(t);
+  await createFeature(root, sampleMeta("alpha"), "client", false);
+  const docsDir = path.join(root, "features", "alpha", "docs");
+  const specPath = path.join(docsDir, "spec.md");
+
+  await rm(specPath);
+  await assert.rejects(checkDocs(root), /features\/alpha\/docs\/spec\.md is required for every feature/);
+
+  await rm(docsDir, { recursive: true, force: true });
+  await assert.rejects(checkDocs(root), /features\/alpha\/docs\/spec\.md is required for every feature/);
 });
 
 test("scaffolded features generate valid docs/spec.md across runtimes and options", async (t) => {

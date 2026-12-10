@@ -4,10 +4,10 @@
 
 ## 开始之前
 
-1. 先读 [README](README.md)、[架构](docs/architecture.md) 和 [架构决策索引](docs/adr/README.md)；修改具体子功能前必读其 `features/<id>/docs/spec.md`（若已建档）。
+1. 先读 [README](README.md)、[架构](docs/architecture.md) 和 [架构决策索引](docs/adr/README.md)；修改具体子功能前必读其 `features/<id>/docs/spec.md`（所有子功能均须维护，受 `npm run docs:check` 全覆盖强校验）。
 2. 新增或修改子功能时读 [子功能规范](docs/features.md) 和 `.agents/skills/zeonest-feature/SKILL.md`。
 3. 修改壳、`kit/client` 或构建/校验工具时读 `.agents/skills/zeonest-shell/SKILL.md`。
-4. **上游契约与疑难排障门禁**：新增/重构子功能、变更配置/状态/RPC 契约（L1）或修改壳/工具链/升级 SDK（L2）时，编码前必须加载 `.agents/skills/zeonest-spec/SKILL.md` 完成设计树拷问并落盘/更新 `features/<id>/docs/spec.md`（存量无 `spec.md` 功能遇 L1 改动执行触碰即建档）或 `docs/adr/`；L0 微改免拷问但须先核对既有不变量。排查棘手 Bug、竞态、性能退化或做存量模块深化体检时加载 `.agents/skills/zeonest-diagnose/SKILL.md`。
+4. **上游契约与疑难排障门禁**：新增/重构子功能、变更配置/状态/RPC 契约（L1）或修改壳/工具链/升级 SDK（L2）时，编码前必须加载 `.agents/skills/zeonest-spec/SKILL.md` 完成设计树拷问并新建或更新 `features/<id>/docs/spec.md` 或 `docs/adr/`；L0 微改免拷问但须先核对既有不变量。排查棘手 Bug、竞态、性能退化或做存量模块深化体检时加载 `.agents/skills/zeonest-diagnose/SKILL.md`。
 5. Paseo API 以本仓库锁定的 `@getpaseo/plugin@0.20.0` 类型和对应宿主版本为准。在线文档可能比已发布 SDK 更新；使用新 API 必须同步更新依赖、manifest 最低版本和验证记录。
 6. **代码探索与依赖分析**：从阅读文档转入探索源码、定位符号/调用链、排查引用或评估改动影响面之前，若当前上下文提供 CodeGraph 相关技能或工具，**应先使用它们而不是直接大范围 `grep` 或逐文件通读**；若当前工作目录尚无本地索引（如非 Paseo 创建的 worktree 或初始化未完成），应主动自行初始化（保持受版本控制的 `.codegraph/.gitignore` 不变，不提交本地索引数据）。仅在当前上下文无相关设施、工具不可用，或已定位到待编辑文件需要核对完整实现时，再直接读取源码文件。
 
