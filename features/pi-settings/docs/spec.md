@@ -38,7 +38,7 @@ updated: 2026-12-10
 
 - **`client/index.ts`（受壳开关控制）**：注册主屏幕 `pi-settings-page`、侧边栏顶部项 `pi-settings-sidebar`（收口于壳折叠卷轴区）及全局命令 `pi-settings-open`。
 - **`client/settings.tsx`（始终可用）**：导出原生配置页 `pi-settings-settings`，复用 `kit/client`（`useDraftSettings` + `SettingsStateGate` + `SettingsActionBar`）管理宿主偏好，仅调用 `readPreferences` 获取默认目录提示。
-- **`server/settings.ts`（无 `server/index.ts` 与 `server/rpc.ts`）**：在壳读取开关前同步调用 `registerSettings(piHostPreferences)` 并声明全部 22 个 RPC（含历史保留的 `zeonest.pi-settings.subscriptions`）。`PiSettingsService` 采用闭包惰性单例，首次 RPC 调用前零磁盘 IO、零定时器与子进程；插件 teardown 时置 `closed = true` 并调用 `service.dispose()` 清理 `60s` 过期计划定时器与在途订阅 worker。*（现行边界：服务端未校验子功能 `enabled` 开关，关闭态下 22 个 RPC 仍可响应，仅关闭客户端主入口。）*
+- **`server/settings.ts`（无 `server/index.ts` 与 `server/rpc.ts`）**：在壳读取开关前同步调用 `registerSettings(piHostPreferences)` 并声明全部 22 个 RPC（含历史保留的 `zeonest.pi-settings.subscriptions`）。`PiSettingsService` 采用闭包惰性单例，首次 RPC 调用前零磁盘 IO、零定时器与子进程；插件 teardown 时置 `closed = true` 并调用 `service.dispose()` 清理 `60s` 过期计划定时器与在途订阅 worker。*（现行边界与已确认收敛方向：服务端目前未校验子功能 `enabled` 开关，关闭态下 22 个 RPC 仍可响应；已确认后续 L1 收敛时仅将 `readPreferences` 留在 `server/settings.ts`，把主页面专属的 20 个业务 RPC 按 ADR-0002 拆入 `server/rpc.ts` + `server/index.ts` 增加未启用拒绝守卫，并清理前端零引用的 `subscriptions` RPC。）*
 
 ### 状态与持久化矩阵
 
@@ -85,5 +85,5 @@ updated: 2026-12-10
 | 2026-11-16 | 采用 `jsonc-parser` 局部文本补丁 + 基于字节 SHA-256 的 `prepare → commit` 二阶段同目录原子写入与逆序回滚 | 否决 `JSON.parse` 后全量序列化覆写或用 `mtime` 判重：全量覆写会抹除用户 JSONC 注释与未知字段，`mtime` 在毫秒级并发写下易漏判冲突 | 无（核心数据安全底线） |
 | 2026-11-20 | 用独立 Node IPC 子进程按需加载宿主 Pi SDK `ModelRuntime` 托管 `auth.json`，而对 `models.json` / `mcp.json` 保持原文回传 + 前端遮罩 | 否决将 Pi SDK 打包进插件 bundle（体积大且易与宿主本地 Pi 版本及 OAuth 协议脱节）；否决对 `models.json` / `mcp.json` 服务端占位符脱敏（会阻断原始 JSON 编辑与 `${ENV_VAR}` 校对并诱发占位符误写回磁盘） | 待 Pi CLI 提供官方无副作用 JSON 凭据子命令后重评 worker |
 | 2026-12-04 | 将宿主路径与 diff 开关迁入 Paseo 原生 `defineSettings("zeonest-pi-settings")`，磁盘 `<agentDir>/zeonest-pi-settings.json` 仅按需存 `packageBackups` | 否决把插件偏好全写进 `~/.pi/agent/`：会导致日常宿主与独立预览宿主互相污染目录覆盖设置，且仅浏览即在用户目录残留文件 | 无 |
-| 2026-12-04 | 全部 22 个 RPC 留在 `server/settings.ts` 同步注册并惰性实例化 `PiSettingsService`（保留旧 `subscriptions` RPC） | 否决启动即扫描磁盘（避免未打开功能时的后台 IO）；主页面专属的 20 个业务 RPC 未按 ADR-0002 拆入 `server/rpc.ts` 加启用守卫属首版“纯配置服务”演进遗留 | 下次变更本功能服务端契约（L1）时，评估将非偏好页 RPC 迁入 `server/rpc.ts` 并清理未引用的 `subscriptions` RPC |
+| 2026-12-04 | 全部 22 个 RPC 留在 `server/settings.ts` 同步注册并惰性实例化 `PiSettingsService`（保留旧 `subscriptions` RPC） | 否决启动即扫描磁盘（避免未打开功能时的后台 IO）；主页面专属的 20 个业务 RPC 未按 ADR-0002 拆入 `server/rpc.ts` 加启用守卫属首版“纯配置服务”演进遗留 | 已于 2026-12-10 拍板确认排期 L1 收敛：将主页面 20 个业务 RPC 拆入 `server/rpc.ts` + `server/index.ts` 增加未启用拒绝守卫，并移除未引用的 `subscriptions` RPC |
 | 2026-12-05 | 用静态映射表 + 固定尺寸 `ProviderBadgeIcon` 桥接 Paseo 原生 `ProviderIcon` | 否决拉取远程 favicon 或裸用 `ProviderIcon`：远程图标有隐私与离线空白问题，未知供应商缺少固定尺寸回退会导致宽窄屏对齐塌陷 | Paseo SDK 扩充内置 `ProviderIcon` 目录时同步增补映射 |

@@ -79,3 +79,4 @@ updated: 2026-12-10
 | 2026-12-09 | Web 端三处分隔条采用 Pointer Capture + rAF 直驱 DOM 样式，松手同步状态并 `320ms` 防抖写 `tab.setState` | 否决 `onPointerMove` 逐帧 `setState`：拖动中高频触发三栏大列表与 Diff 整树重渲染会导致明显掉帧 | 无 |
 | 2026-12-09 | 侧边栏独立页通过宿主端 `screen-state.json` 记忆目录，与工作区面板共用同一套 `GitTargetScope` RPC | 否决仅支持已登记 Paseo 工作区或用前端 `localStorage` 存路径：非项目临时仓库需直接打开，且前端存储无法在服务端做 `O_NOFOLLOW` 与真实目录核验 | 若后续需要跨入口同步分栏宽度与 Diff 视图偏好，再评估为独立页补宿主侧布局记忆 |
 | 2026-12-09 | 通过 `-c core.hooksPath=<NUL\|/dev/null>`（兼容时叠加 `--no-verify`）实现跨命令跳过客户端 Hook | 否决仅传 `--no-verify`：`pull`、`checkout`、`rebase`、`cherry-pick`、`revert` 等子命令不支持 `--no-verify` 参数但仍会触发客户端钩子 | 无 |
+| 2026-12-10 | 保持服务端无跨请求写互斥队列，工作区路径维持词法边界 + `--` 分隔与 `git apply` 原生工作树校验 | 否决新增服务端 `repoRoot` 写锁队列与额外未跟踪软链 `O_NOFOLLOW` / 补丁头二次解析加固：只读已启用 `GIT_OPTIONAL_LOCKS=0`，并发写直接依托单面板 `busy` 锁与 Git 原生 `.git/index.lock` 快速失败更轻量透明；工作台以信任本地仓库为前提，不叠加冗余沙箱层 | 无（已拍板定案） |

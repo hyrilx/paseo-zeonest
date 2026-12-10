@@ -41,7 +41,7 @@ updated: 2026-12-10
 | --- | --- | --- | --- |
 | `server/settings.ts` | `registerSettings(preferences)`、`serviceStatus`、`serviceStatusSubscription`、`serviceControl` + 唯一 `ManagedService` | 状态查询与实时订阅始终可用；`serviceControl` 仅放行 `stop`（特判跳过 `readPreferences()`），拒绝 `start` / `restart` / `rotate` | 置 `closed = true`，完结全部活跃订阅流，调用 `manager.close()`（**保留后台 `bili` 进程存活**） |
 | `server/rpc.ts` | `listDashboardWorkspaces`、`resolveDashboard`（及历史保留未调用的 `listDashboardAgents`） | 受 `activation.ts` 守卫，未启用或已停止时立即同步拒绝，零业务 IO | 置 `closed = true` 永久封闭旧句柄，重新激活后旧句柄亦不可复活 |
-| `server/index.ts` | 激活 `rpc.ts` 控制器、注册 `agent.open.before`、拉起 5 秒巡检与去重异常告警 | 功能未启用时不执行（旧 `discovery.ts` / `instances.ts` 自动发现分支在生产托管路径下恒不触发，仅保留兼容） | 卸载 hook、停止 5 秒定时器、中断在途会话解析，**绝不向 `bili` 进程发信号** |
+| `server/index.ts` | 激活 `rpc.ts` 控制器、注册 `agent.open.before`、拉起 5 秒巡检与去重异常告警 | 功能未启用时不执行（旧 `discovery.ts` / `instances.ts` 自动发现、`listDashboardAgents` 与多实例选择分支在生产托管路径下恒不触发，已确认为待排期删除的历史遗留） | 卸载 hook、停止 5 秒定时器、中断在途会话解析，**绝不向 `bili` 进程发信号** |
 
 ### 状态、锁与子进程协议
 
@@ -77,6 +77,6 @@ updated: 2026-12-10
 | --- | --- | --- | --- |
 | 2026-11-16 | 采用 `DashboardScreen` 跳板页 + 桌面端 `navigation.openBrowser`（侧边栏总览静默借用首个可用工作区挂标签）+ Web/移动端外部打开双轨方案 | 否决在独立插件页用 `DocumentFrame` 内嵌原网页：Paseo `0.19.0`～`0.20.0` 的 `DocumentFrame` 无脚本执行能力，无法运行 Bili SPA Dashboard；且桌面 `openBrowser` 强制要求归属 `workspaceId` 而侧边栏无当前工作区上下文 | 待 Paseo SDK 提供可执行脚本的受控 WebView 嵌入 API 或无工作区全局浏览器标签接口后重评 |
 | 2026-11-17 | 会话详情仅挂会话级 Command Center，严格按 `agent.persistence.sessionId` 精确换取 Bili `sessionId` | 否决注册聊天输入框胶囊（避免常驻侵占输入区）及否决 `fallback=latest` 或按目录/标题猜测会话（并行会话下极易串台打开错误对话） | 无 |
-| 2026-11-20 | 收口为单宿主固定端口独占托管、跨插件重载保活且 `agent.open.before` 严格 Fail-Closed（旧自动发现栈仅保留兼容） | 否决插件 cleanup 自动杀 `bili`（任一子功能启停重载都会打断所有活跃 Pi 会话）；否决失败退回 inline 或扫描历史端口（会导致多会话实例分裂或误连外部进程） | 若未来确需接入远程非托管实例再显式开放模式切换，否则可在 L1 清理时移除不可达的 `discovery.ts` 遗留层 |
+| 2026-11-20 | 收口为单宿主固定端口独占托管、跨插件重载保活且 `agent.open.before` 严格 Fail-Closed（旧自动发现栈仅保留兼容） | 否决插件 cleanup 自动杀 `bili`（任一子功能启停重载都会打断所有活跃 Pi 会话）；否决失败退回 inline 或扫描历史端口（会导致多会话实例分裂或误连外部进程） | 已于 2026-12-10 拍板确认自动发现与多实例选择栈（`discovery.ts`、`instances.ts` 自动分支、`listDashboardAgents` 及前端多实例选择器）属可排期删除的历史遗留 |
 | 2026-11-20 | HTTP 三元组核验进程归属、停止仅发 `SIGTERM` 等 6 秒不升级 `SIGKILL`，且 `win32` 原生宿主显式拒绝启动 | 否决仅按 PID/端口杀进程或容忍 Windows `.cmd` 包装器子进程 PID 偏离：OS PID 复用或包装器脱节下发 `SIGKILL` 有误杀无关进程的高危风险 | 待 Windows 下能建立无包装器直连 PID 与 HTTP 身份的可靠归属证明后重评 |
 | 2026-12-05 | 将状态流 `defineSubscription` 与 `stop` 逃生控制置于 `server/settings.ts`，与 `server/rpc.ts` 业务门禁分离，并接入 60 秒去重异常通知 | 否决客户端 3 秒轮询（空闲开销且后台崩溃无感知）；否决将服务控制全部封进受开关阻断的 `server/rpc.ts`（会导致关闭功能后无法从界面停止已留存的后台守护进程） | 无 |

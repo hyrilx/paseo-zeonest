@@ -11,7 +11,7 @@ updated: 2026-12-10
 
 ### 核心术语
 
-- **构建作用域（`WorkbenchScope`）**：请求入参 `{ workspaceId?: string; directory?: string }`，服务端统一解析为 `{ id, root }`。工作区面板主键为 `<workspaceId>`，侧边栏独立页目录模式主键为 `"dir:" + sha256(realpath)`（`directory` 优先于 `workspaceId`）。
+- **构建作用域（`WorkbenchScope`）**：请求入参 `{ workspaceId?: string; directory?: string }`，服务端统一解析为 `{ id, root }`。现行实现中工作区面板主键为 `<workspaceId>`，侧边栏独立页目录模式主键为 `"dir:" + sha256(realpath)`（`directory` 优先于 `workspaceId`，导致同一物理目录在双入口下运行历史/预设/产物分库而物理 `root` 写锁共享；已拍板确认后续 L1 任务按规范化项目路径统一归并存储主键）。
 - **目标与双阶发现（`Target`）**：由 8 类适配器（`android`、`gradle`、`cargo`、`cmake`、`tauri`、`npm`、`pnpm`、`xcode`）、工作区内相对路径 `project` 与目标名 `name` 唯一标识（`JSON.stringify([adapter, project, name])`）。
   - **只读静态发现**：零子进程扫描，直接产出 `android`、`cargo`、`tauri`、`npm`、`pnpm` 可执行目标，以及 `gradle`、`cmake`、`xcode` 的 `operation: "probe"` 探测入口。
   - **显式主动准备**：由用户触发 Gradle Sync（`tasks --all`）、CMake Configure（写入 File API query）或 Xcode Scheme 枚举（`xcodebuild -list -json`）。
@@ -89,4 +89,4 @@ updated: 2026-12-10
 | 2026-12-05 | 升级原生 `defineSubscription` / `useSubscription` 35ms 微批流式推送 + 终态通知（保留 `list`/`detail` RPC 兼容） | 否决早期客户端定时轮询 `list`/`detail`：空闲期产生持续 RPC 开销，高频编译日志延迟高且无后台完成提醒 | 下次 L1 协议清理时评估移除客户端已不再调用的 `list`/`detail` 一元 RPC |
 | 2026-12-06 | Android 静态语法解析即时就绪 + `GradleCache` v3（持久保留、变更标 `stale`）+ 实体副本 `ArtifactStore` + 多版本管理器真实二进制直连 | 否决每次打开必先跑冷 Gradle Sync、构建一次即销毁探测缓存、仅原地引用构建目录（`Clean` 后基线包丢失）及强绑定 `mise` shim（非 `mise` 环境不可用且 shim 会隐式联网下载） | 后续可评估将仍寄生在 40 条运行历史中的 Xcode Scheme 探测迁入独立持久缓存并清理 `entrySchema.consumed` 遗留字段 |
 | 2026-12-08 | 采用 Paseo `0.20.0` 面板与 Screen 原生 `params` schema（`{ directory?, runId? }`）及 `tab.setTitle` | 否决 `0.19.0` 时期的客户端内存 `focus-store.ts` 路由表：模块级内存单例在多窗口或面板延迟挂载时易丢焦点且与宿主路由生命周期脱节 | 无 |
-| 2026-12-09 | Web 端双分隔条采用 Pointer Capture + rAF 直写 DOM 样式（`320ms` 防抖写 `tab.setState`），配合大列表/大日志渐进渲染与工作区/目录双入口 | 否决拖动期逐帧 `setState` 与全量日志挂载（百目标/千行日志下严重掉帧）；双入口分别以 `<workspaceId>` 与 `dir:<sha256(realpath)>` 隔离状态记录并共享物理 `root` 写锁防并发写冲突 | 若后续需在同一物理目录的工作区面板与侧边栏页间共享历史/产物，再评估按 `realpath` 归并存储主键 |
+| 2026-12-09 | Web 端双分隔条采用 Pointer Capture + rAF 直写 DOM 样式（`320ms` 防抖写 `tab.setState`），配合大列表/大日志渐进渲染与工作区/目录双入口 | 否决拖动期逐帧 `setState` 与全量日志挂载（百目标/千行日志下严重掉帧）；双入口现行分别以 `<workspaceId>` 与 `dir:<sha256(realpath)>` 隔离状态记录并共享物理 `root` 写锁防并发写冲突 | 已于 2026-12-10 拍板确认双入口同目录分库不符合预期，排期在后续 L1 任务中按规范化项目路径（`realpath`）统一归并运行历史、保存预设与产物归档主键 |
