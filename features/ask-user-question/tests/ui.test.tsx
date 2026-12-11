@@ -135,39 +135,57 @@ test("wide/compact layouts use only supplied theme colors including error state"
     input.layout.compact = compact;
     if (compact) input.theme = { colors: Object.fromEntries(Object.keys(theme.colors).map((key, index) => [key, `color-${index}`])) as unknown as typeof theme.colors };
     const root = await mount(t, input);
-    assert.equal(button(root, "问答选项回顾").props.style.minHeight, 32);
+    assert.equal(button(root, "问答选项回顾").props.style.minHeight, 30);
+    assert.equal(find(root, "Icon")[0]!.props.color, input.theme.colors.statusDanger);
     await press(root, "问答选项回顾");
-    assert.equal(find(root, "View", (node) => node.props.testID === "questionnaire-details")[0]!.props.style.paddingLeft, compact ? 10 : 14);
+    const details = find(root, "View", (node) => node.props.testID === "questionnaire-details")[0]!;
+    assert.equal(details.props.style.paddingHorizontal, compact ? 10 : 12);
+    assert.equal(details.props.style.borderTopWidth, 1);
+    assert.equal(details.props.style.borderTopColor, input.theme.colors.border);
     await press(root, "问题 1 选项 1 预览");
-    const palette = new Set(Object.values(input.theme.colors));
+    const palette = new Set([...Object.values(input.theme.colors), "transparent"]);
     for (const node of find(root, "Text")) {
       assert.ok(palette.has(node.props.style.color), `un-themed text: ${JSON.stringify(node.props.children)}`);
     }
     for (const node of find(root, "View")) {
-      for (const property of ["borderColor", "backgroundColor"]) {
+      for (const property of ["borderColor", "borderTopColor", "backgroundColor"]) {
         if (node.props.style?.[property]) assert.ok(palette.has(node.props.style[property]));
       }
     }
   }
 });
 
-test("tool row is borderless when folded and gives native-like hover and press feedback", async (t) => {
+test("tool row aligns with native tool-call-badge box model and expands inside unified rounded border", async (t) => {
   const root = await mount(t);
-  const card = find(root, "View", (node) => node.props.testID === "questionnaire")[0]!;
-  assert.equal(card.props.style.borderWidth, undefined);
-  assert.equal(card.props.style.backgroundColor, undefined);
-  assert.equal(button(root, "问答选项回顾").props.style.backgroundColor, undefined);
+  const outer = find(root, "View", (node) => node.props.testID === "questionnaire")[0]!;
+  const card = find(root, "View", (node) => node.props.testID === "questionnaire-card")[0]!;
+  assert.equal(outer.props.style.marginHorizontal, -13);
+  assert.equal(outer.props.style.paddingBottom, undefined);
+  assert.equal(card.props.style.borderRadius, 8);
+  assert.equal(card.props.style.borderWidth, 1);
+  assert.equal(card.props.style.borderColor, "transparent");
+  assert.equal(card.props.style.overflow, "hidden");
+  assert.equal(button(root, "问答选项回顾").props.style.backgroundColor, "transparent");
   assert.equal(find(root, "Icon")[0]!.props.name, "MessageCircleQuestion");
+  assert.equal(find(root, "Icon")[0]!.props.size, 12);
   await act(async () => button(root, "问答选项回顾").props.onHoverIn());
   assert.equal(find(root, "Icon")[0]!.props.name, "ChevronRight");
   assert.equal(button(root, "问答选项回顾").props.style.backgroundColor, theme.colors.surface1);
+  assert.equal(find(root, "View", (node) => node.props.testID === "questionnaire-card")[0]!.props.style.borderColor, "transparent");
   await act(async () => button(root, "问答选项回顾").props.onPressIn());
   assert.equal(button(root, "问答选项回顾").props.style.opacity, 0.9);
   await act(async () => button(root, "问答选项回顾").props.onHoverOut());
   assert.equal(button(root, "问答选项回顾").props.style.opacity, 1);
-  assert.equal(button(root, "问答选项回顾").props.style.backgroundColor, undefined);
+  assert.equal(button(root, "问答选项回顾").props.style.backgroundColor, "transparent");
   await press(root, "问答选项回顾");
   assert.equal(find(root, "Icon")[0]!.props.name, "ChevronDown");
+  assert.equal(find(root, "View", (node) => node.props.testID === "questionnaire-card")[0]!.props.style.borderColor, theme.colors.border);
+  assert.equal(button(root, "问答选项回顾").props.style.backgroundColor, theme.colors.surface1);
+  const details = find(root, "View", (node) => node.props.testID === "questionnaire-details")[0]!;
+  assert.equal(details.props.style.borderTopWidth, 1);
+  assert.equal(details.props.style.borderTopColor, theme.colors.border);
+  assert.equal(details.props.style.borderLeftWidth, undefined);
+  assert.equal(details.props.style.backgroundColor, undefined);
   assert.equal(find(root, "Icon", (node) => node.props.name === "Check").length, 3);
   for (const option of find(root, "View", (node) => /^option-/.test(node.props.testID ?? ""))) {
     assert.equal(option.props.style.borderWidth, undefined);
@@ -188,7 +206,7 @@ test("light and dark themes preserve hierarchy and touch target sizing on compac
     for (const platform of ["web", "ios", "android"] as const) {
       const input = props(); input.theme = palette; input.layout = { compact: true, platform };
       const root = await mount(t, input);
-      assert.equal(button(root, "问答选项回顾").props.style.minHeight, platform === "web" ? 32 : 44);
+      assert.equal(button(root, "问答选项回顾").props.style.minHeight, platform === "web" ? 30 : 44);
       await press(root, "问答选项回顾");
       await press(root, "问题 1 选项 1 预览");
       assert.equal(button(root, "问题 1 选项 1 预览").props.style.minHeight, platform === "web" ? undefined : 44);
