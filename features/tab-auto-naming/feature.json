@@ -1,0 +1,11 @@
+{
+  "id": "tab-auto-naming",
+  "name": "Tab 自动命名",
+  "description": "根据对话内容自动为会话 Tab 命名，支持宿主模型与自定义 API 双引擎，可配置时机、字数与附加提示词。",
+  "version": "0.1.0",
+  "tags": [
+    "效率工具",
+    "通用"
+  ],
+  "author": "hyrilx"
+}

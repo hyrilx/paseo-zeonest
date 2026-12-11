@@ -8,7 +8,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 
 <!-- zeonest:features:start -->
 
-当前包含 **14** 个子功能，默认均关闭；点击名称查看使用说明。
+当前包含 **15** 个子功能，默认均关闭；点击名称查看使用说明。
 
 | 名称 / ID | 描述 | 版本 | 标签 | 作者 |
 | --- | --- | --- | --- | --- |
@@ -26,6 +26,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 | [Pi 状态桥接](features/pi-status-bridge/README.md)<br><code>pi-status-bridge</code> | 将 Pi 插件在会话中发布的状态汇总到输入框上方胶囊，支持查看全文、单条常驻固定及调用映射的展开命令。 | 0.3.0 | <code>对话展示</code> <code>Pi</code> <code>输入框胶囊</code> | hyrilx |
 | [Prompt 管理器](features/prompt-manager/README.md)<br><code>prompt-manager</code> | 在侧边栏管理带动态占位符的 Prompt 模板，通过命令中心弹窗交互式填充变量，一键插入当前对话框或复制到剪贴板。 | 0.3.0 | <code>效率工具</code> <code>通用</code> <code>侧边栏</code> | hyrilx |
 | [会话统计](features/session-stats/README.md)<br><code>session-stats</code> | 在聊天输入框上方实时显示估算输出速度胶囊，点击浮层查看会话轮次、步数、模型与工具用时、首字延迟及平均速度。 | 0.2.1 | <code>观测分析</code> <code>通用</code> <code>输入框胶囊</code> | hyrilx |
+| [Tab 自动命名](features/tab-auto-naming/README.md)<br><code>tab-auto-naming</code> | 根据对话内容自动为会话 Tab 命名，支持宿主模型与自定义 API 双引擎，可配置时机、字数与附加提示词。 | 0.1.0 | <code>效率工具</code> <code>通用</code> | hyrilx |
 
 <!-- zeonest:features:end -->
 
