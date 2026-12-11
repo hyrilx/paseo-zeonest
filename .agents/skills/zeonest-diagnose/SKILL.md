@@ -23,7 +23,7 @@ description: 在 Zeonest 仓库诊断疑难 Bug、偶发竞态、性能退化或
 
 1. **目标公开接缝上的失败测试**：`npm test -- <测试文件路径>`（最快、最确定）；
 2. **最小 CLI / Node 复现脚本或真实事件/输出快照回放**（写入系统临时目录执行，不污染仓库）；
-3. **独立预览宿主自动化复现**：按 [docs/development.md](../../../docs/development.md#真实-paseo-验收) 核对 `srv_ac1vmF5PAK5F` 后，用 `agent-browser` 或 `paseo plugin logs zeonest --home "$HOME/.paseo-zeonest-preview"` 断言精确故障症状（严禁触碰日常宿主 `~/.paseo`）；
+3. **独立预览宿主自动化复现**：加载并遵循 [独立预览宿主验收技能](../zeonest-preview/SKILL.md)，经 `npm run preview -- acquire` / `run` / `logs` 排队获取互斥租约后用 `agent-browser` 断言精确故障症状，排查结束立即 `release`（严禁触碰日常宿主 `~/.paseo`）；
 4. **偶发竞态增压环**：对非确定性 Bug，通过百次循环并发、收窄超时窗口或固定时钟/随机种子，将复现率抬升至可稳定验证的水平（如 > 50%）。
 
 **过关判据**：你已实际运行过至少一次该命令并亲眼确认它针对**用户描述的精确症状**变红（而非无关报错）。若穷尽手段仍无法构建自动反馈环，必须立即停下，向用户列出已尝试路径及所需的复现样本或环境支持，不带着空想进入下一阶段。
