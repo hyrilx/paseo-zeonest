@@ -28,6 +28,7 @@
     "docs:check": "node tools/docs-check.mjs",
     "hooks:install": "git config --local core.hooksPath .githooks",
     "bundle:check": "node tools/check-bundles.mjs",
+    "preview": "node tools/preview.mjs",
     "test": "node tools/test.mjs",
     "test:package": "node --import tsx --test tests/package.test.ts",
     "check": "npm run typecheck && npm run docs:features -- --check && npm run docs:check && npm test && npm run test:package && npm run build",

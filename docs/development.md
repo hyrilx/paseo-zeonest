@@ -26,6 +26,7 @@
 | `npm run test:package` | 单独运行干净源码准备、打包与无依赖预构建包集成测试 |
 | `npm run build` | 运行端类型/源码边界/配置页 ID 唯一性校验，输出双端 bundle，检查原生入口图与 external（不修改 README） |
 | `npm run bundle:check` | 仅检查已构建的产物 |
+| `npm run preview -- --help` | 独立预览宿主互斥排队调度、宿主身份核对、部署、日志与单命令包裹 |
 | `npm run check` | 全量校验：`typecheck` + `docs:features -- --check` + `docs:check` + `test` + `test:package` + `build` |
 | `npm pack --dry-run --ignore-scripts` | 已构建后审查包内容，不发布 |
 
@@ -73,15 +74,15 @@ Paseo 0.20.0 支持 manifest `build` 的 argv 数组，准备命令与目录归�
 
 ## 自动化覆盖
 
-根 `tests/` 承载壳（`shell.test.ts`、`ui.test.ts`、`reload.test.ts`）、配置积木（`kit.test.ts`）、工具与边界（`tooling.test.ts`、`readme.test.ts`）以及干净源码准备与预构建包集成测试（`package.test.ts`）；功能自有测试放在 `features/<id>/tests/`。
+根 `tests/` 承载壳（`shell.test.ts`、`ui.test.ts`、`reload.test.ts`）、配置积木（`kit.test.ts`）、工具与边界（`tooling.test.ts`、`readme.test.ts`、`docs-check.test.ts`、`preview.test.ts`）以及干净源码准备与预构建包集成测试（`package.test.ts`）；功能自有测试放在 `features/<id>/tests/`。
 
-覆盖默认关闭、未知 ID、待生效状态与撤销、固定服务端快照、客户端重试与单功能启动错误隔离、透明 `openSettings` 子配置直达、原生 `Modal` 浮层侧边栏折叠卷轴区与实时排序/常驻、两端异步关闭、清理顺序/幂等与失败、配置积木草稿/校验/冲突/恢复默认/重新读取，以及空功能集、脚手架（含 `--settings` / `--rpc`）、元信息/README/配置 ID 冲突、分端类型隔离、源码边界与打包集成测试。
+覆盖默认关闭、未知 ID、待生效状态与撤销、固定服务端快照、客户端重试与单功能启动错误隔离、透明 `openSettings` 子配置直达、原生 `Modal` 浮层侧边栏折叠卷轴区与实时排序/常驻、两端异步关闭、清理顺序/幂等与失败、配置积木草稿/校验/冲突/恢复默认/重新读取，以及空功能集、脚手架（含 `--settings` / `--rpc`）、元信息/README/配置 ID 冲突、分端类型隔离、源码边界、打包集成测试与多 Agent 独立预览宿主互斥租约/FIFO 队列轮转。
 
 ## 真实 Paseo 验收
 
-> 本文节为 Zeonest 仓库内端到端与视觉验收的**唯一权威参考**；`.agents/skills/zeonest-shell` 与 `.agents/skills/zeonest-feature` 统一遵循此处定义。
+> 本文节为 Zeonest 仓库内端到端与视觉验收的**唯一权威参考**；独立验收技能见 [.agents/skills/zeonest-preview/SKILL.md](../.agents/skills/zeonest-preview/SKILL.md)（`zeonest-shell`、`zeonest-feature`、`zeonest-git`、`zeonest-diagnose` 统一委托该技能执行）。架构决策见 [ADR-0006](adr/0006-preview-host-mutex-fifo-queue.md)。
 
-### 独立预览宿主（已获长期授权）
+### 独立预览宿主与多 Agent 互斥队列（已获长期授权）
 
 worktree 开发模式下，已获长期授权在独立预览宿主上更新 `zeonest` 并在浏览器内完成端到端测试与视觉验收，无需合入 `main`、推送远端或触碰日常宿主：
 
@@ -89,23 +90,49 @@ worktree 开发模式下，已获长期授权在独立预览宿主上更新 `zeo
 - 监听地址与 Web UI：`http://127.0.0.1:6799`（Zeonest 设置页：`http://127.0.0.1:6799/settings/hosts/srv_ac1vmF5PAK5F/plugins/zeonest`）
 - 预期 `serverId`：`srv_ac1vmF5PAK5F`
 - 插件来源：本地 Git 仓库 `git:file:///Users/hyrilx/02-dev/paseo-zeonest`（Paseo 按 `--ref` 检出到预览宿主自身目录并独立构建，不绑定任务 worktree 路径）
+- 互斥队列状态目录：`~/.paseo-zeonest-preview/zeonest-preview-queue/`（跨全部 worktree 共享，由 [tools/preview.mjs](../tools/preview.mjs) 以 POSIX 原子目录锁维护）
 
-每轮在任务 worktree 本地提交后，先清理环境并核对宿主身份，再按完整 SHA 更新并检查运行态：
+为避免多个并行 Agent 同时更新预览宿主或在同一页面互相踩踏，**所有预览宿主更新、验收与诊断必须统一经由 `npm run preview` 完成，禁止绕过队列直接执行裸 `paseo plugin update --home ~/.paseo-zeonest-preview`**。工具自动剥离继承的 `PASEO_HOME`/`PASEO_HOST`、拒绝日常宿主 `~/.paseo`、核对 `serverId` 与本地 Git 来源，并按 `PASEO_AGENT_ID` / `PI_SESSION_ID` / worktree 路径稳定识别当前调用方身份。
+
+#### 多轮交互验收（推荐）
+
+每轮在任务 worktree 完成本地提交后执行：
 
 ```bash
-unset PASEO_HOME PASEO_HOST
-preview="$HOME/.paseo-zeonest-preview"
-ref="$(git rev-parse HEAD)"
-test "$(paseo daemon status --home "$preview" --json | jq -r .serverId)" = srv_ac1vmF5PAK5F
-paseo plugin update zeonest --ref "$ref" --home "$preview" --json
-paseo plugin ls zeonest --home "$preview" --json
+# 1. 排队获取互斥租约并核对 serverId 后部署当前 HEAD（或附加 --ref <完整SHA>）
+npm run preview -- acquire --deploy
+
+# 2. 持锁期间可跨多轮打开 http://127.0.0.1:6799 进行浏览器与像素验收：
+#    - 同轮修复并重新提交后原地重部署（自动续期）
+npm run preview -- deploy
+#    - 长时间验收按需续期（默认租期 600s；deploy/ls/logs 也会自动续期）
+npm run preview -- renew
+#    - 查看运行态、日志或当前排队情况
+npm run preview -- ls
+npm run preview -- logs
+npm run preview -- status
+
+# 3. 验收完成（或中途遇阻放弃）后必须立即释放，秒级轮转给下一位排队 Agent：
+npm run preview -- release
 ```
 
-确认输出中 `status == "running"` 且 `installation.currentRevision == "$ref"` 后，在浏览器打开预览宿主页面完成验收；对照基线或回退时再次执行 `--ref <目标SHA> --home "$preview"` 即可。排查问题查看 `paseo plugin logs zeonest --home "$preview"`。
+#### 单命令原子包裹验收
+
+适用于脚本化端到端复现或自动断言（自动排队拿锁 → 后台心跳续期 → 可选部署 → 执行命令 → 无论成败自动释放）：
+
+```bash
+npm run preview -- run --deploy -- <自动化验证命令及参数...>
+```
+
+#### 自发队列轮转规则
+
+- **遇到占用时自动排队**：若其他 Agent 正持有租约，`acquire` 会自动进入 FIFO 队列阻塞等待（默认 180s）并向 stderr 打印当前队位与持锁者剩余租期。
+- **退出码 `75` 原位续排**：若单次命令达到 `--wait-timeout` 或因工具超时收到 `SIGTERM`，CLI 会将你的队位转入宽限态（默认保留 120s）并返回退出码 `75`（`status: "queued"`）。此时**不要强抢、不要改用 `--force`**，直接重新执行同一条 `npm run preview -- acquire --deploy` 命令即可原位继续等待，直到前序 Agent 释放或租期到期自动接棒。
+- **防死锁与交接窗口**：若前序 Agent 异常中断未释放，租约到期（默认 600s）自动回收；若锁已空闲而队首仍处于宽限态未回来认领，超过交接窗口（默认 30s）后自动跳过并轮转给下一位。排队中途放弃请运行 `npm run preview -- cancel`；`release --force` 仅限维护者确认持锁者已失联时的破窗恢复。
 
 ### 安全边界
 
-- 预览宿主未运行、`serverId` 或监听地址不匹配、或 `zeonest` 未按本地 Git 源安装时，**立即停止并报告阻塞**，不得回退到日常宿主。
+- 预览宿主未运行、`serverId` 或监听地址不匹配、或 `zeonest` 未按本地 Git 源安装时，`npm run preview` 会立即报错终止，**必须停止并报告阻塞**，不得回退到日常宿主；若已持有租约须及时执行 `npm run preview -- release`。
 - 预览宿主只隔离 Paseo 会话与插件设置，不隔离同一操作系统用户的文件系统；验收涉及文件、Pi 配置或外部状态读写时，必须使用独立临时目录和样例数据，不得改动用户日常数据。
 - 日常宿主（`~/.paseo`）不在上述许可范围内，未经额外授权不得安装、更新、启用或重载插件；不修改任何 daemon 的 `pluginsEnabled`，不启动或重启 daemon。
 
