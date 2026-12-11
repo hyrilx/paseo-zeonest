@@ -11,74 +11,82 @@ updated: 2026-12-10
 
 ### 核心术语
 
-- **双扩展问答模型**：统一在时间线折叠行回顾两类上游 Pi 问答扩展的已完成记录，原始解析互不串线：
-  - **`rpiv`（`npm:@juicesharp/rpiv-ask-user-question`，参照 `2.13.9`，工具名 `ask_user_question`）**：支持直读完整 `detail.type === "unknown"` 记录，以及当宿主适配器压缩为 `detail.type === "plain_text" && detail.label === "Questions"` 摘要时，在首次展开经只读服务端 RPC 从当前 Pi JSONL 会话恢复完整选项与答案。
-  - **`pi-goal-x`（`npm:pi-goal-x`，参照 `0.34.1`，工具名 `goal_question` / `goal_questionnaire`）**：纯客户端读取 `detail.type === "unknown"` 参数与 v3 文本结果并按完整回显前缀配对，**绝不读取会话文件**。
-- **防误标答案语义（`option` / `multi` / `custom` / `unspecified`）**：仅在明确确认用户点选了唯一选项时标记「已选」勾号；`rpiv` 的 `kind === "custom"`、`pi-goal-x` 允许自由输入（`allow_custom !== false`）且文本与选项同名、或同题存在多个同名选项（`matches > 1`）时，只显示答案文字、绝不猜测「已选」。
-- **当前有效分支追踪（Leaf-to-Root Branch Trace）**：服务端恢复 Pi JSONL 时从文件末尾节点沿 `parentId` 回溯到根（判环、禁断链），确保只匹配当前有效对话分支，绝不借用切换会话或被 `rewind` 丢弃的历史分支数据。
+- **双源问答归一模型（`Questionnaire`）**：将两类已完成（`status === "completed"`）的 Pi 问答扩展记录投影为统一的只读题目、候选选项与结果视图：
+  - **`rpiv` 问答（`ask_user_question`，兼容 `@juicesharp/rpiv-ask-user-question@2.13.9`）**：支持 `1～4` 道题、每题 `2～4` 个带必填 `description` 与可选 `preview` 的选项及 `header` / `multiSelect`；当宿主保留 `detail.type === "unknown"` 时客户端直接解析完整参数与 `details` 结果；当宿主内置 Pi 适配器剥离选项参数、仅保留 `plain_text`（`label === "Questions"`）摘要时，先投影为轻量查找句柄（`Lookup`），待首次展开时经只读 RPC 从当前 Pi 会话文件按需恢复。
+  - **`pi-goal-x` 问答（`goal_question` / `goal_questionnaire`，兼容 `pi-goal-x@0.34.1`）**：纯客户端从 `detail.type === "unknown"` 的原始参数与 `details.version === 3` 文本结果（`content[0].text`）逐题配对，零会话文件读取；先过滤空白选项再计算零基 `recommended` 推荐项，保留题目 `context` 并支持无选项的 `自由回答`。
+- **答案归属四态（`Answer["kind"]`）与同名歧义消解**：
+  - **`option` / `multi`**：明确点选单选或多选项（`multi` 可同时附带自由补充 `answer`，以 `、` 拼接），仅此类答案在候选列表中勾选高亮 `（已选）`。
+  - **`custom`**：明确自由输入（含 `rpiv` 中文本与某选项同名的自定义回答，或 `pi-goal-x` 未命中任何候选选项的回答），前缀标注 `自定义：`（`null` 或空串显示 `（空回答）`），绝不勾选同名选项。
+  - **`unspecified`**：`pi-goal-x` 结果仅含答案纯文本；当题目允许自由输入（`allow_custom !== false`）且答案与某选项同名，或存在多个同名选项（`matches > 1`）导致无法区分点选与手输时归入此态——仅显示答案原文，绝不误标 `（已选）` 或 `自定义：`。
+- **活跃分支父链回溯（Active Branch Walk）**：Pi 会话 JSONL 为记录分叉与 `rewind` 历史的追加树（每行含 `id` 与 `parentId`）；服务端恢复仅从文件末尾最新有效节点（`leaf`）沿 `parentId` 向根回溯当前有效活跃分支，自动隔离被 `rewind` 丢弃的历史分支。
 
 ### 职责范围（Scope）
 
-- 在 Paseo 时间线中以贴近原生紧凑工具行的默认折叠块，完整回顾已完成的问答题目、原始选项（含推荐标记、说明、每项独立原文 `preview` 展开）及用户答案（含单选、多选、自定义、部分回答、取消与工具错误状态）。
-- 为被宿主压缩成 `Questions` 摘要的 `rpiv` 记录提供受严格路径/分支/大小守卫的按需只读恢复能力。
+- 在聊天时间线将已完成的 `ask_user_question`、`goal_question` 与 `goal_questionnaire` 转换为默认折叠、贴合 Paseo 原生工具行风格的「问答」块。
+- 展开后按原顺序展示题干、上下文、全部候选选项、推荐/已选标记、独立可展开的 `preview` 原文（含未选中项）、每题 `notes` 与全局 `globalNote` 补充说明，以及部分提交「未回答」标注、工具内取消与错误状态。
+- 对被宿主压成 `Questions` 摘要的 `ask_user_question` 提供首次展开懒加载只读 RPC 恢复、失败自动重试 1 次、手动点击重试及原始 Q/A 文本无损兜底。
 
 ### 非目标（Non-Goals）
 
-- 不接管提问中的实时选择界面，不替换宿主标记为 `running`、`failed` 或 `canceled` 的工具记录。
-- 不安装、启用或配置上游 Pi 扩展，不改写 agent 收到的答案，不提供独立配置页（无 `client/settings.*` / `server/settings.*`）。
-- 不允许客户端指定任意文件路径，不扫描其他会话目录，不写文件、不读凭据、不连接外部网络。
-- 不修改 Paseo 宿主源码，亦不伪造原生 `tool_call` 来干预宿主的轮次折叠统计。
+- 无独立配置项（零 `defineSettings`、零配置页），不安装、启用或包装上游 Pi 扩展，不改写 Agent 收到的答案。
+- 不接管提问进行中（`running`）的选择交互界面，亦不接管宿主层标记为 `failed` 或 `canceled` 的 `tool_call` 记录。
+- 不写任何文件、不接受客户端传入文件路径、不扫描其他会话目录，且不为 `pi-goal-x` 读取任何会话文件。
+- 不修改 Paseo 宿主或伪造原生工具调用去改变宿主每轮工具调用的折叠分组统计。
 
 ## 运行端与宿主契约
 
 ### 分端入口与生命周期
 
-- **服务端两入口切分**（遵循 [ADR-0002](../../../docs/adr/0002-sync-rpc-catalog-and-startup-snapshot-isolation.md)）：
-  - `server/rpc.ts`（同步预注册）：同步注册只读 RPC `zeonest.ask-user-question.recover`；借助模块级 `stopped` 标记与 `server/activation.ts` 的单实例 `AbortController`（重复 `activate()` 抛错）在请求入口、`refresh()` 后、读盘后（含 `catch` 分支）及返回前多重校验激活代际，未启用或停用/重载后立即拒绝并阻断一切在途迟到结果。
-  - `server/index.ts`（启用后激活）：调用 `activate()` 开放恢复通道，cleanup 触发 `AbortController.abort()` 并释放激活态。
-- **客户端入口（`client/index.ts` + `client/transform.ts` + `client/goal-questionnaire.ts` + `client/questionnaire.tsx`）**：
-  - 先注册 `addTimelineRenderer`（`kind: "ask-user-question"`, `version: 1`），后注册 `addTimelineTransformer`（`id: "ask-user-question"`, `query: { itemType: "tool_call" }`），后者失败自动回滚 renderer；cleanup 幂等且 `try/finally` 逆序卸载。
-  - 阻断在途异步 IO 迟到结果由服务端 `AbortSignal` / `check()` 承担；客户端卸载后由 React 与 `@tanstack/react-query` 终止状态更新。
+- **`client/index.ts`（受壳开关控制）**：
+  - 严格按「先 `addTimelineRenderer`（`kind: "ask-user-question"`, `version: 1`, `schema: timelineSchema`）→ 后 `addTimelineTransformer`」顺序注册；若转换器注册抛错立即调用 `removeRenderer()` 原子回滚。
+  - 卸载 `cleanup()` 通过 `active` 布尔守卫保证幂等，并在 `try / finally` 中先卸载转换器、确保渲染器在任何异常下仍被释放一次。
+- **`client/transform.ts` + `shared/goal-questionnaire.ts`（同步纯内存投影）**：
+  - 转换器零异步 IO；对参数/结果 Schema 失配、题号越界或重复、强制单选未命中、回显分隔符 `\n\n---\n\n` 切分不唯一，或 `Questions` 摘要超出 `lookupSchema`（`callId` `1..2048` 字符、`summary <= 262,144` 字符）的记录一律返回 `undefined` 回退原生展示。
+- **`server/rpc.ts` + `server/index.ts` + `server/activation.ts`（同步 RPC 预注册与世代守卫）**：
+  - 遵循 [ADR-0002](../../../docs/adr/0002-sync-rpc-catalog-and-startup-snapshot-isolation.md)，`server/rpc.ts` 同步预注册只读 RPC `zeonest.ask-user-question.recover`。
+  - `server/index.ts` 在功能启用时通过 `activate()` 建立单活跃世代 `AbortController`（重复启动抛错）。
+  - RPC 处理函数在入口、`agents.ref(agentId).refresh()` 后、读盘异常分支、读盘完成后及返回前全程调用 `check()` 校验 `!stopped && !signal.aborted`，拦截未启用、已停止及重载期间的迟到调用。
 
-### 解析、只读恢复与容量契约
+### 状态、缓存与只读文件契约
 
-| 机制 / 模块 | 精确规则与边界上限 |
-| --- | --- |
-| `rpiv` 直读与摘要投影 | `questions` `1..4` 题、每题 `options` `2..4` 项；强制校验 `questions[questionIndex].question === answer.question`、无重复索引且 `unanswered` 不越界/不与已答重叠；`Questions` 摘要要求 `callId` `1..2048` 字符、`summary <= 262,144` 字符，不编造选项 |
-| `pi-goal-x` 客户端配对 | 校验 `details.version === 3`；先过滤空白选项再以过滤后 0-based 下标对齐 `recommended`（允许 `0`/`1`/`5+` 项）；精确匹配单题/问卷取消文案保留选项；按完整回显前缀 + `\n\n---\n\n` 唯一边界切分，遇边界歧义（`lastIndexOf !== end`）、空答案或 `allow_custom === false` 无匹配项时立即回退原生 |
-| 服务端路径白名单与防漂移 | 读取路径**仅**取自 `paseo.agents.ref(agentId).refresh()` 返回的 `persistence`，强制 `provider === "pi"` 且 `nativeHandle` 为 `.jsonl` 绝对路径；读盘异常捕获并返回 `null` 不泄漏路径；读完后复核 `handle.current()?.persistence` 确认 `sessionId` 与 `nativeHandle` 未漂移 |
-| JSONL 读取、分支与大小上限 | `open(path, "r")` 只读打开并校验普通文件与 `stat.size <= 32 MiB`（`33,554,432` 字节）后定长读取并 `finally` 关闭句柄；首条非空记录须为 `{ type: "session", id: sessionId }`；容忍末尾半行未写完，中间行损坏直接返回 `null`；沿 `leaf -> parentId` 仅接受当前有效分支内唯一的「先结果后参数（叶→根）」非错误配对，并核对 `nativeSummary(data) === summary` 与序列化载荷 `<= 1 MiB`（`1,048,576` 字节） |
-| 客户端按需恢复与缓存 | 收起态零 RPC；首次点击展开通过宿主 external 的 `@tanstack/react-query`（键含 `host.id`/`agentId`/`callId`/`summary`）触发恢复，`staleTime: Infinity`、`gcTime: 60_000`（60s 短暂内存缓存）、自动 `retry: 1`；失败保留原始 Q/A 摘要并提供「重试读取选项」手动 `refetch()` |
+| 载体 / 边界 | 精确契约与阈值 | 安全与容错语义 |
+| --- | --- | --- |
+| 宿主会话句柄解析（`recover`） | RPC 入参仅含 `{ agentId, callId, summary }`（`agentId` `1..2048` 字符）；路径唯一取自宿主 `agent.persistence.nativeHandle`，强制 `provider === "pi"`、绝对路径且以 `.jsonl` 结尾 | 严禁客户端传路径；读盘异常经 `check()` 后静默返回 `null` 不泄露宿主路径；读完复核 `handle.current()?.persistence` 的 `sessionId` 与 `nativeHandle` 未漂移 |
+| 会话文件与载荷硬上限（`readSession` / `parseSession`） | 只读 `open(path, "r")` + `file.stat().isFile()` 普通文件校验；会话文件硬上限 **`32 MiB`**（`33,554,432` 字节，按 `stat.size` 定长 `Buffer` 读取防并发追加膨胀）；恢复载荷硬上限 **`1 MiB`**（`1,048,576` UTF-8 字节） | `finally` 必关句柄；仅容忍末尾正在追加的最后一行半截 JSON，中间损坏行、重复节点 ID、父链环路或 `isError: true` 工具结果一律返回 `null` |
+| 客户端恢复缓存（`RecoveredQuestionnaire`） | React Query `queryKey: ["zeonest", "ask-user-question", host.id, agentId, callId, summary]`；`enabled: requested`、`staleTime: Infinity`、`gcTime: 60_000`、`retry: 1`、`refetchOnWindowFocus: false` | 默认折叠零请求；首次展开触发恢复，抛错或返回 `null` 自动重试 1 次，失败态保留原始 `summary` 问答并展示「重试读取选项」按钮 |
 
-### 界面与宿主限制现状（`0.20.0` 核验）
+### 界面与交互约束
 
-- **紧凑无外框样式与标题状态优先级**：
-  - 默认折叠，web `minHeight: 32` / 移动端 `minHeight: 44`，图标随收起/悬停/展开依次切换为 `MessageCircleQuestion` / `ChevronRight` / `ChevronDown`；展开区用左细线与题间细线分隔，不给选项套卡片；compact `paddingLeft: 10` / 宽屏 `14`；全量取自 `theme.colors`。
-  - 标题状态优先级：`!result` → 「选项回顾」、`result.error` → 「出错」（危险色）、`result.cancelled` → 「已取消」、`result.answers.length < questions.length` → 「部分回答」、否则「已回答」；空回答显式显示 `（空回答）`，未回答题显示 `A{n}. 未回答`。
-  - 每个选项 `preview`（含未选中项）均提供独立展开开关，并以 `<Text selectable>` 保留原始 Markdown、代码与换行格式。
-- **宿主轮次折叠限制（`0.20.0` SDK 核验仍成立）**：
-  - `@getpaseo/plugin@0.20.0` 中 `addTimelineTransformer` 仍仅接收 `{ item, phase }`（无 `agentId`/`provider`），且 `PluginTimelineItem` 仍无声明轮次折叠统计归属的接口。
-  - 宿主先转换后统计工具调用，因此仅含问答、无其他原生工具调用的轮次能否纳入宿主轮次折叠完全由宿主决定，插件无法干预。
+- **紧凑工具行与状态优先级**：
+  - 折叠态无外框，图标按空闲/悬停/展开切换 `MessageCircleQuestion` / `ChevronRight` / `ChevronDown`，最小高度按 `platform === "web" ? 32 : 44` 适配。
+  - 摘要状态按 `!result`（`选项回顾`）→ `result.error`（`出错`，`statusDanger`）→ `result.cancelled`（`已取消`）→ `answers.length < questions.length`（`部分回答`）→ `已回答` 派生。
+- **细线无卡片排版与独立原文预览**：
+  - 展开区使用左侧 `1px` 细线（`paddingLeft: compact ? 10 : 14`）与题间顶部分隔线，不为选项套独立卡片；颜色全取自 `theme.colors`，长文案 `minWidth: 0` 自然换行不设 `numberOfLines`。
+  - `option.preview !== undefined` 时按 `questionIndex-optionIndex` 提供独立展开开关（Web 紧凑内边距、移动端 `minHeight: 44`），可复制原文完整保留 Markdown、代码与换行。
+- **宿主轮次折叠限制（经 `@getpaseo/plugin@0.20.0` 复核仍成立）**：宿主先运行 Timeline Transformer 将 `tool_call` 替换为 `type: "plugin"`，再统计每轮原生 `tool_call` 决定是否折叠工具组；`0.20.0` 的 `PluginTimelineItem` 仍无计入原生工具折叠的声明能力，故仅有问答而无其他原生工具调用的一轮不进入宿主轮次工具折叠（含 `Read` 等其他原生工具的轮次照常进入折叠）。
 
 ### 公开测试接缝（Test Seams）
 
-- **双扩展纯解析接缝**：经 `questionnaireTransformer`、`parseQuestionnaire`、`parseGoalQuestionnaire`、`selectedLabels`、`answerText` 验证 `rpiv` 直读/摘要投影与 `pi-goal-x` 自由输入/重名/多行安全切分/歧义回退。
-- **服务端安全恢复与生命周期接缝**：经 `parseSession`、`readSession`、`server/rpc.ts`、`server/index.ts`（注入临时真实 `.jsonl` 文件与受控 `paseo` 句柄桩）验证分支回溯、跨会话漂移、`32 MiB`/`1 MiB` 双上限与跨代停用守卫。
-- **渲染与按需查询接缝**：经 `QuestionnaireRenderer`、`client/index.ts` 与 React Query 渲染夹具验证默认折叠、独立 `preview`、首次展开按需 RPC、自动/手动重试、缓存复用及逆序幂等清理（宽屏/compact 明暗视觉与实机历史重开由独立预览宿主验收）。
+- **纯转换与协议解析接缝**：通过 `questionnaireTransformer.transform` 驱动 `rpiv`、`Questions` 摘要与 `pi-goal-x` 的全量/部分回答、同名歧义、分隔符冲突及非完成态回退断言。
+- **服务端 RPC 与会话分支解析接缝**：通过 `server/rpc.ts`、`server/index.ts` 及 `recover` / `parseSession` / `readSession` 验证同步预注册、停用与迟到请求拦截、宿主路径/大小上限校验及 JSONL `parentId` 活跃分支恢复。
+- **esbuild 客户端组件树接缝**：在内存打包真实 `client/index.ts` 与 `QuestionnaireRenderer`，配合 React Query 与宿主桩验证首次展开懒恢复、自动/手动重试、独立预览、宽屏/compact × 明暗主题着色及注册回滚（真实宿主轮次折叠表现于独立预览宿主实测）。
 
 ## 核心不变量
 
-- **`rpiv` 直读无损、语义防误标与畸形回退**：完整 `rpiv` 记录无损保留题目/选项/预览/补充/部分回答/取消/错误且输出纯 JSON 确定性；`kind === "custom"` 即使文本与选项同名绝不标「已选」；`questionIndex` 越界/重复/题干不符、`unanswered` 冲突或非完成态/非目标工具一律返回 `undefined` 回退原生（验证：[transform.test.ts](../tests/transform.test.ts)）。
-- **`pi-goal-x` 自由输入/重名防误标与歧义安全回退**：先过滤空白选项再计算 0-based `recommended`；仅在 `allow_custom === false` 且唯一命中时标 `option`，允许自由输入或重名选项标 `unspecified` 不标「已选」；取消文案保留选项不造答案；边界重复歧义、空答案、非 v3 或多行冲突均安全回退原生，同时允许答案正文包含普通 `---`/`**Q:**`/`**A:**` 且不误切（验证：[goal-questionnaire.test.ts](../tests/goal-questionnaire.test.ts)）。
-- **路径隔离、当前有效分支追踪与会话防漂移**：恢复路径仅来自宿主 `persistence.nativeHandle`（`provider === "pi"`、绝对路径、`.jsonl`），读错不泄漏路径且读后复核 `sessionId`/`nativeHandle` 防会话切换；仅沿 `leaf -> parentId` 匹配当前有效分支，拒绝分叉/rewind 丢弃节点、断链、环、重复节点、`isError: true`、中间行损坏、前缀匹配或摘要不符，容忍末尾半行写入（验证：[server.test.ts](../tests/server.test.ts)）。
-- **双容量硬上限与跨代同步 RPC 守卫**：会话文件读取严格限制 `<= 32 MiB` 且定长只读关闭句柄，恢复载荷序列化限制 `<= 1 MiB`；`server/rpc.ts` 同步预注册，未启用、停用、重复启动或异步 IO 期间停用/重启后的迟到请求必须拒绝（验证：[server.test.ts](../tests/server.test.ts)）。
-- **首次展开按需恢复、自动/手动重试与客户端逆序清理**：默认折叠且收起态零 RPC，首次展开才发请求并复用内存缓存，返回 `null` 或报错自动重试 `1` 次后保留原始 Q/A 摘要并提供手动重试；每选项 `preview` 含未选中项均可独立原文展开；客户端先注册 renderer 后注册 transformer，失败回滚且 cleanup 幂等逆序释放（验证：[ui.test.tsx](../tests/ui.test.tsx)）。
+- **进行中及宿主失败/取消记录零劫持**：`questionnaireTransformer` 仅处理 `item.status === "completed"` 的目标工具；`running`（实时提问界面）、`failed`、`canceled` 记录及无关工具必须返回 `undefined` 交还 Paseo 原生展示，且流式与历史完成态投影结果确定性一致（验证：[transform.test.ts](../tests/transform.test.ts)、[goal-questionnaire.test.ts](../tests/goal-questionnaire.test.ts)）。
+- **工具内报告取消或错误忠实展示、零捏造答案**：当已完成工具在结果内部报告取消（`rpiv` 的 `details.cancelled === true`，或 `pi-goal-x` 的精确取消回显语句）或错误（`rpiv` 的 `details.error`）时，必须完整保留原始选项并分别显示「已取消」或「出错」（`statusDanger` 着色），未答题目显式标为「未回答」，严禁凭空编造答案（验证：[transform.test.ts](../tests/transform.test.ts)、[goal-questionnaire.test.ts](../tests/goal-questionnaire.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
+- **`rpiv` 题目下标双向一致与自定义回答防误标**：`parseQuestionnaire` 强制 `1～4` 题、每题 `2～4` 选项，且每条答案的 `questionIndex` 与题干双向精确匹配、无重复且与 `unanswered` 互斥；`kind === "custom"` 的回答即使与候选选项同名也只渲染 `自定义：`（`null` 显示 `（空回答）`），绝不勾选同名选项（验证：[transform.test.ts](../tests/transform.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
+- **`pi-goal-x` 纯客户端零读盘配对、同名歧义消解与不可靠回退**：`parseGoalQuestionnaire` 不发起任何会话文件读取，须先过滤空白选项再映射零基 `recommended`，并以完整回显前缀加 `\n\n---\n\n` 配合 `lastIndexOf` 边界唯一性校验逐题切分；仅当 `allow_custom === false` 且唯一命中 1 个选项时标为 `option`（勾选 `（已选）`），允许自由输入（`allow_custom !== false`）且答案与选项同名、或多个选项同名时一律标为 `unspecified`（仅显示答案、绝不误标已选项）；凡前缀失配、强制单选未命中、空答案或切分歧义必须返回 `undefined` 原样回退原生展示（验证：[goal-questionnaire.test.ts](../tests/goal-questionnaire.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
+- **只读恢复 RPC 同步预注册与全链路世代停用守卫**：`zeonest.ask-user-question.recover` 必须在 `server/rpc.ts` 同步声明；功能未启用、已停止，或在 `refresh()` 与异步读盘期间发生停用/重载世代切换时，必须立即拒绝调用并阻断迟到返回，且禁止同一运行期重复激活（验证：[server.test.ts](../tests/server.test.ts)）。
+- **宿主 `nativeHandle` 唯一路径来源与有界只读文件访问**：客户端只能提交 `{ agentId, callId, summary }`（`callId` `1..2048`、`summary <= 262,144`），严禁传文件路径；服务端仅读取宿主快照中 `provider === "pi"` 的 `.jsonl` 绝对路径 `nativeHandle`，以只读模式校验 `file.stat().isFile()` 普通文件、单会话 `<= 32 MiB` 定长读取（`finally` 必关句柄）与恢复载荷 `<= 1 MiB` 硬上限，读盘异常静默返回 `null` 不泄露宿主路径，且读完须复核 `sessionId` 与 `nativeHandle` 未并发切换（验证：[transform.test.ts](../tests/transform.test.ts)、[server.test.ts](../tests/server.test.ts)）。
+- **Pi 会话活跃分支父链回溯与原生摘要四重核验**：`parseSession` 仅驻留父链与目标调用载荷，仅容忍末尾正在追加的最后一行半截 JSON 而拒绝中间损坏行、重复节点 ID、父链环路或 `isError: true` 结果；必须同时通过首行 `sessionId` 头、末尾 `leaf` 沿 `parentId` 活跃分支对精确 `callId` 的唯一 `result → args` 祖先配对（防切换会话或 `rewind` 废弃分支串台）及 `nativeSummary(data) === summary` 核验，任一不符返回 `null`（验证：[server.test.ts](../tests/server.test.ts)）。
+- **首次展开懒恢复、重试兜底、预览独立展开与注册原子回滚**：`Questions` 查找行在折叠态零请求；首次展开触发恢复后遇错或 `null` 自动重试 `1` 次，终态失败保留原始 `summary` 问答与手动「重试读取选项」按钮；任意选项（含未选中项）的 `preview` 原文均可独立展开，全组件严守 `theme.colors` 着色与长文本 `minWidth: 0` 自然换行；客户端先注册 Renderer 后注册 Transformer，注册失败立即回滚 Renderer，卸载清理幂等且异常隔离（验证：[ui.test.tsx](../tests/ui.test.tsx)）。
 
 ## 决策与否决记录
 
 | 日期 | 决策结论 | 否决的备选方案与原因 | 重评条件 |
 | --- | --- | --- | --- |
-| 2026-11-20 | `rpiv` 采用「直读 `unknown` + 首次展开只读 RPC 从 Pi JSONL 恢复 `Questions` 摘要」双路径，路径强制仅取宿主 `persistence.nativeHandle` | 否决仅做直读（宿主压缩为 `Questions` 摘要时完全失效）；否决在 Transformer 中同步读盘或预加载全量问答（违反同步契约且扩大 IO 面）；否决客户端传路径或扫描 `~/.pi/agent/sessions/`（任意文件读与跨会话泄漏风险） | 待 Paseo 内置 Pi 适配器在时间线完整保留 `ask_user_question` 原始参数与结构化结果后重评 |
-| 2026-11-20 | 接受宿主轮次折叠统计限制并改用原生紧凑无外框工具行样式，复用宿主 external `@tanstack/react-query` 做按需恢复与 60s 缓存 | 否决修改 Paseo 宿主源码或伪造原生 `tool_call` 欺骗分组（破坏时间线一致性）；否决初版大外框与逐选项卡片（与宿主风格割裂）；否决自建客户端缓存状态机（宿主已提供 external `@tanstack/react-query`） | 待 `@getpaseo/plugin` 提供声明轮次折叠归属 API 或变更 external 白名单时重评 |
-| 2026-11-21 | `pi-goal-x` 采用纯客户端完整回显前缀配对，歧义/允许自由输入/重名选项均不猜「已选」 | 否决复用服务端读 Pi JSONL（宿主已保留 `unknown` 参数与结果，无需增加服务端 IO）；否决宽松正则切分或仅凭字符串相等标「已选」（多行答案易错切且无法区分手输与点选） | 待 `pi-goal-x` 在 `details` 中输出结构化选中索引与输入来源时重评 |
-| 2026-12-08 | 保持客户端 schema 防御 + 服务端 `provider === "pi"` 显式校验，标签收口为 `["对话展示", "Pi", "时间线"]` | 否决由壳代理拦截非 Pi 会话（`addTimelineTransformer` 拿不到 `provider`，且违背 [ADR-0003](../../../docs/adr/0003-minimal-shell-and-autonomous-feature-settings.md) 最小外壳边界） | 若 Paseo SDK 未来向 Timeline Transformer 暴露 `provider` 元数据，可在功能内前置短路 |
+| 2026-11-19 | 对被宿主压缩为 `plain_text / Questions` 的 `ask_user_question` 采用「转换器投影轻量 `Lookup` + 首次展开时经只读 RPC 从当前 Pi JSONL 活跃分支恢复」 | 否决仅匹配 `detail.type === "unknown"`（实机验证发现 Paseo 内置适配器已剥离选项参数导致不生效）；否决转换器同步读盘或渲染时全量预取（阻塞时间线且放大 `32 MiB` 文件 IO）；否决客户端传路径或无视 `parentId` 全文扫描（存在越权读盘与误借 `rewind` 废弃分支数据风险） | 若 Paseo 内置 Pi 适配器未来直接在时间线保留 `ask_user_question` 完整参数，将自动命中 `unknown` 纯客户端直解路径 |
+| 2026-11-19 | 改用无外框紧凑工具行与细分隔线样式，并经用户拍板保留宿主对纯问答轮次不纳入自动工具折叠的边界 | 否决首版大外框卡片与逐选项独立卡片样式（与 Paseo 原生时间线割裂唐突）；在会话 `dc0b279e` 经 `ask_user_question` 交互确认选定「先只改插件样式」，否决直接修改本机 Paseo 宿主源码或伪造虚拟工具调用凑轮次折叠（经核查 `@getpaseo/plugin@0.20.0` 的 `PluginTimelineItem` 仍无计入宿主原生工具折叠的公开接口） | 待 Paseo SDK 为 `PluginTimelineItem` 提供参与每轮工具折叠分组的公开字段后重评 |
+| 2026-11-21 | 纯客户端解析 `pi-goal-x`（`goal_question` / `goal_questionnaire`），以完整回显前缀 + `lastIndexOf` 边界唯一性校验切分，并将无法区分手输/点选的同名答案标为 `unspecified` | 否决为 `pi-goal-x` 读取会话 JSONL（宿主 `unknown` 记录已保留完整参数与文本输出，且底层结果本身无结构化已选下标）；否决按裸 `**Q:**` / `**A:**` 切分或将所有同名答案标为「已选」（上下文和自由回答均可含标记，允许自由输入时同名文本无法确认是否点选） | 若上游 `pi-goal-x` 在 `details` 中正式输出结构化选中下标与答案类型，可优先读取结构化字段 |
+| 2026-11-26 | 维持客户端按工具名 + 严格 Schema 匹配、服务端 `recover` 显式校验 `persistence.provider === "pi"`，不由壳层代理 Context 自动拦截 Provider | 否决由 Zeonest 壳包装 `PluginClientContext` / `PluginServerContext` 按会话 Provider 自动禁用（`0.20.0` 下 `PluginTimelineTransformerContribution` 的 `transform` 仍无 `agentId` / `provider` 入参，且包装 Context 违反薄壳边界） | 待 Paseo SDK 为 `addTimelineTransformer` 提供会话 Provider 过滤声明或上下文参数后按需评估 |

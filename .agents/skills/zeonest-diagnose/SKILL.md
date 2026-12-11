@@ -7,7 +7,7 @@ description: 在 Zeonest 仓库诊断疑难 Bug、偶发竞态、性能退化或
 
 本技能提供两条严格门控的反熵增闭环：**分支 A（疑难 Bug 与性能退化六步排障）** 与 **分支 B（存量代码深模块架构体检）**。
 
-- 开始前先读 `AGENTS.md`、[docs/adr/README.md](../../../docs/adr/README.md) 与目标功能 `features/<id>/docs/spec.md`（若存在），优先通过 CodeGraph 定位符号与调用链。
+- 开始前先读 `AGENTS.md`、[docs/adr/README.md](../../../docs/adr/README.md) 与目标功能 `features/<id>/docs/spec.md`，优先通过 CodeGraph 定位符号与调用链。
 - 涉及任何仓库文件修改或写入回归测试前，必须按 [zeonest-git](../zeonest-git/SKILL.md) 确认处于任务专用独立 worktree。
 - **强制脱敏**：展示或捕获任何日志、环境变量、请求载荷前，先将一切密钥、Token 与认证头替换为 `<REDACTED>`。
 

@@ -61,19 +61,6 @@ test("repository baseline ADRs, skills, UPSTREAM ledger and links pass docs-chec
   assert.deepEqual(result.warnings, []);
 });
 
-test("docs-check requires docs/spec.md for every feature", async (t) => {
-  const root = await docsFixture(t);
-  await createFeature(root, sampleMeta("alpha"), "client", false);
-  const docsDir = path.join(root, "features", "alpha", "docs");
-  const specPath = path.join(docsDir, "spec.md");
-
-  await rm(specPath);
-  await assert.rejects(checkDocs(root), /features\/alpha\/docs\/spec\.md is required for every feature/);
-
-  await rm(docsDir, { recursive: true, force: true });
-  await assert.rejects(checkDocs(root), /features\/alpha\/docs\/spec\.md is required for every feature/);
-});
-
 test("scaffolded features generate valid docs/spec.md across runtimes and options", async (t) => {
   const root = await docsFixture(t);
   await createFeature(root, sampleMeta("alpha"), "client", false);
@@ -140,11 +127,22 @@ test("docs-check enforces ADR sequential numbering, index sync and bidirectional
   assert.equal(ok.adrCount, 2);
 });
 
-test("docs-check validates spec.md sections, line budget, test bindings, sdkBaseline drift and archive markers", async (t) => {
+test("docs-check validates mandatory spec.md presence, sections, line budget, test bindings, sdkBaseline drift and archive markers", async (t) => {
   const root = await docsFixture(t);
   await createFeature(root, sampleMeta("alpha"), "client", false);
-  const specPath = path.join(root, "features", "alpha", "docs", "spec.md");
+  const docsDir = path.join(root, "features", "alpha", "docs");
+  const specPath = path.join(docsDir, "spec.md");
   const validSpec = await readFile(specPath, "utf8");
+
+  // Missing docs/spec.md (either missing file or missing docs/ directory) fails.
+  await rm(specPath);
+  await assert.rejects(checkDocs(root), /Missing features\/alpha\/docs\/spec\.md/);
+
+  await rm(docsDir, { recursive: true, force: true });
+  await assert.rejects(checkDocs(root), /Missing features\/alpha\/docs\/spec\.md/);
+
+  await mkdir(docsDir, { recursive: true });
+  await writeFile(specPath, validSpec);
 
   // Missing test link in 核心不变量 fails.
   await writeFile(
