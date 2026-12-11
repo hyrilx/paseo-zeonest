@@ -1,0 +1,714 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import test from "node:test";
+import { build } from "esbuild";
+import React from "react";
+import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import type {
+  PluginClientContext,
+  PluginScreenContribution,
+  PluginScreenProps,
+  PluginSidebarItemContribution,
+  PluginSurfaceProps,
+} from "@getpaseo/plugin/client";
+import {
+  getConversationMatchesRpc,
+  getIndexStatusRpc,
+  indexStatusSubscription,
+  searchConversationsRpc,
+  triggerReindexRpc,
+  type ConversationSearchHit,
+  type IndexStatus,
+  type SearchConversationsInput,
+  type SearchConversationsOutput,
+} from "../shared/contracts";
+import { ALL_SEARCH_SCOPES, defaultPreferences } from "../shared/settings";
+
+const require = createRequire(import.meta.url);
+
+const compiled = await build({
+  stdin: {
+    contents: `
+      export { FullSearchScreen } from './search-screen';
+      export { FullSearchSettings } from './settings';
+      export { default as contribute, FULL_SEARCH_SCREEN_ID, FULL_SEARCH_KEYBINDING } from './index';
+      export { groupSearchHits, splitHighlightedText, shortenPath } from './format';
+      export { createSearchSessionStore } from './session-store';
+    `,
+    resolveDir: new URL("../client", import.meta.url).pathname,
+    loader: "tsx",
+  },
+  bundle: true,
+  write: false,
+  platform: "node",
+  format: "cjs",
+  jsx: "automatic",
+  external: ["react", "react/jsx-runtime"],
+  plugins: [
+    {
+      name: "test-host",
+      setup(builder) {
+        builder.onResolve(
+          { filter: /^(@getpaseo\/plugin\/client(?:\/ui)?|react-native)$/ },
+          (args) => ({ path: args.path, namespace: "test-host" }),
+        );
+        builder.onLoad({ filter: /.*/, namespace: "test-host" }, (args) => {
+          if (args.path === "@getpaseo/plugin/client") {
+            return {
+              loader: "js",
+              contents: `
+                import { useEffect, useRef, useState } from "react";
+                export const useRpc = (contract) => (input) => globalThis.__fullSearchHost.rpc[contract.name](input);
+                export const useSettings = () => globalThis.__fullSearchHost.settings;
+                export function useSubscription(contract, input, onEvent) {
+                  const ref = useRef(onEvent);
+                  ref.current = onEvent;
+                  const [state, setState] = useState({ status: "connecting" });
+                  useEffect(() => {
+                    let active = true;
+                    const sub = globalThis.__fullSearchHost.subscribe;
+                    if (!sub) return;
+                    const handle = sub(contract.name, input, {
+                      event(payload) { if (active) ref.current(payload); },
+                      closed() { if (active) setState({ status: "closed" }); },
+                    });
+                    setState({ status: "live" });
+                    return () => { active = false; handle?.(); };
+                  }, [contract]);
+                  return state;
+                }
+              `,
+            };
+          }
+          if (args.path === "@getpaseo/plugin/client/ui") {
+            return {
+              loader: "js",
+              contents: `
+                import React from "react";
+                const comp = (name) => (props) => React.createElement(name, props, props.children);
+                export const Icon = comp("Icon");
+                export const ScrollView = comp("ScrollView");
+                export const TextInput = comp("TextInput");
+                export const SidebarRow = comp("SidebarRow");
+                export const SettingsAction = comp("SettingsAction");
+                export const SettingsCard = comp("SettingsCard");
+                export const SettingsRow = comp("SettingsRow");
+                export const SettingsSection = comp("SettingsSection");
+                export const SettingsSelect = comp("SettingsSelect");
+                export const SettingsSwitch = comp("SettingsSwitch");
+                export const copyText = (text) => globalThis.__fullSearchHost.copy(text);
+                export const useToast = () => globalThis.__fullSearchHost.toast;
+              `,
+            };
+          }
+          return {
+            loader: "js",
+            contents: `
+              import React from "react";
+              const comp = (name) => (props) => React.createElement(name, props, props.children);
+              export const View = comp("View");
+              export const Text = comp("Text");
+              export const Pressable = comp("Pressable");
+              export const StyleSheet = { create: (styles) => styles };
+            `,
+          };
+        });
+      },
+    },
+  ],
+});
+
+const mod = {
+  exports: {} as {
+    FullSearchScreen: React.ComponentType<
+      PluginScreenProps & {
+        onOpenSettings?: () => void;
+        sessionStore?: import("../client/session-store").SearchSessionStore;
+      }
+    >;
+    FullSearchSettings: React.ComponentType<PluginSurfaceProps>;
+    contribute: (client: PluginClientContext) => () => void;
+    FULL_SEARCH_SCREEN_ID: string;
+    FULL_SEARCH_KEYBINDING: string;
+    groupSearchHits: typeof import("../client/format").groupSearchHits;
+    splitHighlightedText: typeof import("../client/format").splitHighlightedText;
+    shortenPath: typeof import("../client/format").shortenPath;
+    createSearchSessionStore: typeof import("../client/session-store").createSearchSessionStore;
+  },
+};
+new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, mod, mod.exports);
+const {
+  FullSearchScreen,
+  FullSearchSettings,
+  contribute,
+  FULL_SEARCH_SCREEN_ID,
+  FULL_SEARCH_KEYBINDING,
+  groupSearchHits,
+  splitHighlightedText,
+  shortenPath,
+  createSearchSessionStore,
+} = mod.exports;
+
+interface HostMock {
+  rpc: Record<string, (input: unknown) => Promise<unknown>>;
+  subscribe: (
+    name: string,
+    input: unknown,
+    observer: { event(payload: unknown): void; closed(): void },
+  ) => () => void;
+  settings: {
+    status: "ready";
+    revision: string;
+    values: typeof defaultPreferences;
+    saving: boolean;
+    saveError: string | null;
+    save: (values: typeof defaultPreferences, revision: string) => Promise<boolean>;
+    reset: () => Promise<boolean>;
+    reload: () => Promise<void>;
+  };
+  copy: (text: string) => Promise<void>;
+  toast: { show: (msg: string) => void; error: (msg: string) => void };
+}
+
+const globals = globalThis as typeof globalThis & {
+  __fullSearchHost: HostMock;
+  IS_REACT_ACT_ENVIRONMENT: boolean;
+};
+globals.IS_REACT_ACT_ENVIRONMENT = true;
+
+const theme = {
+  colors: {
+    surface0: "#000",
+    surface1: "#111",
+    surface2: "#222",
+    border: "#333",
+    foreground: "#fff",
+    foregroundMuted: "#888",
+    accent: "#09f",
+    accentForeground: "#fff",
+    statusSuccess: "#0c0",
+    statusWarning: "#fa0",
+    statusDanger: "#f33",
+  },
+};
+
+const baseIndexStatus: IndexStatus = {
+  phase: "idle",
+  metadataReady: true,
+  totalConversations: 2,
+  indexedConversations: 2,
+  pendingConversations: 0,
+  archivedConversations: 1,
+  totalChunks: 12,
+  lastSyncedAt: "2026-12-12T10:00:00.000Z",
+  error: null,
+};
+
+function makeHit(overrides: Partial<ConversationSearchHit> = {}): ConversationSearchHit {
+  return {
+    agentId: "ag-1",
+    shortId: "ag-1",
+    workspaceId: "ws-1",
+    workspaceName: "paltry-jellyfish",
+    projectName: "paseo-zeonest",
+    title: "完整搜索面板设计与实现",
+    branch: "feature/full-search-panel",
+    cwd: "/Users/hyrilx/dev/paseo-zeonest",
+    provider: "pi",
+    model: "deepseek/deepseek-flash",
+    status: "idle",
+    archived: false,
+    archivedAt: null,
+    background: false,
+    requiresAttention: false,
+    attentionReason: null,
+    labels: {},
+    createdAt: "2026-12-10T08:00:00.000Z",
+    updatedAt: "2026-12-12T09:00:00.000Z",
+    lastActivityAt: "2026-12-12T09:00:00.000Z",
+    lastUserMessageAt: "2026-12-12T08:55:00.000Z",
+    score: 12.5,
+    totalMatches: 4,
+    matchedScopes: ["meta", "tool"],
+    matchedFields: ["title", "tool"],
+    snippets: [
+      {
+        id: "chunk:1:tool",
+        seq: 1,
+        scope: "tool",
+        field: "tool",
+        label: "工具调用 · bash",
+        text: "npm run check passed",
+        timestamp: "2026-12-12T08:50:00.000Z",
+        ranges: [{ start: 8, length: 5 }],
+      },
+    ],
+    hasMoreSnippets: true,
+    contentIndexed: true,
+    ...overrides,
+  };
+}
+
+function makeSearchOutput(hits: ConversationSearchHit[] = [makeHit()]): SearchConversationsOutput {
+  return {
+    ok: true,
+    parseError: null,
+    elapsedMs: 3,
+    searchMode: "full-text",
+    totalHits: hits.length,
+    totalConversations: 2,
+    truncated: false,
+    hits,
+    facets: {
+      workspaces: [{ value: "paltry-jellyfish", label: "paltry-jellyfish", count: 1 }],
+      branches: [{ value: "feature/full-search-panel", label: "feature/full-search-panel", count: 1 }],
+      providers: [{ value: "pi", label: "pi", count: 1 }],
+      statuses: [{ value: "idle", label: "空闲", count: 1 }],
+      scopes: [{ value: "tool", label: "工具调用", count: 1 }],
+      archivedCounts: { all: 2, active: 1, archived: 1 },
+    },
+    indexStatus: baseIndexStatus,
+  };
+}
+
+function setupHost(overrides: Partial<HostMock> = {}) {
+  const searchCalls: SearchConversationsInput[] = [];
+  const matchCalls: unknown[] = [];
+  const reindexCalls: unknown[] = [];
+  const savedSettings: unknown[] = [];
+  let resetCalls = 0;
+
+  globals.__fullSearchHost = {
+    rpc: {
+      [searchConversationsRpc.name]: async (input) => {
+        const typed = input as SearchConversationsInput;
+        searchCalls.push(typed);
+        if (typed.query === "bad(") {
+          return {
+            ...makeSearchOutput([]),
+            ok: false,
+            parseError: { message: '存在未闭合的左括号 "("。', start: 3, end: 4 },
+          };
+        }
+        return makeSearchOutput();
+      },
+      [getConversationMatchesRpc.name]: async (input) => {
+        matchCalls.push(input);
+        return {
+          agentId: "ag-1",
+          totalMatches: 4,
+          snippets: [
+            makeHit().snippets[0]!,
+            {
+              id: "chunk:2:thinking",
+              seq: 2,
+              scope: "thinking",
+              field: "thinking",
+              label: "思考过程",
+              text: "展开后的额外命中片段内容",
+              timestamp: null,
+              ranges: [{ start: 4, length: 4 }],
+            },
+          ],
+          hasMore: false,
+        };
+      },
+      [getIndexStatusRpc.name]: async () => baseIndexStatus,
+      [triggerReindexRpc.name]: async (input) => {
+        reindexCalls.push(input);
+        return { ...baseIndexStatus, phase: "indexing-content" };
+      },
+    },
+    subscribe: (name, _input, observer) => {
+      if (name === indexStatusSubscription.name) {
+        observer.event(baseIndexStatus);
+      }
+      return () => {};
+    },
+    settings: {
+      status: "ready",
+      revision: "rev-1",
+      values: { ...defaultPreferences },
+      saving: false,
+      saveError: null,
+      async save(values) {
+        savedSettings.push(values);
+        return true;
+      },
+      async reset() {
+        resetCalls++;
+        return true;
+      },
+      async reload() {},
+    },
+    copy: async () => {},
+    toast: { show() {}, error() {} },
+    ...overrides,
+  };
+
+  return { searchCalls, matchCalls, reindexCalls, savedSettings, getResetCalls: () => resetCalls };
+}
+
+async function mount(t: test.TestContext, element: React.ReactElement): Promise<ReactTestRenderer> {
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(element);
+  });
+  t.after(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+  });
+  return root;
+}
+
+test("format helpers group hits cleanly and split highlight ranges without dropping text", () => {
+  const hits = [
+    makeHit({ agentId: "a1", workspaceName: "ws-alpha", branch: "main", lastActivityAt: "2026-12-12T10:00:00.000Z" }),
+    makeHit({ agentId: "a2", workspaceName: "ws-beta", branch: null, archived: true, status: "closed", lastActivityAt: "2026-11-01T10:00:00.000Z" }),
+  ];
+
+  const byWs = groupSearchHits(hits, "workspace");
+  assert.equal(byWs.length, 2);
+  assert.equal(byWs[0]!.label, "ws-alpha");
+
+  const byDate = groupSearchHits(hits, "date", Date.parse("2026-12-12T12:00:00.000Z"));
+  assert.deepEqual(
+    byDate.map((g) => g.label),
+    ["今天", "更早"],
+  );
+
+  const segs = splitHighlightedText("hello world", [{ start: 6, length: 5 }]);
+  assert.deepEqual(segs, [
+    { text: "hello ", highlighted: false },
+    { text: "world", highlighted: true },
+  ]);
+
+  assert.equal(shortenPath("/Users/hyrilx/dev/app"), "~/dev/app");
+});
+
+test("contribute registers screen, sidebar item, action, keybinding, commands and rolls back cleanly", async (t) => {
+  const removed: string[] = [];
+  let screen!: PluginScreenContribution;
+  let sidebar!: PluginSidebarItemContribution;
+  let keybinding!: { action: string; combo: string };
+
+  const client = {
+    addScreen(spec: PluginScreenContribution) {
+      screen = spec;
+      return () => removed.push("screen");
+    },
+    addSidebarHeaderItem(spec: PluginSidebarItemContribution) {
+      sidebar = spec;
+      return () => removed.push("sidebar");
+    },
+    addAction() {
+      return () => removed.push("action");
+    },
+    addKeybinding(spec: { action: string; combo: string }) {
+      keybinding = spec;
+      return () => removed.push("keybinding");
+    },
+    addCommandCenterItem(spec: { id: string }) {
+      return () => removed.push(`cmd:${spec.id}`);
+    },
+    openSettings() {},
+  } as unknown as PluginClientContext;
+
+  const stop = contribute(client);
+  assert.equal(screen.id, FULL_SEARCH_SCREEN_ID);
+  assert.equal(keybinding.combo, FULL_SEARCH_KEYBINDING);
+
+  const routes: unknown[] = [];
+  const sidebarRoot = await mount(
+    t,
+    React.createElement(sidebar.Component, {
+      theme,
+      host: { id: "h1", label: "Local" },
+      layout: { compact: false, platform: "web" },
+      currentScreen: { screenId: FULL_SEARCH_SCREEN_ID, params: {} },
+      openScreen: (input) => routes.push(input),
+      openPopover() {},
+    }),
+  );
+  const row = sidebarRoot.root.findByType("SidebarRow" as never);
+  assert.equal(row.props.active, true);
+  row.props.onPress();
+  assert.deepEqual(routes, [{ screenId: FULL_SEARCH_SCREEN_ID }]);
+
+  stop();
+  stop(); // Idempotent
+  assert.deepEqual(removed, [
+    "cmd:full-search-command-settings",
+    "cmd:full-search-command-open",
+    "keybinding",
+    "action",
+    "sidebar",
+    "screen",
+  ]);
+});
+
+test("FullSearchScreen searches, switches scopes, expands snippets, handles syntax error, and navigates to agent/workspace", async (t) => {
+  const { searchCalls, matchCalls } = setupHost();
+  const openedAgents: unknown[] = [];
+  const openedWorkspaces: unknown[] = [];
+
+  const screenProps: PluginScreenProps = {
+    theme,
+    host: { id: "srv-preview", label: "Preview" },
+    layout: { compact: false, platform: "web" },
+    params: {},
+    openScreen() {},
+    navigation: {
+      openAgent: (input) => openedAgents.push(input),
+      openWorkspace: (input) => openedWorkspaces.push(input),
+    },
+  };
+
+  const root = await mount(t, React.createElement(FullSearchScreen, screenProps));
+  // Wait for initial debounced search
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 230));
+  });
+  assert.ok(searchCalls.length >= 1);
+
+  // Switch to metadata-fast preset
+  const metaBtn = root.root.findByProps({ testID: "full-search-scope-meta-fast" });
+  await act(async () => {
+    metaBtn.props.onPress();
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 230));
+  });
+  assert.deepEqual(searchCalls.at(-1)?.scopes, ["meta"]);
+
+  // Click result card -> navigates via navigation.openAgent({ agentId, serverId })
+  const card = root.root.findByProps({ testID: "full-search-result-ag-1" });
+  await act(async () => {
+    card.props.onPress();
+  });
+  assert.deepEqual(openedAgents, [{ agentId: "ag-1", serverId: "srv-preview" }]);
+
+  // Click workspace quick jump
+  const wsBtn = root.root.find(
+    (node) => node.type === ("Pressable" as never) && node.props.accessibilityLabel === "打开工作区：paltry-jellyfish",
+  );
+  wsBtn.props.onPress();
+  assert.deepEqual(openedWorkspaces, [{ workspaceId: "ws-1", serverId: "srv-preview" }]);
+
+  // Expand additional matches inline (must have non-empty query for expand handler)
+  const input = root.root.findByProps({ testID: "full-search-input" });
+  await act(async () => {
+    input.props.onChangeText("check");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 230));
+  });
+  const expandBtn = root.root.findByProps({ testID: "full-search-expand-ag-1" });
+  await act(async () => {
+    await expandBtn.props.onPress();
+  });
+  assert.equal(matchCalls.length, 1);
+  const treeJson = JSON.stringify(root.toJSON());
+  assert.match(treeJson, /展开后的/);
+  assert.match(treeJson, /额外命中/);
+  assert.match(treeJson, /片段内容/);
+
+  // Malformed query displays inline syntax error without crashing
+  await act(async () => {
+    input.props.onChangeText("bad(");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 230));
+  });
+  const errBanner = root.root.findByProps({ testID: "full-search-syntax-error" });
+  assert.ok(errBanner);
+  assert.match(JSON.stringify(root.toJSON()), /未闭合的左括号/);
+
+  // Compact layout renders cleanly
+  await act(async () => {
+    root.update(
+      React.createElement(FullSearchScreen, {
+        ...screenProps,
+        layout: { compact: true, platform: "web" },
+      }),
+    );
+  });
+  assert.ok(root.root.findByProps({ testID: "full-search-screen" }));
+});
+
+test("FullSearchSettings follows kit/client save & non-destructive restore defaults and triggers reindex", async (t) => {
+  const { savedSettings, reindexCalls, getResetCalls } = setupHost();
+
+  const root = await mount(
+    t,
+    React.createElement(FullSearchSettings, {
+      theme,
+      host: { id: "srv-preview", label: "Preview" },
+      layout: { compact: false, platform: "web" },
+    }),
+  );
+
+  // Change default archive scope
+  const archiveSelect = root.root.find(
+    (node) => node.type === ("SettingsSelect" as never) && node.props.label === "默认归档范围",
+  );
+  await act(async () => {
+    archiveSelect.props.onValueChange("archived");
+  });
+
+  // Save draft
+  const saveBtn = root.root.find(
+    (node) => node.type === ("Pressable" as never) && node.props.accessibilityLabel === "保存",
+  );
+  await act(async () => {
+    await saveBtn.props.onPress();
+  });
+  assert.equal(savedSettings.length, 1);
+  assert.equal((savedSettings[0] as { defaultArchiveScope: string }).defaultArchiveScope, "archived");
+  assert.equal(getResetCalls(), 0);
+
+  // Non-destructive restore defaults must NOT call settings.reset()
+  const restoreBtn = root.root.find(
+    (node) => node.type === ("Pressable" as never) && node.props.accessibilityLabel === "恢复默认",
+  );
+  await act(async () => {
+    restoreBtn.props.onPress();
+  });
+  assert.equal(getResetCalls(), 0);
+
+  // Trigger full reindex from settings page
+  const rebuildAction = root.root.find(
+    (node) => node.type === ("SettingsAction" as never) && node.props.actionLabel === "全量重建",
+  );
+  await act(async () => {
+    await rebuildAction.props.onPress();
+  });
+  assert.deepEqual(reindexCalls, [{ mode: "full" }]);
+  assert.deepEqual(ALL_SEARCH_SCOPES.length, 5);
+});
+
+test("SearchSessionStore balances short-term retention, TTL auto-reset, recent snapshots and cleanup", () => {
+  let now = 1_000_000;
+  const store = createSearchSessionStore(() => now);
+  const prefs10m = { ...defaultPreferences, stateRetention: "10m" as const };
+
+  // First entry starts fresh
+  const first = store.enter(prefs10m, 50);
+  assert.equal(first.mode, "fresh");
+
+  // Save a custom search & leave
+  store.leave({
+    ...first.snapshot,
+    query: "tool:bash",
+    scopes: ["tool"],
+    archiveScope: "archived",
+    scrollY: 320,
+    lastOpenedAgentId: "ag-1",
+    lastResult: makeSearchOutput(),
+  });
+
+  // Re-enter after 2 minutes (within 10m TTL) -> restored intact
+  now += 2 * 60_000;
+  const restored = store.enter(prefs10m, 50);
+  assert.equal(restored.mode, "restored");
+  assert.equal(restored.snapshot.query, "tool:bash");
+  assert.deepEqual(restored.snapshot.scopes, ["tool"]);
+  assert.equal(restored.snapshot.scrollY, 320);
+  assert.equal(restored.snapshot.lastOpenedAgentId, "ag-1");
+
+  // Leave again and wait 12 minutes (> 10m TTL) -> auto-reset with restore banner & recent entry
+  store.leave(restored.snapshot);
+  now += 12 * 60_000;
+  const expired = store.enter(prefs10m, 50);
+  assert.equal(expired.mode, "auto-reset");
+  assert.equal(expired.snapshot.query, "");
+  assert.deepEqual(expired.snapshot.scopes, [...ALL_SEARCH_SCOPES]);
+  assert.ok(expired.autoResetFrom);
+  assert.equal(expired.autoResetFrom?.query, "tool:bash");
+  assert.equal(expired.recent.length, 1);
+
+  // One-click restore from recent snapshot brings back exact criteria
+  const back = store.restoreRecent(expired.autoResetFrom!.id, prefs10m, 50);
+  assert.ok(back);
+  assert.equal(back?.query, "tool:bash");
+  assert.equal(back?.archiveScope, "archived");
+
+  // "always" retention ignores long elapsed gap; "reset" always auto-resets
+  store.leave(back!);
+  now += 24 * 3_600_000;
+  assert.equal(store.enter({ ...prefs10m, stateRetention: "always" }, 50).mode, "restored");
+  store.leave(back!);
+  assert.equal(store.enter({ ...prefs10m, stateRetention: "reset" }, 50).mode, "auto-reset");
+
+  // Cleanup wipes all memory state
+  store.clear();
+  assert.equal(store.getRecent().length, 0);
+  assert.equal(store.enter(prefs10m, 50).mode, "fresh");
+});
+
+test("FullSearchScreen preserves state across remount within TTL, highlights last opened card, and supports New Search + Restore", async (t) => {
+  setupHost();
+  let now = 2_000_000;
+  const sessionStore = createSearchSessionStore(() => now);
+  const openedAgents: unknown[] = [];
+
+  const screenProps: PluginScreenProps & { sessionStore: typeof sessionStore } = {
+    theme,
+    host: { id: "srv-preview", label: "Preview" },
+    layout: { compact: false, platform: "web" },
+    params: {},
+    openScreen() {},
+    sessionStore,
+    navigation: {
+      openAgent: (input) => openedAgents.push(input),
+      openWorkspace() {},
+    },
+  };
+
+  // Mount 1: enter query, switch to meta-fast, click result card
+  let root1!: ReactTestRenderer;
+  await act(async () => {
+    root1 = create(React.createElement(FullSearchScreen, screenProps));
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+  await act(async () => {
+    root1.root.findByProps({ testID: "full-search-input" }).props.onChangeText("完整搜索");
+    root1.root.findByProps({ testID: "full-search-scope-meta-fast" }).props.onPress();
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+  await act(async () => {
+    root1.root.findByProps({ testID: "full-search-result-ag-1" }).props.onPress();
+  });
+  assert.equal(openedAgents.length, 1);
+
+  // Unmount (simulate navigating away to inspect conversation)
+  await act(async () => {
+    root1.unmount();
+  });
+
+  // Remount after 30s (within 10m TTL) -> restores query, scopes, cached results, and "上次查看" badge!
+  now += 30_000;
+  const root2 = await mount(t, React.createElement(FullSearchScreen, screenProps));
+  assert.equal(root2.root.findByProps({ testID: "full-search-input" }).props.value, "完整搜索");
+  assert.ok(root2.root.findByProps({ testID: "full-search-last-opened-ag-1" }));
+
+  // Click "新建搜索" -> resets query to empty and shows restore banner
+  const newSearchBtn = root2.root.findByProps({ testID: "full-search-new-search" });
+  await act(async () => {
+    newSearchBtn.props.onPress();
+  });
+  assert.equal(root2.root.findByProps({ testID: "full-search-input" }).props.value, "");
+  assert.ok(root2.root.findByProps({ testID: "full-search-auto-reset-banner" }));
+
+  // Click "恢复上次" -> immediately restores previous query!
+  const restoreBtn = root2.root.findByProps({ testID: "full-search-restore-previous" });
+  await act(async () => {
+    restoreBtn.props.onPress();
+  });
+  assert.equal(root2.root.findByProps({ testID: "full-search-input" }).props.value, "完整搜索");
+});
