@@ -1,8 +1,9 @@
 import { createElement } from "react";
-import { openExternalUrl, type PluginClientContext, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { errorMessage, resolveDashboard, screenId } from "../shared/contracts";
+import type { PluginClientContext, PluginScreenProps } from "@getpaseo/plugin/client";
+import { screenId, sessionScreenId } from "../shared/contracts";
 import { serviceAlertNotificationKind, settingsScreenId } from "../shared/managed-contracts";
 import { DashboardScreen, DashboardSidebar } from "./screen";
+import { SessionDetailScreen } from "./session-detail-screen";
 
 export default function contribute(client: PluginClientContext) {
   const cleanup: (() => void)[] = [];
@@ -18,6 +19,7 @@ export default function contribute(client: PluginClientContext) {
       });
 
     track(client.addScreen({ id: screenId, title: "Billion Context", Component: ScreenComponent }));
+    track(client.addScreen({ id: sessionScreenId, title: "Billion Context · 会话详情", Component: SessionDetailScreen }));
     track(client.addSidebarHeaderItem({ id: "billion-context-sidebar", title: "Billion Context", Component: DashboardSidebar }));
     track(client.addCommandCenterItem({
       id: "billion-context-session",
@@ -25,28 +27,16 @@ export default function contribute(client: PluginClientContext) {
       icon: "ChartPie",
       context: "agent",
       keywords: ["上下文", "上下文详情", "dashboard", "session"],
-      async onSelect({ workspace, agent, rpc, openScreen }) {
+      onSelect({ workspace, agent, openScreen }) {
         if (stopped) return;
-        let resolvedUrl = "";
-        try {
-          const result = await rpc(resolveDashboard, {
+        openScreen({
+          screenId: sessionScreenId,
+          params: {
             workspaceId: workspace.id,
             agentId: agent.id,
-          });
-          if (stopped) return;
-          resolvedUrl = result.url;
-          await openExternalUrl(result.url);
-        } catch (failure) {
-          if (stopped) return;
-          openScreen({
-            screenId,
-            params: {
-              sessionError: errorMessage(failure),
-              ...(resolvedUrl ? { sessionUrl: resolvedUrl } : {}),
-              openedAt: String(Date.now()),
-            },
-          });
-        }
+            openedAt: String(Date.now()),
+          },
+        });
       },
     }));
     track(client.onNotificationOpen(({ event, openScreen }) => {

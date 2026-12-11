@@ -19,6 +19,7 @@ import {
   readDashboardOverview,
   resolveDashboard,
   screenId,
+  sessionScreenId,
   testBiliUpstream,
   type BiliOverviewPayload,
 } from "../shared/contracts";
@@ -37,6 +38,7 @@ const compiled = await build({
   stdin: {
     contents: `
       export { DashboardScreen, DashboardSidebar } from './screen';
+      export { SessionDetailScreen } from './session-detail-screen';
       export { DashboardSettings } from './settings';
       export { default as contribute } from './index';
       export { buildMetricCards, extractOverviewBanners } from './format';
@@ -123,6 +125,7 @@ const compiled = await build({
 const mod = {
   exports: {} as {
     DashboardScreen: React.ComponentType<PluginScreenProps & { onOpenSettings?: () => void }>;
+    SessionDetailScreen: React.ComponentType<PluginScreenProps>;
     DashboardSidebar: React.ComponentType<any>;
     DashboardSettings: React.ComponentType<any>;
     contribute(client: PluginClientContext): () => void;
@@ -131,7 +134,7 @@ const mod = {
   },
 };
 new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, mod, mod.exports);
-const { DashboardScreen, DashboardSidebar, DashboardSettings, contribute } = mod.exports;
+const { DashboardScreen, SessionDetailScreen, DashboardSidebar, DashboardSettings, contribute } = mod.exports;
 
 type SubscriptionObserver = { event(payload: unknown): void; closed(error?: Error): void };
 type SubscribeFn = (name: string, input: any, observer: SubscriptionObserver) => ((() => void) & { ready?: Promise<void> });
@@ -275,6 +278,25 @@ const sampleOverview: BiliOverviewPayload = {
         switchMissedTokens: 12_000,
         foldCount: 3,
         blocks: 4,
+        lastSeen: new Date().toISOString(),
+      },
+      {
+        id: "sess-hist-1",
+        title: "Historical Session",
+        protocol: "openai",
+        upstreamOrigin: "https://api.openai.com",
+        clientHint: "pi",
+        engineLane: "server",
+        live: false,
+        restored: true,
+        requests: 4,
+        contextTokens: 20_000,
+        inputTokens: 50_000,
+        cachedTokens: 25_000,
+        netSaved: 0,
+        cacheHitPct: 50.0,
+        foldCount: 0,
+        blocks: 0,
         lastSeen: new Date().toISOString(),
       },
     ],
@@ -425,10 +447,11 @@ test("sidebar opens native overview screen and exposes active state", async (t) 
   assert.deepEqual(location, { screenId });
 });
 
-test("native overview screen renders full Web overview parity, managed service panel, banners, and external browser open", async (t) => {
+test("native overview screen renders full Web overview parity, opens full dashboard externally, and opens workspace-linked sessions in desktop workspace browser tab", async (t) => {
   const h = createHostHarness(sampleStatus);
   let settingsOpened = 0;
   const openedAgents: any[] = [];
+  const openedBrowsers: any[] = [];
   const root = await mount(
     t,
     <StrictMode>
@@ -437,7 +460,7 @@ test("native overview screen renders full Web overview parity, managed service p
         navigation={{
           openAgent: (input) => { openedAgents.push(input); },
           openWorkspace() {},
-          openBrowser() { assert.fail("desktop openBrowser must not be called; unified external browser is required"); },
+          openBrowser: (input) => { openedBrowsers.push(input); },
         }}
         onOpenSettings={() => { settingsOpened++; }}
       />
@@ -460,11 +483,12 @@ test("native overview screen renders full Web overview parity, managed service p
   assert.match(json, /9c4e7d4b/);
   assert.match(json, /进行中 2 · 盲隧道 1/);
 
-  // Primary "打开完整 Dashboard" uses openExternalUrl
+  // Primary "打开完整 Dashboard" ALWAYS uses openExternalUrl (even on desktop)
   await act(async () => {
     await findByTestID(root, "billion-open-dashboard-btn")!.props.onPress();
   });
   assert.deepEqual(h.externalUrls, [sampleOverview.dashboardUrl]);
+  assert.equal(openedBrowsers.length, 0);
 
   // "启动器配置" shortcut invokes onOpenSettings
   await act(async () => {
@@ -472,11 +496,21 @@ test("native overview screen renders full Web overview parity, managed service p
   });
   assert.equal(settingsOpened, 1);
 
-  // Recent session row: Web detail open, Paseo Pi agent jump, Copy ID
+  // Workspace-linked session row on desktop opens inside that workspace's built-in browser tab!
   await act(async () => {
-    await findByAccessibilityLabel(root, "在浏览器打开会话 Pi Refactor 详情")!.props.onPress();
+    await findByAccessibilityLabel(root, "在工作区浏览器打开会话 Pi Refactor 详情")!.props.onPress();
   });
-  assert.equal(h.externalUrls[1], "https://client.test:42001/__bili/#/session/sess-pi-1");
+  assert.deepEqual(openedBrowsers, [{
+    url: "https://client.test:42001/__bili/#/session/sess-pi-1",
+    workspaceId: "ws-1",
+    serverId: "host-1",
+  }]);
+
+  // Historical / non-workspace-linked session row on desktop falls back to external browser!
+  await act(async () => {
+    await findByAccessibilityLabel(root, "在浏览器打开会话 Historical Session 详情")!.props.onPress();
+  });
+  assert.equal(h.externalUrls[1], "https://client.test:42001/__bili/#/session/sess-hist-1");
 
   await act(async () => {
     findByAccessibilityLabel(root, "跳转对话")!.props.onPress();
@@ -624,16 +658,19 @@ test("settings screen hides service management when enabled+valid, and shows esc
   assert.match(JSON.stringify(rootInvalid.toJSON()), /恢复启动器默认配置/);
 });
 
-test("contribute registers no composer pill, opens session detail directly via external browser, and routes alerts to native screen", async () => {
-  const h = createHostHarness(sampleStatus);
+test("contribute registers overview & session screens, routes command center to workspace session launcher, and routes alerts to native screen", async () => {
+  createHostHarness(sampleStatus);
   let command: PluginCommandCenterItemContribution | undefined;
   let notificationHandler: PluginNotificationOpenHandler | undefined;
   const removed: string[] = [];
   let openedSettingsId = "";
-  let registeredScreen: any;
+  const registeredScreens = new Map<string, any>();
 
   const client = {
-    addScreen: (entry: any) => { registeredScreen = entry; return () => removed.push("screen"); },
+    addScreen: (entry: any) => {
+      registeredScreens.set(entry.id, entry);
+      return () => removed.push(`screen:${entry.id}`);
+    },
     addSidebarHeaderItem: () => () => removed.push("sidebar"),
     addCommandCenterItem: (entry: PluginCommandCenterItemContribution) => { command = entry; return () => removed.push("command"); },
     onNotificationOpen: (handler: PluginNotificationOpenHandler) => { notificationHandler = handler; return () => removed.push("notification"); },
@@ -642,36 +679,23 @@ test("contribute registers no composer pill, opens session detail directly via e
   } as unknown as PluginClientContext;
 
   const cleanup = contribute(client);
-  assert.ok(registeredScreen);
+  assert.ok(registeredScreens.has(screenId));
+  assert.ok(registeredScreens.has(sessionScreenId));
   assert.equal(command?.context, "agent");
 
-  // Command center success: opens external browser directly WITHOUT navigating away to screen!
+  // Command center routes to dedicated session detail screen with workspaceId/agentId/openedAt
   const openedScreens: Array<{ screenId: string; params?: Record<string, string> }> = [];
-  const rpcCalls: any[] = [];
   await command!.onSelect({
     workspace: { id: "ws-1" },
     agent: { id: "ag-1" },
-    rpc: async (_contract: any, input: any) => {
-      rpcCalls.push(input);
-      return { url: "https://client.test:42001/__bili/#/session/exact-1", sessionId: "exact-1", workspaceId: "ws-1" };
-    },
     openScreen: (input: { screenId: string; params?: Record<string, string> }) => { openedScreens.push(input); },
   } as unknown as PluginAgentCommandContext);
 
-  assert.deepEqual(rpcCalls, [{ workspaceId: "ws-1", agentId: "ag-1" }]);
-  assert.deepEqual(h.externalUrls, ["https://client.test:42001/__bili/#/session/exact-1"]);
-  assert.equal(openedScreens.length, 0);
-
-  // Command center failure: opens native screen with sessionError feedback!
-  await command!.onSelect({
-    workspace: { id: "ws-1" },
-    agent: { id: "ag-1" },
-    rpc: async () => { throw new Error("会话尚未建立压缩记录"); },
-    openScreen: (input: { screenId: string; params?: Record<string, string> }) => { openedScreens.push(input); },
-  } as unknown as PluginAgentCommandContext);
   assert.equal(openedScreens.length, 1);
-  assert.equal(openedScreens[0]?.screenId, screenId);
-  assert.match(openedScreens[0]?.params?.sessionError ?? "", /会话尚未建立压缩记录/);
+  assert.equal(openedScreens[0]?.screenId, sessionScreenId);
+  assert.equal(openedScreens[0]?.params?.workspaceId, "ws-1");
+  assert.equal(openedScreens[0]?.params?.agentId, "ag-1");
+  assert.match(openedScreens[0]?.params?.openedAt ?? "", /^[0-9]+$/);
 
   // Notification open routes directly to native overview screen
   const notifScreens: any[] = [];
@@ -688,30 +712,104 @@ test("contribute registers no composer pill, opens session detail directly via e
     openScreen: () => { assert.fail("unrelated notification must not navigate"); },
   } as unknown as PluginNotificationOpenContext);
 
-  // Screen component forwards onOpenSettings to client.openSettings(settingsScreenId)
-  const el = registeredScreen.Component(baseProps);
+  // Overview screen component forwards onOpenSettings to client.openSettings(settingsScreenId)
+  const el = registeredScreens.get(screenId).Component(baseProps);
   el.props.onOpenSettings();
   assert.equal(openedSettingsId, settingsScreenId);
 
   cleanup();
-  assert.deepEqual(removed, ["notification", "command", "sidebar", "screen"]);
+  assert.deepEqual(removed, ["notification", "command", "sidebar", `screen:${sessionScreenId}`, `screen:${screenId}`]);
 });
 
-test("compact layout uses compact padding, theme tokens, and renders session error banner with fallback link", async (t) => {
-  createHostHarness(sampleStatus);
+test("SessionDetailScreen opens exact session in desktop workspace browser tab and falls back to external browser on Web/mobile", async (t) => {
+  const h = createHostHarness(sampleStatus);
+  const resolveCalls: any[] = [];
+  globals.__billionHost.rpc[resolveDashboard.name] = async (input) => {
+    resolveCalls.push(input);
+    return { url: "https://client.test:42001/__bili/#/session/exact-1", sessionId: "exact-1", workspaceId: input.workspaceId };
+  };
+  const openedBrowsers: any[] = [];
+  const navScreens: any[] = [];
+
+  // 1. Desktop (Electron): opens inside current workspace's built-in browser tab!
+  const desktopRoot = await mount(
+    t,
+    <StrictMode>
+      <SessionDetailScreen
+        {...baseProps}
+        params={{ workspaceId: "ws-1", agentId: "ag-1", openedAt: "1" }}
+        openScreen={(input) => { navScreens.push(input); }}
+        navigation={{
+          openAgent() {},
+          openWorkspace() {},
+          openBrowser: (input) => { openedBrowsers.push(input); },
+        }}
+      />
+    </StrictMode>,
+  );
+  assert.ok(resolveCalls.every((c) => c.workspaceId === "ws-1" && c.agentId === "ag-1"));
+  assert.deepEqual(openedBrowsers, [{
+    url: "https://client.test:42001/__bili/#/session/exact-1",
+    workspaceId: "ws-1",
+    serverId: "host-1",
+  }]);
+  assert.equal(h.externalUrls.length, 0);
+
+  // Clicking "打开原生总览页" navigates to overview screen
+  await act(async () => {
+    findByTestID(desktopRoot, "billion-session-back-overview-btn")!.props.onPress();
+  });
+  assert.deepEqual(navScreens, [{ screenId }]);
+
+  // 2. Desktop openBrowser failure: keeps error & manual ExternalLink, NEVER silently calls openExternalUrl
+  await act(async () => {
+    desktopRoot.update(
+      <SessionDetailScreen
+        {...baseProps}
+        params={{ workspaceId: "ws-1", agentId: "ag-2", openedAt: "2" }}
+        navigation={{
+          openAgent() {},
+          openWorkspace() {},
+          openBrowser() { throw new Error("browser tab unavailable"); },
+        }}
+      />,
+    );
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 15)); });
+  assert.match(JSON.stringify(desktopRoot.toJSON()), /browser tab unavailable/);
+  assert.equal(h.externalUrls.length, 0);
+  assert.ok(findAllByType(desktopRoot, "ExternalLink").some((link) => link.props.href === "https://client.test:42001/__bili/#/session/exact-1"));
+
+  // 3. Web/Mobile (no openBrowser): calls openExternalUrl and retains ExternalLink
+  const mobileRoot = await mount(
+    t,
+    <SessionDetailScreen
+      {...baseProps}
+      layout={{ compact: true, platform: "ios" }}
+      params={{ workspaceId: "ws-1", agentId: "ag-1", openedAt: "3" }}
+    />,
+  );
+  assert.deepEqual(h.externalUrls, ["https://client.test:42001/__bili/#/session/exact-1"]);
+  assert.equal(findAllByType(mobileRoot, "ScrollView")[0]!.props.contentContainerStyle.padding, 14);
+  assert.ok(findAllByType(mobileRoot, "ExternalLink").some((link) => link.props.href === "https://client.test:42001/__bili/#/session/exact-1"));
+});
+
+test("compact overview layout uses compact padding, theme tokens, and external session links when openBrowser is absent", async (t) => {
+  const h = createHostHarness(sampleStatus);
   const root = await mount(
     t,
     <DashboardScreen
       {...baseProps}
       layout={{ compact: true, platform: "ios" }}
-      params={{ sessionError: "弹窗被拦截", sessionUrl: "https://client.test:42001/__bili/#/session/s1", openedAt: "1" }}
     />,
   );
   const scroll = findAllByType(root, "ScrollView")[0]!;
   assert.equal(scroll.props.contentContainerStyle.padding, 14);
-  assert.ok(findByTestID(root, "billion-session-command-error"));
-  const links = findAllByType(root, "ExternalLink");
-  assert.ok(links.some((link) => link.props.href === "https://client.test:42001/__bili/#/session/s1"));
+  // On mobile/web without openBrowser, linked session opens externally
+  await act(async () => {
+    await findByAccessibilityLabel(root, "在浏览器打开会话 Pi Refactor 详情")!.props.onPress();
+  });
+  assert.deepEqual(h.externalUrls, ["https://client.test:42001/__bili/#/session/sess-pi-1"]);
   const json = JSON.stringify(root.toJSON());
   assert.match(json, /surface0/);
   assert.match(json, /foreground/);

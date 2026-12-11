@@ -46,7 +46,7 @@ function DashboardSettingsContent({ theme, layout, host }: PluginSurfaceProps) {
         />
         <SettingsRow
           label="当前会话详情与独立托管"
-          hint="在当前 Pi 会话的 Command Center 搜索「Billion Context」可直接用外部浏览器定位该会话精确详情。每个 Paseo daemon 共享一个固定端口独立 Bili，服务不可用时阻止 Pi 启动，不回退到 inline 或其他实例。"
+          hint="在当前 Pi 会话的 Command Center 搜索「Billion Context」可定位该会话精确详情（桌面端优先在当前工作区内置浏览器标签页打开，Web/移动端走外部浏览器）。每个 Paseo daemon 共享一个固定端口独立 Bili，服务不可用时阻止 Pi 启动，不回退到 inline 或其他实例。"
         />
       </SettingsCard>
 

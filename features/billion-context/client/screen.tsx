@@ -40,7 +40,7 @@ export function DashboardScreen(props: DashboardScreenProps) {
   return <DashboardPage key={props.host.id} {...props} />;
 }
 
-function DashboardPage({ theme, layout, host, params, navigation, onOpenSettings }: DashboardScreenProps) {
+function DashboardPage({ theme, layout, host, navigation, onOpenSettings }: DashboardScreenProps) {
   const fetchOverview = useRpc(readDashboardOverview);
   const resolveUrl = useRpc(resolveDashboard);
   const rpcRef = useRef({ fetchOverview, resolveUrl });
@@ -55,7 +55,6 @@ function DashboardPage({ theme, layout, host, params, navigation, onOpenSettings
   const [openingDashboard, setOpeningDashboard] = useState(false);
   const [openDashboardError, setOpenDashboardError] = useState("");
   const [fallbackDashboardUrl, setFallbackDashboardUrl] = useState("");
-  const [dismissedSessionErrorKey, setDismissedSessionErrorKey] = useState("");
 
   const mounted = useRef(true);
   const overviewSeq = useRef(0);
@@ -132,8 +131,6 @@ function DashboardPage({ theme, layout, host, params, navigation, onOpenSettings
     }
   }
 
-  const sessionErrorKey = `${params.sessionError ?? ""}:${params.openedAt ?? ""}`;
-  const showSessionError = Boolean(params.sessionError && dismissedSessionErrorKey !== sessionErrorKey);
   const serviceStatus = serviceController.status;
   const headerVersion = overview?.version ?? serviceStatus?.version;
   const upstreamAlertCount = Array.isArray(overview?.alerts) ? overview.alerts.length : 0;
@@ -259,43 +256,6 @@ function DashboardPage({ theme, layout, host, params, navigation, onOpenSettings
               {overview.dashboardUrl}
             </Text>
           </ExternalLink>
-        </View>
-      ) : null}
-
-      {/* Session Command Center error feedback banner */}
-      {showSessionError ? (
-        <View
-          testID="billion-session-command-error"
-          style={{
-            padding: 12,
-            borderRadius: 10,
-            borderWidth: 1,
-            borderColor: theme.colors.statusDanger,
-            backgroundColor: theme.colors.surface1,
-            gap: 8,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <Text style={{ color: theme.colors.statusDanger, fontSize: 13, fontWeight: "600" }}>
-              无法直接打开当前会话详情
-            </Text>
-            <ActionButton
-              theme={theme}
-              variant="ghost"
-              label="关闭提示"
-              onPress={() => setDismissedSessionErrorKey(sessionErrorKey)}
-            />
-          </View>
-          <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 18 }}>
-            {params.sessionError}
-          </Text>
-          {params.sessionUrl ? (
-            <ExternalLink href={params.sessionUrl} accessibilityLabel="手动在外部浏览器打开会话详情">
-              <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
-                点此手动在浏览器打开：{params.sessionUrl}
-              </Text>
-            </ExternalLink>
-          ) : null}
         </View>
       ) : null}
 

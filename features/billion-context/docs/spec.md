@@ -21,8 +21,8 @@ updated: 2026-12-12
 ### 职责范围（Scope）
 
 - 按 `PASEO_HOME` 独占托管单个固定端口的本地 `bili start` 守护进程，提供实时状态流订阅、5 秒健康巡检与原端口崩溃自愈、60 秒去重异常通知及点击直达原生总览页。
-- 在侧边栏提供 Paseo 原生总览页面（`billion-context-dashboard`），完整呈现 Bili Web 总览页的全部信息（顶部告警/状态横幅、10 项核心指标/回本与美元估算、按协议分布、系统状态与托管 Bili 服务管理、最近活跃会话），并扩展定时自动刷新、全部会话检索分页、Pi 会话互跳、上游连通检测、运行日志速览、快捷进入启动器配置及统一通过外部浏览器打开完整 Web Dashboard / 会话详情的入口。
-- 在交互式 Pi 会话打开前（`agent.open.before`）以 Fail-Closed 模式核验服务并注入固定连接环境变量；通过会话级命令中心直接解析精确会话并在外部浏览器打开详情，不抢占总览页常规视图。
+- 在侧边栏提供 Paseo 原生总览页面（`billion-context-dashboard`），完整呈现 Bili Web 总览页的全部信息（顶部告警/状态横幅、10 项核心指标/回本与美元估算、按协议分布、系统状态与托管 Bili 服务管理、最近活跃会话），并扩展定时自动刷新、全部会话检索分页、Pi 会话互跳、上游连通检测、运行日志速览、快捷进入启动器配置及通过外部浏览器打开完整 Web Dashboard 的入口。
+- 在交互式 Pi 会话打开前（`agent.open.before`）以 Fail-Closed 模式核验服务并注入固定连接环境变量；通过会话级命令中心（经独立轻量屏 `billion-context-session`）或原生页关联会话行打开精确会话详情：桌面端在对应 Workspace 内置浏览器标签页（`navigation.openBrowser`）打开，无对应工作区或 Web/移动端统一走外部浏览器（`openExternalUrl`）。
 
 ### 非目标（Non-Goals）
 
@@ -35,7 +35,7 @@ updated: 2026-12-12
 
 ### 分端入口与同步预注册分层
 
-- **`client/index.ts`（启用后运行）**：注册原生页面 `billion-context-dashboard`（透传 `openSettings("billion-context-settings")` 回调供页头快捷跳转配置）、侧边栏顶部项 `billion-context-sidebar`（收口于壳折叠卷轴区）、会话级命令 `billion-context-session`（`context: "agent"`，解析精确 URL 后直接调用 `openExternalUrl` 打开，仅在解析或打开失败时切入原生页展示错误与兜底链接），以及 `onNotificationOpen`（匹配 `kind: "billion-context-alert"` 时调 `openScreen({ screenId })` 直达原生总览页）。
+- **`client/index.ts`（启用后运行）**：注册原生总览页面 `billion-context-dashboard`（透传 `openSettings("billion-context-settings")` 回调供页头快捷跳转配置）、独立会话详情路由 `billion-context-session`（供命令中心在桌面端调用 `navigation.openBrowser` 于当前工作区标签页打开，不污染总览页）、侧边栏顶部项 `billion-context-sidebar`（收口于壳折叠卷轴区）、会话级命令 `billion-context-session`（`context: "agent"`，带 `{ workspaceId, agentId, openedAt }` 进入 `billion-context-session`），以及 `onNotificationOpen`（匹配 `kind: "billion-context-alert"` 时调 `openScreen({ screenId })` 直达原生总览页）。
 - **`client/settings.tsx`（始终可用）**：聚焦启动器配置（`biliCommand`、`browserOrigin`），通过 `kit/client` 管理草稿与保存；顶部挂载 `SettingsEscapeHatch`（置于 `SettingsStateGate` 之外，正常启用且配置有效时不渲染，仅未启用或配置损坏且后台进程残留/异常时按需显示轻量停止逃生条）。
 - **服务端双入口职责矩阵**：
 
@@ -54,8 +54,8 @@ updated: 2026-12-12
 
 ### 界面与宿主承载约束
 
-- 原生页面按「页头操作栏（状态徽标、自动刷新开关、打开完整 Dashboard、启动器配置）+ 告警横幅 + 分段导航（总览 / 全部会话 / 上游与日志）」组织；总览页完整包含托管 Bili 服务管理与系统状态卡、10 项核心指标卡（宽屏多列、compact 两列）、按协议分布、最近活跃会话（宽屏表格、compact 卡片），并支持点击会话打开外部浏览器详情、复制 Session ID 及通过 `navigation.openAgent` 跳回匹配活跃 Paseo Pi 会话。
-- 所有「打开完整 Dashboard」与会话详情链接统一使用 `openExternalUrl`（同步保留 `<ExternalLink>` 手势兜底防弹窗拦截），不再借用桌面工作区内置浏览器标签。
+- 原生页面按「页头操作栏（状态徽标、自动刷新开关、打开完整 Dashboard、启动器配置）+ 告警横幅 + 分段导航（总览 / 全部会话 / 上游与日志）」组织；总览页完整包含托管 Bili 服务管理与系统状态卡、10 项核心指标卡（宽屏多列、compact 两列）、按协议分布、最近活跃会话（宽屏表格、compact 卡片），并支持复制 Session ID、通过 `navigation.openAgent` 跳回匹配活跃 Paseo Pi 会话，以及查看单条会话详情。
+- 浏览器打开分流规则：① 原生页顶部「打开完整 Dashboard」在全平台统一调用 `openExternalUrl` 打开外部浏览器（不借用无关工作区）；② 会话级命令中心（经 `billion-context-session`）与原生页中已关联活跃 Paseo 工作区的会话行，在桌面端（存在 `navigation.openBrowser`）优先于对应 Workspace 内置浏览器标签页打开（失败时不擅自切外部浏览器并保留 `<ExternalLink>` 兜底），未关联工作区的历史会话及 Web/移动端走 `openExternalUrl`。
 - 托管服务的 `stop` / `restart` / `rotate` 二次确认绑定当前 `status.revision`，实时状态流推送新 revision 时自动作废旧确认框。
 
 ### 公开测试接缝（Test Seams）
@@ -74,7 +74,7 @@ updated: 2026-12-12
 - **异常巡检去重告警与点击直达原生页**：启用态 5 秒巡检在进程意外退出（含原端口自愈或失败）、健康校验失败、端口冲突或初次启动失败时以固定键 `billion-context:service-error` 发送去重通知（正常运行与手动停止零误报，通知异常完全隔离），点击通知经 `onNotificationOpen` 直达原生总览页 `billion-context-dashboard`（验证：[managed.test.ts](../tests/managed.test.ts)、[launcher-hooks.test.ts](../tests/launcher-hooks.test.ts)、[client.test.tsx](../tests/client.test.tsx)）。
 - **双阶段精确会话映射与防归档 TOCTOU**：会话详情必须基于 `agent.persistence.sessionId` 执行查询前后双重 `refresh()` 核验，仅接受非 `fallback` 的真实 Bili `sessionId`；未建立压缩会话、已归档或会话身份漂移时直接报错，绝不回退最近会话（验证：[server.test.ts](../tests/server.test.ts)）。
 - **零 SSRF、禁重定向与 Origin 模板内存展开白名单**：服务端健康、总览、会话、上游与日志接口仅允许请求本机回环端点，严禁跟随 3xx 重定向、受响应体积上限保护且绝不回显非 200 错误正文；`browserOrigin` 仅允许合法 `http(s)` 源地址与末尾英文半角 `:{port}` 占位槽（严禁包含账密、路径、查询参数或控制字符），且端口替换仅在内存返回时执行，严禁写回持久化设置（验证：[server.test.ts](../tests/server.test.ts)）。
-- **输入框胶囊零占用与统一外部浏览器直达**：严禁注册聊天输入框胶囊（`addComposerPill`）；原生总览页与会话级命令中心统一使用 `openExternalUrl` 打开完整 Web Dashboard 与会话详情（不再借用桌面工作区内置浏览器），命令中心成功时不切走当前界面，失败时带明确错误与兜底链接呈现（验证：[client.test.tsx](../tests/client.test.tsx)）。
+- **输入框胶囊零占用与清晰浏览器承载分流**：严禁注册聊天输入框胶囊（`addComposerPill`）；原生总览页「打开完整 Dashboard」统一走 `openExternalUrl` 外部浏览器（不借用无关工作区）；命令中心当前会话详情（经独立 `billion-context-session` 路由）与原生页关联到活跃工作区的会话详情在桌面端优先调用 `navigation.openBrowser` 于对应工作区标签页打开（桌面失败时不擅自跳外部浏览器并保留 `<ExternalLink>` 兜底），无关联工作区或 Web/移动端走 `openExternalUrl`（验证：[client.test.tsx](../tests/client.test.tsx)）。
 
 ## 决策与否决记录
 
@@ -84,4 +84,4 @@ updated: 2026-12-12
 | 2026-11-19 | 按 `PASEO_HOME` 独占托管固定端口 `bili start`、跨重载保活、`agent.open.before` Fail-Closed，并彻底删除旧自动发现与多实例选择层 | 否决自动发现日志/多实例并存（历史死端口污染、多实例共享存储引发归属歧义、随机端口不利远程隧道）；否决插件 cleanup 杀 `bili`（任一子功能重载都会打断活跃 Pi 会话） | 无 |
 | 2026-11-19 | HTTP 三元组核验进程归属、仅发 `SIGTERM` 等 6 秒不升级 `SIGKILL`、`win32` 原生宿主显式拒绝启动，服务端死守 `127.0.0.1` + `browserOrigin` 仅内存展开 | 否决仅按 PID/端口盲杀或容忍 Windows `.cmd` 包装器子进程 PID 偏离；否决 `--host 0.0.0.0` 直连（Bili 无内置鉴权且 `/__bili/*` 强制回环来源） | 待 Windows 下可建立可靠直连 PID 与 HTTP 归属证明后重评 |
 | 2026-12-05 | 将状态流 `defineSubscription` 与 `stop` 逃生控制置于 `server/settings.ts`，与 `server/rpc.ts` 业务门禁分离，并接入 60 秒去重异常通知 | 否决将服务控制全部封进受开关阻断的 `server/rpc.ts`（关闭功能或配置损坏后无法停止留存后台守护进程） | 无 |
-| 2026-12-12 | 侧边栏入口重构为 Paseo 原生总览页（通过服务端只读聚合 Bili `/__bili/*` JSON 完整呈现 Web 总览全部内容 + 全部会话/上游检测/日志速览 + 托管服务管理），所有「打开完整 Dashboard」统一走外部浏览器；配置页仅在未启用或坏配置且后台进程残留/异常时按需显示轻量停止逃生条 | 否决保留自动跳板页与借用桌面工作区内置 `paseo/browser`（依赖无关工作区且把 Paseo 侧边栏降格为跳转按钮）；否决 `<HtmlFrame>` 魔改硬嵌 Bili SPA（受 CSP 封杀 `http://127.0.0.1` 与沙箱禁存储）；否决在配置页完全删除停止通道（破坏关闭/坏配置态的后台进程可停性） | 待宿主提供无工作区限制的原生受控本地 WebView 时重评外部浏览器策略 |
+| 2026-12-12 | 侧边栏入口重构为 Paseo 原生总览页（聚合 Bili `/__bili/*` JSON 完整呈现 Web 总览全部内容 + 全部会话/上游检测/日志速览 + 托管服务管理），顶部「打开完整 Dashboard」统一走外部浏览器；当前会话命令中心（经独立 `billion-context-session` 路由）及原生页已关联工作区的会话详情在桌面端恢复优先于对应 Workspace 内置浏览器标签打开；配置页仅在未启用或坏配置且后台进程残留/异常时按需显示轻量停止逃生条 | 否决总览页继续借用无关工作区开浏览器（把侧边栏降格为跳板按钮）；否决 `<HtmlFrame>` 魔改硬嵌 Bili SPA（受 CSP 封杀 `http://127.0.0.1` 与沙箱禁存储）；否决在配置页完全删除停止通道（破坏关闭/坏配置态后台进程可停性） | 待宿主提供无工作区限制的原生受控本地 WebView 或命令中心直调 `openBrowser` 后重评 |

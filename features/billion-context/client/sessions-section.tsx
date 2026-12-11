@@ -130,10 +130,18 @@ export function SessionListView({
     }
   }
 
-  async function handleOpenDetail(sessionId: string) {
+  async function handleOpenDetail(sessionId: string, linkedWorkspaceId?: string) {
     const url = dashboardUrl(dashboardOrigin, sessionId);
     setOpenError(null);
     try {
+      if (navigation?.openBrowser && linkedWorkspaceId) {
+        navigation.openBrowser({
+          url,
+          workspaceId: linkedWorkspaceId,
+          serverId: hostId,
+        });
+        return;
+      }
       await openExternalUrl(url);
     } catch (failure) {
       setOpenError({ id: sessionId, url, message: errorMessage(failure) });
@@ -251,11 +259,15 @@ export function SessionListView({
                 <ActionButton
                   theme={theme}
                   compact={compact}
-                  icon="ExternalLink"
+                  icon={navigation?.openBrowser && link ? "AppWindow" : "ExternalLink"}
                   variant="secondary"
-                  label="Web 详情"
-                  accessibilityLabel={`在浏览器打开会话 ${name} 详情`}
-                  onPress={() => { void handleOpenDetail(session.id); }}
+                  label={navigation?.openBrowser && link ? "工作区详情" : "Web 详情"}
+                  accessibilityLabel={
+                    navigation?.openBrowser && link
+                      ? `在工作区浏览器打开会话 ${name} 详情`
+                      : `在浏览器打开会话 ${name} 详情`
+                  }
+                  onPress={() => { void handleOpenDetail(session.id, link?.workspaceId); }}
                 />
                 <ActionButton
                   theme={theme}

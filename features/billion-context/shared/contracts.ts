@@ -4,6 +4,7 @@ import { z } from "zod";
 const id = z.string().min(1).max(2048);
 
 export const screenId = "billion-context-dashboard";
+export const sessionScreenId = "billion-context-session";
 
 export const paseoAgentLinkSchema = z.object({
   agentId: id,
