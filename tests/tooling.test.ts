@@ -274,7 +274,16 @@ test("actual feature RPCs exist in the frozen host catalog while disabled and re
   await cp(path.join(projectRoot, "features"), path.join(root, "features"), { recursive: true });
   const server = await integratedServer(root, {});
   try {
-    for (const method of ["zeonest.billion-context.agents", "zeonest.billion-context.workspaces", "zeonest.billion-context.resolve", "zeonest.pi-status-bridge.list", "zeonest.pi-status-bridge.expand"]) {
+    for (const method of [
+      "zeonest.billion-context.resolve",
+      "zeonest.billion-context.overview",
+      "zeonest.billion-context.sessions",
+      "zeonest.billion-context.upstreams",
+      "zeonest.billion-context.upstream.test",
+      "zeonest.billion-context.logs",
+      "zeonest.pi-status-bridge.list",
+      "zeonest.pi-status-bridge.expand",
+    ]) {
       assert.ok(server.published.has(method), method);
       await assert.rejects(async () => server.invoke(method), /未启用或已停止/);
     }

@@ -14,7 +14,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 | --- | --- | --- | --- | --- |
 | [Agy 步骤任务列表](features/agy-steps/README.md)<br><code>agy-steps</code> | 在 Antigravity 会话输入框上方展示任务进度胶囊与步骤清单浮层，实时同步步骤状态并可选折叠时间线中的步骤更新。 | 0.1.0 | <code>对话展示</code> <code>Antigravity</code> <code>输入框胶囊</code> | hyrilx |
 | [问答选项回顾](features/ask-user-question/README.md)<br><code>ask-user-question</code> | 在聊天时间线中将 Pi 问答扩展（rpiv、pi-goal-x）的记录展开为完整题目、候选选项、预览说明与已选答案，便于随时回看。 | 0.1.4 | <code>对话展示</code> <code>Pi</code> <code>时间线</code> | hyrilx |
-| [Billion Context](features/billion-context/README.md)<br><code>billion-context</code> | 托管本地 Billion Context 上下文压缩服务并自动绑定 Pi 会话，通过侧边栏和命令中心直达压缩总览与当前会话详情。 | 0.5.0 | <code>配置与服务</code> <code>Pi</code> <code>侧边栏</code> | hyrilx |
+| [Billion Context](features/billion-context/README.md)<br><code>billion-context</code> | 在侧边栏原生页查看压缩总览、检索会话并管理本地托管 Bili 服务，自动绑定 Pi 会话，一键打开完整 Web 面板。 | 0.6.0 | <code>配置与服务</code> <code>Pi</code> <code>侧边栏</code> | hyrilx |
 | [工作台：构建](features/build-workbench/README.md)<br><code>build-workbench</code> | 在工作区或侧边栏发现并构建 Android、Gradle、Cargo、CMake、Tauri、npm/pnpm 与 Xcode 项目，支持目录记忆与产物复用。 | 0.5.0 | <code>开发构建</code> <code>通用</code> <code>工作区面板</code> | hyrilx |
 | [历史对话展开](features/chat-history/README.md)<br><code>chat-history</code> | 将分叉对话消息中的前序历史摘要解析为可折叠的对话视图，按角色区分排版并支持 Markdown 渲染与分页阅读。 | 0.1.3 | <code>对话展示</code> <code>通用</code> <code>时间线</code> | hyrilx |
 | [会话笔记](features/conversation-notes/README.md)<br><code>conversation-notes</code> | 在对话旁浮窗、工作区侧栏或笔记中心记录 Markdown 与待办，集中管理全局与会话笔记，支持全文搜索、置顶与实时同步。 | 0.3.0 | <code>效率工具</code> <code>通用</code> <code>侧边栏</code> | hyrilx |
