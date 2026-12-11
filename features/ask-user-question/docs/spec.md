@@ -2,7 +2,7 @@
 feature: ask-user-question
 status: active
 sdkBaseline: 0.20.0
-updated: 2026-12-10
+updated: 2026-12-12
 ---
 
 # 问答选项回顾 规格契约
@@ -57,13 +57,16 @@ updated: 2026-12-10
 
 ### 界面与交互约束
 
-- **紧凑工具行与状态优先级**：
-  - 折叠态无外框，图标按空闲/悬停/展开切换 `MessageCircleQuestion` / `ChevronRight` / `ChevronDown`，最小高度按 `platform === "web" ? 32 : 44` 适配。
+- **原生对齐的紧凑工具行与状态优先级**：
+  - 对齐 Paseo 原生 `tool-call-badge` 与 `agy-steps` `StepsTimelineCard` 盒模型：外层使用 `marginHorizontal: -13` 对齐原生工具行左边线，不附加多余底部留白；内层统一圆角框（`borderRadius: 8`、`borderWidth: 1`、`overflow: "hidden"`）在折叠态边框透明，展开态描边 `colors.border`。
+  - 顶部折叠行 `paddingHorizontal: 8`、`paddingVertical: 4`，最小高度按 `platform === "web" ? 30 : 44` 适配，悬停或展开时背景切为 `colors.surface1`、按压态 `opacity: 0.9`；左侧 `22×22` 槽位内嵌 `12px` 图标（按空闲/悬停/展开切换 `MessageCircleQuestion` / `ChevronRight` / `ChevronDown`，出错态着色 `statusDanger`）；主标题 `13.5px / 18px` 不收缩，状态副标题 `12px / 18px` 单行截断（`numberOfLines={1}`、`marginLeft: 8`）。
   - 摘要状态按 `!result`（`选项回顾`）→ `result.error`（`出错`，`statusDanger`）→ `result.cancelled`（`已取消`）→ `answers.length < questions.length`（`部分回答`）→ `已回答` 派生。
-- **细线无卡片排版与独立原文预览**：
-  - 展开区使用左侧 `1px` 细线（`paddingLeft: compact ? 10 : 14`）与题间顶部分隔线，不为选项套独立卡片；颜色全取自 `theme.colors`，长文案 `minWidth: 0` 自然换行不设 `numberOfLines`。
+- **边框内展开区与独立原文预览**：
+  - 展开区置于统一 `8px` 圆角外框内部，顶部使用 `1px` `colors.border` 分隔线（`paddingHorizontal: compact ? 10 : 12`、`paddingVertical: 10`），底色保持透明以与内部 `colors.surface1` 预览块形成层级对比；题间使用顶部分隔线，不为选项套独立卡片；颜色全取自 `theme.colors`（透明态仅允许 `"transparent"`），长文案 `minWidth: 0` 自然换行不设 `numberOfLines`。
   - `option.preview !== undefined` 时按 `questionIndex-optionIndex` 提供独立展开开关（Web 紧凑内边距、移动端 `minHeight: 44`），可复制原文完整保留 Markdown、代码与换行。
-- **宿主轮次折叠限制（经 `@getpaseo/plugin@0.20.0` 复核仍成立）**：宿主先运行 Timeline Transformer 将 `tool_call` 替换为 `type: "plugin"`，再统计每轮原生 `tool_call` 决定是否折叠工具组；`0.20.0` 的 `PluginTimelineItem` 仍无计入原生工具折叠的声明能力，故仅有问答而无其他原生工具调用的一轮不进入宿主轮次工具折叠（含 `Read` 等其他原生工具的轮次照常进入折叠）。
+- **宿主折叠边界（已核实 `@getpaseo/plugin@0.20.0` 与 Paseo `0.21.1` 客户端源码）**：
+  - 宿主先运行 Timeline Transformer 将 `tool_call` 替换为 `type: "plugin"`（保留 `source` 与 `turnId`），随后在「折叠工具调用（`collapseToolCalls`）」、当前进行中轮次及展开轮次后的连续工具分组（`isGroupableToolCall`）中硬编码仅接纳原生 `tool_call` 与 `thought`，故任何 `plugin` 时间线项仍会打断前后连续工具组，且上下间距由宿主按非工具项施加 `16px`。
+  - 在 Paseo `0.21.1+` 新增的「按轮次折叠（`collapseTurns`）」模式下，已结束且含最终 `assistant_message` 的历史轮次会将本轮内的 `plugin` 项一并折入 `turn_summary` 并通过 `source` 计入工具统计；本功能作为纯时间线展示项维持原入口，不修改宿主或伪造工具调用。
 
 ### 公开测试接缝（Test Seams）
 
@@ -80,7 +83,7 @@ updated: 2026-12-10
 - **只读恢复 RPC 同步预注册与全链路世代停用守卫**：`zeonest.ask-user-question.recover` 必须在 `server/rpc.ts` 同步声明；功能未启用、已停止，或在 `refresh()` 与异步读盘期间发生停用/重载世代切换时，必须立即拒绝调用并阻断迟到返回，且禁止同一运行期重复激活（验证：[server.test.ts](../tests/server.test.ts)）。
 - **宿主 `nativeHandle` 唯一路径来源与有界只读文件访问**：客户端只能提交 `{ agentId, callId, summary }`（`callId` `1..2048`、`summary <= 262,144`），严禁传文件路径；服务端仅读取宿主快照中 `provider === "pi"` 的 `.jsonl` 绝对路径 `nativeHandle`，以只读模式校验 `file.stat().isFile()` 普通文件、单会话 `<= 32 MiB` 定长读取（`finally` 必关句柄）与恢复载荷 `<= 1 MiB` 硬上限，读盘异常静默返回 `null` 不泄露宿主路径，且读完须复核 `sessionId` 与 `nativeHandle` 未并发切换（验证：[transform.test.ts](../tests/transform.test.ts)、[server.test.ts](../tests/server.test.ts)）。
 - **Pi 会话活跃分支父链回溯与原生摘要四重核验**：`parseSession` 仅驻留父链与目标调用载荷，仅容忍末尾正在追加的最后一行半截 JSON 而拒绝中间损坏行、重复节点 ID、父链环路或 `isError: true` 结果；必须同时通过首行 `sessionId` 头、末尾 `leaf` 沿 `parentId` 活跃分支对精确 `callId` 的唯一 `result → args` 祖先配对（防切换会话或 `rewind` 废弃分支串台）及 `nativeSummary(data) === summary` 核验，任一不符返回 `null`（验证：[server.test.ts](../tests/server.test.ts)）。
-- **首次展开懒恢复、重试兜底、预览独立展开与注册原子回滚**：`Questions` 查找行在折叠态零请求；首次展开触发恢复后遇错或 `null` 自动重试 `1` 次，终态失败保留原始 `summary` 问答与手动「重试读取选项」按钮；任意选项（含未选中项）的 `preview` 原文均可独立展开，全组件严守 `theme.colors` 着色与长文本 `minWidth: 0` 自然换行；客户端先注册 Renderer 后注册 Transformer，注册失败立即回滚 Renderer，卸载清理幂等且异常隔离（验证：[ui.test.tsx](../tests/ui.test.tsx)）。
+- **首次展开懒恢复、重试兜底、原生盒模型对齐、预览独立展开与注册原子回滚**：`Questions` 查找行在折叠态零请求；首次展开触发恢复后遇错或 `null` 自动重试 `1` 次，终态失败保留原始 `summary` 问答与手动「重试读取选项」按钮；时间线外层采用 `marginHorizontal: -13` 与统一 `8px` 圆角外框（折叠态透明无框、展开态 `1px` `colors.border` 包裹标题行与顶部 `1px` 分隔的详情区，Web `minHeight: 30` / 非 Web `44`，`22×22` 槽位内嵌 `12px` 图标），任意选项（含未选中项）的 `preview` 原文均可独立展开，全组件严守 `theme.colors` 着色与长文本 `minWidth: 0` 自然换行；客户端先注册 Renderer 后注册 Transformer，注册失败立即回滚 Renderer，卸载清理幂等且异常隔离（验证：[ui.test.tsx](../tests/ui.test.tsx)）。
 
 ## 决策与否决记录
 
@@ -90,3 +93,4 @@ updated: 2026-12-10
 | 2026-11-19 | 改用无外框紧凑工具行与细分隔线样式，并经用户拍板保留宿主对纯问答轮次不纳入自动工具折叠的边界 | 否决首版大外框卡片与逐选项独立卡片样式（与 Paseo 原生时间线割裂唐突）；在会话 `dc0b279e` 经 `ask_user_question` 交互确认选定「先只改插件样式」，否决直接修改本机 Paseo 宿主源码或伪造虚拟工具调用凑轮次折叠（经核查 `@getpaseo/plugin@0.20.0` 的 `PluginTimelineItem` 仍无计入宿主原生工具折叠的公开接口） | 待 Paseo SDK 为 `PluginTimelineItem` 提供参与每轮工具折叠分组的公开字段后重评 |
 | 2026-11-21 | 纯客户端解析 `pi-goal-x`（`goal_question` / `goal_questionnaire`），以完整回显前缀 + `lastIndexOf` 边界唯一性校验切分，并将无法区分手输/点选的同名答案标为 `unspecified` | 否决为 `pi-goal-x` 读取会话 JSONL（宿主 `unknown` 记录已保留完整参数与文本输出，且底层结果本身无结构化已选下标）；否决按裸 `**Q:**` / `**A:**` 切分或将所有同名答案标为「已选」（上下文和自由回答均可含标记，允许自由输入时同名文本无法确认是否点选） | 若上游 `pi-goal-x` 在 `details` 中正式输出结构化选中下标与答案类型，可优先读取结构化字段 |
 | 2026-11-26 | 维持客户端按工具名 + 严格 Schema 匹配、服务端 `recover` 显式校验 `persistence.provider === "pi"`，不由壳层代理 Context 自动拦截 Provider | 否决由 Zeonest 壳包装 `PluginClientContext` / `PluginServerContext` 按会话 Provider 自动禁用（`0.20.0` 下 `PluginTimelineTransformerContribution` 的 `transform` 仍无 `agentId` / `provider` 入参，且包装 Context 违反薄壳边界） | 待 Paseo SDK 为 `addTimelineTransformer` 提供会话 Provider 过滤声明或上下文参数后按需评估 |
+| 2026-12-12 | 将 `QuestionnaireCard` 外部与展开盒模型对齐 Paseo 原生 `tool-call-badge` 与 `agy-steps`（`marginHorizontal: -13`、`8px` 圆角统一外框、`12px` 图标、Web `30px` 行高、展开区置于边框内顶部 `1px` 分隔且保持透明底色），维持纯时间线入口 | 否决效仿 `agy-steps` 新增输入框胶囊 + 默认 `raw` 设置开关（用户确认问答回顾维持纯时间线内联形态）；否决仅对齐折叠行保留展开区左侧竖线（视觉割裂）；否决整卡铺满 `surface1`（与内部 `option.preview` 的 `surface1` 底色撞色） | 若 Paseo SDK 未来开放让 `PluginTimelineItem` 参与 `isGroupableToolCall` 连续工具折叠组与紧凑行距的声明字段，第一时间接入 |
