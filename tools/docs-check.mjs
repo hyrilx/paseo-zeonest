@@ -318,9 +318,10 @@ async function validateFeatureSpecs(
       filesToLinkCheck.add(readmePath);
     }
 
+    const relSpec = `features/${id}/docs/spec.md`;
     const docsDir = path.join(root, "features", id, "docs");
     if (!(await pathExists(docsDir))) {
-      throw new Error(`features/${id}/docs/spec.md is required for every feature (missing features/${id}/docs/)`);
+      throw new Error(`Missing ${relSpec}`);
     }
 
     const directEntries = await readdir(docsDir, { withFileTypes: true });
@@ -343,12 +344,11 @@ async function validateFeatureSpecs(
 
     const hasSpec = directEntries.some((entry) => entry.isFile() && entry.name === "spec.md");
     if (!hasSpec) {
-      throw new Error(`features/${id}/docs/spec.md is required for every feature`);
+      throw new Error(`Missing ${relSpec}`);
     }
 
     specCount += 1;
     const specPath = path.join(docsDir, "spec.md");
-    const relSpec = `features/${id}/docs/spec.md`;
     const content = await readFile(specPath, "utf8");
     const lineCount = content.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").length;
     if (lineCount > MAX_SPEC_LINES) {
