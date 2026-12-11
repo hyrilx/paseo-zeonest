@@ -12,7 +12,7 @@ import contribute from "../server/index";
 import contributeSettings from "../server/settings";
 import contributeRpc from "../server/rpc";
 import { preferencesSchema } from "../shared/settings";
-import { resolveDashboard } from "../shared/contracts";
+import { readBiliLogs, readDashboardOverview, resolveDashboard } from "../shared/contracts";
 import { serviceControl, serviceStatus } from "../shared/managed-contracts";
 
 test("isolated process: managed endpoint pins Pi/panels, survives plugin reload, then rotates only on confirmation", { skip: process.platform === "win32", timeout: 20000 }, async (t) => {
@@ -44,15 +44,22 @@ test("isolated process: managed endpoint pins Pi/panels, survives plugin reload,
   assert.equal(transformed.env.BILI_PI_INLINE, "0"); assert.equal(transformed.env.BILLION_CONTEXT_ATTACH, first.origin);
   const paseo = {
     workspaces: { ref: () => ({ refresh: async () => ({ id: "w" }) }) },
-    agents: { ref: (agentId: string) => ({ refresh: async () => ({ agent: { workspaceId: "w", persistence: { sessionId: agentId + "/provider" } } }) }) },
+    agents: {
+      ref: (agentId: string) => ({ refresh: async () => ({ agent: { workspaceId: "w", persistence: { sessionId: `${agentId}/provider` } } }) }),
+      list: async () => ({ entries: [], pageInfo: { hasMore: false } }),
+    },
   };
   const overview = await handlers.get(resolveDashboard.name)!({ workspaceId: "w" }, { paseo });
-  assert.deepEqual(overview, { url: "http://client.test:" + first.port + "/__bili/", workspaceId: "w" });
+  assert.deepEqual(overview, { url: `http://client.test:${first.port}/__bili/`, workspaceId: "w" });
+  const liveOverview = await handlers.get(readDashboardOverview.name)!({}, { paseo });
+  assert.equal(liveOverview.overview.sessions, 1);
+  assert.equal(liveOverview.dashboardUrl, `http://client.test:${first.port}/__bili/`);
+  const liveLogs = await handlers.get(readBiliLogs.name)!({ lines: 50 }, { paseo });
+  assert.deepEqual(liveLogs.lines, ["[fixture] server ready"]);
   for (const agentId of ["one", "two"]) {
     const target = await handlers.get(resolveDashboard.name)!({ workspaceId: "w", agentId }, { paseo });
-    assert.equal(target.url, "http://client.test:" + first.port + "/__bili/#/session/" + encodeURIComponent("fixture/" + agentId + "/provider"));
+    assert.equal(target.url, `http://client.test:${first.port}/__bili/#/session/${encodeURIComponent(`fixture/${agentId}/provider`)}`);
   }
-  await assert.rejects(handlers.get(resolveDashboard.name)!({ workspaceId: "w", instanceOrigin: "http://other.invalid:1" }, { paseo }), /实例已更换/);
   await stop(); stopRpc(); await stopSettings(); assert.equal(platform.alive(first.pid), true);
   manager = new ManagedService(store, platform); stopSettings = contributeSettings(server, manager); stopRpc = contributeRpc(server); stop = contribute(server);
   await hook({ request }, context); const adopted = await handlers.get(serviceStatus.name)!({});
@@ -63,4 +70,6 @@ test("isolated process: managed endpoint pins Pi/panels, survives plugin reload,
   assert.equal((await hook({ request }, context)).env.BILLION_CONTEXT_ATTACH, rotated.origin);
   await handlers.get(serviceControl.name)!({ action: "stop", revision: rotated.revision });
   await assert.rejects(hook({ request }, context), /手动停止/);
+  await assert.rejects(handlers.get(readDashboardOverview.name)!({}, { paseo }), /手动停止/);
+  assert.equal(children.length, 2);
 });

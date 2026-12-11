@@ -1,8 +1,8 @@
 {
   "id": "billion-context",
   "name": "Billion Context",
-  "description": "托管本地 Billion Context 上下文压缩服务并自动绑定 Pi 会话，通过侧边栏和命令中心直达压缩总览与当前会话详情。",
-  "version": "0.5.0",
+  "description": "在侧边栏原生页查看压缩总览、检索会话并管理本地托管 Bili 服务，自动绑定 Pi 会话，一键打开完整 Web 面板。",
+  "version": "0.6.0",
   "tags": [
     "配置与服务",
     "Pi",
