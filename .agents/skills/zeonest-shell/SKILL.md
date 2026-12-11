@@ -1,6 +1,6 @@
 ---
 name: zeonest-shell
-description: 维护 Zeonest 的最小 Paseo 容器外壳、原生功能管理页、可选客户端配置积木、持久化开关、静态集成工具和启动快照。必须使用 zeonest-git 管理任务分支、worktree、逐轮提交、远端同步及合并后清理。已获授权在独立预览宿主通过 paseo plugin update zeonest --ref 与浏览器完成端到端测试和视觉验收，涉及 UI 时还须结合前端技能。
+description: 维护 Zeonest 的最小 Paseo 容器外壳、原生功能管理页、可选客户端配置积木、持久化开关、静态集成工具和启动快照。必须使用 zeonest-git 管理任务分支、worktree、逐轮提交、远端同步及合并后清理；预览宿主部署与浏览器视觉验收按 zeonest-preview 执行。
 ---
 
 # Zeonest 外壳维护
@@ -30,6 +30,4 @@ description: 维护 Zeonest 的最小 Paseo 容器外壳、原生功能管理页
 
 ## 预览宿主与 UI 视觉验收
 
-已获长期授权在独立预览宿主（`~/.paseo-zeonest-preview`、`127.0.0.1:6799`、`srv_ac1vmF5PAK5F`）通过 `paseo plugin update zeonest --ref "$ref" --home "$preview"` 完成端到端与浏览器视觉验收。完整命令、安全护栏、UI 技能要求（涉及界面改动必须加载 `design-taste-frontend`）、浏览器工具（`agent-browser` 或 Paseo MCP `browser_*`）及宽屏/compact/明暗主题验收清单见 [开发与验证：真实 Paseo 验收](../../../docs/development.md#真实-paseo-验收)。
-
-**硬性红线**：日常宿主（`~/.paseo`）始终不在授权范围内，绝不对其安装、更新、启停或重载插件；不修改任何 daemon 的 `pluginsEnabled`，不启动或重启 daemon；预览宿主离线或 `serverId` 异常时立即停止并报告阻塞。
+端到端与浏览器视觉验收统一加载并遵循 [独立预览宿主验收技能](../zeonest-preview/SKILL.md)（通过 `npm run preview` 互斥队列轮转，严禁触碰日常宿主 `~/.paseo`；涉及界面改动先结合 `design-taste-frontend`）。壳管理页额外重点核查搜索/标签筛选、开关待生效/撤销/自重载、子配置页切换与侧边栏折叠卷轴区行为（详见 [开发与验证：真实 Paseo 验收](../../../docs/development.md#真实-paseo-验收)）。

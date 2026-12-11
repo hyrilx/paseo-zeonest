@@ -39,7 +39,7 @@ git branch -vv
 
 1. 在任务 worktree 实施修改并运行 `npm run check`、`npm pack --dry-run --ignore-scripts` 及必要专项检查。
 2. 用 `git diff --check` 与未跟踪列表审查变更，只使用显式路径 `git add -- <本轮文件...>`（禁用 `git add .` / `-A` / `commit -a`），核对 staged diff 后提交本轮唯一提交。
-3. 需要端到端或视觉验收时，先创建本地提交，再按 [开发与验证：真实 Paseo 验收](../../../docs/development.md#真实-paseo-验收) 在独立预览宿主按 `HEAD` SHA 更新并复验。若同一轮内预览验收发现问题，修复后可更新**本轮**未推送提交（严禁改写前一轮提交）再重新更新预览宿主复验。
+3. 需要端到端或视觉验收时，先创建本地提交，再加载并遵循 [独立预览宿主验收技能](../zeonest-preview/SKILL.md) 通过 `npm run preview` 互斥队列部署 `HEAD` SHA 复验（同轮修复后可更新**本轮**未推送提交并原地 `npm run preview -- deploy`，严禁改写前一轮提交；验收结束立即 `release`）。
 4. 提交后用 `git show --stat --oneline HEAD` 和 `git status --short --branch` 核实结果；交付回复写明分支名、worktree 路径、提交 SHA、验证与预览验收结果以及合并/推送状态。
 
 ## 合入 main：契约消化门禁与单节点 Squash

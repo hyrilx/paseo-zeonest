@@ -163,7 +163,7 @@ export default {
 2. 先在 `features/<id>/docs/spec.md` 明确职责非目标、宿主契约与测试接缝，再实现完整功能与 `features/<id>/tests/` 行为测试（并在 `spec.md` 核心不变量中关联测试路径）。
 3. 在 `features/<id>/README.md` 站在用户与运维视角说明行为、配置生效方式、数据访问和验证方法。
 4. 运行 `npm run docs:features` 更新根 README 目录，运行 `npm run check` 与 `npm pack --dry-run --ignore-scripts`。
-5. 按[开发与验证](development.md#真实-paseo-验收)在已授权的独立预览宿主执行 `--ref` 更新并在浏览器完成端到端与视觉验收，保持新增功能默认关闭；日常宿主仍需另行授权。
+5. 按[开发与验证](development.md#真实-paseo-验收)经 `npm run preview -- acquire --deploy` 排队获取独立预览宿主互斥租约并部署验收，完成后立即执行 `npm run preview -- release` 释放队列，保持新增功能默认关闭；日常宿主仍需另行授权。
 
 修改既有子功能前须先阅读其 `features/<id>/docs/spec.md` 核对核心不变量，涉及行为重构或配置/状态/RPC 契约变更时须先更新 `docs/spec.md` 再编码。修改展示信息、增加/删除入口或删除整个功能后，统一构建会自动重新扫描。除新增第三方依赖等合理例外，正常新增功能的手写代码只修改 `features/<id>/`，不修改壳、原生入口、根测试或构建清单。
 

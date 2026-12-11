@@ -123,7 +123,12 @@ test("no-settings scaffold stays minimal and refuses overwrites", async (t) => {
   await assert.rejects(createFeature(root, metadata(), "client", false), /already exists/);
   assert.equal(await readFile(path.join(root, "features/alpha/client/index.ts"), "utf8"), original);
   assert.deepEqual((await readdir(path.join(root, "features/alpha"))).sort(), ["README.md", "client", "docs", "feature.json", "tests"]);
-  assert.match(await readFile(path.join(root, "features/alpha/docs/spec.md"), "utf8"), /## 核心不变量/);
+  const scaffoldSpec = await readFile(path.join(root, "features/alpha/docs/spec.md"), "utf8");
+  const scaffoldReadme = await readFile(path.join(root, "features/alpha/README.md"), "utf8");
+  assert.match(scaffoldSpec, /## 核心不变量/);
+  assert.match(scaffoldSpec, /npm run preview -- acquire --deploy/);
+  assert.match(scaffoldReadme, /npm run preview -- acquire --deploy/);
+  assert.match(scaffoldReadme, /npm run preview -- release/);
 });
 
 test("scaffold supports --rpc with synchronous RPC declarations, disabled guard and starter test", async (t) => {

@@ -32,5 +32,5 @@
 - 源码/Git 安装依赖 manifest 的显式准备命令，不只依赖 npm 生命周期脚本；预构建包的准备入口必须只使用随包携带的文件，不安装开发依赖或调用缺失工具。
 - 不提交演示功能、真实凭据或个人运行数据。新增子功能默认关闭。
 - 运行 `npm run check`（分端类型/README 同步/ADR 与 `spec.md` 契约及文档链接校验/全量单测/打包集成测试/双端构建与边界）和 `npm pack --dry-run --ignore-scripts`；开发期临时计划 `_plan.md` 在合入 `main` 前必须消化进 `spec.md` 或 `docs/adr/` 并删除。若当前环境具备 LSP 工具须主动检查变更源码，否则以 `npm run typecheck` 为准并在交付说明中注明环境无独立 LSP 工具。
-- UI 与端到端验收已获长期授权在独立预览宿主（`~/.paseo-zeonest-preview`、`127.0.0.1:6799`、`srv_ac1vmF5PAK5F`）执行：本地提交后清理 `PASEO_HOME`/`PASEO_HOST` 并核对 `serverId`，运行 `paseo plugin update zeonest --ref "<SHA>" --home "$HOME/.paseo-zeonest-preview"`，通过浏览器工具（`agent-browser` 或 Paseo MCP `browser_*`）完成宽屏、compact、明暗主题、出错状态及功能端到端验证（详见 [开发与验证](docs/development.md#真实-paseo-验收)）；预览宿主不可用、未执行或受阻须明确说明。
+- UI 与端到端验收已获长期授权在独立预览宿主（`~/.paseo-zeonest-preview`、`127.0.0.1:6799`、`srv_ac1vmF5PAK5F`）执行：必须加载 `.agents/skills/zeonest-preview/SKILL.md` 并统一通过 `npm run preview` 互斥队列（`acquire --deploy` → 验收 → `release`，遇退出码 `75` 原位重跑续排，禁止裸跑 `paseo plugin update`）完成宽屏、compact、明暗主题、出错状态及功能端到端验证（详见 [开发与验证](docs/development.md#真实-paseo-验收)）；预览宿主不可用、未执行或受阻须明确说明。
 - 日常宿主（`~/.paseo`）未获额外授权，不安装、更新、启用或重载插件；不修改任何 daemon 的 `pluginsEnabled`，不启动或重启 daemon 来加载源码。

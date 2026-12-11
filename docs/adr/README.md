@@ -21,3 +21,4 @@
 | [0003](0003-minimal-shell-and-autonomous-feature-settings.md) | 最小容器外壳、子功能配置自治与无状态 `kit/client` 边界 | `accepted` | 2026-12-10 |
 | [0004](0004-sidebar-header-modal-drawer-and-keepalive.md) | 侧边栏顶部项透明聚合、原生 `Modal` 浮层展开与隐藏保活挂载 | `accepted` | 2026-12-10 |
 | [0005](0005-worktree-round-commits-squash-main-and-preview-host.md) | 独立 Worktree 逐轮提交、主干单节点 Squash 与独立预览宿主验收 | `accepted` | 2026-12-10 |
+| [0006](0006-preview-host-mutex-fifo-queue.md) | 独立预览宿主多 Agent 互斥租约与 FIFO 队列轮转 | `accepted` | 2026-12-12 |

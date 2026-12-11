@@ -66,6 +66,7 @@ function renderFeatureSpec(metadata, runtime, settings, rpc, includeTests, sdkBa
     `- **分端入口与生命周期**：${runtimeSummary}；${rpcSummary}。`,
     `- **状态与持久化契约**：${settingsSummary}。`,
     `- **界面与交互约束**：${uiSummary}`,
+    `- **公开测试接缝（Test Seams）**：自动化测试入口为 \`npm test -- features/${id}/tests\`；真实宿主与视觉验收须经 \`npm run preview -- acquire --deploy\` 排队获取独立预览宿主租约，完成后立即执行 \`npm run preview -- release\`。`,
     "",
     "## 核心不变量",
     "",
@@ -95,9 +96,28 @@ export function featureFiles(metadata, runtime = "both", settings = false, optio
   const title = JSON.stringify(name);
   const files = {
     ["features/" + id + "/feature.json"]: JSON.stringify(metadata, null, 2) + "\n",
-    ["features/" + id + "/README.md"]: "# " + name + "\n\n" + metadata.description
-      + "\n\n## 实现\n\n使用 Paseo 原生 SDK 实现本功能；配置、数据、权限和资源清理由本功能自行管理。\n\n"
-      + "## 验收\n\n记录实际行为、数据访问、失败处理和验证命令后再集成使用。新增功能默认关闭。\n",
+    [`features/${id}/README.md`]: [
+      `# ${name}`,
+      "",
+      metadata.description,
+      "",
+      "## 实现",
+      "",
+      "使用 Paseo 原生 SDK 实现本功能；配置、数据、权限和资源清理由本功能自行管理。",
+      "",
+      "## 验收",
+      "",
+      "记录实际行为、数据访问、失败处理和验证命令后再集成使用。新增功能默认关闭。",
+      "",
+      "```bash",
+      `npm test -- features/${id}/tests`,
+      "npm run check",
+      "# 独立预览宿主验收（自动互斥排队，完成后立即释放）",
+      "npm run preview -- acquire --deploy",
+      "npm run preview -- release",
+      "```",
+      "",
+    ].join("\n"),
   };
   if (includeSpec) {
     files["features/" + id + "/docs/spec.md"] = renderFeatureSpec(
