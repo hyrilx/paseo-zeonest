@@ -21,6 +21,10 @@ export const GROUP_BY_KEYS = ["none", "workspace", "project", "branch", "status"
 export const groupByKeySchema = z.enum(GROUP_BY_KEYS);
 export type GroupByKey = z.infer<typeof groupByKeySchema>;
 
+export const STATE_RETENTION_MODES = ["5m", "10m", "30m", "always", "reset"] as const;
+export const stateRetentionSchema = z.enum(STATE_RETENTION_MODES);
+export type StateRetention = z.infer<typeof stateRetentionSchema>;
+
 export const DEFAULT_MAX_TOOL_OUTPUT_CHARS = 65_536;
 export const DEFAULT_MAX_SNIPPET_MATCHES = 5;
 
@@ -33,6 +37,7 @@ export const preferencesSchema = z.object({
   includeBackground: z.boolean().default(false),
   defaultSort: sortKeySchema.default("relevance"),
   defaultGroupBy: groupByKeySchema.default("none"),
+  stateRetention: stateRetentionSchema.default("10m"),
   maxToolOutputChars: z.number().int().min(4096).max(524_288).default(DEFAULT_MAX_TOOL_OUTPUT_CHARS),
   maxSnippetMatches: z.number().int().min(1).max(20).default(DEFAULT_MAX_SNIPPET_MATCHES),
 });

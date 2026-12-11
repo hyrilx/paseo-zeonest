@@ -26,6 +26,7 @@ updated: 2026-12-12
   - 时间限定符：`created:` / `active:` / `updated:` 支持 `today`、`yesterday`、`this-week`、`this-month`、绝对日期 `YYYY-MM-DD`、开闭区间 `date1..date2` / `*..date` 以及相对时长 `7d` / `24h` / `30m`（其中 `active:7d` 与 `active:<=7d` 表示最近 7 天内，`active:>7d` 表示早于 7 天前）。
 - **增量持久索引（`SearchIndexStore` & `FullSearchService`）**：服务端基于 Node 内置 `node:sqlite`（WAL 模式）与 FTS5 `trigram` 维护的本地索引库（`$PASEO_HOME/zeonest/full-search/index.sqlite`），完全通过 Paseo 官方 SDK（`agents.list`、`workspaces.list`、`timeline.refetch`）与生命周期 hooks 增量同步，不直接读取宿主私有 `paseo.db`。
 - **对话聚合命中卡（`ConversationSearchHit`）**：按对话聚合的结果单元，展示元数据、总命中数、命中来源与前 `N` 条带上下文窗口的高亮摘录，支持按需调用 RPC 展开该对话的其余全部命中片段。
+- **重入状态保活与自动焕新（`SearchSessionStore` & `StateRetention`）**：客户端按插件安装实例持有的内存态工作台快照（不跨插件重载持久化）。离开工作台后在保活窗口内（默认 `10m`，可在配置切换 `5m` / `10m` / `30m` / `always` / `reset`）重入时无闪烁恢复查询词、范围、归档、排序、分组、筛选、滚动位置与「上次查看」卡片高亮；超时重入自动焕新为默认新搜索，同时将旧条件归档至「最近搜索」快照（最多 8 条）并展示一键「恢复上次」横幅；随时可点「新建搜索」一键重置全部条件并保留撤销恢复入口。
 
 ### 职责范围（Scope）
 
@@ -50,7 +51,7 @@ updated: 2026-12-12
 
 ### 状态与持久化契约
 
-- **偏好设置**：原生 `defineSettings`（`id: "full-search-preferences"`，`scope: "host"`，`version: 1`），空对象 `{}` 经 Zod 自动补齐全部默认值（全 5 项范围、`archiveScope: "all"`、`includeBackground: false`、`defaultSort: "relevance"`、`defaultGroupBy: "none"`、`maxToolOutputChars: 65536`、`maxSnippetMatches: 5`）。
+- **偏好设置**：原生 `defineSettings`（`id: "full-search-preferences"`，`scope: "host"`，`version: 1`），空对象 `{}` 经 Zod 自动补齐全部默认值（全 5 项范围、`archiveScope: "all"`、`includeBackground: false`、`defaultSort: "relevance"`、`defaultGroupBy: "none"`、`stateRetention: "10m"`、`maxToolOutputChars: 65536`、`maxSnippetMatches: 5`）。
 - **SQLite 持久索引**：存放在 `$PASEO_HOME/zeonest/full-search/index.sqlite`；表结构由 `schema_meta.version` 管控，版本演进时自动重建；所有动态集合查询均通过 `json_each(?)` 参数化绑定，杜绝动态 SQL 拼接；已归档且 `updatedAt` 未变更的对话永不重复拉取时间线。
 
 ### 界面与交互约束
@@ -70,6 +71,7 @@ updated: 2026-12-12
 - 服务端增量同步必须同时覆盖未归档与已归档对话，已归档且 `updatedAt` 未变的对话在后续同步中不得重复拉取时间线，被宿主删除的对话须从索引剔除，且单条超长工具输出必须按配置上限截断（验证：[server.test.ts](../tests/server.test.ts)）。
 - 未启用、启动失败或执行 cleanup 后，所有业务 RPC 与索引状态订阅必须立即拒绝调用，且 cleanup 后的迟到同步回调不得写入或重开已关闭的索引库（验证：[server.test.ts](../tests/server.test.ts)）。
 - 客户端点击结果卡片必须向 `navigation.openAgent` 传入目标 `agentId` 与当前 `host.id`，支持就地展开该对话更多命中摘录，且配置页须严格遵循 `kit/client` 校验与非破坏性恢复默认语义（验证：[client.test.tsx](../tests/client.test.tsx)）。
+- 客户端 `SearchSessionStore` 在保活窗口内重入必须完整恢复搜索条件、缓存结果、滚动位置与「上次查看」标记；超时重入或点击「新建搜索」必须自动归档旧检索至「最近搜索」并支持一键「恢复上次」，且插件 cleanup 必须清空实例内存态（验证：[client.test.tsx](../tests/client.test.tsx)）。
 
 ## 决策与否决记录
 
@@ -79,3 +81,4 @@ updated: 2026-12-12
 | 2026-12-12 | 使用 Node 内置 `node:sqlite` + FTS5 `trigram` 在 `$PASEO_HOME/zeonest/full-search/` 自建增量持久索引 | 否决直读宿主 `paseo.db`（耦合宿主私有表结构，升级易碎）与纯内存无持久化（重载插件后冷启动重拉全部归档会话过慢） | Paseo 公开 SDK 原生提供跨全部归档会话全文检索 RPC 时重评 |
 | 2026-12-12 | `trigram` FTS5 候选预筛 + 短词（1～2 字符）及正则回退精确 AST 求值 | 否决仅用 `unicode61`（无法切分中文连续字符）或纯 `trigram`（无法匹配「笔记」「搜索」等 2 字高频中文词） | SQLite 内置可靠多语言 CJK 分词器时重评 |
 | 2026-12-12 | 点击结果调用 `navigation.openAgent({ agentId, serverId })` 跳转到对话本身 | 否决伪造锚点或私有路由参数（`@getpaseo/plugin@0.20.0` 未暴露消息级 `seq` 跳转参数） | Paseo SDK `openAgent` 新增 `seq` / `messageId` 定位参数时重评 |
+| 2026-12-12 | 采用「短时保活（默认 10m）+ 超时自动焕新 + 一键新建搜索 + 最近搜索快照 + 上次查看标记」 | 否决永久不重置（新搜索需逐项清筛选）与多搜索标签页（compact 窄屏垂直开销大） | 宿主支持独立多页签插件容器时重评 |

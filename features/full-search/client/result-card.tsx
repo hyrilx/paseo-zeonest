@@ -15,6 +15,7 @@ export interface ConversationResultCardProps {
   hit: ConversationSearchHit;
   theme: PluginHostProps["theme"];
   compact: boolean;
+  lastOpened?: boolean;
   canOpenAgent: boolean;
   canOpenWorkspace: boolean;
   onOpenAgent: (agentId: string) => void;
@@ -239,6 +240,7 @@ export function ConversationResultCard({
   hit,
   theme,
   compact,
+  lastOpened = false,
   canOpenAgent,
   canOpenWorkspace,
   onOpenAgent,
@@ -285,6 +287,9 @@ export function ConversationResultCard({
   }
 
   const providerDisplay = hit.model ? `${hit.provider} / ${hit.model}` : hit.provider;
+  let expandLabel = `展开其余 ${remainingCount} 处`;
+  if (loadingMore) expandLabel = "加载中…";
+  else if (expandedSnippets) expandLabel = "收起命中";
 
   return (
     <Pressable
@@ -298,7 +303,7 @@ export function ConversationResultCard({
         compact && styles.cardCompact,
         {
           backgroundColor: pressed ? colors.surface2 : colors.surface1,
-          borderColor: colors.border,
+          borderColor: lastOpened ? colors.accent : colors.border,
         },
       ]}
     >
@@ -311,6 +316,17 @@ export function ConversationResultCard({
           </Text>
         </View>
         <View style={styles.badgeRow}>
+          {lastOpened ? (
+            <View
+              testID={`full-search-last-opened-${hit.agentId}`}
+              style={[styles.pill, { backgroundColor: colors.accent, borderColor: colors.accent }]}
+            >
+              <Icon name="Eye" size={11} color={colors.accentForeground} />
+              <Text style={[styles.pillText, { color: colors.accentForeground, fontWeight: "600" }]}>
+                上次查看
+              </Text>
+            </View>
+          ) : null}
           {hit.archived ? (
             <View style={[styles.pill, { backgroundColor: colors.surface2, borderColor: colors.border }]}>
               <Icon name="Archive" size={11} color={colors.foregroundMuted} />
@@ -392,9 +408,9 @@ export function ConversationResultCard({
           <Text style={[styles.snippetTime, { color: colors.foregroundMuted }]}>
             创建 {formatShortDate(hit.createdAt)}
           </Text>
-          {!hit.contentIndexed ? (
+          {hit.contentIndexed ? null : (
             <Text style={[styles.snippetTime, { color: colors.statusWarning }]}>正文索引中…</Text>
-          ) : null}
+          )}
         </View>
 
         <View style={styles.actionsRow}>
@@ -421,11 +437,7 @@ export function ConversationResultCard({
                 color={colors.foregroundMuted}
               />
               <Text style={[styles.actionLabel, { color: colors.foreground }]}>
-                {loadingMore
-                  ? "加载中…"
-                  : expandedSnippets
-                    ? "收起命中"
-                    : `展开其余 ${remainingCount} 处`}
+                {expandLabel}
               </Text>
             </Pressable>
           ) : null}

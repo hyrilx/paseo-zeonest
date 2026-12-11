@@ -23,6 +23,7 @@ import {
   type GroupByKey,
   type SearchScope,
   type SortKey,
+  type StateRetention,
 } from "../shared/settings";
 import { formatShortDate } from "./format";
 
@@ -47,6 +48,14 @@ const groupOptions: ReadonlyArray<{ label: string; value: GroupByKey }> = [
   { label: "按 Git 分支分组", value: "branch" },
   { label: "按状态分组", value: "status" },
   { label: "按日期分组", value: "date" },
+];
+
+const retentionOptions: ReadonlyArray<{ label: string; value: StateRetention }> = [
+  { label: "10 分钟内保持，超时自动新搜索（推荐）", value: "10m" },
+  { label: "5 分钟内保持，超时自动新搜索", value: "5m" },
+  { label: "30 分钟内保持，超时自动新搜索", value: "30m" },
+  { label: "始终保持（手动点「新建搜索」重置）", value: "always" },
+  { label: "每次进入都重置（保留最近搜索记录）", value: "reset" },
 ];
 
 const toolCapOptions = [
@@ -118,6 +127,16 @@ export function FullSearchSettings({ theme, layout }: PluginSurfaceProps) {
     }
   }
 
+  let indexHint = "正在读取索引状态…";
+  if (indexStatus) {
+    const syncSuffix = indexStatus.lastSyncedAt
+      ? ` · 最近同步 ${formatShortDate(indexStatus.lastSyncedAt)}`
+      : "";
+    indexHint = `共 ${indexStatus.totalConversations} 场对话（已索引正文 ${indexStatus.indexedConversations}，归档 ${indexStatus.archivedConversations}，分片 ${indexStatus.totalChunks}）${syncSuffix}`;
+  } else if (statusError) {
+    indexHint = `功能未启用或暂未连接（${statusError}）`;
+  }
+
   return (
     <View style={{ gap: layout.compact ? 14 : 18, backgroundColor: theme.colors.surface0 }}>
       <SettingsStateGate
@@ -178,6 +197,14 @@ export function FullSearchSettings({ theme, layout }: PluginSurfaceProps) {
                   disabled={disabled}
                   onValueChange={(defaultGroupBy) => controller.patchDraft({ defaultGroupBy })}
                 />
+                <SettingsSelect
+                  label="重入面板状态保持"
+                  hint="在保活时间内切出查看对话再返回会原样保留搜索条件、滚动位置与「上次查看」标记；超时自动开启新搜索并提供一键「恢复上次」。"
+                  value={draft.stateRetention}
+                  options={retentionOptions}
+                  disabled={disabled}
+                  onValueChange={(stateRetention) => controller.patchDraft({ stateRetention })}
+                />
                 <SettingsSwitch
                   label="默认显示后台会话"
                   hint="开启后将在结果中包含系统后台辅助会话；关闭时仍可通过筛选器或 is:background 临时查看。"
@@ -216,13 +243,7 @@ export function FullSearchSettings({ theme, layout }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsRow
             label="当前索引状态"
-            hint={
-              indexStatus
-                ? `共 ${indexStatus.totalConversations} 场对话（已索引正文 ${indexStatus.indexedConversations}，归档 ${indexStatus.archivedConversations}，分片 ${indexStatus.totalChunks}）${indexStatus.lastSyncedAt ? ` · 最近同步 ${formatShortDate(indexStatus.lastSyncedAt)}` : ""}`
-                : statusError
-                  ? `功能未启用或暂未连接（${statusError}）`
-                  : "正在读取索引状态…"
-            }
+            hint={indexHint}
           />
           <SettingsAction
             label="增量同步索引"

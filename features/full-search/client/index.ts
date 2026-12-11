@@ -6,6 +6,7 @@ import type {
 } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { FullSearchScreen } from "./search-screen";
+import { createSearchSessionStore } from "./session-store";
 
 export const FULL_SEARCH_SCREEN_ID = "full-search-screen";
 export const FULL_SEARCH_SIDEBAR_ID = "full-search-sidebar";
@@ -27,6 +28,7 @@ function SidebarEntry({ currentScreen, openScreen }: PluginSidebarItemProps) {
 
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
+  const sessionStore = createSearchSessionStore();
   let stopped = false;
 
   const track = (remove: () => void) => {
@@ -37,6 +39,7 @@ export default function contribute(client: PluginClientContext) {
     const ScreenComponent = (props: PluginScreenProps) =>
       createElement(FullSearchScreen, {
         ...props,
+        sessionStore,
         onOpenSettings: () => client.openSettings(FULL_SEARCH_SETTINGS_ID),
       });
 
@@ -125,6 +128,7 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     if (stopped) return;
     stopped = true;
+    sessionStore.clear();
     for (const cleanup of [...cleanups].reverse()) {
       try {
         cleanup();

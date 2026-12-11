@@ -33,6 +33,7 @@ const compiled = await build({
       export { FullSearchSettings } from './settings';
       export { default as contribute, FULL_SEARCH_SCREEN_ID, FULL_SEARCH_KEYBINDING } from './index';
       export { groupSearchHits, splitHighlightedText, shortenPath } from './format';
+      export { createSearchSessionStore } from './session-store';
     `,
     resolveDir: new URL("../client", import.meta.url).pathname,
     loader: "tsx",
@@ -119,7 +120,12 @@ const compiled = await build({
 
 const mod = {
   exports: {} as {
-    FullSearchScreen: React.ComponentType<PluginScreenProps & { onOpenSettings?: () => void }>;
+    FullSearchScreen: React.ComponentType<
+      PluginScreenProps & {
+        onOpenSettings?: () => void;
+        sessionStore?: import("../client/session-store").SearchSessionStore;
+      }
+    >;
     FullSearchSettings: React.ComponentType<PluginSurfaceProps>;
     contribute: (client: PluginClientContext) => () => void;
     FULL_SEARCH_SCREEN_ID: string;
@@ -127,6 +133,7 @@ const mod = {
     groupSearchHits: typeof import("../client/format").groupSearchHits;
     splitHighlightedText: typeof import("../client/format").splitHighlightedText;
     shortenPath: typeof import("../client/format").shortenPath;
+    createSearchSessionStore: typeof import("../client/session-store").createSearchSessionStore;
   },
 };
 new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, mod, mod.exports);
@@ -139,6 +146,7 @@ const {
   groupSearchHits,
   splitHighlightedText,
   shortenPath,
+  createSearchSessionStore,
 } = mod.exports;
 
 interface HostMock {
@@ -476,7 +484,9 @@ test("FullSearchScreen searches, switches scopes, expands snippets, handles synt
 
   // Click result card -> navigates via navigation.openAgent({ agentId, serverId })
   const card = root.root.findByProps({ testID: "full-search-result-ag-1" });
-  card.props.onPress();
+  await act(async () => {
+    card.props.onPress();
+  });
   assert.deepEqual(openedAgents, [{ agentId: "ag-1", serverId: "srv-preview" }]);
 
   // Click workspace quick jump
@@ -576,4 +586,129 @@ test("FullSearchSettings follows kit/client save & non-destructive restore defau
   });
   assert.deepEqual(reindexCalls, [{ mode: "full" }]);
   assert.deepEqual(ALL_SEARCH_SCOPES.length, 5);
+});
+
+test("SearchSessionStore balances short-term retention, TTL auto-reset, recent snapshots and cleanup", () => {
+  let now = 1_000_000;
+  const store = createSearchSessionStore(() => now);
+  const prefs10m = { ...defaultPreferences, stateRetention: "10m" as const };
+
+  // First entry starts fresh
+  const first = store.enter(prefs10m, 50);
+  assert.equal(first.mode, "fresh");
+
+  // Save a custom search & leave
+  store.leave({
+    ...first.snapshot,
+    query: "tool:bash",
+    scopes: ["tool"],
+    archiveScope: "archived",
+    scrollY: 320,
+    lastOpenedAgentId: "ag-1",
+    lastResult: makeSearchOutput(),
+  });
+
+  // Re-enter after 2 minutes (within 10m TTL) -> restored intact
+  now += 2 * 60_000;
+  const restored = store.enter(prefs10m, 50);
+  assert.equal(restored.mode, "restored");
+  assert.equal(restored.snapshot.query, "tool:bash");
+  assert.deepEqual(restored.snapshot.scopes, ["tool"]);
+  assert.equal(restored.snapshot.scrollY, 320);
+  assert.equal(restored.snapshot.lastOpenedAgentId, "ag-1");
+
+  // Leave again and wait 12 minutes (> 10m TTL) -> auto-reset with restore banner & recent entry
+  store.leave(restored.snapshot);
+  now += 12 * 60_000;
+  const expired = store.enter(prefs10m, 50);
+  assert.equal(expired.mode, "auto-reset");
+  assert.equal(expired.snapshot.query, "");
+  assert.deepEqual(expired.snapshot.scopes, [...ALL_SEARCH_SCOPES]);
+  assert.ok(expired.autoResetFrom);
+  assert.equal(expired.autoResetFrom?.query, "tool:bash");
+  assert.equal(expired.recent.length, 1);
+
+  // One-click restore from recent snapshot brings back exact criteria
+  const back = store.restoreRecent(expired.autoResetFrom!.id, prefs10m, 50);
+  assert.ok(back);
+  assert.equal(back?.query, "tool:bash");
+  assert.equal(back?.archiveScope, "archived");
+
+  // "always" retention ignores long elapsed gap; "reset" always auto-resets
+  store.leave(back!);
+  now += 24 * 3_600_000;
+  assert.equal(store.enter({ ...prefs10m, stateRetention: "always" }, 50).mode, "restored");
+  store.leave(back!);
+  assert.equal(store.enter({ ...prefs10m, stateRetention: "reset" }, 50).mode, "auto-reset");
+
+  // Cleanup wipes all memory state
+  store.clear();
+  assert.equal(store.getRecent().length, 0);
+  assert.equal(store.enter(prefs10m, 50).mode, "fresh");
+});
+
+test("FullSearchScreen preserves state across remount within TTL, highlights last opened card, and supports New Search + Restore", async (t) => {
+  setupHost();
+  let now = 2_000_000;
+  const sessionStore = createSearchSessionStore(() => now);
+  const openedAgents: unknown[] = [];
+
+  const screenProps: PluginScreenProps & { sessionStore: typeof sessionStore } = {
+    theme,
+    host: { id: "srv-preview", label: "Preview" },
+    layout: { compact: false, platform: "web" },
+    params: {},
+    openScreen() {},
+    sessionStore,
+    navigation: {
+      openAgent: (input) => openedAgents.push(input),
+      openWorkspace() {},
+    },
+  };
+
+  // Mount 1: enter query, switch to meta-fast, click result card
+  let root1!: ReactTestRenderer;
+  await act(async () => {
+    root1 = create(React.createElement(FullSearchScreen, screenProps));
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+  await act(async () => {
+    root1.root.findByProps({ testID: "full-search-input" }).props.onChangeText("完整搜索");
+    root1.root.findByProps({ testID: "full-search-scope-meta-fast" }).props.onPress();
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+  await act(async () => {
+    root1.root.findByProps({ testID: "full-search-result-ag-1" }).props.onPress();
+  });
+  assert.equal(openedAgents.length, 1);
+
+  // Unmount (simulate navigating away to inspect conversation)
+  await act(async () => {
+    root1.unmount();
+  });
+
+  // Remount after 30s (within 10m TTL) -> restores query, scopes, cached results, and "上次查看" badge!
+  now += 30_000;
+  const root2 = await mount(t, React.createElement(FullSearchScreen, screenProps));
+  assert.equal(root2.root.findByProps({ testID: "full-search-input" }).props.value, "完整搜索");
+  assert.ok(root2.root.findByProps({ testID: "full-search-last-opened-ag-1" }));
+
+  // Click "新建搜索" -> resets query to empty and shows restore banner
+  const newSearchBtn = root2.root.findByProps({ testID: "full-search-new-search" });
+  await act(async () => {
+    newSearchBtn.props.onPress();
+  });
+  assert.equal(root2.root.findByProps({ testID: "full-search-input" }).props.value, "");
+  assert.ok(root2.root.findByProps({ testID: "full-search-auto-reset-banner" }));
+
+  // Click "恢复上次" -> immediately restores previous query!
+  const restoreBtn = root2.root.findByProps({ testID: "full-search-restore-previous" });
+  await act(async () => {
+    restoreBtn.props.onPress();
+  });
+  assert.equal(root2.root.findByProps({ testID: "full-search-input" }).props.value, "完整搜索");
 });

@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
+  type ScrollView as NativeScrollView,
+  type TextInput as NativeTextInput,
+} from "react-native";
 import {
   useRpc,
   useSettings,
@@ -31,6 +40,7 @@ import {
 } from "../shared/settings";
 import {
   ARCHIVE_OPTIONS,
+  formatRelativeTime,
   formatShortDate,
   GROUP_OPTIONS,
   groupSearchHits,
@@ -38,6 +48,13 @@ import {
   SORT_OPTIONS,
 } from "./format";
 import { ConversationResultCard } from "./result-card";
+import {
+  createSearchSessionStore,
+  hasCustomCriteria,
+  type RecentSearchEntry,
+  type SearchSessionStore,
+  type SearchViewSnapshot,
+} from "./session-store";
 
 const SEARCH_DEBOUNCE_MS = 180;
 const PAGE_SIZE = 50;
@@ -134,6 +151,57 @@ const styles = StyleSheet.create({
   syntaxDesc: {
     fontSize: 11,
     lineHeight: 14,
+  },
+  retentionBanner: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 7,
+    borderWidth: 1,
+  },
+  retentionInfo: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 180,
+  },
+  retentionText: {
+    fontSize: 12,
+    lineHeight: 17,
+    flex: 1,
+  },
+  historyPanel: {
+    borderRadius: 8,
+    borderWidth: 1,
+    padding: 10,
+    gap: 6,
+    maxHeight: 200,
+  },
+  historyRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  historySummary: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: "500",
+    flex: 1,
+  },
+  historyMeta: {
+    fontSize: 11,
+    lineHeight: 15,
+    flexShrink: 0,
   },
   controlsRow: {
     flexDirection: "row",
@@ -287,6 +355,7 @@ const styles = StyleSheet.create({
 
 export interface FullSearchScreenExtraProps {
   onOpenSettings?: () => void;
+  sessionStore?: SearchSessionStore;
 }
 
 function toggleArrayItem<T>(list: readonly T[], value: T): T[] {
@@ -300,13 +369,21 @@ export function FullSearchScreen({
   navigation,
   params,
   onOpenSettings,
+  sessionStore,
 }: PluginScreenProps & FullSearchScreenExtraProps) {
   const { colors } = theme;
   const compact = layout.compact;
 
+  const [fallbackStore] = useState(() => createSearchSessionStore());
+  const store = sessionStore ?? fallbackStore;
+
   const settingsState = useSettings(preferences);
   const effectivePrefs = settingsState.status === "ready" ? settingsState.values : defaultPreferences;
-  const initializedFromPrefs = useRef(false);
+  const effectivePrefsRef = useRef(effectivePrefs);
+  effectivePrefsRef.current = effectivePrefs;
+
+  const [entry] = useState(() => store.enter(effectivePrefs, PAGE_SIZE, params.q));
+  const initializedFromPrefs = useRef(entry.mode === "restored");
 
   const runSearchRpc = useRpc(searchConversationsRpc);
   const loadMatchesRpc = useRpc(getConversationMatchesRpc);
@@ -317,23 +394,37 @@ export function FullSearchScreen({
   const fetchStatusRpcRef = useRef(fetchStatusRpc);
   fetchStatusRpcRef.current = fetchStatusRpc;
 
-  const [query, setQuery] = useState(params.q ?? "");
-  const [scopes, setScopes] = useState<SearchScope[]>(() => [...effectivePrefs.defaultScopes]);
-  const [archiveScope, setArchiveScope] = useState<ArchiveScope>(effectivePrefs.defaultArchiveScope);
-  const [sort, setSort] = useState<SortKey>(effectivePrefs.defaultSort);
-  const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
-  const [groupBy, setGroupBy] = useState<GroupByKey>(effectivePrefs.defaultGroupBy);
-  const [filters, setFilters] = useState<SearchFilters>({
-    includeBackground: effectivePrefs.includeBackground,
-  });
-  const [limit, setLimit] = useState(PAGE_SIZE);
+  const inputRef = useRef<NativeTextInput | null>(null);
+  const scrollRef = useRef<NativeScrollView | null>(null);
+  const scrollYRef = useRef(entry.snapshot.scrollY);
+
+  const [query, setQuery] = useState(entry.snapshot.query);
+  const [scopes, setScopes] = useState<SearchScope[]>(() => [...entry.snapshot.scopes]);
+  const [archiveScope, setArchiveScope] = useState<ArchiveScope>(entry.snapshot.archiveScope);
+  const [sort, setSort] = useState<SortKey>(entry.snapshot.sort);
+  const [sortDirection, setSortDirection] = useState<SortDirection>(entry.snapshot.sortDirection);
+  const [groupBy, setGroupBy] = useState<GroupByKey>(entry.snapshot.groupBy);
+  const [filters, setFilters] = useState<SearchFilters>(() => ({ ...entry.snapshot.filters }));
+  const [limit, setLimit] = useState(entry.snapshot.limit);
+  const [showFilters, setShowFilters] = useState(entry.snapshot.showFilters);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => ({
+    ...entry.snapshot.collapsedGroups,
+  }));
+  const [lastOpenedAgentId, setLastOpenedAgentId] = useState<string | null>(
+    entry.snapshot.lastOpenedAgentId,
+  );
+  const [autoResetFrom, setAutoResetFrom] = useState<RecentSearchEntry | null>(entry.autoResetFrom);
+  const [autoResetReason, setAutoResetReason] = useState<string | null>(entry.autoResetReason);
+  const [recentSearches, setRecentSearches] = useState<RecentSearchEntry[]>(() => entry.recent);
 
   const [showSyntax, setShowSyntax] = useState(false);
-  const [showFilters, setShowFilters] = useState(false);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [showHistory, setShowHistory] = useState(false);
+  const [inputFocused, setInputFocused] = useState(false);
 
-  const [indexStatus, setIndexStatus] = useState<IndexStatus | null>(null);
-  const [result, setResult] = useState<SearchConversationsOutput | null>(null);
+  const [indexStatus, setIndexStatus] = useState<IndexStatus | null>(
+    entry.snapshot.lastResult?.indexStatus ?? null,
+  );
+  const [result, setResult] = useState<SearchConversationsOutput | null>(entry.snapshot.lastResult);
   const [searching, setSearching] = useState(false);
   const [rpcError, setRpcError] = useState<string | null>(null);
 
@@ -341,15 +432,89 @@ export function FullSearchScreen({
   const prevPhaseRef = useRef<IndexStatus["phase"] | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
-  // Sync defaults once when settings finish loading
+  const buildCurrentSnapshot = useCallback(
+    (overrideResult?: SearchConversationsOutput | null, overrideOpened?: string | null): SearchViewSnapshot => ({
+      query,
+      scopes,
+      archiveScope,
+      sort,
+      sortDirection,
+      groupBy,
+      filters,
+      limit,
+      showFilters,
+      collapsedGroups,
+      scrollY: scrollYRef.current,
+      lastOpenedAgentId: overrideOpened !== undefined ? overrideOpened : lastOpenedAgentId,
+      lastResult: overrideResult !== undefined ? overrideResult : result,
+    }),
+    [
+      query,
+      scopes,
+      archiveScope,
+      sort,
+      sortDirection,
+      groupBy,
+      filters,
+      limit,
+      showFilters,
+      collapsedGroups,
+      lastOpenedAgentId,
+      result,
+    ],
+  );
+
+  const latestSnapshotRef = useRef<SearchViewSnapshot>(entry.snapshot);
+  latestSnapshotRef.current = buildCurrentSnapshot();
+
+  // Persist live view state & record leave timestamp on unmount
+  useEffect(() => {
+    store.save(latestSnapshotRef.current);
+  }, [
+    store,
+    query,
+    scopes,
+    archiveScope,
+    sort,
+    sortDirection,
+    groupBy,
+    filters,
+    limit,
+    showFilters,
+    collapsedGroups,
+    lastOpenedAgentId,
+    result,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      store.leave(latestSnapshotRef.current);
+    };
+  }, [store]);
+
+  // Restore scroll offset when returning to a preserved search session
+  useEffect(() => {
+    if (entry.mode === "restored" && entry.snapshot.scrollY > 0) {
+      const targetY = entry.snapshot.scrollY;
+      const timer = setTimeout(() => {
+        scrollRef.current?.scrollTo?.({ y: targetY, animated: false });
+      }, 30);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [entry]);
+
+  // Sync defaults once when settings finish loading (only if not restored from active session)
   useEffect(() => {
     if (initializedFromPrefs.current || settingsState.status !== "ready") return;
     initializedFromPrefs.current = true;
-    setScopes([...settingsState.values.defaultScopes]);
-    setArchiveScope(settingsState.values.defaultArchiveScope);
-    setSort(settingsState.values.defaultSort);
-    setGroupBy(settingsState.values.defaultGroupBy);
-    setFilters((prev) => ({ ...prev, includeBackground: settingsState.values.includeBackground }));
+    const vals = settingsState.values;
+    setScopes([...vals.defaultScopes]);
+    setArchiveScope(vals.defaultArchiveScope);
+    setSort(vals.defaultSort);
+    setSortDirection(vals.defaultSort === "title" ? "asc" : "desc");
+    setGroupBy(vals.defaultGroupBy);
+    setFilters((prev) => ({ ...prev, includeBackground: vals.includeBackground }));
   }, [settingsState]);
 
   // Live index status subscription
@@ -407,6 +572,22 @@ export function FullSearchScreen({
         if (seq !== requestSeq.current) return;
         setResult(res);
         setIndexStatus(res.indexStatus);
+        if (res.ok && currentQuery.trim().length > 0) {
+          const updatedRecent = store.recordRecent(
+            {
+              query: currentQuery,
+              scopes: currentScopes,
+              archiveScope: currentArchive,
+              sort: currentSort,
+              sortDirection: currentDir,
+              groupBy,
+              filters: currentFilters,
+            },
+            effectivePrefsRef.current,
+            res.totalHits,
+          );
+          setRecentSearches(updatedRecent);
+        }
       } catch (error) {
         if (seq !== requestSeq.current) return;
         setRpcError(error instanceof Error ? error.message : String(error));
@@ -414,7 +595,7 @@ export function FullSearchScreen({
         if (seq === requestSeq.current) setSearching(false);
       }
     },
-    [effectivePrefs.maxSnippetMatches],
+    [effectivePrefs.maxSnippetMatches, groupBy, store],
   );
 
   useEffect(() => {
@@ -494,6 +675,50 @@ export function FullSearchScreen({
     [result?.hits, groupBy],
   );
 
+  const applySnapshot = (next: SearchViewSnapshot) => {
+    setQuery(next.query);
+    setScopes([...next.scopes]);
+    setArchiveScope(next.archiveScope);
+    setSort(next.sort);
+    setSortDirection(next.sortDirection);
+    setGroupBy(next.groupBy);
+    setFilters({ ...next.filters });
+    setLimit(next.limit);
+    setShowFilters(next.showFilters);
+    setCollapsedGroups({ ...next.collapsedGroups });
+    setLastOpenedAgentId(next.lastOpenedAgentId);
+    scrollYRef.current = next.scrollY;
+    scrollRef.current?.scrollTo?.({ y: next.scrollY, animated: false });
+  };
+
+  const handleStartNewSearch = () => {
+    const res = store.startNewSearch(latestSnapshotRef.current, effectivePrefs, PAGE_SIZE);
+    applySnapshot(res.snapshot);
+    setRecentSearches(res.recent);
+    setAutoResetFrom(res.previousEntry);
+    setAutoResetReason(res.previousEntry ? "已开启新搜索" : null);
+    setShowHistory(false);
+    inputRef.current?.focus?.();
+  };
+
+  const handleRestoreRecent = (id: string) => {
+    const restored = store.restoreRecent(id, effectivePrefs, PAGE_SIZE);
+    if (!restored) return;
+    applySnapshot(restored);
+    setAutoResetFrom(null);
+    setAutoResetReason(null);
+    setShowHistory(false);
+  };
+
+  const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    scrollYRef.current = event.nativeEvent.contentOffset.y;
+  };
+
+  const isCustomSearch = hasCustomCriteria(
+    { query, scopes, archiveScope, sort, sortDirection, groupBy, filters },
+    effectivePrefs,
+  );
+
   const isMetaOnly = scopes.length === 1 && scopes[0] === "meta";
   const effectiveStatus = indexStatus ?? result?.indexStatus ?? null;
   const isIndexing =
@@ -502,6 +727,13 @@ export function FullSearchScreen({
     effectiveStatus && effectiveStatus.totalConversations > 0
       ? Math.min(1, effectiveStatus.indexedConversations / effectiveStatus.totalConversations)
       : 0;
+
+  let searchBarBorderColor = colors.border;
+  if (result?.parseError) {
+    searchBarBorderColor = colors.statusDanger;
+  } else if (inputFocused) {
+    searchBarBorderColor = colors.accent;
+  }
 
   return (
     <View testID="full-search-screen" style={[styles.root, { backgroundColor: colors.surface0 }]}>
@@ -519,17 +751,24 @@ export function FullSearchScreen({
             styles.searchBarRow,
             {
               backgroundColor: colors.surface1,
-              borderColor: result?.parseError ? colors.statusDanger : colors.border,
+              borderColor: searchBarBorderColor,
             },
           ]}
         >
           <Icon name="Search" size={16} color={colors.foregroundMuted} />
           <TextInput
+            ref={inputRef}
             testID="full-search-input"
             value={query}
+            onFocus={() => setInputFocused(true)}
+            onBlur={() => setInputFocused(false)}
             onChangeText={(text) => {
               setLimit(PAGE_SIZE);
               setQuery(text);
+              if (autoResetFrom) {
+                setAutoResetFrom(null);
+                setAutoResetReason(null);
+              }
             }}
             onSubmitEditing={() => {
               void executeQuery(query, scopes, archiveScope, filters, sort, sortDirection, limit);
@@ -543,7 +782,7 @@ export function FullSearchScreen({
             returnKeyType="search"
             autoCapitalize="none"
             autoCorrect={false}
-            style={[styles.searchInput, { color: colors.foreground }]}
+            style={[styles.searchInput, { color: colors.foreground, outlineWidth: 0 }]}
           />
           {query.length > 0 ? (
             <Pressable
@@ -559,11 +798,68 @@ export function FullSearchScreen({
               <Icon name="X" size={15} color={colors.foregroundMuted} />
             </Pressable>
           ) : null}
+          {isCustomSearch ? (
+            <Pressable
+              testID="full-search-new-search"
+              accessibilityRole="button"
+              accessibilityLabel="新建搜索并重置全部条件"
+              onPress={handleStartNewSearch}
+              style={[
+                styles.iconBtn,
+                {
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface0,
+                },
+              ]}
+            >
+              <Icon name="RotateCcw" size={12} color={colors.foregroundMuted} />
+              <Text style={[styles.iconBtnText, { color: colors.foreground }]}>
+                {compact ? "新搜索" : "新建搜索"}
+              </Text>
+            </Pressable>
+          ) : null}
+          {recentSearches.length > 0 ? (
+            <Pressable
+              testID="full-search-history-toggle"
+              accessibilityRole="button"
+              accessibilityLabel="最近搜索记录"
+              onPress={() => {
+                setShowHistory((v) => !v);
+                setShowSyntax(false);
+              }}
+              style={[
+                styles.iconBtn,
+                {
+                  borderColor: showHistory ? colors.accent : colors.border,
+                  backgroundColor: showHistory ? colors.accent : colors.surface0,
+                },
+              ]}
+            >
+              <Icon
+                name="History"
+                size={13}
+                color={showHistory ? colors.accentForeground : colors.foregroundMuted}
+              />
+              {compact ? null : (
+                <Text
+                  style={[
+                    styles.iconBtnText,
+                    { color: showHistory ? colors.accentForeground : colors.foreground },
+                  ]}
+                >
+                  最近
+                </Text>
+              )}
+            </Pressable>
+          ) : null}
           <Pressable
             testID="full-search-syntax-toggle"
             accessibilityRole="button"
             accessibilityLabel="高级搜索语法帮助"
-            onPress={() => setShowSyntax((v) => !v)}
+            onPress={() => {
+              setShowSyntax((v) => !v);
+              setShowHistory(false);
+            }}
             style={[
               styles.iconBtn,
               {
@@ -587,6 +883,92 @@ export function FullSearchScreen({
             </Text>
           </Pressable>
         </View>
+
+        {/* Auto-reset / Undo New Search Banner */}
+        {autoResetFrom ? (
+          <View
+            testID="full-search-auto-reset-banner"
+            style={[
+              styles.retentionBanner,
+              { backgroundColor: colors.surface1, borderColor: colors.border },
+            ]}
+          >
+            <View style={styles.retentionInfo}>
+              <Icon name="History" size={14} color={colors.accent} />
+              <Text style={[styles.retentionText, { color: colors.foreground }]} numberOfLines={2}>
+                {autoResetReason ?? "已开启新搜索"} · 上次：{autoResetFrom.summary}
+              </Text>
+            </View>
+            <View style={styles.pillGroup}>
+              <Pressable
+                testID="full-search-restore-previous"
+                accessibilityRole="button"
+                accessibilityLabel="恢复上次搜索"
+                onPress={() => handleRestoreRecent(autoResetFrom.id)}
+                style={[
+                  styles.iconBtn,
+                  { borderColor: colors.accent, backgroundColor: colors.accent },
+                ]}
+              >
+                <Text style={[styles.iconBtnText, { color: colors.accentForeground }]}>恢复上次</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="关闭提示"
+                onPress={() => {
+                  setAutoResetFrom(null);
+                  setAutoResetReason(null);
+                }}
+                style={{ padding: 4 }}
+              >
+                <Icon name="X" size={14} color={colors.foregroundMuted} />
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+
+        {/* Recent Searches Snapshots Drawer */}
+        {showHistory && recentSearches.length > 0 ? (
+          <View
+            testID="full-search-history-panel"
+            style={[
+              styles.historyPanel,
+              { backgroundColor: colors.surface1, borderColor: colors.border },
+            ]}
+          >
+            <Text style={[styles.toolbarLabel, { color: colors.foregroundMuted }]}>
+              最近搜索快照（点击恢复全部查询、范围与筛选）
+            </Text>
+            <ScrollView nestedScrollEnabled>
+              <View style={{ gap: 5 }}>
+                {recentSearches.map((item) => (
+                  <Pressable
+                    key={item.id}
+                    testID={`full-search-history-item-${item.id}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`恢复搜索：${item.summary}`}
+                    onPress={() => handleRestoreRecent(item.id)}
+                    style={({ pressed }) => [
+                      styles.historyRow,
+                      {
+                        borderColor: colors.border,
+                        backgroundColor: pressed ? colors.surface2 : colors.surface0,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.historySummary, { color: colors.foreground }]} numberOfLines={1}>
+                      {item.summary}
+                    </Text>
+                    <Text style={[styles.historyMeta, { color: colors.foregroundMuted }]}>
+                      {item.totalHits !== null ? `${item.totalHits} 场 · ` : ""}
+                      {formatRelativeTime(new Date(item.savedAt).toISOString())}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            </ScrollView>
+          </View>
+        ) : null}
 
         {/* Inline Query Syntax Error */}
         {result?.parseError ? (
@@ -1219,6 +1601,9 @@ export function FullSearchScreen({
 
       {/* Main Scrollable Results Canvas */}
       <ScrollView
+        ref={scrollRef}
+        onScroll={handleScroll}
+        scrollEventThrottle={100}
         style={styles.resultsScroll}
         contentContainerStyle={[
           styles.resultsContent,
@@ -1337,14 +1722,19 @@ export function FullSearchScreen({
                       hit={hit}
                       theme={theme}
                       compact={compact}
+                      lastOpened={lastOpenedAgentId === hit.agentId}
                       canOpenAgent={Boolean(navigation?.openAgent)}
                       canOpenWorkspace={Boolean(navigation?.openWorkspace)}
                       onOpenAgent={(agentId) => {
+                        setLastOpenedAgentId(agentId);
+                        store.save(buildCurrentSnapshot(undefined, agentId));
+                        store.markOpenedAgent(agentId);
                         navigation?.openAgent({ agentId, serverId: host.id });
                       }}
                       onOpenWorkspace={
                         navigation?.openWorkspace
                           ? (workspaceId) => {
+                              store.save(latestSnapshotRef.current);
                               navigation.openWorkspace({ workspaceId, serverId: host.id });
                             }
                           : undefined
