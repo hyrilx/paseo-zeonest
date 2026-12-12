@@ -1,7 +1,7 @@
 {
   "id": "zeonest",
   "name": "Zeonest",
-  "description": "静态聚合 Paseo 扩展功能，统一查阅、开关与配置。",
+  "description": "Paseo 扩展功能合集：聚合开发工作台、效率工具、对话增强与观测能力，统一分组开关、侧边栏收口与配置。",
   "icon": "assets/icon.png",
   "build": [["node", "tools/prepare.mjs"]],
   "requirements": {

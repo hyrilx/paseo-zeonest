@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "A statically composed container for personal Paseo extensions.",
+  "description": "A statically composed Paseo extension collection spanning development workbenches, productivity tools, conversation enhancements, and observability.",
   "engines": {
     "node": ">=22"
   },
