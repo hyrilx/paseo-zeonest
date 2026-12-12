@@ -2,7 +2,7 @@
   "id": "android-workbench",
   "name": "工作台：Android",
   "description": "在侧边栏提供 Android 调试工作台，集成实时 Logcat 筛选调色、设备文件浏览预览传输与内嵌投屏及 scrcpy 启动。",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "tags": [
     "开发构建",
     "通用",

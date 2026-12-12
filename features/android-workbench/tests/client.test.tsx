@@ -195,10 +195,10 @@ function allText(root: ReactTestInstance): string {
     .join(" ");
 }
 
-test("client/index.ts registers Android Development sidebar item, full screen, and global command", () => {
+test("client/index.ts registers 工作台：Android sidebar item, full screen, and global command", () => {
   const screens: Array<{ id: string; title: string }> = [];
   const sidebars: Array<{ id: string; title: string; Component: React.ComponentType<PluginSidebarItemProps> }> = [];
-  const commands: Array<{ id: string; context: string }> = [];
+  const commands: Array<{ id: string; title: string; context: string }> = [];
   let openedSettings = "";
   let cleaned = 0;
 
@@ -211,8 +211,8 @@ test("client/index.ts registers Android Development sidebar item, full screen, a
       sidebars.push(item);
       return () => { cleaned += 1; };
     },
-    addCommandCenterItem(cmd: { id: string; context: string }) {
-      commands.push({ id: cmd.id, context: cmd.context });
+    addCommandCenterItem(cmd: { id: string; title: string; context: string }) {
+      commands.push({ id: cmd.id, title: cmd.title, context: cmd.context });
       return () => { cleaned += 1; };
     },
     openSettings(id: string) {
@@ -222,11 +222,13 @@ test("client/index.ts registers Android Development sidebar item, full screen, a
 
   const stop = clientMod.contribute(mockClient);
   assert.equal(screens[0]?.id, clientMod.ANDROID_WORKBENCH_SCREEN_ID);
+  assert.equal(screens[0]?.title, "工作台：Android");
   assert.equal(sidebars[0]?.id, clientMod.ANDROID_WORKBENCH_SIDEBAR_ID);
-  assert.equal(sidebars[0]?.title, "Android Development");
+  assert.equal(sidebars[0]?.title, "工作台：Android");
+  assert.equal(commands[0]?.title, "工作台：Android");
   assert.equal(commands[0]?.context, "global");
 
-  // Render sidebar row and confirm exact "Android Development" label
+  // Render sidebar row and confirm exact "工作台：Android" label
   let openedScreenId = "";
   let tree: ReactTestRenderer | null = null;
   act(() => {
@@ -242,7 +244,7 @@ test("client/index.ts registers Android Development sidebar item, full screen, a
     );
   });
   const row = tree!.root.findByType("SidebarRow" as never);
-  assert.equal(row.props.label, "Android Development");
+  assert.equal(row.props.label, "工作台：Android");
   act(() => row.props.onPress());
   assert.equal(openedScreenId, clientMod.ANDROID_WORKBENCH_SCREEN_ID);
   act(() => tree!.unmount());
@@ -369,7 +371,7 @@ test("AndroidWorkbenchScreen renders Logcat stream, Explorer preview, Mirror scr
   });
 
   const logcatText = allText(renderer!.root);
-  assert.ok(logcatText.includes("Android Development"));
+  assert.ok(logcatText.includes("工作台：Android"));
   assert.ok(logcatText.includes("Timeout connecting to API"));
   assert.ok(logcatText.includes("com.acme.app"));
 
