@@ -20,7 +20,13 @@ import { runtimeRpc } from "../shared/runtime";
 import { reloadRpc } from "../shared/reload";
 import { shellSettings } from "../shared/settings";
 import type { FeatureMetadata } from "../shared/catalog";
-import { FeatureManager, type FeatureStatusFilter, type ReloadState } from "./feature-manager";
+import {
+  FeatureManager,
+  type FeatureManagerTab,
+  type FeatureStatusFilter,
+  type FeatureViewMode,
+  type ReloadState,
+} from "./feature-manager";
 import { createRuntimeStore } from "./runtime-store";
 import { useSettingsViewport } from "./settings-viewport";
 import { SidebarDrawer } from "./sidebar-drawer";
@@ -271,6 +277,8 @@ export function contributeShell(
     const [query, setQuery] = useState("");
     const [statusFilter, setStatusFilter] = useState<FeatureStatusFilter>("all");
     const [tagFilter, setTagFilter] = useState<string | null>(null);
+    const [activeTab, setActiveTab] = useState<FeatureManagerTab>("features");
+    const [viewMode, setViewMode] = useState<FeatureViewMode>("grouped");
     const viewport = useSettingsViewport(props.layout.platform, activeFeatureId);
     const reloading = useRef(false);
     const mounted = useRef(false);
@@ -312,6 +320,8 @@ export function contributeShell(
       setQuery("");
       setStatusFilter("all");
       setTagFilter(null);
+      setActiveTab("features");
+      setViewMode("grouped");
       setReloadState({ status: "idle", message: null });
     }, [props.host.id]);
 
@@ -394,10 +404,11 @@ export function contributeShell(
                 testID="zeonest-child-settings-status"
                 style={{
                   flexDirection: "row", alignItems: "center", gap: 6,
-                  paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999,
+                  paddingHorizontal: 9, paddingVertical: 4, borderRadius: 999,
                   borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1,
                 }}
               >
+                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: badgeColor }} />
                 {activeFeature && (
                   <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{`v${activeFeature.version}`}</Text>
                 )}
@@ -443,6 +454,10 @@ export function contributeShell(
         setStatusFilter={setStatusFilter}
         tagFilter={tagFilter}
         setTagFilter={setTagFilter}
+        activeTab={activeTab}
+        setActiveTab={setActiveTab}
+        viewMode={viewMode}
+        setViewMode={setViewMode}
         openSettings={(featureId) => { viewport.rememberListOffset(); setActiveFeatureId(featureId); }}
       />,
     );

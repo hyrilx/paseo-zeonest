@@ -117,6 +117,27 @@ async function renderManager(Component: React.ComponentType<any>, elementProps: 
   return root;
 }
 
+function findSwitches(root: ReactTestRenderer) {
+  return root.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityRole === "switch");
+}
+
+function findSwitch(root: ReactTestRenderer, testID: string) {
+  return root.root.find((node) => String(node.type) === "Pressable" && node.props.testID === testID);
+}
+
+function findFeatureCards(root: ReactTestRenderer) {
+  return root.root.findAll((node) =>
+    String(node.type) === "View" &&
+    typeof node.props.testID === "string" &&
+    node.props.testID.startsWith("zeonest-feature-") &&
+    node.props.testID !== "zeonest-feature-grid" &&
+    node.props.testID !== "zeonest-feature-groups" &&
+    !node.props.testID.startsWith("zeonest-feature-icon-") &&
+    !node.props.testID.startsWith("zeonest-feature-switch-") &&
+    !node.props.testID.startsWith("zeonest-feature-error-"),
+  );
+}
+
 test("empty shell renders an honest empty state without fictitious feature switches", async (t) => {
   const ui = await uiFixture(t, false);
   ui.setSettingsState(readySettings());
@@ -124,6 +145,7 @@ test("empty shell renders an honest empty state without fictitious feature switc
   try {
     const tree = root.toJSON();
     assert.match(text(tree), /尚未集成子功能/);
+    assert.equal(findSwitches(root).length, 0);
     assert.equal(nodes(tree).some((node) => node.type === "Switch" || node.type === "TextInput"), false);
   } finally {
     await act(async () => root.unmount());
@@ -163,49 +185,57 @@ test("feature UI displays all metadata, pending state, revert action and setting
   }
 });
 
-test("feature names appear once as headings; the grid adapts to available width and compact layout", async (t) => {
+test("feature names appear once as headings; domain grouping, flat toggle and grid adapt to width and compact layout", async (t) => {
   const ui = await uiFixture(t);
   ui.setSettingsState(readySettings());
-  for (const [compact, width, cardWidth] of [[false, 720, 354], [false, 540, "100%"], [true, 720, "100%"]] as const) {
+  for (const [compact, width, cardWidth] of [[false, 720, 355], [false, 540, "100%"], [true, 720, "100%"]] as const) {
     const root = await renderManager(ui.FeatureManager, { ...props, layout: { ...props.layout, compact }, width });
     try {
-      const grid = root.root.findByProps({ testID: "zeonest-feature-grid" });
-      const cards = grid.children.filter((c): c is any => typeof c === "object" && c !== null);
+      // Defaults to domain-grouped view with canonical ordering (对话展示 before 配置与服务)
+      const groups = root.root.findByProps({ testID: "zeonest-feature-groups" });
+      const groupIds = groups.children
+        .filter((c): c is any => typeof c === "object" && c !== null)
+        .map((c: any) => c.props.testID);
+      assert.deepEqual(groupIds, ["zeonest-domain-group-对话展示", "zeonest-domain-group-配置与服务"]);
+
+      // One-click switch to flat grid
+      await act(async () => {
+        root.root.findByProps({ testID: "zeonest-view-flat" }).props.onPress();
+      });
+      assert.ok(root.root.findByProps({ testID: "zeonest-feature-grid" }));
+      const cards = findFeatureCards(root);
       assert.equal(cards.length, 2);
       for (const [index, [name, description]] of ([
         ["功能甲", "在侧边栏管理甲功能的全部 Pi 扩展配置，支持一键切换与校验。"],
         ["功能乙", "在时间线展示乙功能的 API 请求详情与响应摘要，支持分页回看。"],
       ] as const).entries()) {
-        const card = cards[index];
+        const card = cards[index]!;
         assert.equal(card.props.style.width, cardWidth);
         const headings = card.findAll((n: any) => n.props.accessibilityRole === "header");
         assert.deepEqual(headings.map((h: any) => text(h.props.children)), [name]);
         assert.match(text(card.props.children), new RegExp(description));
       }
+      // Never uses raw RN Switch (hardcoded teal thumb)
+      assert.equal(nodes(root.toJSON()).some((node) => node.type === "Switch"), false);
     } finally {
       await act(async () => root.unmount());
     }
   }
 });
 
-test("search matches feature ID, tags, author and supports clear button, exact tag filter bar and status filters", async (t) => {
+test("search matches feature ID, tags, author and supports clear button, collapsible tag drawer and status filters", async (t) => {
   const ui = await uiFixture(t);
   ui.setSettingsState(readySettings({ values: { enabled: { alpha: true, beta: false } } }));
   const runtime = { status: "ready" as const, enabledIds: ["alpha"], error: null, featureErrors: {} };
   const findCardIds = (root: ReactTestRenderer) =>
-    root.root.findAll((node) =>
-      typeof node.props.testID === "string" &&
-      node.props.testID.startsWith("zeonest-feature-") &&
-      node.props.testID !== "zeonest-feature-grid" &&
-      !node.props.testID.startsWith("zeonest-feature-error-"),
-    ).map((node) => node.props.testID);
+    findFeatureCards(root).map((node) => node.props.testID);
 
   for (const [query, expected] of [
     [" ALPHA ", ["alpha"]],
     ["beta", ["beta"]],
     ["侧边栏", ["alpha"]],
     ["时间线", ["beta"]],
-    ["测试作者", ["alpha", "beta"]],
+    ["测试作者", ["beta", "alpha"]],
     ["未匹配", []],
   ] as const) {
     const root = await renderManager(ui.FeatureManager, { ...props, runtime, query });
@@ -217,7 +247,7 @@ test("search matches feature ID, tags, author and supports clear button, exact t
     }
   }
 
-  // Clear button, independent exact tag filter (card tag & top tag bar) & status filter pills
+  // Clear button, default-collapsed tag drawer, card tag & drawer tag click, status filter pills
   let currentQuery = "alpha";
   let currentFilter = "all";
   let currentTag: string | null = null;
@@ -232,11 +262,20 @@ test("search matches feature ID, tags, author and supports clear button, exact t
     setTagFilter: (tag: string | null) => { currentTag = tag; },
   });
   try {
+    // Tag drawer is collapsed by default on wide screens too
+    const drawerToggle = root.root.findByProps({ testID: "zeonest-tag-filters-toggle" });
+    assert.equal(drawerToggle.props.accessibilityState.expanded, false);
+    assert.equal(root.root.findAllByProps({ testID: "zeonest-tag-filter-通用" }).length, 0);
+
     root.root.findByProps({ testID: "zeonest-search-clear" }).props.onPress();
     assert.equal(currentQuery, "");
     root.root.findByProps({ testID: "zeonest-tag-alpha-Pi" }).props.onPress();
     assert.equal(currentTag, "Pi");
     assert.equal(currentQuery, "");
+
+    // Expand tag drawer and pick tag from grouped drawer
+    await act(async () => { drawerToggle.props.onPress(); });
+    assert.equal(root.root.findByProps({ testID: "zeonest-tag-filters-toggle" }).props.accessibilityState.expanded, true);
     root.root.findByProps({ testID: "zeonest-tag-filter-通用" }).props.onPress();
     assert.equal(currentTag, "通用");
     root.root.findByProps({ testID: "zeonest-filter-running" }).props.onPress();
@@ -245,7 +284,7 @@ test("search matches feature ID, tags, author and supports clear button, exact t
     await act(async () => root.unmount());
   }
 
-  // Exact tag filter "Pi" matches only alpha and does NOT false-match "API" in beta's description.
+  // Exact tag filter "Pi" matches only alpha and surfaces active tag chip even when drawer is collapsed.
   const piOnly = await renderManager(ui.FeatureManager, {
     ...props,
     runtime,
@@ -254,6 +293,7 @@ test("search matches feature ID, tags, author and supports clear button, exact t
   });
   try {
     assert.deepEqual(findCardIds(piOnly), ["zeonest-feature-alpha"]);
+    assert.equal(piOnly.root.findAllByProps({ testID: "zeonest-tag-filter-Pi" }).length, 0);
     piOnly.root.findByProps({ testID: "zeonest-tag-filter-clear" }).props.onPress();
     assert.equal(currentTag, null);
   } finally {
@@ -284,7 +324,7 @@ test("search matches feature ID, tags, author and supports clear button, exact t
     await act(async () => combinedEmpty.unmount());
   }
 
-  // Compact layout collapses tag filter bar by default when > 4 tags, expands on tap, and surfaces active tag chip.
+  // Compact layout also collapses tag drawer by default, surfaces active tag chip, and expands on tap.
   const compactView = await renderManager(ui.FeatureManager, {
     ...props,
     layout: { ...props.layout, compact: true },
@@ -313,20 +353,53 @@ test("search matches feature ID, tags, author and supports clear button, exact t
   }
 });
 
-test("toggle saves a full document with the displayed revision and preserves unknown switches", async (t) => {
+test("theme-adaptive switch adapts across light/dark palettes, saves full document and preserves unknown switches", async (t) => {
   const ui = await uiFixture(t);
   const calls: unknown[] = [];
   ui.setSettingsState(readySettings({
     values: { enabled: { removed: true, beta: false } },
     save: async (...args: unknown[]) => { calls.push(args); return true; },
   }));
-  const root = await renderManager(ui.FeatureManager, props);
+  const customTheme = {
+    colors: {
+      surface0: "#0E131B",
+      surface1: "#151C28",
+      surface2: "#1E2837",
+      border: "#273447",
+      foreground: "#F1F5F9",
+      foregroundMuted: "#94A3B8",
+      accent: "#4B8BFF",
+      accentForeground: "#FFFFFF",
+      statusSuccess: "#34D399",
+      statusWarning: "#F59E0B",
+      statusDanger: "#F87171",
+    },
+  };
+  const root = await renderManager(ui.FeatureManager, { ...props, theme: customTheme });
   try {
-    const toggle = root.root.findAll((node) => String(node.type) === "Switch")[0]!;
-    toggle.props.onValueChange(true);
+    const alphaSwitch = findSwitch(root, "zeonest-feature-switch-alpha");
+    const offStyle = alphaSwitch.props.style({ pressed: false });
+    assert.equal(offStyle.width, 34);
+    assert.equal(offStyle.height, 20);
+    assert.notEqual(offStyle.backgroundColor, "#009688");
+    alphaSwitch.props.onPress();
     assert.deepEqual(calls, [[{ enabled: { removed: true, beta: false, alpha: true } }, "revision-1"]]);
   } finally {
     await act(async () => root.unmount());
+  }
+
+  // Enabled switch uses active theme accent and accentForeground on thumb
+  ui.setSettingsState(readySettings({ values: { enabled: { alpha: true } } }));
+  const onRoot = await renderManager(ui.FeatureManager, { ...props, theme: customTheme });
+  try {
+    const alphaSwitch = findSwitch(onRoot, "zeonest-feature-switch-alpha");
+    const onStyle = alphaSwitch.props.style({ pressed: false });
+    assert.equal(onStyle.backgroundColor, "#4B8BFF");
+    assert.equal(onStyle.justifyContent, "flex-end");
+    const thumb = alphaSwitch.findByType("View" as never);
+    assert.equal(thumb.props.style.backgroundColor, "#FFFFFF");
+  } finally {
+    await act(async () => onRoot.unmount());
   }
 });
 
@@ -336,7 +409,9 @@ test("loading/saving/invalid states never offer an enabled switch; invalid reset
     ui.setSettingsState(settings);
     const root = await renderManager(ui.FeatureManager, props);
     try {
-      assert.ok(root.root.findAll((node) => String(node.type) === "Switch").every((node) => node.props.disabled === true));
+      const switches = findSwitches(root);
+      assert.equal(switches.length, 2);
+      assert.ok(switches.every((node) => node.props.disabled === true));
     } finally {
       await act(async () => root.unmount());
     }
@@ -470,11 +545,11 @@ test("all child settings stay inside one menu entry, show feature status badge, 
         const badge = root.root.findByProps({ testID: "zeonest-child-settings-status" });
         assert.equal(badge.props.testID, "zeonest-child-settings-status");
         assert.match(JSON.stringify(root.toJSON()), featureId === "alpha" ? /运行中/ : /未启用/);
-        assert.equal(root.root.findAll((node) => String(node.type) === "Switch").length, 0);
+        assert.equal(findSwitches(root).length, 0);
         const back = root.root.findByProps({ accessibilityLabel: "返回功能集" });
         await act(async () => back.props.onPress());
         assert.equal(root.root.findAllByType(screen.Component).length, 0);
-        assert.equal(root.root.findAll((node) => String(node.type) === "Switch").length, 2);
+        assert.equal(findSwitches(root).length, 2);
       }
 
       // Transparent openSettings from feature command routes straight into alpha settings!
@@ -542,7 +617,9 @@ test("web navigation resets the host scroller and restores both list scroll and 
   });
   try {
     await act(async () => root.root.findByProps({ accessibilityLabel: "搜索功能" }).props.onChangeText("alpha"));
+    await act(async () => root.root.findByProps({ testID: "zeonest-tag-filters-toggle" }).props.onPress());
     await act(async () => root.root.findByProps({ testID: "zeonest-tag-filter-Pi" }).props.onPress());
+    await act(async () => root.root.findByProps({ testID: "zeonest-view-flat" }).props.onPress());
     for (const offset of [216, 483]) {
       scroller.scrollTop = offset;
       await act(async () => root.root.findByProps({ accessibilityLabel: "功能甲：打开配置" }).props.onPress());
@@ -551,7 +628,8 @@ test("web navigation resets the host scroller and restores both list scroll and 
       await act(async () => root.root.findByProps({ accessibilityLabel: "返回功能集" }).props.onPress());
       assert.equal(scroller.scrollTop, offset);
       assert.equal(root.root.findByProps({ accessibilityLabel: "搜索功能" }).props.value, "alpha");
-      assert.equal(root.root.findByProps({ testID: "zeonest-tag-filter-Pi" }).props.accessibilityState.selected, true);
+      assert.ok(root.root.findByProps({ testID: "zeonest-tag-filter-clear" }));
+      assert.equal(root.root.findByProps({ testID: "zeonest-view-flat" }).props.accessibilityState.selected, true);
     }
   } finally {
     await act(async () => root.unmount());
@@ -744,16 +822,16 @@ test("real settings hooks coalesce double clicks, lock switches, surface CLI err
   assert.equal(button().props.disabled, true);
   assert.equal(statusIcon().findAll((node) => String(node.type) === "ActivityIndicator").length, 1);
   assert.match(JSON.stringify(root.toJSON()), /正在重新加载/);
-  assert.ok(root.root.findAll((node) => String(node.type) === "Switch").every((node) => node.props.disabled));
+  assert.ok(findSwitches(root).every((node) => node.props.disabled));
   await act(async () => { finish({ error: "CLI missing" }); });
   assert.match(JSON.stringify(root.toJSON()), /CLI missing/);
   assert.equal(statusIcon().find((node) => String(node.type) === "Icon").props.name, "CircleAlert");
   assert.equal(button().props.disabled, false);
-  assert.ok(root.root.findAll((node) => String(node.type) === "Switch").every((node) => !node.props.disabled));
+  assert.ok(findSwitches(root).every((node) => !node.props.disabled));
 
   // Changing a switch clears the stale reload error banner so pending status is visible again.
   await act(async () => {
-    root.root.findAll((node) => String(node.type) === "Switch")[0]!.props.onValueChange(false);
+    findSwitch(root, "zeonest-feature-switch-alpha").props.onPress();
   });
   assert.doesNotMatch(JSON.stringify(root.toJSON()), /CLI missing/);
 
@@ -771,7 +849,7 @@ test("self-reload RPC interruption stays in loading state until refresh, falls b
   await act(async () => reject(new Error("Plugin stopped: zeonest")));
   assert.equal(statusIcon().findAll((node) => String(node.type) === "ActivityIndicator").length, 1);
   assert.equal(button().props.disabled, true);
-  assert.ok(root.root.findAll((node) => String(node.type) === "Switch").every((node) => node.props.disabled));
+  assert.ok(findSwitches(root).every((node) => node.props.disabled));
   assert.doesNotMatch(JSON.stringify(root.toJSON()), /重载结果尚未确认|重载成功/);
   await act(async () => { t.mock.timers.tick(30_000); });
   assert.match(JSON.stringify(root.toJSON()), /等待页面刷新超时/);
@@ -1053,41 +1131,28 @@ test("shell aggregates sidebar items into one floating Modal drawer with hover/c
     assert.equal(sidebarRoot.root.findByProps({ testID: "zeonest-sidebar-active-label" }).props.children, "Zeonest · 甲面板");
     assert.equal(trigger().props.accessibilityState.selected, true);
 
-    // Settings UI starts with sidebar section collapsed, expands on click, supports ordering and live pin.
+    // Settings UI isolates plugin sidebar configuration in its own dedicated "插件配置 · 侧边栏" tab.
     const Settings = components.get("zeonest-features")!;
     let settingsRoot!: ReactTestRenderer;
     await act(async () => {
       settingsRoot = create(React.createElement(Settings, props as unknown as PluginSurfaceProps));
     });
     try {
+      // Features tab is active by default; sidebar panel is isolated inside shell tab.
+      assert.equal(settingsRoot.root.findByProps({ testID: "zeonest-tab-features" }).props.accessibilityState.selected, true);
+      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings" }).length, 0);
+
+      // Switch to dedicated plugin config tab
+      await act(async () => {
+        settingsRoot.root.findByProps({ testID: "zeonest-tab-shell" }).props.onPress();
+      });
+      assert.equal(settingsRoot.root.findByProps({ testID: "zeonest-tab-shell" }).props.accessibilityState.selected, true);
       const sidebarCard = settingsRoot.root.findByProps({ testID: "zeonest-sidebar-settings" });
       assert.equal(sidebarCard.type, "View");
-      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 0);
-
-      // Searching a sidebar keyword auto-expands the panel, and clicking toggle still collapses it cleanly.
-      await act(async () => {
-        settingsRoot.root.findByProps({ accessibilityLabel: "搜索功能" }).props.onChangeText("侧边栏");
-      });
       assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 1);
-      await act(async () => {
-        settingsRoot.root.findByProps({ testID: "zeonest-sidebar-settings-toggle" }).props.onPress();
-      });
-      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 0);
-      await act(async () => {
-        settingsRoot.root.findByProps({ testID: "zeonest-search-clear" }).props.onPress();
-      });
-      assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-settings-body" }).length, 0);
-
-      await act(async () => {
-        settingsRoot.root.findByProps({ testID: "zeonest-sidebar-settings-toggle" }).props.onPress();
-      });
-      const settingsBody = settingsRoot.root.findByProps({ testID: "zeonest-sidebar-settings-body" });
-      const hoverRow = settingsRoot.root.findByProps({ testID: "zeonest-sidebar-hover-row" });
-      assert.equal(settingsBody.props.style?.borderTopWidth, undefined);
-      assert.equal(settingsBody.props.style?.backgroundColor, undefined);
-      assert.equal(hoverRow.props.style?.borderTopWidth, undefined);
-      assert.equal(hoverRow.props.style?.backgroundColor, undefined);
       assert.equal(settingsRoot.root.findAllByProps({ testID: "zeonest-sidebar-pin-list" }).length, 1);
+      // Uses ThemeSwitch (Pressable role=switch), never raw RN Switch
+      assert.equal(nodes(settingsRoot.toJSON()).some((node) => node.type === "Switch"), false);
 
       // Reorder: move beta up above alpha and verify visible order inside opened drawer
       await act(async () => {
@@ -1111,9 +1176,9 @@ test("shell aggregates sidebar items into one floating Modal drawer with hover/c
       assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-drawer-trigger" }).length, 1);
       assert.equal(sidebarRoot.root.findAllByProps({ testID: "zeonest-sidebar-active-dot" }).length, 0);
 
-      // Disable hoverExpand: hover no longer opens, click still opens
+      // Disable hoverExpand via ThemeSwitch: hover no longer opens, click still opens
       await act(async () => {
-        settingsRoot.root.findByProps({ testID: "zeonest-sidebar-hover-switch" }).props.onValueChange(false);
+        findSwitch(settingsRoot, "zeonest-sidebar-hover-switch").props.onPress();
       });
       await act(async () => {
         trigger().props.onHoverIn();

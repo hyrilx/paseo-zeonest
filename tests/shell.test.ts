@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { contributeShell } from "../shell/server/shell";
-import { collectCatalogTagGroups } from "../shell/shared/catalog";
+import { collectCatalogTagGroups, groupFeaturesByDomain, resolveDomainIconName } from "../shell/shared/catalog";
 import { createLifetime } from "../shell/shared/lifetime";
 import { enabledFeatureIds, pendingFeatureIds } from "../shell/shared/selection";
 import { shellSettings } from "../shell/shared/settings";
@@ -37,6 +37,30 @@ test("catalog tag groups follow ecosystem, domain, surface slots and sort by cou
     { key: "domain", label: "领域", tags: [{ tag: "对话展示", count: 2 }, { tag: "效率工具", count: 1 }] },
     { key: "surface", label: "入口", tags: [{ tag: "侧边栏", count: 2 }, { tag: "时间线", count: 1 }] },
   ]);
+});
+
+test("domain grouping orders canonical domains, appends custom and fallback buckets, and resolves domain icons", () => {
+  assert.deepEqual(groupFeaturesByDomain([]), []);
+  const grouped = groupFeaturesByDomain([
+    { id: "untagged", name: "Untagged", description: "D", version: "0.1.0", tags: [], author: "t" },
+    { id: "custom", name: "Custom", description: "D", version: "0.1.0", tags: ["自定义领域", "通用"], author: "t" },
+    { id: "cfg", name: "Cfg", description: "D", version: "0.1.0", tags: ["配置与服务", "Pi"], author: "t" },
+    { id: "dev", name: "Dev", description: "D", version: "0.1.0", tags: ["开发构建", "通用"], author: "t" },
+    { id: "chat", name: "Chat", description: "D", version: "0.1.0", tags: ["对话展示", "Pi"], author: "t" },
+  ]);
+  assert.deepEqual(
+    grouped.map((g) => ({ key: g.key, icon: g.icon, ids: g.features.map((f) => f.id) })),
+    [
+      { key: "开发构建", icon: "Hammer", ids: ["dev"] },
+      { key: "对话展示", icon: "MessageSquare", ids: ["chat"] },
+      { key: "配置与服务", icon: "SlidersHorizontal", ids: ["cfg"] },
+      { key: "自定义领域", icon: "Blocks", ids: ["custom"] },
+      { key: "其他", icon: "Blocks", ids: ["untagged"] },
+    ],
+  );
+  assert.equal(resolveDomainIconName("效率工具"), "Zap");
+  assert.equal(resolveDomainIconName("观测分析"), "Activity");
+  assert.equal(resolveDomainIconName(null), "Blocks");
 });
 
 test("settings defaults cover switches and sidebar preferences (including order), preserve backward compatibility, and reject invalid values", () => {
