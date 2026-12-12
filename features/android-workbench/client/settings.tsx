@@ -312,7 +312,7 @@ function AndroidWorkbenchSettingsContent({ theme, layout }: PluginSurfaceProps) 
       />
 
       <Text style={[styles.footnote, { color: colors.foregroundMuted }]}>
-        配置页在功能关闭状态下同样可用。启用子功能并重载 Zeonest 后，可在侧边栏进入「Android Development」开始使用。
+        配置页在功能关闭状态下同样可用。启用子功能并重载 Zeonest 后，可在侧边栏进入「工作台：Android」开始使用。
       </Text>
     </View>
   );

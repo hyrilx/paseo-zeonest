@@ -1,11 +1,11 @@
 # 工作台：Android（`android-workbench`）
 
-在 Paseo 侧边栏提供面向 Android 开发的独立调试工作台（侧边栏入口标题为 **Android Development**），交互与能力参考 Android Studio 的 **Logcat**、**Device Explorer** 与 **Running Devices**。
+在 Paseo 侧边栏提供面向 Android 开发的独立调试工作台（侧边栏入口标题与插件名一致，为 **工作台：Android**），交互与能力参考 Android Studio 的 **Logcat**、**Device Explorer** 与 **Running Devices**。
 
 ## 入口与启用
 
 - 功能默认关闭。在 Zeonest「功能集」中开启 **工作台：Android** 并重载插件后生效。
-- 启用后可从侧边栏折叠卷轴区点击 **Android Development**，或在全局 Command Center 搜索「Android Development / 工作台：Android」进入页面。
+- 启用后可从侧边栏折叠卷轴区点击 **工作台：Android**，或在全局 Command Center 搜索「工作台：Android / Android」进入页面。
 - 顶部设备栏支持在多台 USB / 模拟器 / 无线 ADB 设备间快速切换，支持 `adb connect` 连接无线调试设备，并可在检测到 Android SDK Emulator 时一键启动本地 AVD。
 
 ## 核心能力
