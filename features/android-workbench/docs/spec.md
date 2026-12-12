@@ -21,7 +21,7 @@ updated: 2026-12-12
 
 ### 职责范围（Scope）
 
-- 在侧边栏新增固定标签为「Android Development」的顶部入口并注册全局命令中心直达独立全页工作台，支持多设备切换、无线 ADB 连接/断开与本地 AVD 模拟器一键启动。
+- 在侧边栏新增与插件名一致、标题为「工作台：Android」的顶部入口并注册全局命令中心直达独立全页工作台，支持多设备切换、无线 ADB 连接/断开与本地 AVD 模拟器一键启动。
 - 提供实时微批 Logcat 查看、Android Studio 风格筛选与页内高亮搜索、预设保存、样式实时调整与日志导出。
 - 提供设备文件树浏览、`run-as` 应用沙箱浏览、浏览器/宿主双通道上传下载、目录创建/重命名/删除及多格式页内预览。
 - 提供内嵌 `scrcpy-server`（自动回退 `screencap`）实时投屏与操控（宽屏支持右侧停靠栏与 Logcat/文件浏览器并排）、硬件导航键、PNG 截图导出及一键拉起外部 `scrcpy` 原生窗口。
@@ -37,7 +37,7 @@ updated: 2026-12-12
 
 ### 分端入口与生命周期
 
-- **`client/index.ts`**：注册独立全页 `android-workbench-screen`、侧边栏顶部项 `android-workbench-sidebar`（显示标签固定为 `Android Development`，由壳透明收口于折叠卷轴区）与全局命令中心入口 `android-workbench-open`；异常时逆序回滚 cleanup，通过 `client.openSettings("android-workbench-settings")` 透传跳转自身配置页。
+- **`client/index.ts`**：注册独立全页 `android-workbench-screen`、侧边栏顶部项 `android-workbench-sidebar`（显示标签与页面标题统一为 `工作台：Android`，与插件名及 `工作台：构建`/`工作台：Git` 系列保持一致，由壳透明收口于折叠卷轴区）与全局命令中心入口 `android-workbench-open`；异常时逆序回滚 cleanup，通过 `client.openSettings("android-workbench-settings")` 透传跳转自身配置页。
 - **`client/settings.tsx` + `server/settings.ts`**：无论功能是否启用均可访问；使用 Paseo 原生 `defineSettings`（`id: "android-workbench-preferences"`、`scope: "host"`、`version: 1`，`{}` 解析完整默认值）与 `kit/client`（`useDraftSettings`、`SettingsStateGate`、`SettingsActionBar`）配置工具路径覆盖、外部 `scrcpy` 附加参数与投屏默认参数；`server/settings.ts` 同步注册只读 `probe-tools` RPC 供配置页实时诊断。
 - **`server/rpc.ts` + `server/index.ts`**：遵循 [ADR-0002](../../../docs/adr/0002-sync-rpc-catalog-and-startup-snapshot-isolation.md)，`server/rpc.ts` 同步预注册全部 22 个业务 RPC 与 2 条实时订阅（`logcat`、`mirror`），经 `activation.ts` 世代守卫拒绝未启用/启动失败/停用态调用；`server/index.ts` 激活 `AndroidWorkbenchService`，teardown 时主动终止所有受管 `logcat` / `scrcpy-server` / `screencap` 子进程、移除 `adb forward` 转发并闭合订阅流（外部脱离启动的 `scrcpy` 桌面窗口与模拟器进程独立运行，teardown 不强杀）。
   - **设备与偏好 RPC**：`list-devices`、`connect-wireless`、`disconnect-wireless`、`launch-emulator`、`get-state`、`update-state`、`probe-tools`（配置页独立注册）。
@@ -62,7 +62,7 @@ updated: 2026-12-12
 
 - **纯协议与解析接缝**：通过 `shared/logcat`、`shared/mirror-protocol` 与 `server/scrcpy-protocol` 验证 Logcat 多格式解析、结构化查询与高亮切分、二进制信封编解码、SPS AVC profile 解析与 scrcpy v2/v3/v4 视频/控制包字节级对齐。
 - **服务端可控二进制与本地 TCP 集成接缝**：通过 `probeTools`、`AndroidWorkbenchService`、`MirrorSessionManager` 与 `server/{rpc,settings,index}` 注入伪造 `adb`/`emulator`/`scrcpy` 脚本与本地 TCP mock scrcpy-server，验证全链路行为与生命周期守卫。
-- **客户端组件与交互接缝**：通过 `client/index.ts`、`AndroidWorkbenchScreen` 与 `AndroidWorkbenchSettings` 注入模拟 RPC/订阅/Settings 验证侧边栏「Android Development」入口、三标签切换、实时日志、文件预览、投屏操控与配置诊断（真实浏览器像素与明暗/compact 适配在独立预览宿主实测）。
+- **客户端组件与交互接缝**：通过 `client/index.ts`、`AndroidWorkbenchScreen` 与 `AndroidWorkbenchSettings` 注入模拟 RPC/订阅/Settings 验证侧边栏「工作台：Android」入口、三标签切换、实时日志、文件预览、投屏操控与配置诊断（真实浏览器像素与明暗/compact 适配在独立预览宿主实测）。
 
 ## 核心不变量
 
@@ -71,13 +71,13 @@ updated: 2026-12-12
 - **状态文件防软链原子写与文件预览/传输体积护栏**：`state.json` 读写拒绝符号链接并采用 `0o600` 临时文件原子替换，损坏静默回退默认态；预览与传输严格受文本 `1 MiB` / 图片 `8 MiB` / 十六进制 `64 KiB` / 浏览器直传 `32 MiB` 上限约束并在 `finally` 清理临时文件（验证：[tooling.test.ts](../tests/tooling.test.ts)、[logcat-explorer.test.ts](../tests/logcat-explorer.test.ts)）。
 - **Logcat 多格式解析、查询语法与样式纯前端实时生效**：支持 `threadtime,uid` / `threadtime` / `epoch` / `brief` 行解析、结构化查询（`package:` / `tag:` / `level:` / `pid:` / `message:` / 正则 / 取反 / 引号）与样式密度/配色调整，样式与筛选变更均纯客户端即时生效不重启服务端 `adb logcat`（验证：[shared.test.ts](../tests/shared.test.ts)、[logcat-explorer.test.ts](../tests/logcat-explorer.test.ts)、[client.test.tsx](../tests/client.test.tsx)）。
 - **双引擎投屏协议字节对齐与自动降级**：`scrcpy` 控制包序列化与 v2/v3/v4 分片视频解复用严格符合上游二进制布局；当宿主未装 `scrcpy-server`、握手失败或浏览器不支持 WebCodecs 时，自动无缝降级为 `adb screencap` + `adb shell input` 并保持完整操控能力（验证：[shared.test.ts](../tests/shared.test.ts)、[mirror.test.ts](../tests/mirror.test.ts)、[client.test.tsx](../tests/client.test.tsx)）。
-- **侧边栏固定标题与双端入口一致性**：侧边栏顶部项展示标签与页面标题固定为 `Android Development`，点击直达 `android-workbench-screen`，不注册工作区面板（验证：[client.test.tsx](../tests/client.test.tsx)）。
+- **侧边栏标题与工作台系列一致性**：侧边栏顶部项展示标签、页面标题、页顶品牌徽章与命令中心标题均与 `feature.json` 名称保持一致为 `工作台：Android`（对齐 `工作台：构建`、`工作台：Git`），点击直达 `android-workbench-screen`，不注册工作区面板（验证：[client.test.tsx](../tests/client.test.tsx)）。
 
 ## 决策与否决记录
 
 | 日期 | 决策结论 | 否决的备选方案与原因 | 重评条件 |
 | --- | --- | --- | --- |
-| 2026-12-12 | 仅注册侧边栏独立页（标签 `Android Development`）与全局命令入口，不占工作区面板位 | 否决双入口注册工作区面板：Android 设备属宿主全局资源而非绑定单一 Git 工作区目录 | 若后续需要把 Logcat 并排固定在代码工作区 Tab 旁再评估增开面板 |
+| 2026-12-12 | 仅注册侧边栏独立页（标题统一为 `工作台：Android`）与全局命令入口，不占工作区面板位 | 否决双入口注册工作区面板及独立英文侧边栏标题 `Android Development`：Android 设备属宿主全局资源，同时侧边栏标题需与插件名及工作台系列（`工作台：构建`、`工作台：Git`）保持一致 | 若后续需要把 Logcat 并排固定在代码工作区 Tab 旁再评估增开面板 |
 | 2026-12-12 | 内嵌投屏采用 Paseo 顶层 `Uint8Array` 二进制订阅流 + `<HtmlFrame>` WebCodecs 解码，优先对接宿主 `scrcpy-server` 并自动回退 `adb screencap` | 否决在服务端开 localhost WebSocket 端口直连客户端：Paseo `<HtmlFrame>` 默认 CSP 封杀本机 HTTP/WS，且远程 daemon 无法直连宿主回环端口 | 待 Paseo 原生提供流式媒体组件或受控插件隧道后再评估 |
 | 2026-12-12 | 浏览器文件上传/下载与截图使用 JSON base64 RPC，投屏视频流使用顶层 `Uint8Array` 二进制订阅 | 否决在 JSON RPC 对象内嵌套 `Uint8Array`：Paseo `0.20.0` 仅对顶层 `Uint8Array` 走二进制帧，对象内嵌会被 JSON 序列化破坏 | 待 Paseo SDK 支持结构化 multipart/二进制字段后重评 |
 | 2026-12-12 | 配置页复用 `kit/client` 管工具路径与投屏默认参数，工作台运行时偏好（Logcat 样式/预设/书签/侧边投屏停靠）存宿主 `state.json` | 否决把高频调整的 Logcat 配色/字号塞进原生 Settings 表单（每次微调需走 revision 保存流，破坏工具栏即时调色体验） | 无 |

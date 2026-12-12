@@ -10,11 +10,12 @@ import { ANDROID_WORKBENCH_SETTINGS_ID } from "./settings";
 
 export const ANDROID_WORKBENCH_SCREEN_ID = "android-workbench-screen";
 export const ANDROID_WORKBENCH_SIDEBAR_ID = "android-workbench-sidebar";
+export const ANDROID_WORKBENCH_TITLE = "工作台：Android";
 
 function AndroidSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   return createElement(SidebarRow, {
     icon: "Smartphone",
-    label: "Android Development",
+    label: ANDROID_WORKBENCH_TITLE,
     active: currentScreen?.screenId === ANDROID_WORKBENCH_SCREEN_ID,
     onPress: () => openScreen({ screenId: ANDROID_WORKBENCH_SCREEN_ID }),
   });
@@ -37,7 +38,7 @@ export default function contributeClient(client: PluginClientContext) {
     track(
       client.addScreen({
         id: ANDROID_WORKBENCH_SCREEN_ID,
-        title: "Android Development",
+        title: ANDROID_WORKBENCH_TITLE,
         Component: ScreenComponent,
       }),
     );
@@ -45,7 +46,7 @@ export default function contributeClient(client: PluginClientContext) {
     track(
       client.addSidebarHeaderItem({
         id: ANDROID_WORKBENCH_SIDEBAR_ID,
-        title: "Android Development",
+        title: ANDROID_WORKBENCH_TITLE,
         Component: AndroidSidebarItem,
       }),
     );
@@ -53,9 +54,9 @@ export default function contributeClient(client: PluginClientContext) {
     track(
       client.addCommandCenterItem({
         id: "android-workbench-open",
-        title: "Android Development（工作台：Android）",
+        title: ANDROID_WORKBENCH_TITLE,
         icon: "Smartphone",
-        keywords: ["android", "adb", "logcat", "scrcpy", "emulator", "安卓", "日志", "投屏", "文件"],
+        keywords: ["android", "development", "adb", "logcat", "scrcpy", "emulator", "安卓", "工作台", "日志", "投屏", "文件"],
         context: "global",
         onSelect({ openScreen }) {
           if (stopped) return;

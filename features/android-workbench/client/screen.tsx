@@ -256,7 +256,7 @@ function AndroidWorkbenchContent({ theme, layout, onOpenSettings }: AndroidWorkb
           {compact ? null : (
             <View style={[styles.brandPill, { backgroundColor: `${colors.accent}1a`, borderColor: `${colors.accent}44` }]}>
               <Icon name="Smartphone" size={14} color={colors.accent} />
-              <Text style={[styles.brandTitle, { color: colors.foreground }]}>Android Development</Text>
+              <Text style={[styles.brandTitle, { color: colors.foreground }]}>工作台：Android</Text>
             </View>
           )}
 
