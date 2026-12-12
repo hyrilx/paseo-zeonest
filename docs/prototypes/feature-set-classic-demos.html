@@ -1,0 +1,2214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Zeonest「功能集」UI & 交互方案交互式 Demo</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  /* Theme tokens — strictly mirroring Paseo's 11 PluginTheme.colors tokens */
+  body[data-theme="paseo-light"] {
+    --surface0: #FAFAFA;
+    --surface1: #FFFFFF;
+    --surface2: #F1F2F4;
+    --border: #E4E4E7;
+    --foreground: #18181B;
+    --foregroundMuted: #71717A;
+    --accent: #20744A;
+    --accentForeground: #FFFFFF;
+    --statusSuccess: #1E8E5A;
+    --statusWarning: #C97A10;
+    --statusDanger: #D93025;
+    --sidebarBg: #F3F4F6;
+    --accentSoft: rgba(32, 116, 74, 0.10);
+    --warningSoft: rgba(201, 122, 16, 0.10);
+    --dangerSoft: rgba(217, 48, 37, 0.09);
+    --successSoft: rgba(30, 142, 90, 0.10);
+    --switchOffTrack: #D4D4D8;
+    --switchOffThumb: #FFFFFF;
+    --shadowSm: 0 1px 2px rgba(0, 0, 0, 0.04);
+  }
+  body[data-theme="paseo-dark"] {
+    --surface0: #141517;
+    --surface1: #1C1E21;
+    --surface2: #26292E;
+    --border: #2E3238;
+    --foreground: #F4F4F5;
+    --foregroundMuted: #9A9FA8;
+    --accent: #2EA36B;
+    --accentForeground: #FFFFFF;
+    --statusSuccess: #34C77B;
+    --statusWarning: #E5A037;
+    --statusDanger: #F25C54;
+    --sidebarBg: #101113;
+    --accentSoft: rgba(46, 163, 107, 0.15);
+    --warningSoft: rgba(229, 160, 55, 0.14);
+    --dangerSoft: rgba(242, 92, 84, 0.14);
+    --successSoft: rgba(52, 199, 123, 0.14);
+    --switchOffTrack: #363B42;
+    --switchOffThumb: #E4E4E7;
+    --shadowSm: 0 1px 2px rgba(0, 0, 0, 0.25);
+  }
+  body[data-theme="blue-light"] {
+    --surface0: #F8FAFC;
+    --surface1: #FFFFFF;
+    --surface2: #EEF2F7;
+    --border: #DCE3EC;
+    --foreground: #0F172A;
+    --foregroundMuted: #64748B;
+    --accent: #1D5FD6;
+    --accentForeground: #FFFFFF;
+    --statusSuccess: #15803D;
+    --statusWarning: #C27803;
+    --statusDanger: #DC2626;
+    --sidebarBg: #F1F5F9;
+    --accentSoft: rgba(29, 95, 214, 0.10);
+    --warningSoft: rgba(194, 120, 3, 0.10);
+    --dangerSoft: rgba(220, 38, 38, 0.09);
+    --successSoft: rgba(21, 128, 61, 0.10);
+    --switchOffTrack: #CBD5E1;
+    --switchOffThumb: #FFFFFF;
+    --shadowSm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  }
+  body[data-theme="blue-dark"] {
+    --surface0: #0F141D;
+    --surface1: #161D29;
+    --surface2: #1F2937;
+    --border: #283548;
+    --foreground: #F1F5F9;
+    --foregroundMuted: #94A3B8;
+    --accent: #4B8BFF;
+    --accentForeground: #FFFFFF;
+    --statusSuccess: #34D399;
+    --statusWarning: #F59E0B;
+    --statusDanger: #F87171;
+    --sidebarBg: #0B0F17;
+    --accentSoft: rgba(75, 139, 255, 0.16);
+    --warningSoft: rgba(245, 158, 11, 0.15);
+    --dangerSoft: rgba(248, 113, 113, 0.15);
+    --successSoft: rgba(52, 211, 153, 0.15);
+    --switchOffTrack: #334155;
+    --switchOffThumb: #F1F5F9;
+    --shadowSm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  }
+  body[data-theme="amber-light"] {
+    --surface0: #FAF8F5;
+    --surface1: #FFFFFF;
+    --surface2: #F2ECE3;
+    --border: #E5DDD0;
+    --foreground: #1F1A14;
+    --foregroundMuted: #786D5E;
+    --accent: #B45309;
+    --accentForeground: #FFFFFF;
+    --statusSuccess: #1E7E4E;
+    --statusWarning: #B45309;
+    --statusDanger: #C53030;
+    --sidebarBg: #F4EFE7;
+    --accentSoft: rgba(180, 83, 9, 0.11);
+    --warningSoft: rgba(180, 83, 9, 0.11);
+    --dangerSoft: rgba(197, 48, 48, 0.10);
+    --successSoft: rgba(30, 126, 78, 0.10);
+    --switchOffTrack: #D6CCBD;
+    --switchOffThumb: #FFFFFF;
+    --shadowSm: 0 1px 2px rgba(31, 26, 20, 0.04);
+  }
+  body[data-theme="graphite-dark"] {
+    --surface0: #111111;
+    --surface1: #1A1A1A;
+    --surface2: #242424;
+    --border: #2E2E2E;
+    --foreground: #F5F5F5;
+    --foregroundMuted: #9B9B9B;
+    --accent: #E5E5E5;
+    --accentForeground: #111111;
+    --statusSuccess: #4ADE80;
+    --statusWarning: #FBBF24;
+    --statusDanger: #F87171;
+    --sidebarBg: #0C0C0C;
+    --accentSoft: rgba(229, 229, 229, 0.13);
+    --warningSoft: rgba(251, 191, 36, 0.14);
+    --dangerSoft: rgba(248, 113, 113, 0.14);
+    --successSoft: rgba(74, 222, 128, 0.14);
+    --switchOffTrack: #3A3A3A;
+    --switchOffThumb: #D4D4D4;
+    --shadowSm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background: #18191C;
+    color: var(--foreground);
+    -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Demo Workbench Control Bar */
+  .demo-bar {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    background: #121316;
+    color: #E4E4E7;
+    border-bottom: 1px solid #2A2C32;
+    padding: 10px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .demo-bar-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 16px;
+  }
+  .demo-brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 13px;
+    color: #FFFFFF;
+    margin-right: 4px;
+  }
+  .demo-badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.1);
+    color: #A1A1AA;
+    font-weight: 500;
+  }
+  .demo-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .demo-group-label {
+    font-size: 11px;
+    color: #8E929B;
+    font-weight: 500;
+  }
+  .demo-pill {
+    border: 1px solid #2F323A;
+    background: #1C1E24;
+    color: #D4D4D8;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .demo-pill:hover { background: #262932; color: #FFFFFF; }
+  .demo-pill.active {
+    background: #FFFFFF;
+    color: #111214;
+    border-color: #FFFFFF;
+    font-weight: 600;
+  }
+  .demo-preset {
+    border: 1px solid #30343D;
+    background: #191B20;
+    color: #D4D4D8;
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 12px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .demo-preset:hover { background: #23262E; color: #FFF; }
+  .demo-preset.active {
+    background: #20744A;
+    border-color: #2EA36B;
+    color: #FFFFFF;
+    font-weight: 600;
+  }
+  .demo-preset .rec {
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(255,255,255,0.18);
+  }
+  .theme-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    display: inline-block;
+    border: 1px solid rgba(255,255,255,0.25);
+  }
+  .demo-note {
+    font-size: 12px;
+    color: #A1A1AA;
+    background: #1A1C21;
+    border: 1px solid #272A32;
+    border-radius: 7px;
+    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .demo-note strong { color: #F4F4F5; font-weight: 600; }
+
+  /* Viewport Frame mimicking Paseo Settings Host */
+  .stage {
+    flex: 1;
+    display: flex;
+    justify-content: center;
+    padding: 20px;
+    background: #1E2025;
+  }
+  .paseo-frame {
+    width: 100%;
+    max-width: 1360px;
+    min-height: 760px;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    background: var(--surface0);
+    color: var(--foreground);
+    display: flex;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    transition: max-width 0.2s ease;
+  }
+  .paseo-frame.compact {
+    max-width: 390px;
+    border-radius: 26px;
+    border-width: 6px;
+    border-color: #2B2D33;
+  }
+
+  /* Paseo Left Settings Sidebar (non-interactive chrome for authentic context) */
+  .paseo-sidebar {
+    width: 248px;
+    flex-shrink: 0;
+    background: var(--sidebarBg);
+    border-right: 1px solid var(--border);
+    padding: 14px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 13px;
+    color: var(--foregroundMuted);
+    user-select: none;
+  }
+  .paseo-frame.compact .paseo-sidebar { display: none; }
+  .paseo-nav-section {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foregroundMuted);
+    padding: 10px 10px 4px;
+    opacity: 0.78;
+  }
+  .paseo-nav-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    color: var(--foregroundMuted);
+  }
+  .paseo-nav-item.active {
+    background: var(--surface2);
+    color: var(--foreground);
+    font-weight: 600;
+  }
+
+  /* Paseo Main Settings Canvas */
+  .paseo-main {
+    flex: 1;
+    min-width: 0;
+    padding: 28px 36px 48px;
+    overflow-y: auto;
+    background: var(--surface0);
+  }
+  .paseo-frame.compact .paseo-main {
+    padding: 16px 14px 36px;
+  }
+  .paseo-content {
+    max-width: 900px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  /* Paseo Native Plugin Header (host-rendered chrome above Zeonest surface) */
+  .host-plugin-header {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .host-back {
+    font-size: 12px;
+    color: var(--foregroundMuted);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .host-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .host-plugin-id {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .host-plugin-avatar {
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 16px;
+    color: var(--foreground);
+  }
+  .host-plugin-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .host-btn {
+    border: 1px solid var(--border);
+    background: var(--surface1);
+    color: var(--foreground);
+    border-radius: 999px;
+    padding: 5px 14px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  /* ============================
+     ZEONEST FEATURE MANAGER UI
+     ============================ */
+  .zeonest-root {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+  .paseo-frame.compact .zeonest-root { gap: 16px; }
+
+  /* Paseo-Native Adaptive Pill Switch (34x20 track, 16x16 thumb, 100% theme tokens) */
+  .paseo-switch {
+    position: relative;
+    width: 34px;
+    height: 20px;
+    border-radius: 10px;
+    padding: 2px;
+    border: none;
+    background: var(--switchOffTrack);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    transition: background-color 0.16s ease, opacity 0.14s ease;
+    outline: none;
+  }
+  .paseo-switch:focus-visible {
+    box-shadow: 0 0 0 2px var(--surface0), 0 0 0 4px var(--accent);
+  }
+  .paseo-switch[aria-checked="true"] {
+    background: var(--accent);
+  }
+  .paseo-switch:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .paseo-switch-thumb {
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+    background: var(--switchOffThumb);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+    transform: translateX(0);
+    transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.16s ease;
+  }
+  .paseo-switch[aria-checked="true"] .paseo-switch-thumb {
+    background: var(--accentForeground);
+    transform: translateX(14px);
+  }
+
+  /* Page Title Header */
+  .page-header {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .page-title-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .page-title {
+    font-size: 20px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    color: var(--foreground);
+    line-height: 1.25;
+  }
+  .page-subtitle {
+    font-size: 13px;
+    color: var(--foregroundMuted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .stat-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    display: inline-block;
+    flex-shrink: 0;
+  }
+  .stat-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  /* LAYER 1: Plugin Status Strip (Visually distinct from config cards) */
+  .status-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    border-left-width: 3px;
+    background: var(--surface1);
+    transition: all 0.15s ease;
+  }
+  .status-strip.kind-ready {
+    border-left-color: var(--statusSuccess);
+    background: var(--surface1);
+  }
+  .status-strip.kind-warning {
+    border-color: var(--statusWarning);
+    border-left-color: var(--statusWarning);
+    background: var(--warningSoft);
+  }
+  .status-strip.kind-error {
+    border-color: var(--statusDanger);
+    border-left-color: var(--statusDanger);
+    background: var(--dangerSoft);
+  }
+  .paseo-frame.compact .status-strip {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .status-strip-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+  .status-icon-wrap {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .kind-ready .status-icon-wrap { background: var(--successSoft); color: var(--statusSuccess); }
+  .kind-warning .status-icon-wrap { background: var(--warningSoft); color: var(--statusWarning); }
+  .kind-error .status-icon-wrap { background: var(--dangerSoft); color: var(--statusDanger); }
+  .status-eyebrow {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foregroundMuted);
+    letter-spacing: 0.02em;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .status-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .status-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .kind-error .status-title { color: var(--statusDanger); }
+  .status-hint {
+    font-size: 12px;
+    color: var(--foregroundMuted);
+    line-height: 1.4;
+  }
+  .status-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .paseo-frame.compact .status-actions {
+    justify-content: flex-end;
+  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 32px;
+    padding: 0 11px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface1);
+    color: var(--foreground);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.14s ease;
+    white-space: nowrap;
+  }
+  .btn:hover { background: var(--surface2); }
+  .btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accentForeground);
+    font-weight: 600;
+  }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .btn.ghost {
+    border-color: transparent;
+    background: transparent;
+    color: var(--foregroundMuted);
+  }
+  .btn.ghost:hover { background: var(--surface2); color: var(--foreground); }
+  .btn.sm { height: 28px; padding: 0 9px; font-size: 12px; }
+  .btn.icon-only { width: 28px; height: 28px; padding: 0; }
+  .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+
+  /* Section Eyebrow (Separates Plugin Config vs Feature Config cleanly) */
+  .section-block {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .section-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 0 2px;
+  }
+  .section-eyebrow-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .section-eyebrow {
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--foregroundMuted);
+    letter-spacing: 0.03em;
+  }
+  .section-meta-pill {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--foregroundMuted);
+    background: var(--surface2);
+    padding: 2px 7px;
+    border-radius: 999px;
+  }
+  .section-divider {
+    height: 1px;
+    background: var(--border);
+    margin: 2px 0;
+  }
+
+  /* Segmented Tab Bar (For Architecture B: Tabs) */
+  .arch-tabs {
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 3px;
+    gap: 3px;
+    align-self: flex-start;
+  }
+  .paseo-frame.compact .arch-tabs {
+    width: 100%;
+    display: flex;
+  }
+  .arch-tab {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 6px 14px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--foregroundMuted);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.14s ease;
+    white-space: nowrap;
+  }
+  .arch-tab:hover { color: var(--foreground); }
+  .arch-tab.active {
+    background: var(--surface1);
+    color: var(--foreground);
+    font-weight: 600;
+    box-shadow: var(--shadowSm);
+  }
+  .arch-tab-count {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--surface2);
+    color: var(--foregroundMuted);
+    font-weight: 500;
+  }
+  .arch-tab.active .arch-tab-count {
+    background: var(--accentSoft);
+    color: var(--accent);
+  }
+
+  /* LAYER 2: Plugin Configuration Card (Sidebar Drawer Preferences) */
+  .shell-config-card {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface1);
+    overflow: hidden;
+  }
+  .shell-config-trigger {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 14px;
+    border: none;
+    background: transparent;
+    color: var(--foreground);
+    cursor: pointer;
+    text-align: left;
+    font-family: inherit;
+    transition: background-color 0.12s ease;
+  }
+  .shell-config-trigger:hover { background: var(--surface2); }
+  .shell-config-left {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+  }
+  .shell-config-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: var(--surface2);
+    color: var(--foreground);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .shell-config-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .shell-config-summary {
+    font-size: 12px;
+    color: var(--foregroundMuted);
+    margin-top: 1px;
+  }
+  .shell-config-body {
+    border-top: 1px solid var(--border);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    background: var(--surface0);
+  }
+  .settings-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 12px;
+    background: var(--surface1);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .sidebar-pin-list {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface1);
+    overflow: hidden;
+  }
+  .sidebar-pin-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+  }
+  .sidebar-pin-row + .sidebar-pin-row {
+    border-top: 1px solid var(--border);
+  }
+  .pin-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface0);
+    color: var(--foreground);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .pin-btn.pinned {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accentForeground);
+    font-weight: 600;
+  }
+
+  /* LAYER 3: Feature Toolbar (Unified, Clean, Collapsible Tag Drawer) */
+  .feature-toolbar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .toolbar-main-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .toolbar-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .paseo-frame.compact .toolbar-right { width: 100%; }
+
+  /* Segmented Status Filter */
+  .segmented {
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface2);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+    flex-wrap: wrap;
+  }
+  .seg-btn {
+    border: none;
+    background: transparent;
+    color: var(--foregroundMuted);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 5px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: all 0.13s ease;
+  }
+  .seg-btn:hover { color: var(--foreground); }
+  .seg-btn.active {
+    background: var(--surface1);
+    color: var(--foreground);
+    font-weight: 600;
+    box-shadow: var(--shadowSm);
+  }
+  .seg-btn.tone-warning.active { color: var(--statusWarning); }
+  .seg-btn.tone-danger.active { color: var(--statusDanger); }
+  .seg-count {
+    font-size: 11px;
+    opacity: 0.72;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Search Input */
+  .search-box {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface1);
+    width: 248px;
+    transition: border-color 0.14s ease;
+  }
+  .paseo-frame.compact .search-box { flex: 1; width: auto; }
+  .search-box:focus-within { border-color: var(--accent); }
+  .search-box input {
+    border: none;
+    outline: none;
+    background: transparent;
+    color: var(--foreground);
+    font-size: 13px;
+    font-family: inherit;
+    width: 100%;
+    min-width: 0;
+  }
+  .search-box input::placeholder { color: var(--foregroundMuted); }
+
+  /* Active Tag Chip + Tag Toggle Button */
+  .tag-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 34px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface1);
+    color: var(--foreground);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.13s ease;
+  }
+  .tag-toggle-btn:hover { background: var(--surface2); }
+  .tag-toggle-btn.open, .tag-toggle-btn.has-tag {
+    border-color: var(--accent);
+    color: var(--accent);
+    background: var(--accentSoft);
+  }
+  .active-tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accentForeground);
+    font-size: 12px;
+    font-weight: 600;
+    border: none;
+    cursor: pointer;
+    font-family: inherit;
+  }
+
+  /* View Switcher (Group vs Flat) */
+  .view-toggle {
+    display: inline-flex;
+    align-items: center;
+    background: var(--surface2);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .view-btn {
+    border: none;
+    background: transparent;
+    color: var(--foregroundMuted);
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .view-btn.active {
+    background: var(--surface1);
+    color: var(--foreground);
+    font-weight: 600;
+    box-shadow: var(--shadowSm);
+  }
+
+  /* Collapsible Tag Drawer */
+  .tag-drawer {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface1);
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .tag-drawer-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .paseo-frame.compact .tag-drawer-row {
+    flex-direction: column;
+    gap: 6px;
+  }
+  .tag-drawer-label {
+    width: 40px;
+    flex-shrink: 0;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--foregroundMuted);
+    padding-top: 5px;
+  }
+  .tag-drawer-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    flex: 1;
+  }
+  .tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--surface0);
+    color: var(--foreground);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.12s ease;
+  }
+  .tag-chip:hover { background: var(--surface2); }
+  .tag-chip.selected {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accentForeground);
+    font-weight: 600;
+  }
+  .tag-chip .cnt {
+    font-size: 11px;
+    opacity: 0.7;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Domain / Status Group Container */
+  .feature-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+  .group-block {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .group-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 2px;
+  }
+  .group-title-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .group-icon {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    background: var(--surface2);
+    color: var(--foregroundMuted);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .group-title {
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--foreground);
+  }
+  .group-count {
+    font-size: 12px;
+    color: var(--foregroundMuted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Feature Card Grid */
+  .card-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .paseo-frame.compact .card-grid {
+    grid-template-columns: 1fr;
+  }
+
+  /* Feature Card (Refined, High Visual Hierarchy) */
+  .f-card {
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    background: var(--surface1);
+    padding: 13px 14px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    transition: border-color 0.14s ease, background-color 0.14s ease, opacity 0.14s ease;
+    position: relative;
+  }
+  .f-card:hover {
+    border-color: color-mix(in srgb, var(--foregroundMuted) 42%, var(--border));
+  }
+  .f-card.state-disabled {
+    background: var(--surface0);
+  }
+  .f-card.state-disabled .f-title {
+    color: var(--foregroundMuted);
+  }
+  .f-card.state-disabled .f-desc {
+    opacity: 0.78;
+  }
+  .f-card.state-pending {
+    border-color: var(--statusWarning);
+  }
+  .f-card.state-error {
+    border-color: var(--statusDanger);
+  }
+
+  .f-card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .f-card-ident {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+  }
+  .f-icon-tile {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: var(--surface2);
+    color: var(--foreground);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    margin-top: 1px;
+    border: 1px solid transparent;
+  }
+  .state-running .f-icon-tile {
+    background: var(--accentSoft);
+    color: var(--accent);
+  }
+  .state-disabled .f-icon-tile {
+    background: var(--surface2);
+    color: var(--foregroundMuted);
+    opacity: 0.72;
+  }
+  .state-pending .f-icon-tile {
+    background: var(--warningSoft);
+    color: var(--statusWarning);
+  }
+  .state-error .f-icon-tile {
+    background: var(--dangerSoft);
+    color: var(--statusDanger);
+  }
+
+  .f-title-wrap {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .f-title-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .f-title {
+    font-size: 14.5px;
+    font-weight: 620;
+    color: var(--foreground);
+    line-height: 1.3;
+  }
+  .eco-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 5px;
+    background: var(--surface2);
+    color: var(--foregroundMuted);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    line-height: 1.45;
+  }
+  .eco-badge.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accentForeground);
+  }
+  .f-meta-sub {
+    font-size: 11.5px;
+    color: var(--foregroundMuted);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .f-meta-tag {
+    cursor: pointer;
+    border: none;
+    background: transparent;
+    color: var(--foregroundMuted);
+    font-size: 11.5px;
+    font-family: inherit;
+    padding: 0;
+  }
+  .f-meta-tag:hover { color: var(--accent); text-decoration: underline; }
+  .f-meta-tag.active { color: var(--accent); font-weight: 600; }
+
+  .f-desc {
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--foregroundMuted);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    flex: 1;
+  }
+  .f-error-box {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--statusDanger);
+    background: var(--dangerSoft);
+    padding: 6px 9px;
+    border-radius: 7px;
+  }
+
+  .f-card-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    min-height: 32px;
+  }
+  .f-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--foregroundMuted);
+  }
+  .f-status.running { color: var(--statusSuccess); }
+  .f-status.pending { color: var(--statusWarning); font-weight: 600; }
+  .f-status.error { color: var(--statusDanger); font-weight: 600; }
+  .f-config-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--foreground);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+    transition: background-color 0.12s ease;
+  }
+  .f-config-btn:hover { background: var(--surface2); }
+
+  /* Compact Settings-List Variant (Option 2) */
+  .compact-list-card {
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    background: var(--surface1);
+    overflow: hidden;
+  }
+  .f-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 14px;
+    transition: background-color 0.12s ease;
+  }
+  .f-row + .f-row { border-top: 1px solid var(--border); }
+  .f-row:hover { background: color-mix(in srgb, var(--surface2) 45%, transparent); }
+  .f-row.state-disabled { background: var(--surface0); }
+  .f-row.state-disabled .f-title { color: var(--foregroundMuted); }
+  .f-row.state-pending { box-shadow: inset 3px 0 0 var(--statusWarning); }
+  .f-row.state-error { box-shadow: inset 3px 0 0 var(--statusDanger); }
+  .f-row-left {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+    flex: 1;
+  }
+  .f-row-text {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .f-row-desc {
+    font-size: 12px;
+    color: var(--foregroundMuted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .paseo-frame.compact .f-row-desc {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+  .f-row-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .paseo-frame.compact .f-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .paseo-frame.compact .f-row-right {
+    justify-content: space-between;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+  }
+  .row-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: var(--surface2);
+    color: var(--foregroundMuted);
+  }
+  .row-status-pill.running { background: var(--successSoft); color: var(--statusSuccess); }
+  .row-status-pill.pending { background: var(--warningSoft); color: var(--statusWarning); }
+  .row-status-pill.error { background: var(--dangerSoft); color: var(--statusDanger); }
+
+  /* Empty State */
+  .empty-card {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface1);
+    padding: 24px 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    text-align: center;
+    color: var(--foregroundMuted);
+    font-size: 13px;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    background: #18181B;
+    color: #FFFFFF;
+    border: 1px solid #32353D;
+    padding: 9px 14px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: all 0.18s ease;
+    z-index: 200;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  svg.ico {
+    width: 15px;
+    height: 15px;
+    stroke: currentColor;
+    stroke-width: 1.9;
+    fill: none;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+  svg.ico-lg { width: 17px; height: 17px; }
+  svg.ico-sm { width: 13px; height: 13px; }
+</style>
+</head>
+<body data-theme="paseo-light">
+
+<div class="demo-bar">
+  <div class="demo-bar-row">
+    <div class="demo-brand">
+      <span>Zeonest「功能集」方案交互 Demo</span>
+      <span class="demo-badge">16 项真实功能 · 全部开关/筛选可交互</span>
+    </div>
+    <div class="demo-group" id="preset-buttons"></div>
+  </div>
+  <div class="demo-bar-row">
+    <div class="demo-group">
+      <span class="demo-group-label">区块架构：</span>
+      <button class="demo-pill" data-arch="sections">A · 三段式分区</button>
+      <button class="demo-pill" data-arch="tabs">B · 双分段页签</button>
+    </div>
+    <div class="demo-group">
+      <span class="demo-group-label">功能组织：</span>
+      <button class="demo-pill" data-org="domain-cards">1 · 领域分组卡片</button>
+      <button class="demo-pill" data-org="domain-list">2 · 领域紧凑列表</button>
+      <button class="demo-pill" data-org="status-cards">3 · 运行态分区卡片</button>
+      <button class="demo-pill" data-org="flat-cards">4 · 平铺双列卡片</button>
+    </div>
+    <div class="demo-group">
+      <span class="demo-group-label">主题（验证开关自适应）：</span>
+      <button class="demo-pill" data-theme-btn="paseo-light"><span class="theme-dot" style="background:#20744A"></span>浅色森绿</button>
+      <button class="demo-pill" data-theme-btn="paseo-dark"><span class="theme-dot" style="background:#2EA36B"></span>深色森绿</button>
+      <button class="demo-pill" data-theme-btn="blue-light"><span class="theme-dot" style="background:#1D5FD6"></span>Classic Blue 浅</button>
+      <button class="demo-pill" data-theme-btn="blue-dark"><span class="theme-dot" style="background:#4B8BFF"></span>Classic Blue 深</button>
+      <button class="demo-pill" data-theme-btn="amber-light"><span class="theme-dot" style="background:#B45309"></span>暖琥珀浅</button>
+      <button class="demo-pill" data-theme-btn="graphite-dark"><span class="theme-dot" style="background:#E5E5E5"></span>石墨黑</button>
+    </div>
+    <div class="demo-group">
+      <span class="demo-group-label">模拟状态：</span>
+      <button class="demo-pill" data-sim="normal">正常</button>
+      <button class="demo-pill" data-sim="pending">待生效</button>
+      <button class="demo-pill" data-sim="error">单功能异常</button>
+    </div>
+    <div class="demo-group">
+      <span class="demo-group-label">视口：</span>
+      <button class="demo-pill" data-vp="wide">宽屏 1440</button>
+      <button class="demo-pill" data-vp="compact">窄屏 390</button>
+    </div>
+  </div>
+  <div class="demo-note" id="demo-note"></div>
+</div>
+
+<div class="stage">
+  <div class="paseo-frame" id="paseo-frame">
+    <aside class="paseo-sidebar">
+      <div class="paseo-nav-item">← 返回</div>
+      <div class="paseo-nav-section">此设备</div>
+      <div class="paseo-nav-item">通用</div>
+      <div class="paseo-nav-item">外观</div>
+      <div class="paseo-nav-item">侧边栏</div>
+      <div class="paseo-nav-item">快捷键</div>
+      <div class="paseo-nav-section">主机 · Hupitxr</div>
+      <div class="paseo-nav-item">Providers</div>
+      <div class="paseo-nav-item">Workspaces</div>
+      <div class="paseo-nav-item active">插件</div>
+      <div class="paseo-nav-item">守护进程</div>
+    </aside>
+    <main class="paseo-main">
+      <div class="paseo-content">
+        <header class="host-plugin-header">
+          <div class="host-back">← 返回插件</div>
+          <div class="host-header-row">
+            <div class="host-plugin-id">
+              <div class="host-plugin-avatar">Z</div>
+              <div>
+                <div style="font-size:15px;font-weight:650;">Zeonest</div>
+                <div style="font-size:12px;color:var(--foregroundMuted);">zeonest · 静态聚合 Paseo 扩展功能，统一查阅、开关与配置。</div>
+              </div>
+            </div>
+            <div class="host-plugin-actions">
+              <span class="host-btn">更新</span>
+              <button class="paseo-switch" aria-checked="true" aria-label="宿主原生开关参照" title="Paseo 宿主原生开关参照（34×20）"><span class="paseo-switch-thumb"></span></button>
+            </div>
+          </div>
+        </header>
+
+        <div id="zeonest-app" class="zeonest-root"></div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const FEATURES = [
+  { id: "agy-steps", name: "Agy 步骤任务列表", description: "在 Antigravity 会话输入框上方展示任务进度胶囊与步骤清单浮层，实时同步步骤状态并可选折叠时间线中的步骤更新。", version: "0.1.0", tags: ["对话展示", "Antigravity", "输入框胶囊"], author: "hyrilx", hasSettings: true },
+  { id: "android-workbench", name: "工作台：Android", description: "在侧边栏提供 Android 调试工作台，集成实时 Logcat 筛选调色、设备文件浏览预览传输与内嵌投屏及 scrcpy 启动。", version: "0.1.0", tags: ["开发构建", "通用", "侧边栏"], author: "hyrilx", hasSettings: true },
+  { id: "ask-user-question", name: "问答选项回顾", description: "在聊天时间线中将 Pi 问答扩展（rpiv、pi-goal-x）的记录展开为完整题目、候选选项、预览说明与已选答案，便于随时回看。", version: "0.1.4", tags: ["对话展示", "Pi", "时间线"], author: "hyrilx", hasSettings: false },
+  { id: "billion-context", name: "Billion Context", description: "在侧边栏原生页查看压缩总览、检索会话并管理本地托管 Bili 服务，自动绑定 Pi 会话，一键打开完整 Web 面板。", version: "0.6.0", tags: ["配置与服务", "Pi", "侧边栏"], author: "hyrilx", hasSettings: true },
+  { id: "build-workbench", name: "工作台：构建", description: "在工作区或侧边栏发现并构建 Android、Gradle、Cargo、CMake、Tauri、npm/pnpm 与 Xcode 项目，支持目录记忆与产物复用。", version: "0.5.0", tags: ["开发构建", "通用", "工作区面板"], author: "hyrilx", hasSettings: false },
+  { id: "chat-history", name: "历史对话展开", description: "将分叉对话消息中的前序历史摘要解析为可折叠的对话视图，按角色区分排版并支持 Markdown 渲染与分页阅读。", version: "0.1.3", tags: ["对话展示", "通用", "时间线"], author: "hyrilx", hasSettings: true },
+  { id: "conversation-notes", name: "会话笔记", description: "在对话旁浮窗、工作区侧栏或笔记中心记录 Markdown 与待办，集中管理全局与会话笔记，支持全文搜索、置顶与实时同步。", version: "0.3.0", tags: ["效率工具", "通用", "侧边栏"], author: "hyrilx", hasSettings: true },
+  { id: "custom-usage-monitor", name: "自定义用量监控", description: "配置多个自定义网关的接口、密钥、用量公式与重置规则，直接接入 Paseo 原生用量面板展示。", version: "0.1.0", tags: ["观测分析", "通用"], author: "hyrilx", hasSettings: true },
+  { id: "file-activity", name: "文件活动", description: "在工作区面板自动跟随当前会话，按时间线或按文件汇总 Agent 的文件增删改查与代码差异，并一键定位打开源文件。", version: "0.2.0", tags: ["观测分析", "通用", "工作区面板"], author: "hyrilx", hasSettings: true },
+  { id: "full-search", name: "完整搜索", description: "在侧边栏全页检索全部活跃与已归档对话的元数据、正文、思考与工具调用，支持范围加速、高级查询语法、排序筛选分组及一键跳转。", version: "0.1.0", tags: ["效率工具", "通用", "侧边栏"], author: "hyrilx", hasSettings: true },
+  { id: "git-workbench", name: "工作台：Git", description: "在工作区面板或侧边栏可视化管理 Git 变更、差异审阅、分支提交图与暂存，支持目录切换记忆及提交、同步、合并、回退与比较。", version: "0.2.0", tags: ["开发构建", "通用", "工作区面板"], author: "hyrilx", hasSettings: false },
+  { id: "pi-settings", name: "Pi 设置", description: "在侧边栏图形化管理全局与项目级 Pi 配置，覆盖模型、认证、技能、插件与 MCP 服务器，支持保存前 diff 审阅。", version: "0.2.2", tags: ["配置与服务", "Pi", "侧边栏"], author: "hyrilx", hasSettings: true },
+  { id: "pi-status-bridge", name: "Pi 状态桥接", description: "将 Pi 插件在会话中发布的状态汇总到输入框上方胶囊，支持查看全文、单条常驻固定及调用映射的展开命令。", version: "0.3.0", tags: ["对话展示", "Pi", "输入框胶囊"], author: "hyrilx", hasSettings: true },
+  { id: "prompt-manager", name: "Prompt 管理器", description: "在侧边栏管理带动态占位符的 Prompt 模板，通过命令中心弹窗交互式填充变量，一键插入当前对话框或复制到剪贴板。", version: "0.3.0", tags: ["效率工具", "通用", "侧边栏"], author: "hyrilx", hasSettings: true },
+  { id: "session-stats", name: "会话统计", description: "在聊天输入框上方实时显示估算输出速度胶囊，点击浮层查看会话轮次、步数、模型与工具用时、首字延迟及平均速度。", version: "0.2.1", tags: ["观测分析", "通用", "输入框胶囊"], author: "hyrilx", hasSettings: true },
+  { id: "tab-auto-naming", name: "Tab 自动命名", description: "根据对话内容自动为会话 Tab 命名，支持宿主模型与自定义 API 双引擎，可配置时机、字数与附加提示词。", version: "0.1.0", tags: ["效率工具", "通用"], author: "hyrilx", hasSettings: true },
+];
+
+const SIDEBAR_ITEMS_INIT = [
+  { id: "prompt-manager-sidebar", title: "Prompt 管理器", featureName: "Prompt 管理器" },
+  { id: "full-search-sidebar", title: "完整搜索", featureName: "完整搜索" },
+  { id: "conversation-notes-sidebar", title: "会话笔记", featureName: "会话笔记" },
+  { id: "android-workbench-sidebar", title: "Android 工作台", featureName: "工作台：Android" },
+  { id: "build-workbench-sidebar", title: "构建工作台", featureName: "工作台：构建" },
+  { id: "git-workbench-sidebar", title: "Git 工作台", featureName: "工作台：Git" },
+  { id: "pi-settings-sidebar", title: "Pi 设置", featureName: "Pi 设置" },
+  { id: "billion-context-sidebar", title: "Billion Context", featureName: "Billion Context" },
+];
+
+const DOMAIN_ORDER = ["开发构建", "效率工具", "对话展示", "观测分析", "配置与服务"];
+
+const ICONS = {
+  "开发构建": '<svg class="ico" viewBox="0 0 24 24"><path d="m15 12-8.373 8.373a1 1 0 1 1-3-3L12 9"/><path d="m18 15 4-4"/><path d="m21.5 11.5-1.914-1.914A2 2 0 0 1 19 8.172V7l-2.26-2.26a6 6 0 0 0-4.202-1.756L9 2.96l.92.82A6.18 6.18 0 0 1 12 8.4V10l2 2h1.172a2 2 0 0 1 1.414.586L18.5 14.5"/></svg>',
+  "效率工具": '<svg class="ico" viewBox="0 0 24 24"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg>',
+  "对话展示": '<svg class="ico" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M13 8H7"/><path d="M17 12H7"/></svg>',
+  "观测分析": '<svg class="ico" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>',
+  "配置与服务": '<svg class="ico" viewBox="0 0 24 24"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>',
+  check: '<svg class="ico ico-lg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>',
+  warn: '<svg class="ico ico-lg" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>',
+  err: '<svg class="ico ico-lg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>',
+  refresh: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>',
+  undo: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>',
+  search: '<svg class="ico ico-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>',
+  tag: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></svg>',
+  sidebar: '<svg class="ico" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>',
+  chevDown: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>',
+  chevUp: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></svg>',
+  chevRight: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
+  x: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
+  pin: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>',
+  up: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>',
+  down: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg>',
+  grid: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>',
+  layers: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/></svg>',
+  sliders: '<svg class="ico ico-sm" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>',
+  blocks: '<svg class="ico ico-sm" viewBox="0 0 24 24"><rect width="7" height="7" x="14" y="3" rx="1"/><path d="M10 21V8a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v12a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1H3"/></svg>',
+};
+
+const PRESETS = [
+  { id: "p1", label: "方案 1：三段式 + 领域分组卡片", rec: true, arch: "sections", org: "domain-cards", desc: "三层边界一屏分明（顶部状态带 → 插件配置 → 功能配置），16 项按五大领域分组并带图标/状态锚点，支持一键切平铺。" },
+  { id: "p2", label: "方案 2：三段式 + 领域紧凑列表", rec: false, arch: "sections", org: "domain-list", desc: "高密度设置行风格，每组一块原生卡片，一屏容纳更多功能，扫描速度最快；适合偏爱极简高效列表。" },
+  { id: "p3", label: "方案 3：双页签隔离 + 领域卡片", rec: false, arch: "tabs", org: "domain-cards", desc: "顶部状态带常驻，用分段页签将「功能配置」与「插件配置（侧边栏）」彻底拆开，功能区首屏更聚焦。" },
+  { id: "p4", label: "方案 4：三段式 + 运行态分区卡片", rec: false, arch: "sections", org: "status-cards", desc: "不按领域分组，改为按「异常/待生效 → 运行中 → 未启用」分区，靠每张卡片的领域图标锚点快速识别类型。" },
+];
+
+const INITIAL_RUNNING = new Set(FEATURES.map(f => f.id).filter(id => !["custom-usage-monitor", "agy-steps", "tab-auto-naming"].includes(id)));
+
+const state = {
+  arch: "sections",       // "sections" | "tabs"
+  org: "domain-cards",    // "domain-cards" | "domain-list" | "status-cards" | "flat-cards"
+  activeTab: "features",  // "features" | "shell" (only when arch === "tabs")
+  theme: "paseo-light",
+  viewport: "wide",
+  sim: "normal",
+  runningIds: new Set(INITIAL_RUNNING),
+  enabled: Object.fromEntries(FEATURES.map(f => [f.id, INITIAL_RUNNING.has(f.id)])),
+  featureErrors: {},
+  sidebarExpanded: false,
+  hoverExpand: true,
+  sidebarItems: SIDEBAR_ITEMS_INIT.map(x => ({ ...x })),
+  pinned: { "prompt-manager-sidebar": true },
+  query: "",
+  statusFilter: "all",
+  tagFilter: null,
+  tagDrawerOpen: false,
+};
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => el.classList.remove("show"), 2200);
+}
+
+function applySim(sim) {
+  state.sim = sim;
+  state.runningIds = new Set(INITIAL_RUNNING);
+  state.enabled = Object.fromEntries(FEATURES.map(f => [f.id, INITIAL_RUNNING.has(f.id)]));
+  state.featureErrors = {};
+  if (sim === "pending") {
+    state.enabled["custom-usage-monitor"] = true;
+    state.enabled["session-stats"] = false;
+  } else if (sim === "error") {
+    state.runningIds.delete("billion-context");
+    state.enabled["billion-context"] = true;
+    state.featureErrors["billion-context"] = "无法连接本地 Bili 托管端口 (ECONNREFUSED 127.0.0.1:4190)";
+  }
+  render();
+}
+
+function getPendingIds() {
+  const pending = new Set();
+  for (const f of FEATURES) {
+    const isRunning = state.runningIds.has(f.id);
+    const isEnabled = state.enabled[f.id] === true;
+    if (isRunning !== isEnabled) {
+      if (state.featureErrors[f.id] && isEnabled) continue;
+      pending.add(f.id);
+    }
+  }
+  return pending;
+}
+
+function collectTagGroups() {
+  const slots = [
+    { slot: 1, key: "ecosystem", label: "生态" },
+    { slot: 0, key: "domain", label: "领域" },
+    { slot: 2, key: "surface", label: "入口" },
+  ];
+  const counts = new Map();
+  FEATURES.forEach(f => f.tags.forEach(t => counts.set(t, (counts.get(t) || 0) + 1)));
+  return slots.map(({ slot, key, label }) => {
+    const tags = new Set();
+    FEATURES.forEach(f => { if (f.tags[slot]) tags.add(f.tags[slot]); });
+    return {
+      key, label,
+      tags: [...tags].map(tag => ({ tag, count: counts.get(tag) || 0 }))
+        .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag, "zh-Hans-CN")),
+    };
+  });
+}
+
+const htmlParser = new DOMParser();
+function mountMarkup(target, markup) {
+  const parsed = htmlParser.parseFromString(markup, "text/html");
+  target.replaceChildren(...Array.from(parsed.body.childNodes, (node) => document.importNode(node, true)));
+}
+
+function renderDemoControls() {
+  const presetsEl = document.getElementById("preset-buttons");
+  mountMarkup(presetsEl, PRESETS.map(p => {
+    const active = state.arch === p.arch && state.org === p.org;
+    return `<button class="demo-preset ${active ? "active" : ""}" data-preset="${p.id}">
+      <span>${p.label}</span>${p.rec ? '<span class="rec">推荐</span>' : ""}
+    </button>`;
+  }).join(""));
+
+  document.querySelectorAll("[data-arch]").forEach(btn => btn.classList.toggle("active", btn.dataset.arch === state.arch));
+  document.querySelectorAll("[data-org]").forEach(btn => btn.classList.toggle("active", btn.dataset.org === state.org));
+  document.querySelectorAll("[data-theme-btn]").forEach(btn => btn.classList.toggle("active", btn.dataset.themeBtn === state.theme));
+  document.querySelectorAll("[data-sim]").forEach(btn => btn.classList.toggle("active", btn.dataset.sim === state.sim));
+  document.querySelectorAll("[data-vp]").forEach(btn => btn.classList.toggle("active", btn.dataset.vp === state.viewport));
+
+  document.body.dataset.theme = state.theme;
+  document.getElementById("paseo-frame").classList.toggle("compact", state.viewport === "compact");
+
+  const matched = PRESETS.find(p => p.arch === state.arch && p.org === state.org);
+  const archName = state.arch === "sections" ? "三段式分区" : "双分段页签";
+  const orgNames = { "domain-cards": "按领域分组卡片", "domain-list": "按领域紧凑设置行", "status-cards": "按运行状态分区卡片", "flat-cards": "平铺双列卡片" };
+  mountMarkup(document.getElementById("demo-note"), matched
+    ? `<span><strong>${matched.label}</strong>：${matched.desc}</span><span style="white-space:nowrap;color:#71717A;">点卡片开关 / 切主题 / 展开标签筛选体验真实交互</span>`
+    : `<span><strong>自定义组合</strong>：${archName} + ${orgNames[state.org]}（已采用「默认折叠标签面板 + 已选标签常驻回显」）</span><span style="white-space:nowrap;color:#71717A;">对比右上角宿主原生开关，体验 1:1 主题自适应</span>`);
+}
+
+function renderStatusStrip(pendingIds, errorIds) {
+  let kind = "ready", icon = ICONS.check, title = "运行正常", hint = "当前开关配置已生效", accentBtn = false;
+  if (pendingIds.size > 0) {
+    kind = "warning";
+    icon = ICONS.warn;
+    title = `${pendingIds.size} 项开关待生效`;
+    hint = "点击重新加载使变更生效，或一键撤销恢复当前运行态";
+    accentBtn = true;
+  } else if (errorIds.size > 0) {
+    kind = "error";
+    icon = ICONS.err;
+    title = `${errorIds.size} 项功能启动失败`;
+    hint = "其余已启用功能正常运行；可查看异常功能并关闭后重新加载";
+  }
+
+  return `
+    <section class="status-strip kind-${kind}" aria-label="插件运行状态">
+      <div class="status-strip-left">
+        <div class="status-icon-wrap">${icon}</div>
+        <div style="min-width:0;flex:1;">
+          <div class="status-title-row">
+            <span class="status-eyebrow">插件状态</span>
+            <span class="status-title">${title}</span>
+          </div>
+          <div class="status-hint">${hint}</div>
+        </div>
+      </div>
+      <div class="status-actions">
+        ${pendingIds.size > 0 ? `<button class="btn" data-action="revert">${ICONS.undo}撤销</button>` : ""}
+        <button class="btn ${accentBtn ? "primary" : ""}" data-action="reload">${ICONS.refresh}重新加载</button>
+      </div>
+    </section>
+  `;
+}
+
+function renderShellConfigBlock(asTabContent = false) {
+  const pinnedCount = state.sidebarItems.filter(it => state.pinned[it.id]).length;
+  const expanded = asTabContent ? true : state.sidebarExpanded;
+  const summary = pinnedCount > 0
+    ? `常驻外部 ${pinnedCount} / ${state.sidebarItems.length} 项 · 悬停自动展开：${state.hoverExpand ? "开" : "关"}`
+    : `全部 ${state.sidebarItems.length} 项收入折叠区 · 悬停自动展开：${state.hoverExpand ? "开" : "关"}`;
+
+  const bodyHtml = expanded ? `
+    <div class="shell-config-body">
+      <div class="settings-row">
+        <div style="min-width:0;">
+          <div style="font-size:13px;font-weight:500;">悬停自动展开</div>
+          <div style="font-size:12px;color:var(--foregroundMuted);margin-top:2px;">鼠标悬停在侧边栏 Zeonest 折叠条时自动展开浮层菜单</div>
+        </div>
+        <button class="paseo-switch" role="switch" aria-checked="${state.hoverExpand}" data-action="toggle-hover">
+          <span class="paseo-switch-thumb"></span>
+        </button>
+      </div>
+      <div class="sidebar-pin-list">
+        ${state.sidebarItems.map((item, idx) => {
+          const isPinned = !!state.pinned[item.id];
+          return `
+            <div class="sidebar-pin-row">
+              <div style="min-width:0;flex:1;">
+                <div style="font-size:13px;font-weight:500;">${item.title}</div>
+                ${item.featureName !== item.title ? `<div style="font-size:11px;color:var(--foregroundMuted);">${item.featureName}</div>` : ""}
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <button class="btn icon-only" data-move-id="${item.id}" data-move-delta="-1" ${idx === 0 ? "disabled" : ""} title="上移">${ICONS.up}</button>
+                <button class="btn icon-only" data-move-id="${item.id}" data-move-delta="1" ${idx === state.sidebarItems.length - 1 ? "disabled" : ""} title="下移">${ICONS.down}</button>
+                <button class="pin-btn ${isPinned ? "pinned" : ""}" data-pin-id="${item.id}">${ICONS.pin}${isPinned ? "已常驻" : "常驻"}</button>
+              </div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    </div>
+  ` : "";
+
+  const card = `
+    <div class="shell-config-card">
+      ${asTabContent ? `
+        <div style="padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
+          <div class="shell-config-left">
+            <div class="shell-config-icon">${ICONS.sidebar}</div>
+            <div>
+              <div class="shell-config-title">侧边栏折叠区</div>
+              <div class="shell-config-summary">${summary}</div>
+            </div>
+          </div>
+          <span class="section-meta-pill">立即生效 · 无需重载</span>
+        </div>
+      ` : `
+        <button class="shell-config-trigger" data-action="toggle-sidebar-panel" aria-expanded="${expanded}">
+          <div class="shell-config-left">
+            <div class="shell-config-icon">${ICONS.sidebar}</div>
+            <div style="min-width:0;">
+              <div class="shell-config-title">侧边栏折叠区</div>
+              <div class="shell-config-summary">${summary}</div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:4px;font-size:12px;color:var(--foregroundMuted);font-weight:500;flex-shrink:0;">
+            <span>${expanded ? "收起" : "管理"}</span>
+            ${expanded ? ICONS.chevUp : ICONS.chevDown}
+          </div>
+        </button>
+      `}
+      ${bodyHtml}
+    </div>
+  `;
+
+  if (asTabContent) return card;
+
+  return `
+    <section class="section-block" aria-label="插件配置">
+      <div class="section-header">
+        <div class="section-eyebrow-group">
+          <span class="section-eyebrow">插件配置</span>
+          <span class="section-meta-pill">立即生效 · 无需重载</span>
+        </div>
+      </div>
+      ${card}
+    </section>
+  `;
+}
+
+function getFeatureStateInfo(f, pendingIds) {
+  const isRunning = state.runningIds.has(f.id);
+  const isPending = pendingIds.has(f.id);
+  const err = state.featureErrors[f.id];
+  if (err) return { cls: "state-error", statusCls: "error", dot: "var(--statusDanger)", text: isPending ? "启动失败 · 待更新" : "启动失败", err };
+  if (isPending) return { cls: "state-pending", statusCls: "pending", dot: "var(--statusWarning)", text: isRunning ? "运行中 · 待关闭" : "未启用 · 待启用", err: null };
+  if (isRunning) return { cls: "state-running", statusCls: "running", dot: "var(--statusSuccess)", text: "运行中", err: null };
+  return { cls: "state-disabled", statusCls: "disabled", dot: "var(--foregroundMuted)", text: "未启用", err: null };
+}
+
+function renderFeatureCard(f, pendingIds) {
+  const info = getFeatureStateInfo(f, pendingIds);
+  const [domain, eco, surface] = f.tags;
+  const enabled = state.enabled[f.id] === true;
+  const showEco = eco && eco !== "通用";
+
+  return `
+    <article class="f-card ${info.cls}">
+      <div class="f-card-top">
+        <div class="f-card-ident">
+          <div class="f-icon-tile" title="领域：${domain}">${ICONS[domain] || ICONS.blocks}</div>
+          <div class="f-title-wrap">
+            <div class="f-title-line">
+              <span class="f-title">${f.name}</span>
+              ${showEco ? `<button class="eco-badge ${state.tagFilter === eco ? "active" : ""}" data-tag="${eco}" title="按生态筛选">${eco}</button>` : ""}
+            </div>
+            <div class="f-meta-sub">
+              ${surface ? `<button class="f-meta-tag ${state.tagFilter === surface ? "active" : ""}" data-tag="${surface}">${surface}</button><span>·</span>` : ""}
+              <span>v${f.version}</span>
+              ${state.org === "flat-cards" || state.org === "status-cards" ? `<span>·</span><button class="f-meta-tag ${state.tagFilter === domain ? "active" : ""}" data-tag="${domain}">${domain}</button>` : ""}
+            </div>
+          </div>
+        </div>
+        <button class="paseo-switch" role="switch" aria-checked="${enabled}" aria-label="启用 ${f.name}" data-feature-toggle="${f.id}">
+          <span class="paseo-switch-thumb"></span>
+        </button>
+      </div>
+      <p class="f-desc" title="${f.description}">${f.description}</p>
+      ${info.err ? `<div class="f-error-box">异常：${info.err}</div>` : ""}
+      <div class="f-card-footer">
+        <span class="f-status ${info.statusCls}">
+          <span class="stat-dot" style="background:${info.dot}"></span>
+          <span>${info.text}</span>
+        </span>
+        ${f.hasSettings
+          ? `<button class="f-config-btn" data-open-settings="${f.name}">配置${ICONS.chevRight}</button>`
+          : `<span style="font-size:11.5px;color:var(--foregroundMuted);opacity:0.65;">无独立配置</span>`}
+      </div>
+    </article>
+  `;
+}
+
+function renderFeatureRow(f, pendingIds) {
+  const info = getFeatureStateInfo(f, pendingIds);
+  const [domain, eco, surface] = f.tags;
+  const enabled = state.enabled[f.id] === true;
+  const showEco = eco && eco !== "通用";
+
+  return `
+    <div class="f-row ${info.cls}">
+      <div class="f-row-left">
+        <div class="f-icon-tile" style="width:32px;height:32px;border-radius:8px;">${ICONS[domain] || ICONS.blocks}</div>
+        <div class="f-row-text">
+          <div class="f-title-line">
+            <span class="f-title" style="font-size:13.5px;">${f.name}</span>
+            ${showEco ? `<button class="eco-badge ${state.tagFilter === eco ? "active" : ""}" data-tag="${eco}">${eco}</button>` : ""}
+            ${surface ? `<span style="font-size:11px;color:var(--foregroundMuted);">· ${surface}</span>` : ""}
+            <span style="font-size:11px;color:var(--foregroundMuted);opacity:0.75;">v${f.version}</span>
+          </div>
+          <div class="f-row-desc" title="${f.description}">${info.err ? `<span style="color:var(--statusDanger);">异常：${info.err}</span>` : f.description}</div>
+        </div>
+      </div>
+      <div class="f-row-right">
+        <span class="row-status-pill ${info.statusCls}">
+          <span class="stat-dot" style="background:${info.dot};width:6px;height:6px;"></span>
+          <span>${info.text}</span>
+        </span>
+        ${f.hasSettings
+          ? `<button class="f-config-btn" data-open-settings="${f.name}">配置${ICONS.chevRight}</button>`
+          : `<span style="width:52px;"></span>`}
+        <button class="paseo-switch" role="switch" aria-checked="${enabled}" aria-label="启用 ${f.name}" data-feature-toggle="${f.id}">
+          <span class="paseo-switch-thumb"></span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderFeatureSection(pendingIds, errorIds, hideEyebrow = false) {
+  const needle = state.query.trim().toLowerCase();
+  const matchedBase = FEATURES.filter(f => {
+    const matchSearch = !needle || [f.id, f.name, f.description, f.author, ...f.tags].some(v => v.toLowerCase().includes(needle));
+    const matchTag = !state.tagFilter || f.tags.includes(state.tagFilter);
+    return matchSearch && matchTag;
+  });
+
+  const effectiveFilter =
+    (state.statusFilter === "pending" && pendingIds.size === 0) ||
+    (state.statusFilter === "error" && errorIds.size === 0)
+      ? "all" : state.statusFilter;
+
+  const visible = matchedBase.filter(f => {
+    if (effectiveFilter === "running") return state.runningIds.has(f.id);
+    if (effectiveFilter === "disabled") return !state.runningIds.has(f.id);
+    if (effectiveFilter === "pending") return pendingIds.has(f.id);
+    if (effectiveFilter === "error") return errorIds.has(f.id);
+    return true;
+  });
+
+  const runningCount = FEATURES.filter(f => state.runningIds.has(f.id)).length;
+  const disabledCount = FEATURES.length - runningCount;
+  const hasFilter = Boolean(needle || effectiveFilter !== "all" || state.tagFilter);
+  const tagGroups = collectTagGroups();
+
+  const filters = [
+    { id: "all", label: "全部", count: FEATURES.length },
+    { id: "running", label: "运行中", count: runningCount },
+    { id: "disabled", label: "未启用", count: disabledCount },
+    ...(pendingIds.size > 0 ? [{ id: "pending", label: "待生效", count: pendingIds.size, tone: "warning" }] : []),
+    ...(errorIds.size > 0 ? [{ id: "error", label: "异常", count: errorIds.size, tone: "danger" }] : []),
+  ];
+
+  // Build grouped or flat content
+  let listHtml = "";
+  if (visible.length === 0) {
+    listHtml = `
+      <div class="empty-card">
+        <div>没有匹配的功能，试试调整关键词或筛选条件。</div>
+        ${hasFilter ? `<button class="btn sm" data-action="reset-filters">清除筛选</button>` : ""}
+      </div>
+    `;
+  } else if (state.org === "flat-cards") {
+    listHtml = `<div class="card-grid">${visible.map(f => renderFeatureCard(f, pendingIds)).join("")}</div>`;
+  } else if (state.org === "status-cards") {
+    const attention = visible.filter(f => errorIds.has(f.id) || pendingIds.has(f.id));
+    const running = visible.filter(f => !errorIds.has(f.id) && !pendingIds.has(f.id) && state.runningIds.has(f.id));
+    const disabled = visible.filter(f => !errorIds.has(f.id) && !pendingIds.has(f.id) && !state.runningIds.has(f.id));
+    const buckets = [
+      { key: "attention", title: "待处理（异常 / 待生效）", items: attention, dot: "var(--statusWarning)" },
+      { key: "running", title: "运行中", items: running, dot: "var(--statusSuccess)" },
+      { key: "disabled", title: "未启用", items: disabled, dot: "var(--foregroundMuted)" },
+    ].filter(b => b.items.length > 0);
+
+    listHtml = `<div class="feature-groups">${buckets.map(b => `
+      <div class="group-block">
+        <div class="group-header">
+          <div class="group-title-left">
+            <span class="stat-dot" style="background:${b.dot};width:8px;height:8px;"></span>
+            <span class="group-title">${b.title}</span>
+            <span class="group-count">${b.items.length}</span>
+          </div>
+        </div>
+        <div class="card-grid">${b.items.map(f => renderFeatureCard(f, pendingIds)).join("")}</div>
+      </div>
+    `).join("")}</div>`;
+  } else {
+    // Domain grouped (domain-cards or domain-list)
+    const buckets = DOMAIN_ORDER.map(domain => {
+      const items = visible.filter(f => f.tags[0] === domain);
+      const runInDomain = items.filter(f => state.runningIds.has(f.id)).length;
+      return { domain, items, runInDomain };
+    }).filter(b => b.items.length > 0);
+
+    listHtml = `<div class="feature-groups">${buckets.map(b => `
+      <div class="group-block">
+        <div class="group-header">
+          <div class="group-title-left">
+            <div class="group-icon">${ICONS[b.domain] || ICONS.blocks}</div>
+            <span class="group-title">${b.domain}</span>
+            <span class="group-count">${b.runInDomain}/${b.items.length} 运行中</span>
+          </div>
+        </div>
+        ${state.org === "domain-list"
+          ? `<div class="compact-list-card">${b.items.map(f => renderFeatureRow(f, pendingIds)).join("")}</div>`
+          : `<div class="card-grid">${b.items.map(f => renderFeatureCard(f, pendingIds)).join("")}</div>`}
+      </div>
+    `).join("")}</div>`;
+  }
+
+  return `
+    <section class="section-block" aria-label="功能配置">
+      ${hideEyebrow ? "" : `
+        <div class="section-header">
+          <div class="section-eyebrow-group">
+            <span class="section-eyebrow">功能配置</span>
+            <span class="section-meta-pill">启停需重载生效 · 配置随时可改</span>
+          </div>
+          ${(state.org === "domain-cards" || state.org === "flat-cards") ? `
+            <div class="view-toggle" title="切换分组/平铺视图">
+              <button class="view-btn ${state.org === "domain-cards" ? "active" : ""}" data-org-quick="domain-cards">${ICONS.layers}按领域</button>
+              <button class="view-btn ${state.org === "flat-cards" ? "active" : ""}" data-org-quick="flat-cards">${ICONS.grid}平铺</button>
+            </div>
+          ` : ""}
+        </div>
+      `}
+
+      <div class="feature-toolbar">
+        <div class="toolbar-main-row">
+          <div class="toolbar-left">
+            <div class="segmented" role="tablist">
+              ${filters.map(chip => `
+                <button class="seg-btn ${effectiveFilter === chip.id ? "active" : ""} ${chip.tone ? "tone-" + chip.tone : ""}" data-status-filter="${chip.id}">
+                  <span>${chip.label}</span><span class="seg-count">${chip.count}</span>
+                </button>
+              `).join("")}
+            </div>
+            ${state.tagFilter ? `
+              <button class="active-tag-chip" data-action="clear-tag" title="清除标签筛选">
+                ${ICONS.tag}<span>${state.tagFilter}</span>${ICONS.x}
+              </button>
+            ` : ""}
+          </div>
+          <div class="toolbar-right">
+            <div class="search-box">
+              <span style="color:var(--foregroundMuted);display:flex;">${ICONS.search}</span>
+              <input id="search-input" type="text" placeholder="搜索名称、ID、说明、标签..." />
+              ${state.query ? `<button class="btn ghost icon-only" style="width:22px;height:22px;" data-action="clear-search">${ICONS.x}</button>` : ""}
+            </div>
+            <button class="tag-toggle-btn ${state.tagDrawerOpen ? "open" : ""} ${state.tagFilter ? "has-tag" : ""}" data-action="toggle-tag-drawer">
+              ${ICONS.tag}<span>筛选标签</span>${state.tagDrawerOpen ? ICONS.chevUp : ICONS.chevDown}
+            </button>
+            ${hideEyebrow && (state.org === "domain-cards" || state.org === "flat-cards") ? `
+              <div class="view-toggle">
+                <button class="view-btn ${state.org === "domain-cards" ? "active" : ""}" data-org-quick="domain-cards">${ICONS.layers}分组</button>
+                <button class="view-btn ${state.org === "flat-cards" ? "active" : ""}" data-org-quick="flat-cards">${ICONS.grid}平铺</button>
+              </div>
+            ` : ""}
+          </div>
+        </div>
+
+        ${state.tagDrawerOpen ? `
+          <div class="tag-drawer">
+            ${tagGroups.map(g => `
+              <div class="tag-drawer-row">
+                <div class="tag-drawer-label">${g.label}</div>
+                <div class="tag-drawer-chips">
+                  ${g.tags.map(t => `
+                    <button class="tag-chip ${state.tagFilter === t.tag ? "selected" : ""}" data-tag="${t.tag}">
+                      <span>${t.tag}</span><span class="cnt">${t.count}</span>
+                    </button>
+                  `).join("")}
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        ` : ""}
+      </div>
+
+      ${listHtml}
+    </section>
+  `;
+}
+
+function render() {
+  renderDemoControls();
+  const pendingIds = getPendingIds();
+  const errorIds = new Set(Object.keys(state.featureErrors));
+  const runningTotal = FEATURES.filter(f => state.runningIds.has(f.id)).length;
+  const pinnedCount = state.sidebarItems.filter(it => state.pinned[it.id]).length;
+
+  const app = document.getElementById("zeonest-app");
+  const headerHtml = `
+    <div class="page-header">
+      <div class="page-title-wrap">
+        <h1 class="page-title">功能集</h1>
+        <div class="page-subtitle">
+          <span>${FEATURES.length} 项功能</span>
+          <span>·</span>
+          <span class="stat-inline"><span class="stat-dot" style="background:var(--statusSuccess)"></span>${runningTotal} 项运行中</span>
+          ${pendingIds.size > 0 ? `<span>·</span><span class="stat-inline" style="color:var(--statusWarning);font-weight:500;"><span class="stat-dot" style="background:var(--statusWarning)"></span>${pendingIds.size} 项待生效</span>` : ""}
+          ${errorIds.size > 0 ? `<span>·</span><span class="stat-inline" style="color:var(--statusDanger);font-weight:500;"><span class="stat-dot" style="background:var(--statusDanger)"></span>${errorIds.size} 项异常</span>` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+
+  const statusHtml = renderStatusStrip(pendingIds, errorIds);
+
+  let bodyHtml = "";
+  if (state.arch === "tabs") {
+    bodyHtml = `
+      <div class="arch-tabs" role="tablist">
+        <button class="arch-tab ${state.activeTab === "features" ? "active" : ""}" data-arch-tab="features">
+          ${ICONS.blocks}<span>功能配置</span><span class="arch-tab-count">${runningTotal}/${FEATURES.length}</span>
+        </button>
+        <button class="arch-tab ${state.activeTab === "shell" ? "active" : ""}" data-arch-tab="shell">
+          ${ICONS.sliders}<span>插件配置 · 侧边栏</span><span class="arch-tab-count">常驻 ${pinnedCount}</span>
+        </button>
+      </div>
+      ${state.activeTab === "features" ? renderFeatureSection(pendingIds, errorIds, true) : renderShellConfigBlock(true)}
+    `;
+  } else {
+    bodyHtml = `
+      ${renderShellConfigBlock(false)}
+      ${renderFeatureSection(pendingIds, errorIds, false)}
+    `;
+  }
+
+  mountMarkup(app, headerHtml + statusHtml + bodyHtml);
+
+  // Bind search input without losing focus
+  const input = document.getElementById("search-input");
+  if (input) {
+    input.value = state.query;
+    input.addEventListener("input", (e) => {
+      const pos = e.target.selectionStart;
+      state.query = e.target.value;
+      render();
+      const next = document.getElementById("search-input");
+      if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+    });
+  }
+}
+
+document.addEventListener("click", (e) => {
+  const preset = e.target.closest("[data-preset]");
+  if (preset) {
+    const p = PRESETS.find(x => x.id === preset.dataset.preset);
+    if (p) { state.arch = p.arch; state.org = p.org; state.activeTab = "features"; render(); }
+    return;
+  }
+  const arch = e.target.closest("[data-arch]");
+  if (arch) { state.arch = arch.dataset.arch; state.activeTab = "features"; render(); return; }
+
+  const org = e.target.closest("[data-org]");
+  if (org) { state.org = org.dataset.org; render(); return; }
+
+  const orgQuick = e.target.closest("[data-org-quick]");
+  if (orgQuick) { state.org = orgQuick.dataset.orgQuick; render(); return; }
+
+  const themeBtn = e.target.closest("[data-theme-btn]");
+  if (themeBtn) { state.theme = themeBtn.dataset.themeBtn; render(); return; }
+
+  const simBtn = e.target.closest("[data-sim]");
+  if (simBtn) { applySim(simBtn.dataset.sim); return; }
+
+  const vpBtn = e.target.closest("[data-vp]");
+  if (vpBtn) { state.viewport = vpBtn.dataset.vp; render(); return; }
+
+  const archTab = e.target.closest("[data-arch-tab]");
+  if (archTab) { state.activeTab = archTab.dataset.archTab; render(); return; }
+
+  const statusBtn = e.target.closest("[data-status-filter]");
+  if (statusBtn) { state.statusFilter = statusBtn.dataset.statusFilter; render(); return; }
+
+  const tagBtn = e.target.closest("[data-tag]");
+  if (tagBtn) {
+    const t = tagBtn.dataset.tag;
+    state.tagFilter = state.tagFilter === t ? null : t;
+    render();
+    return;
+  }
+
+  const toggleBtn = e.target.closest("[data-feature-toggle]");
+  if (toggleBtn) {
+    const id = toggleBtn.dataset.featureToggle;
+    state.enabled[id] = !state.enabled[id];
+    render();
+    return;
+  }
+
+  const pinBtn = e.target.closest("[data-pin-id]");
+  if (pinBtn) {
+    const id = pinBtn.dataset.pinId;
+    state.pinned[id] = !state.pinned[id];
+    render();
+    return;
+  }
+
+  const moveBtn = e.target.closest("[data-move-id]");
+  if (moveBtn && !moveBtn.disabled) {
+    const id = moveBtn.dataset.moveId;
+    const delta = Number(moveBtn.dataset.moveDelta);
+    const idx = state.sidebarItems.findIndex(x => x.id === id);
+    const target = idx + delta;
+    if (idx >= 0 && target >= 0 && target < state.sidebarItems.length) {
+      const [moved] = state.sidebarItems.splice(idx, 1);
+      state.sidebarItems.splice(target, 0, moved);
+      render();
+    }
+    return;
+  }
+
+  const openSettings = e.target.closest("[data-open-settings]");
+  if (openSettings) {
+    showToast(`打开子功能配置页：${openSettings.dataset.openSettings}`);
+    return;
+  }
+
+  const actionEl = e.target.closest("[data-action]");
+  if (actionEl) {
+    const act = actionEl.dataset.action;
+    if (act === "toggle-sidebar-panel") state.sidebarExpanded = !state.sidebarExpanded;
+    else if (act === "toggle-hover") state.hoverExpand = !state.hoverExpand;
+    else if (act === "toggle-tag-drawer") state.tagDrawerOpen = !state.tagDrawerOpen;
+    else if (act === "clear-tag") state.tagFilter = null;
+    else if (act === "clear-search") state.query = "";
+    else if (act === "reset-filters") { state.query = ""; state.statusFilter = "all"; state.tagFilter = null; }
+    else if (act === "revert") {
+      FEATURES.forEach(f => { state.enabled[f.id] = state.runningIds.has(f.id); });
+      showToast("已撤销待生效变更，恢复当前运行态");
+    } else if (act === "reload") {
+      state.runningIds = new Set(FEATURES.filter(f => state.enabled[f.id]).map(f => f.id));
+      state.featureErrors = {};
+      state.sim = "normal";
+      showToast("已模拟重新加载，全部开关已生效");
+    }
+    render();
+  }
+});
+
+render();
+</script>
+</body>
+</html>
