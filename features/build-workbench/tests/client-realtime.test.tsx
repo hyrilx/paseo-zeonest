@@ -16,8 +16,10 @@ import type {
   PluginSubscriptionHandle,
   PluginWorkspacePanelContribution,
   PluginWorkspacePanelProps,
+  PluginWorkspaceRowBadgeItemContribution,
+  PluginWorkspaceRowBadgeItemProps,
 } from "@getpaseo/plugin/client";
-import type { PluginSubscribe, PluginSubscriptionObserver } from "@getpaseo/plugin/client/host";
+import type { PluginClientStateSource, PluginSubscribe, PluginSubscriptionObserver } from "@getpaseo/plugin/client/host";
 import * as rpc from "../shared/contracts";
 import type { Run, RunEvent, RunsEvent } from "../shared/contracts";
 
@@ -28,7 +30,9 @@ const compiled = await build({
       export { default as contribute } from "./index";
       export { BuildPanel } from "./panel.tsx";
       export { BuildScreen } from "./screen.tsx";
-      export { PluginRpcProvider } from "@getpaseo/plugin/client/host";
+      export { clearWorkbenchSessions } from "./session-store";
+      export { resolveScopeBadge, resolveGlobalSidebarBadge, SUCCESS_BADGE_TTL_MS } from "./status-store";
+      export { PluginRpcProvider, PluginClientStateProvider } from "@getpaseo/plugin/client/host";
     `,
     resolveDir: new URL("../client", import.meta.url).pathname,
     loader: "tsx",
@@ -76,6 +80,7 @@ const compiled = await build({
               export const Modal = ModalBase;
               export const ScrollView = component("ScrollView");
               export const SidebarRow = component("SidebarRow");
+              export const WorkspaceRowBadge = component("WorkspaceRowBadge");
               export const TextInput = component("TextInput");
               export const copyText = async () => {};
               export const useToast = () => ({ show() {}, error() {} });
@@ -92,15 +97,33 @@ const loaded = {
     contribute(client: PluginClientContext): () => void;
     BuildPanel: React.ComponentType<PluginWorkspacePanelProps>;
     BuildScreen: React.ComponentType<PluginScreenProps>;
+    clearWorkbenchSessions(): void;
+    resolveScopeBadge: typeof import("../client/status-store").resolveScopeBadge;
+    resolveGlobalSidebarBadge: typeof import("../client/status-store").resolveGlobalSidebarBadge;
+    SUCCESS_BADGE_TTL_MS: number;
     PluginRpcProvider: React.ComponentType<{
       children: React.ReactNode;
       invoke(method: string, input: unknown): Promise<unknown>;
       subscribe: PluginSubscribe;
     }>;
+    PluginClientStateProvider: React.ComponentType<{
+      children: React.ReactNode;
+      source: PluginClientStateSource;
+    }>;
   },
 };
 new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, loaded, loaded.exports);
-const { contribute, BuildPanel, BuildScreen, PluginRpcProvider } = loaded.exports;
+const {
+  contribute,
+  BuildPanel,
+  BuildScreen,
+  clearWorkbenchSessions,
+  resolveScopeBadge,
+  resolveGlobalSidebarBadge,
+  SUCCESS_BADGE_TTL_MS,
+  PluginRpcProvider,
+  PluginClientStateProvider,
+} = loaded.exports;
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const theme: PluginWorkspacePanelProps["theme"] = {
@@ -284,7 +307,20 @@ test("client/index.ts registers workspace panel, sidebar screen, commands, onNot
   const screenOpens: Array<{ screenId: string; params?: Record<string, string> }> = [];
   let layoutShouldThrow = false;
 
+  const badges: PluginWorkspaceRowBadgeItemContribution[] = [];
+  const statusSubs: Array<{ closed: boolean; onEvent: (event: rpc.StatusEvent) => void }> = [];
   const client = {
+    subscribe(contract: { name: string }, _input: unknown, onEvent: (event: rpc.StatusEvent) => void) {
+      assert.equal(contract.name, rpc.watchStatus.name);
+      const sub = { closed: false, onEvent };
+      statusSubs.push(sub);
+      const close = () => {
+        if (sub.closed) return;
+        sub.closed = true;
+        removed.push("status-sub");
+      };
+      return Object.assign(close, { ready: Promise.resolve(), release: async () => close() });
+    },
     addWorkspacePanel(contribution: PluginWorkspacePanelContribution | PluginWorkspacePanelContribution<string, PluginPanelParamsSchema>) {
       panels.push(contribution);
       return () => {
@@ -301,6 +337,12 @@ test("client/index.ts registers workspace panel, sidebar screen, commands, onNot
       sidebarItems.push(contribution);
       return () => {
         removed.push("sidebar");
+      };
+    },
+    addWorkspaceRowBadgeItem(contribution: PluginWorkspaceRowBadgeItemContribution) {
+      badges.push(contribution);
+      return () => {
+        removed.push("workspace-row-badge");
       };
     },
     addCommandCenterItem(contribution: { id: string }) {
@@ -334,6 +376,9 @@ test("client/index.ts registers workspace panel, sidebar screen, commands, onNot
   assert.equal(screens[0]?.id, "build-workbench-screen");
   assert.equal(sidebarItems.length, 1);
   assert.equal(sidebarItems[0]?.id, "build-workbench-sidebar");
+  assert.equal(badges.length, 1);
+  assert.equal(badges[0]?.id, "build-workbench-status");
+  assert.equal(statusSubs.length, 1);
   assert.equal(handlers.length, 1);
 
   const runId = randomUUID();
@@ -384,9 +429,11 @@ test("client/index.ts registers workspace panel, sidebar screen, commands, onNot
     "notification",
     "command:build-workbench-open-screen",
     "command:build-workbench-open",
+    "workspace-row-badge",
     "sidebar",
     "screen",
     "panel",
+    "status-sub",
   ]);
   layoutShouldThrow = false;
   await handlers[0]!(makeContext({ kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-3", runId }));
@@ -406,13 +453,17 @@ test("client/index.ts registers workspace panel, sidebar screen, commands, onNot
   assert.deepEqual(removed, [
     "command:build-workbench-open-screen",
     "command:build-workbench-open",
+    "workspace-row-badge",
     "sidebar",
     "screen",
     "panel",
+    "status-sub",
   ]);
 });
 
 test("BuildPanel and RunDock use useSubscription for real-time runs, incremental logs, state badges, reconnect, and resets", async (t) => {
+  clearWorkbenchSessions();
+  t.after(() => clearWorkbenchSessions());
   const harness = createRpcHarness();
   const run1 = makeRun({ sequence: 1, status: "running" });
   const run2 = makeRun({ sequence: 2, status: "failed", endedAt: 1_700_000_005_000, result: "退出码 2" });
@@ -452,8 +503,8 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
     </PluginRpcProvider>,
   );
 
-  // Must not poll rpc.list; must open watchRuns in connecting state.
-  assert.ok(!harness.invoked.some((c) => c.method === rpc.list.name), "must not poll rpc.list");
+  // Must not poll legacy unary list RPC; must open watchRuns in connecting state.
+  assert.ok(!harness.invoked.some((c) => c.method === "zeonest.build-workbench.list"), "must not poll legacy list RPC");
   assert.equal(harness.subs.length, 1);
   assert.equal(harness.subs[0]?.method, rpc.watchRuns.name);
   assert.deepEqual(harness.subs[0]?.input, { workspaceId: "ws-a" });
@@ -596,7 +647,7 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
   const wsBSub = harness.subs.filter((s) => s.method === rpc.watchRuns.name).at(-1)!;
   assert.deepEqual(wsBSub.input, { workspaceId: "ws-b" });
   assert.match(allText(root), /正在连接运行记录/u);
-  assert.ok(!harness.invoked.some((c) => c.method === rpc.detail.name), "must not poll rpc.detail");
+  assert.ok(!harness.invoked.some((c) => c.method === "zeonest.build-workbench.detail"), "must not poll legacy detail RPC");
 });
 
 test("BuildPanel avoids transient warning flashes on target switch/refresh, keeps single toolchain entry, and hides empty common options for npm", async (t) => {
@@ -1016,6 +1067,7 @@ test("BuildScreen supports selecting projects or system paths and restores last 
         projects: [
           { path: "/Users/dev/project-alpha", name: "project-alpha", kind: "project", projectKind: "git", exists: true },
         ],
+        preferences: {},
       } satisfies rpc.DirectoryStateResult;
     }
     if (method === rpc.selectDirectory.name) {
@@ -1150,4 +1202,417 @@ test("BuildScreen supports selecting projects or system paths and restores last 
   }
   assert.match(allText(secondMount), /custom-folder/u);
   assert.ok(discoverCalls.filter((c) => c.directory === "/Users/dev/custom-folder").length >= 2);
+});
+
+test("BuildPanel and BuildScreen preserve full session state on unmount/remount without Loading flash and persist lightweight preferences", async (t) => {
+  clearWorkbenchSessions();
+  t.after(() => clearWorkbenchSessions());
+
+  const targetA: rpc.Target = { adapter: "cargo", project: ".", name: "server", source: "Cargo.toml", outputs: ["target/debug/server"], supportsClean: true };
+  const targetB: rpc.Target = { adapter: "npm", project: "web", name: "build", source: "web/package.json", outputs: ["web/dist"] };
+  const run1 = makeRun({ sequence: 7, status: "success", endedAt: 1_700_000_010_000, result: "退出码 0" });
+  const savedTabStates: unknown[] = [];
+  const savedScreenPrefs: Array<{ directory: string; preferences: rpc.UiPreferences }> = [];
+  let holdDiscoverResolve: (() => void) | undefined;
+
+  const subs: ActiveSub[] = [];
+  const invoke = async (method: string, input: unknown) => {
+    if (method === rpc.discover.name) {
+      if (holdDiscoverResolve) {
+        await new Promise<void>((resolve) => {
+          const prev = holdDiscoverResolve!;
+          holdDiscoverResolve = () => { prev(); resolve(); };
+        });
+      }
+      return { targets: [targetA, targetB], notices: [], configurations: [] };
+    }
+    if (method === rpc.artifactsList.name) return [];
+    if (method === rpc.tools.name) {
+      return {
+        candidates: [{ id: "cargo-1", label: "Cargo", paths: ["/usr/bin/cargo"], requirement: "cargo", version: "1.82.0" }],
+        requirement: "cargo",
+        issues: [],
+        selected: "cargo-1",
+      };
+    }
+    if (method === rpc.preview.name) {
+      return {
+        kind: "ready",
+        command: {
+          cwd: ".",
+          argv: ["cargo", "build"],
+          source: "Cargo.toml",
+          tool: { id: "cargo-1", label: "Cargo", paths: ["/usr/bin/cargo"], requirement: "cargo", version: "1.82.0" },
+        },
+        fingerprint: "f".repeat(64),
+      };
+    }
+    if (method === rpc.directoryState.name) {
+      return {
+        lastDirectory: "/Users/dev/cached-proj",
+        lastDirectoryValid: true,
+        homePath: "/Users/dev",
+        recentDirectories: [{ path: "/Users/dev/cached-proj", name: "cached-proj", exists: true }],
+        projects: [],
+        preferences: {},
+      } satisfies rpc.DirectoryStateResult;
+    }
+    if (method === rpc.saveScreenPrefs.name) {
+      const payload = input as { directory: string; preferences: rpc.UiPreferences };
+      savedScreenPrefs.push(payload);
+      return payload satisfies rpc.SaveScreenPrefsResult;
+    }
+    throw new Error(`unexpected rpc: ${method}`);
+  };
+  const subscribe: PluginSubscribe = (method, input, observer) => {
+    const entry: ActiveSub = {
+      method,
+      input,
+      observer,
+      released: false,
+      resolveReady() {},
+      rejectReady() {},
+      emit(event) { if (!entry.released) observer.event(event); },
+      close(error) { if (!entry.released) observer.closed(error); },
+    };
+    subs.push(entry);
+    const release = () => { entry.released = true; };
+    return Object.assign(release, { ready: Promise.resolve(), release: async () => { entry.released = true; } }) as PluginSubscriptionHandle;
+  };
+
+  const tab = {
+    id: "tab-reentry",
+    setModified() {},
+    setTitle() {},
+    state: undefined as unknown,
+    setState(next: unknown) {
+      savedTabStates.push(next);
+      tab.state = next;
+    },
+  };
+
+  const first = create(
+    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+      <BuildPanel {...panelProps("ws-reentry")} tab={tab} />
+    </PluginRpcProvider>,
+  );
+  for (let i = 0; i < 6; i++) {
+    await act(async () => { await Promise.resolve(); });
+  }
+
+  // Emit runs & run log snapshot, edit draft options, switch nav tab, and select run1
+  const runsSub = subs.find((s) => s.method === rpc.watchRuns.name)!;
+  await act(async () => {
+    runsSub.emit({ kind: "snapshot", runs: [run1] } satisfies RunsEvent);
+  });
+  const runRowBtn = first.root.findAll(
+    (node) => typeof node.type === "string" && (node.type as string) === "Pressable" &&
+      node.findAll((c) => c.children.some((t) => t === "build")).length > 0,
+  ).at(-1);
+  assert.ok(runRowBtn);
+  await act(async () => {
+    runRowBtn.props.onPress();
+    await Promise.resolve();
+  });
+  const runSub = subs.find((s) => s.method === rpc.watchRun.name)!;
+  await act(async () => {
+    runSub.emit({
+      kind: "snapshot",
+      run: run1,
+      rows: [{ cursor: 1, stream: "stdout", text: "CACHED-OUTPUT-LINE-42\n" }],
+      cursor: 1,
+      truncated: false,
+      artifacts: [],
+      artifactsLimited: false,
+    } satisfies RunEvent);
+  });
+  // Type custom draft options & switch nav to "产物"
+  const optionsInput = first.root.findAll((n) => (n.type as string) === "TextInput" && n.props.placeholder === "留空使用项目默认值")[0];
+  assert.ok(optionsInput);
+  await act(async () => {
+    optionsInput.props.onChangeText("--release --jobs 4");
+  });
+  // Open toolchain modal before leaving -> must NOT remain open after re-entry
+  const toolPill = first.root.findAll((n) => (n.type as string) === "Pressable" && n.props.accessibilityLabel === "管理工作区工具链")[0];
+  assert.ok(toolPill);
+  await act(async () => { toolPill.props.onPress(); });
+  assert.ok(first.root.findAll((n) => (n.type as string) === "Modal").length > 0);
+
+  // Switch left nav tab to "产物" and wait for debounced tab.setState
+  await act(async () => { findTab(first, "产物")!.props.onPress(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+  assert.ok(savedTabStates.length > 0, "tab.setState must persist lightweight UI preferences");
+  const lastTabSaved = savedTabStates.at(-1) as Record<string, unknown>;
+  assert.equal(lastTabSaved.nav, "artifacts");
+  assert.equal(lastTabSaved.runId, run1.id);
+  assert.equal("options" in lastTabSaved, false, "uncommitted draft options must not be persisted to tab.setState");
+
+  // Unmount panel, then hold background discover pending to prove remount hydrates immediately with zero Loading!
+  await act(async () => { first.unmount(); });
+  holdDiscoverResolve = () => {};
+  const second = await mount(
+    t,
+    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+      <BuildPanel {...panelProps("ws-reentry")} tab={tab} />
+    </PluginRpcProvider>,
+  );
+  // Immediately after remount (even while background discover is still in-flight):
+  assert.equal(second.root.findAll((n) => (n.type as string) === "Loading").length, 0, "remount must NOT flash Loading");
+  assert.equal(second.root.findAll((n) => (n.type as string) === "Modal").length, 0, "blocking modals must stay closed on remount");
+  const secondText = allText(second);
+  assert.match(secondText, /CACHED-OUTPUT-LINE-42/u, "cached run logs must restore instantly");
+  const restoredOptionsInput = second.root.findAll((n) => (n.type as string) === "TextInput" && n.props.placeholder === "留空使用项目默认值")[0];
+  assert.equal(restoredOptionsInput?.props.value, "--release --jobs 4", "uncommitted draft options must restore across re-entry");
+  // Release held background discover
+  await act(async () => { holdDiscoverResolve?.(); holdDiscoverResolve = undefined; await Promise.resolve(); });
+
+  // Also verify BuildScreen re-entry restores directory & workbench immediately without Loading flash and calls saveScreenPrefs
+  const screen1 = create(
+    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+      <BuildScreen host={{ id: "host-screen-reentry", label: "Local" }} layout={{ compact: false, platform: "web" }} theme={theme} params={{}} openScreen={() => {}} />
+    </PluginRpcProvider>,
+  );
+  for (let i = 0; i < 6; i++) {
+    await act(async () => { await Promise.resolve(); });
+  }
+  await act(async () => { findTab(screen1, "配置")!.props.onPress(); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 400)); });
+  assert.ok(savedScreenPrefs.some((p) => p.directory === "/Users/dev/cached-proj" && p.preferences.nav === "saved"));
+  await act(async () => { screen1.unmount(); });
+
+  const screen2 = await mount(
+    t,
+    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+      <BuildScreen host={{ id: "host-screen-reentry", label: "Local" }} layout={{ compact: false, platform: "web" }} theme={theme} params={{}} openScreen={() => {}} />
+    </PluginRpcProvider>,
+  );
+  assert.equal(screen2.root.findAll((n) => (n.type as string) === "Loading").length, 0, "BuildScreen remount must NOT flash Loading");
+  assert.match(allText(screen2), /cached-proj/u);
+});
+
+test("WorkspaceRowBadge and SidebarRow trailing reflect active, failed, and 30s-expiring success states and clear on panel re-entry", async (t) => {
+  clearWorkbenchSessions();
+  t.after(() => clearWorkbenchSessions());
+
+  // 1) Pure state resolution checks (including 30s success expiry and stopped silence)
+  const now = 1_700_000_100_000;
+  const baseScope: rpc.ScopeStatusEntry = {
+    root: "/repo/a",
+    workspaceIds: ["ws-1"],
+    runningCount: 0,
+    queuedCount: 0,
+    stoppingCount: 0,
+    latest: {
+      id: "11111111-1111-4111-8111-111111111111",
+      sequence: 1,
+      status: "success",
+      action: "build",
+      targetName: "app",
+      createdAt: now - 5_000,
+      endedAt: now - 5_000,
+      workspaceId: "ws-1",
+    },
+  };
+  const freshSuccess = resolveScopeBadge(baseScope, undefined, now);
+  assert.equal(freshSuccess?.label, "构建成功");
+  assert.equal(freshSuccess?.tone, "success");
+  assert.equal(resolveScopeBadge(baseScope, baseScope.latest!.id, now), null, "acknowledged success must clear");
+  assert.equal(resolveScopeBadge(baseScope, undefined, now - 5_000 + SUCCESS_BADGE_TTL_MS), null, "success must auto-expire after 30s");
+
+  const stoppedScope: rpc.ScopeStatusEntry = { ...baseScope, latest: { ...baseScope.latest!, status: "stopped" } };
+  assert.equal(resolveScopeBadge(stoppedScope, undefined, now), null, "user-stopped run must be silent externally");
+
+  const syncRunning: rpc.ScopeStatusEntry = {
+    ...baseScope,
+    runningCount: 1,
+    queuedCount: 1,
+    latest: { ...baseScope.latest!, status: "running", action: "sync" },
+  };
+  assert.equal(resolveScopeBadge(syncRunning, undefined, now)?.label, "同步中 · 2");
+  assert.equal(resolveGlobalSidebarBadge([syncRunning], new Map(), now)?.text, "2");
+
+  // 2) Full client contribution wiring: WorkspaceRowBadge + SidebarRow trailing + visibility-aware acknowledgement
+  let statusHandler: ((event: rpc.StatusEvent) => void) | undefined;
+  let badgeContribution: PluginWorkspaceRowBadgeItemContribution | undefined;
+  let sidebarContribution: PluginSidebarItemContribution | undefined;
+  let activeTabId = "tab-agent-other";
+  const layoutListeners = new Set<() => void>();
+  const setActiveTab = (nextTabId: string) => {
+    activeTabId = nextTabId;
+    for (const fn of [...layoutListeners]) fn();
+  };
+
+  const client = {
+    subscribe(contract: { name: string }, _input: unknown, onEvent: (event: rpc.StatusEvent) => void) {
+      assert.equal(contract.name, rpc.watchStatus.name);
+      statusHandler = onEvent;
+      const close = () => { statusHandler = undefined; };
+      return Object.assign(close, { ready: Promise.resolve(), release: async () => close() });
+    },
+    addWorkspacePanel() { return () => {}; },
+    addScreen() { return () => {}; },
+    addSidebarHeaderItem(c: PluginSidebarItemContribution) { sidebarContribution = c; return () => {}; },
+    addWorkspaceRowBadgeItem(c: PluginWorkspaceRowBadgeItemContribution) { badgeContribution = c; return () => {}; },
+    addCommandCenterItem() { return () => {}; },
+    onNotificationOpen() { return () => {}; },
+    workspaceLayout() {
+      return {
+        open() { return { tabId: "tab-ws-1", paneId: "p" }; },
+        get() {
+          return {
+            panes: [{ id: "p", kind: "main", tabIds: ["tab-agent-other", "tab-ws-1"], activeTabId }],
+            tabs: [],
+            focusedPaneId: "p",
+            focusedTabId: activeTabId,
+            explorer: { visible: false },
+          };
+        },
+        subscribe(listener: () => void) {
+          layoutListeners.add(listener);
+          return () => { layoutListeners.delete(listener); };
+        },
+      };
+    },
+  } as unknown as PluginClientContext;
+
+  const stop = contribute(client);
+  t.after(() => stop());
+  assert.ok(statusHandler && badgeContribution && sidebarContribution);
+
+  const clientStateSource = {
+    subscribe: () => () => {},
+    getWorkspace: (id: string) => (id === "ws-1" ? { id: "ws-1", directory: "/repo/a" } : id === "ws-2" ? { id: "ws-2", directory: "/repo/b" } : null),
+    getAgent: () => null,
+    getProject: () => null,
+    getTerminal: () => null,
+    getSnapshot: () => ({ workspaces: [], agents: [], projects: [], terminals: [] }),
+  } as unknown as PluginClientStateSource;
+
+  const BadgeComponent = badgeContribution.Component;
+  const SidebarComponent = sidebarContribution.Component;
+  const badgeProps = (workspaceId: string): PluginWorkspaceRowBadgeItemProps => ({
+    workspaceId,
+    host: { id: "host-1", label: "Host" },
+    layout: { compact: false, platform: "web" },
+    theme,
+  });
+
+  const view = await mount(
+    t,
+    <PluginClientStateProvider source={clientStateSource}>
+      <>
+        <BadgeComponent {...badgeProps("ws-1")} />
+        <BadgeComponent {...badgeProps("ws-2")} />
+        <SidebarComponent
+          host={{ id: "host-1", label: "Host" }}
+          layout={{ compact: false, platform: "web" }}
+          theme={theme}
+          currentScreen={null}
+          openScreen={() => {}}
+          openPopover={() => {}}
+        />
+      </>
+    </PluginClientStateProvider>,
+  );
+
+  // Idle: no WorkspaceRowBadge rendered, no trailing badge on SidebarRow
+  assert.equal(view.root.findAll((n) => (n.type as string) === "WorkspaceRowBadge").length, 0);
+  assert.equal(view.root.findAll((n) => (n.type as string) === "SidebarRow")[0]?.props.trailing, undefined);
+
+  // Push running build on ws-1 + failed build on external non-workspace dir /repo/ext
+  const failRunId = randomUUID();
+  await act(async () => {
+    statusHandler!({
+      kind: "snapshot",
+      scopes: [
+        {
+          root: "/repo/a",
+          workspaceIds: ["ws-1"],
+          runningCount: 1,
+          queuedCount: 0,
+          stoppingCount: 0,
+          latest: {
+            id: randomUUID(),
+            sequence: 2,
+            status: "running",
+            action: "build",
+            targetName: ":app (debug)",
+            createdAt: Date.now(),
+            workspaceId: "ws-1",
+          },
+        },
+        {
+          root: "/repo/ext",
+          workspaceIds: [],
+          runningCount: 0,
+          queuedCount: 0,
+          stoppingCount: 0,
+          latest: {
+            id: failRunId,
+            sequence: 1,
+            status: "failed",
+            action: "build",
+            targetName: "cli",
+            createdAt: Date.now(),
+            endedAt: Date.now(),
+            directory: "/repo/ext",
+          },
+        },
+      ],
+    });
+  });
+
+  const activeBadges = view.root.findAll((n) => (n.type as string) === "WorkspaceRowBadge");
+  assert.equal(activeBadges.length, 1, "only ws-1 should display a workspace row badge");
+  assert.equal(activeBadges[0]?.props.label, "构建中");
+  assert.equal(activeBadges[0]?.props.tone, "info");
+  const sidebarRow = view.root.findAll((n) => (n.type as string) === "SidebarRow")[0];
+  assert.ok(sidebarRow?.props.trailing, "sidebar row should show active count pill");
+
+  // Transition ws-1 to failed -> badge turns danger "构建失败"
+  const ws1FailId = randomUUID();
+  await act(async () => {
+    statusHandler!({
+      kind: "snapshot",
+      scopes: [{
+        root: "/repo/a",
+        workspaceIds: ["ws-1"],
+        runningCount: 0,
+        queuedCount: 0,
+        stoppingCount: 0,
+        latest: {
+          id: ws1FailId,
+          sequence: 2,
+          status: "failed",
+          action: "build",
+          targetName: ":app (debug)",
+          createdAt: Date.now(),
+          endedAt: Date.now(),
+          workspaceId: "ws-1",
+        },
+      }],
+    });
+  });
+  const failedBadges = view.root.findAll((n) => (n.type as string) === "WorkspaceRowBadge");
+  assert.equal(failedBadges.length, 1);
+  assert.equal(failedBadges[0]?.props.label, "构建失败");
+  assert.equal(failedBadges[0]?.props.tone, "danger");
+
+  // Mount BuildPanel for ws-1 while hidden in a background tab (activeTabId === "tab-agent-other"): badge MUST remain visible!
+  const harness = createRpcHarness();
+  const panelView = await mount(
+    t,
+    <PluginRpcProvider invoke={harness.invoke} subscribe={harness.subscribe}>
+      <BuildPanel {...panelProps("ws-1")} />
+    </PluginRpcProvider>,
+  );
+  assert.ok(panelView);
+  assert.equal(view.root.findAll((n) => (n.type as string) === "WorkspaceRowBadge").length, 1, "background-mounted panel tab must NOT prematurely clear external failed badge");
+
+  // Switching workspace layout focus to BuildPanel's tab ("tab-ws-1") clears the external failed badge immediately!
+  await act(async () => {
+    setActiveTab("tab-ws-1");
+  });
+  assert.equal(view.root.findAll((n) => (n.type as string) === "WorkspaceRowBadge").length, 0, "focusing ws-1 panel tab must clear external failed badge");
+  assert.equal(view.root.findAll((n) => (n.type as string) === "SidebarRow")[0]?.props.trailing, undefined, "sidebar badge must clear once acknowledged");
 });

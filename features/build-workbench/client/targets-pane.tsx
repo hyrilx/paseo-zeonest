@@ -79,6 +79,9 @@ export const TargetsPane = memo(function TargetsPane({
   resetFilterToken,
   selection,
   busy,
+  initialSearch = "",
+  initialAdapterFilter = "all",
+  onFilterChange,
   onShowAll,
   onSelectTarget,
 }: {
@@ -93,12 +96,19 @@ export const TargetsPane = memo(function TargetsPane({
   resetFilterToken: number;
   selection: string;
   busy: boolean;
+  initialSearch?: string;
+  initialAdapterFilter?: rpc.Adapter | "all";
+  onFilterChange?(search: string, adapterFilter: rpc.Adapter | "all"): void;
   onShowAll(): void;
   onSelectTarget(target: Target): void;
 }) {
-  const [search, setSearch] = useState("");
-  const [adapterFilter, setAdapterFilter] = useState<rpc.Adapter | "all">("all");
+  const [search, setSearch] = useState(initialSearch);
+  const [adapterFilter, setAdapterFilter] = useState<rpc.Adapter | "all">(initialAdapterFilter);
   const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_TARGETS);
+
+  useEffect(() => {
+    onFilterChange?.(search, adapterFilter);
+  }, [search, adapterFilter, onFilterChange]);
 
   useEffect(() => {
     if (resetFilterToken === 0) return;

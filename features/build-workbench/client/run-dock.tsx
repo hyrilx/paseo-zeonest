@@ -29,7 +29,7 @@ import {
 import type { Colors, WebStyleTarget } from "./panel-ui.tsx";
 import { limitDock } from "./workbench-state";
 import { RunOutput } from "./run-output.tsx";
-import type { OutputView } from "./output-state";
+import { ensureWorkbenchSession, getWorkbenchSession, setCachedRunDetail, type CachedOutputUi } from "./session-store";
 import { ArtifactCard } from "./artifacts-pane.tsx";
 
 export type DetailTab = "output" | "artifacts";
@@ -313,11 +313,12 @@ export const RunDock = memo(function RunDock({
 }) {
   const current = useMemo(() => runs.find((run) => run.id === id), [runs, id]);
   const [detailReconnect, setDetailReconnect] = useState(0);
-  const views = useRef(new Map<string, OutputView>());
+  const views = useMemo(() => ensureWorkbenchSession(scopeKey).outputViews, [scopeKey]);
   useEffect(() => {
+    if (!runs.length) return;
     const kept = new Set(runs.map((run) => run.id));
-    for (const key of views.current.keys()) if (!kept.has(key)) views.current.delete(key);
-  }, [runs]);
+    for (const key of views.keys()) if (!kept.has(key)) views.delete(key);
+  }, [runs, views]);
   const runsError = runsState.status === "error" ? errorMessage(runsState.error) : "";
   const reconnectDetail = useCallback(() => setDetailReconnect((n) => n + 1), []);
 
@@ -374,7 +375,7 @@ export const RunDock = memo(function RunDock({
           onRevealArtifact={onRevealArtifact}
           onPinArtifact={onPinArtifact}
           onDeleteArtifact={onDeleteArtifact}
-          views={views.current}
+          views={views}
         />
       ) : (
         <View style={styles.pane}>
@@ -430,7 +431,7 @@ const RunDetail = memo(function RunDetail({
   stop(): void;
   tab: DetailTab;
   setTab(tab: DetailTab): void;
-  views: Map<string, OutputView>;
+  views: Map<string, CachedOutputUi>;
   rememberedArtifacts: RememberedArtifact[];
   onlineDevice?: AndroidDevice;
   onInstallArtifact(item: RememberedArtifact, launch: boolean): void;
@@ -439,42 +440,58 @@ const RunDetail = memo(function RunDetail({
   onDeleteArtifact(item: RememberedArtifact): void;
 }) {
   const { id } = current;
-  const [view] = useState<OutputView>(() => views.get(id) ?? { open: false });
+  const cachedRun = getWorkbenchSession(scopeKey)?.runDetails.get(id);
+  const [view] = useState<CachedOutputUi>(() => views.get(id) ?? { open: false });
   useEffect(() => { views.set(id, view); }, [views, id, view]);
-  const [detail, setDetail] = useState<DetailSnapshot>();
-  const [rows, setRows] = useState<Log[]>([]);
-  const [trimmed, setTrimmed] = useState(false);
+  const [detail, setDetail] = useState<DetailSnapshot | undefined>(() => cachedRun?.detail);
+  const [rows, setRows] = useState<Log[]>(() => cachedRun?.rows ?? []);
+  const [trimmed, setTrimmed] = useState(() => cachedRun?.trimmed ?? false);
+  const stateRef = useRef({ detail, rows, trimmed });
+  stateRef.current = { detail, rows, trimmed };
   const mountedKey = useRef(`${scopeKey}:${id}`);
   useEffect(() => {
     const nextKey = `${scopeKey}:${id}`;
     if (mountedKey.current === nextKey) return;
     mountedKey.current = nextKey;
-    setDetail(undefined);
-    setRows([]);
-    setTrimmed(false);
+    const nextCached = getWorkbenchSession(scopeKey)?.runDetails.get(id);
+    setDetail(nextCached?.detail);
+    setRows(nextCached?.rows ?? []);
+    setTrimmed(nextCached?.trimmed ?? false);
   }, [scopeKey, id]);
 
   const runInput = useMemo(() => ({ ...scope, id }), [scope, id]);
   const streamState = useSubscription(rpc.watchRun, runInput, (event) => {
     if (event.kind === "snapshot") {
-      setDetail({ run: event.run, artifacts: event.artifacts, artifactsLimited: event.artifactsLimited });
-      setRows(event.rows.slice(-2000));
-      setTrimmed(event.truncated || event.cursor > 2000);
+      const nextDetail = { run: event.run, artifacts: event.artifacts, artifactsLimited: event.artifactsLimited };
+      const nextRows = event.rows.slice(-2000);
+      const nextTrimmed = event.truncated || event.cursor > 2000;
+      setDetail(nextDetail);
+      setRows(nextRows);
+      setTrimmed(nextTrimmed);
+      setCachedRunDetail(scopeKey, id, { detail: nextDetail, rows: nextRows, trimmed: nextTrimmed });
       return;
     }
     if (event.kind === "append") {
+      const nextTrimmed = stateRef.current.trimmed || event.truncated || event.cursor > 2000;
       if (event.truncated || event.cursor > 2000) setTrimmed(true);
       if (event.truncated || event.rows.length) {
         setRows((old) => {
-          if (event.truncated) return event.rows.slice(-2000);
-          const lastCursor = old.at(-1)?.cursor ?? 0;
-          const fresh = event.rows.filter((row) => row.cursor > lastCursor);
-          return fresh.length ? [...old, ...fresh].slice(-2000) : old;
+          const nextRows = event.truncated
+            ? event.rows.slice(-2000)
+            : (() => {
+                const lastCursor = old.at(-1)?.cursor ?? 0;
+                const fresh = event.rows.filter((row) => row.cursor > lastCursor);
+                return fresh.length ? [...old, ...fresh].slice(-2000) : old;
+              })();
+          setCachedRunDetail(scopeKey, id, { detail: stateRef.current.detail, rows: nextRows, trimmed: nextTrimmed });
+          return nextRows;
         });
       }
       return;
     }
-    setDetail({ run: event.run, artifacts: event.artifacts, artifactsLimited: event.artifactsLimited });
+    const nextDetail = { run: event.run, artifacts: event.artifacts, artifactsLimited: event.artifactsLimited };
+    setDetail(nextDetail);
+    setCachedRunDetail(scopeKey, id, { detail: nextDetail, rows: stateRef.current.rows, trimmed: stateRef.current.trimmed });
   });
 
   const run = detail?.run ?? current;

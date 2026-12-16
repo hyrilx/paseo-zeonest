@@ -3,7 +3,7 @@ import { StyleSheet, View } from "react-native";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Loading } from "@getpaseo/plugin/client/ui";
 import * as rpc from "../shared/contracts";
-import type { DirectoryStateResult, WorkbenchScope } from "../shared/contracts";
+import type { DirectoryStateResult, UiPreferences, WorkbenchScope } from "../shared/contracts";
 import {
   DirectoryEmptyState,
   DirectoryPickerModal,
@@ -12,8 +12,7 @@ import {
 } from "./directory-picker.tsx";
 import { BuildWorkbench } from "./panel.tsx";
 import { errorMessage } from "./panel-ui.tsx";
-
-const lastHostDirectoryCache = new Map<string, string>();
+import { getScreenHostCache, updateScreenHostCache } from "./session-store";
 
 export function BuildScreen(props: PluginScreenProps) {
   return <BuildDirectoryScreen key={props.host.id} {...props} />;
@@ -23,14 +22,16 @@ function BuildDirectoryScreen({ host, layout, theme, params }: PluginScreenProps
   const { colors } = theme;
   const getDirectoryState = useRpc(rpc.directoryState);
   const saveDirectory = useRpc(rpc.selectDirectory);
+  const savePrefs = useRpc(rpc.saveScreenPrefs);
+  const initialHostCache = useRef(getScreenHostCache(host.id)).current;
 
-  const [dirState, setDirState] = useState<DirectoryStateResult>();
-  const [loadingState, setLoadingState] = useState(true);
+  const [dirState, setDirState] = useState<DirectoryStateResult | undefined>(() => initialHostCache?.dirState);
+  const [loadingState, setLoadingState] = useState(() => !initialHostCache?.dirState);
   const [stateError, setStateError] = useState("");
   const [activeDirectory, setActiveDirectory] = useState<string | undefined>(() => {
     const paramDir = params?.directory?.trim();
     if (paramDir) return paramDir;
-    return lastHostDirectoryCache.get(host.id);
+    return initialHostCache?.lastDirectory;
   });
   const [missingDirectory, setMissingDirectory] = useState<string>();
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -43,28 +44,32 @@ function BuildDirectoryScreen({ host, layout, theme, params }: PluginScreenProps
   const tight = width > 0 && width <= 530;
 
   const refreshDirectoryState = useCallback(
-    async (applyLast = false) => {
+    async (applyLast = false, silent = false) => {
       const seq = ++loadSeq.current;
-      setLoadingState(true);
-      setStateError("");
+      if (!silent) {
+        setLoadingState(true);
+        setStateError("");
+      }
       try {
         const res = await getDirectoryState({});
         if (seq !== loadSeq.current) return;
         setDirState(res);
         if (applyLast) {
           if (res.lastDirectory && res.lastDirectoryValid) {
-            lastHostDirectoryCache.set(host.id, res.lastDirectory);
+            updateScreenHostCache(host.id, { lastDirectory: res.lastDirectory, dirState: res });
             setActiveDirectory(res.lastDirectory);
             setMissingDirectory(undefined);
           } else if (res.lastDirectory && !res.lastDirectoryValid) {
-            lastHostDirectoryCache.delete(host.id);
+            updateScreenHostCache(host.id, { lastDirectory: undefined, dirState: res });
             setActiveDirectory(undefined);
             setMissingDirectory(res.lastDirectory);
           } else {
-            lastHostDirectoryCache.delete(host.id);
+            updateScreenHostCache(host.id, { lastDirectory: undefined, dirState: res });
             setActiveDirectory(undefined);
             setMissingDirectory(undefined);
           }
+        } else {
+          updateScreenHostCache(host.id, { dirState: res });
         }
       } catch (err) {
         if (seq === loadSeq.current) {
@@ -84,19 +89,20 @@ function BuildDirectoryScreen({ host, layout, theme, params }: PluginScreenProps
       setSelecting(true);
       try {
         const res = await saveDirectory({ directory: targetPath });
-        lastHostDirectoryCache.set(host.id, res.directory);
         setActiveDirectory(res.directory);
         setMissingDirectory(undefined);
-        setDirState((prev) =>
-          prev
+        setDirState((prev) => {
+          const next = prev
             ? {
                 ...prev,
                 lastDirectory: res.directory,
                 lastDirectoryValid: true,
                 recentDirectories: res.recentDirectories,
               }
-            : prev,
-        );
+            : prev;
+          updateScreenHostCache(host.id, { lastDirectory: res.directory, dirState: next });
+          return next;
+        });
         setPickerOpen(false);
         return undefined;
       } catch (err) {
@@ -106,6 +112,28 @@ function BuildDirectoryScreen({ host, layout, theme, params }: PluginScreenProps
       }
     },
     [saveDirectory, host.id],
+  );
+
+  const handlePersistPreferences = useCallback(
+    (preferences: UiPreferences) => {
+      if (!activeDirectory) return;
+      const targetDir = activeDirectory;
+      void savePrefs({ directory: targetDir, preferences }).then(
+        (saved) => {
+          setDirState((prev) => {
+            if (!prev) return prev;
+            const next: DirectoryStateResult = {
+              ...prev,
+              preferences: { ...prev.preferences, [saved.directory]: saved.preferences },
+            };
+            updateScreenHostCache(host.id, { dirState: next });
+            return next;
+          });
+        },
+        () => { /* Best-effort preference persistence */ },
+      );
+    },
+    [activeDirectory, savePrefs, host.id],
   );
 
   const paramDirectory = params?.directory?.trim() || "";
@@ -120,12 +148,12 @@ function BuildDirectoryScreen({ host, layout, theme, params }: PluginScreenProps
           setMissingDirectory(paramDirectory);
           setActiveDirectory(undefined);
         }
-        void refreshDirectoryState(false);
+        void refreshDirectoryState(false, true);
       });
       return;
     }
-    void refreshDirectoryState(true);
-  }, [paramDirectory, handleSelectDirectory, refreshDirectoryState]);
+    void refreshDirectoryState(true, Boolean(initialHostCache?.dirState));
+  }, [paramDirectory, handleSelectDirectory, refreshDirectoryState, initialHostCache?.dirState]);
 
   const openPicker = useCallback(
     (tab: PickerTab) => {
@@ -141,6 +169,7 @@ function BuildDirectoryScreen({ host, layout, theme, params }: PluginScreenProps
     [activeDirectory],
   );
   const scopeKey = activeDirectory ? JSON.stringify([host.id, "dir", activeDirectory]) : "";
+  const directoryPreferences = activeDirectory ? dirState?.preferences?.[activeDirectory] : undefined;
 
   const toolbarPrefix = useMemo(
     () => (
@@ -173,6 +202,8 @@ function BuildDirectoryScreen({ host, layout, theme, params }: PluginScreenProps
           layout={layout}
           theme={theme}
           toolbarPrefix={toolbarPrefix}
+          initialPreferences={directoryPreferences}
+          onPersistPreferences={handlePersistPreferences}
         />
       ) : loadingState && !dirState ? (
         <View style={local.center}>

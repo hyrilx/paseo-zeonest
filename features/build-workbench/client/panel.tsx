@@ -7,7 +7,7 @@ import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
 import { formatArguments, parseArguments } from "../shared/arguments";
 import * as rpc from "../shared/contracts";
-import type { ActionKind, AndroidDeviceSnapshot, AndroidSelection, Command, Configuration, RememberedArtifact, Run, Saved, Target, WorkbenchScope } from "../shared/contracts";
+import type { ActionKind, Adapter, AndroidDeviceSnapshot, AndroidSelection, Command, Configuration, DetailTabKind, NavTab, RememberedArtifact, Run, Saved, Target, UiPreferences, WorkbenchScope } from "../shared/contracts";
 import {
   Badge,
   Button,
@@ -35,10 +35,18 @@ import { ArtifactsPane, ArtifactCard } from "./artifacts-pane.tsx";
 import { AndroidDeck } from "./android-deck.tsx";
 import { BuildOptionsSection } from "./build-options-section.tsx";
 import { ADAPTER_LABELS, SavedConfigsPane, TargetsPane, projectLabel } from "./targets-pane.tsx";
+import {
+  ensureWorkbenchSession,
+  getWorkbenchSession,
+  updateWorkbenchSession,
+  type CachedPreviewEntry,
+  type CachedToolsEntry,
+  type CompactArea,
+  type DraftState,
+} from "./session-store";
+import { mountActiveWorkbenchScope } from "./status-store";
 
 type Plan = { command: Command; fingerprint: string };
-type NavTab = "targets" | "artifacts" | "saved";
-type CompactArea = "targets" | "config" | "artifacts";
 
 function optionInput(text: string) {
   try {
@@ -48,7 +56,7 @@ function optionInput(text: string) {
   } catch (error) { return { error: errorMessage(error) }; }
 }
 
-const blank = {
+const blank: DraftState = {
   options: "",
   artifacts: "",
   initialPresetName: "",
@@ -57,28 +65,29 @@ const blank = {
   optionsTouched: false,
 };
 
-type PersistedTabState = {
-  selection?: string;
-  android?: AndroidSelection;
-  dockHeight?: number;
-  sidebarWidth?: number;
-};
-
-type CachedToolsEntry = { value?: ToolList; error?: string };
-type CachedPreviewEntry = { plan?: Plan; error?: string; field?: "options" | "artifacts" };
-
 const MAX_TOOLS_CACHE = 64;
 const MAX_PREVIEW_CACHE = 48;
 const TAB_STATE_DEBOUNCE_MS = 320;
 
-function readTabState(raw: unknown): PersistedTabState {
+function readPersistedPrefs(raw: unknown): UiPreferences {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const obj = raw as Record<string, unknown>;
-  const selection = typeof obj.selection === "string" ? obj.selection : undefined;
-  const dockHeight = typeof obj.dockHeight === "number" && Number.isFinite(obj.dockHeight) ? obj.dockHeight : undefined;
-  const sidebarWidth = typeof obj.sidebarWidth === "number" && Number.isFinite(obj.sidebarWidth) ? obj.sidebarWidth : undefined;
+  const selection = typeof obj.selection === "string" && obj.selection.length > 0 ? obj.selection : undefined;
+  const dockHeight = typeof obj.dockHeight === "number" && Number.isFinite(obj.dockHeight) && obj.dockHeight > 0 ? obj.dockHeight : undefined;
+  const sidebarWidth = typeof obj.sidebarWidth === "number" && Number.isFinite(obj.sidebarWidth) && obj.sidebarWidth > 0 ? obj.sidebarWidth : undefined;
   const parsedAndroid = rpc.androidSelection.safeParse(obj.android);
-  return { selection, dockHeight, sidebarWidth, android: parsedAndroid.success ? parsedAndroid.data : undefined };
+  const parsedNav = rpc.navTab.safeParse(obj.nav);
+  const parsedDetailTab = rpc.detailTab.safeParse(obj.detailTab);
+  const parsedRunId = z.uuid().safeParse(obj.runId);
+  return {
+    selection,
+    dockHeight,
+    sidebarWidth,
+    android: parsedAndroid.success ? parsedAndroid.data : undefined,
+    nav: parsedNav.success ? parsedNav.data : undefined,
+    detailTab: parsedDetailTab.success ? parsedDetailTab.data : undefined,
+    runId: parsedRunId.success ? parsedRunId.data : undefined,
+  };
 }
 
 function shortToolPill(candidate?: rpc.Candidate, loading?: boolean, verifying?: boolean): string {
@@ -129,6 +138,8 @@ export interface BuildWorkbenchProps {
   theme: PluginWorkspacePanelProps["theme"];
   tab?: PluginTab;
   toolbarPrefix?: ReactNode;
+  initialPreferences?: UiPreferences;
+  onPersistPreferences?: (prefs: UiPreferences) => void;
 }
 
 export function BuildPanel(props: PluginWorkspacePanelProps<BuildPanelParams>) {
@@ -148,16 +159,34 @@ export function BuildPanel(props: PluginWorkspacePanelProps<BuildPanelParams>) {
   );
 }
 
-export function BuildWorkbench({ scope, scopeKey, params, revision = 0, layout, theme: { colors }, tab, toolbarPrefix }: BuildWorkbenchProps) {
+export function BuildWorkbench({
+  scope,
+  scopeKey,
+  params,
+  revision = 0,
+  layout,
+  theme: { colors },
+  tab,
+  toolbarPrefix,
+  initialPreferences,
+  onPersistPreferences,
+}: BuildWorkbenchProps) {
   const toast = useToast();
-  const initialTabState = useRef<PersistedTabState>(readTabState(tab?.state)).current;
+  const initialSession = useRef(getWorkbenchSession(scopeKey)).current;
+  const sessionStore = useRef(ensureWorkbenchSession(scopeKey)).current;
+  const initialPersisted = useRef<UiPreferences>(readPersistedPrefs(initialPreferences ?? tab?.state)).current;
   const tabRef = useRef(tab);
   tabRef.current = tab;
+  const persistPrefsRef = useRef(onPersistPreferences);
+  persistPrefsRef.current = onPersistPreferences;
   const lastSavedTabState = useRef(JSON.stringify({
-    selection: initialTabState.selection ?? null,
-    android: initialTabState.android ?? null,
-    dockHeight: initialTabState.dockHeight ?? null,
-    sidebarWidth: initialTabState.sidebarWidth ?? null,
+    selection: initialPersisted.selection ?? null,
+    android: initialPersisted.android ?? null,
+    dockHeight: initialPersisted.dockHeight ?? null,
+    sidebarWidth: initialPersisted.sidebarWidth ?? null,
+    nav: initialPersisted.nav ?? "targets",
+    detailTab: initialPersisted.detailTab ?? "output",
+    runId: initialPersisted.runId ?? null,
   }));
 
   const getTools = useRpc(rpc.tools);
@@ -181,37 +210,43 @@ export function BuildWorkbench({ scope, scopeKey, params, revision = 0, layout, 
   const discovery = useDiscovery(scope, scopeKey);
   const { refresh, replaceSaved } = discovery;
 
-  const [runs, setRuns] = useState<Run[]>([]);
+  const [runs, setRuns] = useState<Run[]>(() => initialSession?.runs ?? []);
   const [runsState, setRunsState] = useState<PluginSubscriptionState>({ status: "connecting" });
   const [runsReconnect, setRunsReconnect] = useState(0);
   const completions = useRef(new ProbeCompletions());
-  const finishedSuccessIds = useRef(new Set<string>());
-  const [runId, setRunId] = useState("");
-  const [detailTab, setDetailTab] = useState<DetailTab>("output");
+  const finishedSuccessIds = useRef(new Set<string>((initialSession?.runs ?? []).filter((r) => r.status === "success").map((r) => r.id)));
+  const [runId, setRunId] = useState(() => initialSession?.runId ?? initialPersisted.runId ?? "");
+  const [detailTab, setDetailTab] = useState<DetailTab>(() => initialSession?.detailTab ?? initialPersisted.detailTab ?? "output");
   const connection = runsState.status === "error" ? errorMessage(runsState.error) : "";
 
-  const [selection, select] = useState(initialTabState.selection ?? "");
-  const [onlyNew, showOnlyNew] = useState(false);
+  const [selection, select] = useState(() => initialSession?.selection ?? initialPersisted.selection ?? "");
+  const [onlyNew, showOnlyNew] = useState(() => initialSession?.onlyNew ?? false);
   const [resetFilterToken, setResetFilterToken] = useState(0);
-  const [nav, setNav] = useState<NavTab>("targets");
-  const [compactArea, setCompactArea] = useState<CompactArea>("config");
-  const [draft, setDraft] = useState(blank);
+  const [nav, setNav] = useState<NavTab>(() => initialSession?.nav ?? initialPersisted.nav ?? "targets");
+  const [compactArea, setCompactArea] = useState<CompactArea>(() => initialSession?.compactArea ?? "config");
+  const [draft, setDraft] = useState<DraftState>(() => (initialSession?.draft ? { ...initialSession.draft } : blank));
   const [presetResetKey, setPresetResetKey] = useState(0);
-  const [androidSel, setAndroidSel] = useState<AndroidSelection | undefined>(initialTabState.android);
-  const [expandedArtifacts, setExpandedArtifacts] = useState(false);
+  const [androidSel, setAndroidSel] = useState<AndroidSelection | undefined>(() => initialSession?.androidSel ?? initialPersisted.android);
+  const [expandedArtifacts, setExpandedArtifacts] = useState(() => initialSession?.expandedArtifacts ?? false);
   const [picker, setPicker] = useState("");
   const [toolchainOpen, setToolchainOpen] = useState(false);
   const argsInput = useRef<TextInput>(null);
 
   const [toolRevision, reloadTools] = useState(0);
   const [automaticTool, setAutomaticTool] = useState<{ selection: string; id: string }>();
-  const [available, setAvailable] = useState<{ selection: string; key: string; value?: ToolList; error?: string }>();
+  const [available, setAvailable] = useState<{ selection: string; key: string; value?: ToolList; error?: string } | undefined>(() => {
+    const sel = initialSession?.selection ?? initialPersisted.selection ?? "";
+    if (!sel || !initialSession?.discovery) return undefined;
+    const key = JSON.stringify([sel, initialSession.discovery.revision, 0]);
+    const hit = initialSession.toolsCache.get(key);
+    return hit ? { selection: sel, key, value: hit.value, error: hit.error } : undefined;
+  });
   const [checkError, setCheckError] = useState("");
   const [verifying, setVerifying] = useState(false);
   const verifyingRef = useRef(false);
-  const autoVerifiedKeys = useRef(new Set<string>());
-  const toolsCacheRef = useRef(new Map<string, CachedToolsEntry>());
-  const previewCacheRef = useRef(new Map<string, CachedPreviewEntry>());
+  const autoVerifiedKeys = useRef(sessionStore.autoVerifiedKeys);
+  const toolsCacheRef = useRef(sessionStore.toolsCache);
+  const previewCacheRef = useRef(sessionStore.previewCache);
   const aliveScope = useRef(scopeKey);
   aliveScope.current = scopeKey;
 
@@ -221,13 +256,13 @@ export function BuildWorkbench({ scope, scopeKey, params, revision = 0, layout, 
   const lock = useRef(false);
   const [busy, setBusy] = useState(false);
 
-  const [devices, setDevices] = useState<AndroidDeviceSnapshot>();
+  const [devices, setDevices] = useState<AndroidDeviceSnapshot | undefined>(() => initialSession?.devices);
   const [devicesLoading, setDevicesLoading] = useState(false);
-  const [rememberedArtifacts, setRememberedArtifacts] = useState<RememberedArtifact[]>([]);
+  const [rememberedArtifacts, setRememberedArtifacts] = useState<RememberedArtifact[]>(() => initialSession?.rememberedArtifacts ?? []);
 
   const [{ width, height }, setSize] = useState({ width: 0, height: 0 });
-  const [dockHeight, setDockHeight] = useState<number | undefined>(initialTabState.dockHeight);
-  const [sidebarWidth, setSidebarWidth] = useState<number | undefined>(initialTabState.sidebarWidth);
+  const [dockHeight, setDockHeight] = useState<number | undefined>(() => initialSession?.dockHeight ?? initialPersisted.dockHeight);
+  const [sidebarWidth, setSidebarWidth] = useState<number | undefined>(() => initialSession?.sidebarWidth ?? initialPersisted.sidebarWidth);
 
   // Direct DOM refs for zero-rerender 60/120fps splitter dragging on web
   const sidebarPaneRef = useRef<View | null>(null);
@@ -289,43 +324,96 @@ export function BuildWorkbench({ scope, scopeKey, params, revision = 0, layout, 
     };
   }, [selected, androidSel, devices]);
 
-  // Persist tab state debounced so rapid resizes/switches never spam the host layout store
+  // Keep module-level session snapshot synchronized for instant zero-reload re-entry across unmount/remount
   useEffect(() => {
-    const next = {
+    updateWorkbenchSession(scopeKey, {
+      selection: selection || undefined,
+      androidSel,
+      draft,
+      nav,
+      compactArea,
+      runId: runId || undefined,
+      detailTab,
+      dockHeight,
+      sidebarWidth,
+      expandedArtifacts,
+      onlyNew,
+    });
+  }, [scopeKey, selection, androidSel, draft, nav, compactArea, runId, detailTab, dockHeight, sidebarWidth, expandedArtifacts, onlyNew]);
+
+  // Mark this scope as actively viewed (respecting background tab visibility via workspaceLayout) so external badges clear only when the user actually views the panel
+  const tabId = tab?.id;
+  useEffect(() => mountActiveWorkbenchScope(scope, tabId), [scope, tabId]);
+
+  // Persist lightweight UI preferences debounced so rapid resizes/switches never spam the host layout store or disk
+  useEffect(() => {
+    const validRunId = z.uuid().safeParse(runId).success ? runId : undefined;
+    const nextTabPayload = {
       selection: selection || null,
       android: effectiveAndroidSel ?? null,
       dockHeight: dockHeight ?? null,
       sidebarWidth: sidebarWidth ?? null,
+      nav,
+      detailTab,
+      runId: validRunId ?? null,
     };
-    const serialized = JSON.stringify(next);
+    const serialized = JSON.stringify(nextTabPayload);
     if (serialized === lastSavedTabState.current) return;
     const timer = setTimeout(() => {
       if (serialized === lastSavedTabState.current) return;
       lastSavedTabState.current = serialized;
       try {
-        tabRef.current?.setState(next);
+        tabRef.current?.setState(nextTabPayload);
       } catch { /* Host tab persistence is best-effort. */ }
+      if (persistPrefsRef.current) {
+        const cleanPrefs: UiPreferences = {
+          ...(selection ? { selection } : {}),
+          ...(effectiveAndroidSel ? { android: effectiveAndroidSel } : {}),
+          ...(dockHeight !== undefined ? { dockHeight } : {}),
+          ...(sidebarWidth !== undefined ? { sidebarWidth } : {}),
+          nav,
+          detailTab: detailTab as DetailTabKind,
+          ...(validRunId ? { runId: validRunId } : {}),
+        };
+        try {
+          persistPrefsRef.current(cleanPrefs);
+        } catch { /* Best-effort screen preference persistence. */ }
+      }
     }, TAB_STATE_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [selection, effectiveAndroidSel, dockHeight, sidebarWidth]);
+  }, [selection, effectiveAndroidSel, dockHeight, sidebarWidth, nav, detailTab, runId]);
 
   const hasLiveRun = useMemo(() => runs.some((r) => rpc.live(r.status)), [runs]);
+  const liveRunSummary = useMemo(() => {
+    const stopping = runs.find((r) => r.status === "stopping");
+    if (stopping) return "工作台：停止中";
+    const running = runs.find((r) => r.status === "running");
+    if (running) {
+      return running.action === "sync" || running.operation === "probe" ? "工作台：同步中" : "工作台：构建中";
+    }
+    if (runs.some((r) => r.status === "queued")) return "工作台：排队中";
+    return null;
+  }, [runs]);
   const latestRunStatus = runs[0]?.status;
   const setTabTitle = tab?.setTitle;
   useEffect(() => {
     if (!setTabTitle) return;
-    if (hasLiveRun) setTabTitle("工作台：构建中");
+    if (liveRunSummary) setTabTitle(liveRunSummary);
     else if (latestRunStatus === "failed") setTabTitle("工作台：构建失败");
+    else if (latestRunStatus === "interrupted") setTabTitle("工作台：构建中断");
     else setTabTitle(null);
-  }, [setTabTitle, hasLiveRun, latestRunStatus]);
+  }, [setTabTitle, liveRunSummary, latestRunStatus]);
 
   // Load remembered artifacts
   const refreshArtifacts = useCallback(() => {
     void getArtifactsList(scope).then(
-      (list) => setRememberedArtifacts(list),
+      (list) => {
+        setRememberedArtifacts(list);
+        updateWorkbenchSession(scopeKey, { rememberedArtifacts: list });
+      },
       () => { /* Non-fatal */ },
     );
-  }, [getArtifactsList, scope]);
+  }, [getArtifactsList, scope, scopeKey]);
 
   useEffect(() => { refreshArtifacts(); }, [refreshArtifacts]);
 
@@ -333,10 +421,13 @@ export function BuildWorkbench({ scope, scopeKey, params, revision = 0, layout, 
   const refreshDevices = useCallback(() => {
     setDevicesLoading(true);
     void getAndroidDevices(scope).then(
-      (snap) => setDevices(snap),
+      (snap) => {
+        setDevices(snap);
+        updateWorkbenchSession(scopeKey, { devices: snap });
+      },
       () => { /* Ignore */ },
     ).finally(() => setDevicesLoading(false));
-  }, [getAndroidDevices, scope]);
+  }, [getAndroidDevices, scope, scopeKey]);
 
   const hasApkArtifacts = useMemo(() => rememberedArtifacts.some((a) => a.kind === "apk"), [rememberedArtifacts]);
   useEffect(() => {
@@ -427,6 +518,7 @@ export function BuildWorkbench({ scope, scopeKey, params, revision = 0, layout, 
   // Handle runs snapshot + auto-refresh discovery on probe/sync completion + auto-refresh artifacts on build success
   const handleRunsSnapshot = useCallback((rows: Run[]) => {
     setRuns(rows);
+    updateWorkbenchSession(scopeKey, { runs: rows });
     const probes = completions.current.observe(rows);
     if (probes.length) refresh(probes);
     let hasNewSuccess = false;
@@ -437,7 +529,7 @@ export function BuildWorkbench({ scope, scopeKey, params, revision = 0, layout, 
       }
     }
     if (hasNewSuccess) refreshArtifacts();
-  }, [refresh, refreshArtifacts]);
+  }, [scopeKey, refresh, refreshArtifacts]);
 
   const reconnectRuns = useCallback(() => {
     setRunsState({ status: "connecting" });
@@ -795,6 +887,9 @@ export function BuildWorkbench({ scope, scopeKey, params, revision = 0, layout, 
   }, [perform, remove, scope, replaceSaved]);
 
   const handleShowAllTargets = useCallback(() => showOnlyNew(false), []);
+  const handleTargetFilterChange = useCallback((search: string, adapterFilter: Adapter | "all") => {
+    updateWorkbenchSession(scopeKey, { targetSearch: search, targetAdapterFilter: adapterFilter });
+  }, [scopeKey]);
   const showNew = useCallback(() => {
     setResetFilterToken((n) => n + 1);
     showOnlyNew(true);
@@ -989,6 +1084,9 @@ export function BuildWorkbench({ scope, scopeKey, params, revision = 0, layout, 
               resetFilterToken={resetFilterToken}
               selection={selection}
               busy={busy}
+              initialSearch={initialSession?.targetSearch}
+              initialAdapterFilter={initialSession?.targetAdapterFilter}
+              onFilterChange={handleTargetFilterChange}
               onShowAll={handleShowAllTargets}
               onSelectTarget={handleSelectTarget}
             />

@@ -192,17 +192,34 @@ export const projectDirectoryEntry = z.object({
   workspaceId: workspaceIdField.optional(),
   exists: z.boolean(),
 });
+export const navTab = z.enum(["targets", "artifacts", "saved"]);
+export const detailTab = z.enum(["output", "artifacts"]);
+export const uiPreferences = z.object({
+  selection: z.string().max(1024).optional(),
+  android: androidSelection.optional(),
+  dockHeight: z.number().finite().positive().max(4000).optional(),
+  sidebarWidth: z.number().finite().positive().max(4000).optional(),
+  nav: navTab.optional(),
+  detailTab: detailTab.optional(),
+  runId: z.uuid().optional(),
+});
+
 export const directoryStateResult = z.object({
   lastDirectory: directoryPathField.optional(),
   lastDirectoryValid: z.boolean(),
   homePath: directoryPathField,
   recentDirectories: z.array(recentDirectoryEntry),
   projects: z.array(projectDirectoryEntry),
+  preferences: z.record(z.string(), uiPreferences).default({}),
 });
 export const selectDirectoryResult = z.object({
   directory: directoryPathField,
   name: z.string().min(1).max(256),
   recentDirectories: z.array(recentDirectoryEntry),
+});
+export const saveScreenPrefsResult = z.object({
+  directory: directoryPathField,
+  preferences: uiPreferences,
 });
 export const browseDirectoryEntry = z.object({
   name: z.string().min(1).max(512),
@@ -251,15 +268,6 @@ export const remove = rpc("remove", scope.extend({ name: saved.shape.name }), z.
 export const start = rpc("start", planInput.extend({ fingerprint: z.string().length(64) }), submitted);
 export const retry = rpc("retry", runInput.extend({ fingerprint: z.string().length(64).optional(), previewOnly: z.boolean().optional() }), submitted);
 export const stop = rpc("stop", runInput, run);
-export const list = rpc("list", scope, z.array(run));
-export const detail = rpc("detail", runInput.extend({ cursor: z.number().int().nonnegative() }), z.object({
-  run,
-  rows: z.array(log),
-  cursor: z.number().int(),
-  truncated: z.boolean(),
-  artifacts: z.array(artifact),
-  artifactsLimited: z.boolean(),
-}));
 
 export const androidDevices = rpc("android-devices", scope, androidDeviceSnapshot);
 export const androidLaunchEmulator = rpc("android-launch-emulator", scope.extend({ avd: z.string().min(1).max(128) }), z.object({
@@ -296,10 +304,40 @@ export const artifactInstall = rpc("artifact-install", scope.extend({
 
 export const directoryState = rpc("directory-state", z.object({}), directoryStateResult);
 export const selectDirectory = rpc("select-directory", z.object({ directory: directoryPathField }), selectDirectoryResult);
+export const saveScreenPrefs = rpc("save-screen-prefs", z.object({
+  directory: directoryPathField,
+  preferences: uiPreferences,
+}), saveScreenPrefsResult);
 export const browseDirectory = rpc("browse-directory", z.object({
   path: z.string().max(2048).optional(),
   showHidden: z.boolean().optional(),
 }), browseDirectoryResult);
+
+export const scopeStatusLatest = z.object({
+  id: z.uuid(),
+  sequence: z.number().int(),
+  status,
+  action: actionKind.optional(),
+  operation: target.shape.operation,
+  targetName: z.string().max(256),
+  createdAt: z.number(),
+  startedAt: z.number().optional(),
+  endedAt: z.number().optional(),
+  workspaceId: workspaceIdField.optional(),
+  directory: directoryPathField.optional(),
+});
+export const scopeStatusEntry = z.object({
+  root: directoryPathField,
+  workspaceIds: z.array(workspaceIdField),
+  runningCount: z.number().int().nonnegative(),
+  queuedCount: z.number().int().nonnegative(),
+  stoppingCount: z.number().int().nonnegative(),
+  latest: scopeStatusLatest.optional(),
+});
+export const statusEvent = z.object({
+  kind: z.literal("snapshot"),
+  scopes: z.array(scopeStatusEntry),
+});
 
 export const runsEvent = z.object({
   kind: z.literal("snapshot"),
@@ -330,6 +368,7 @@ export const runEvent = z.discriminatedUnion("kind", [
 ]);
 export const watchRuns = subscription("runs", scope, runsEvent);
 export const watchRun = subscription("run", runInput, runEvent);
+export const watchStatus = subscription("status", z.object({}), statusEvent);
 
 export const NOTIFICATION_KIND = "build-workbench-run" as const;
 export const notificationData = z.object({
@@ -340,12 +379,19 @@ export const notificationData = z.object({
 });
 
 export type WorkbenchScope = z.infer<typeof scope>;
+export type NavTab = z.infer<typeof navTab>;
+export type DetailTabKind = z.infer<typeof detailTab>;
+export type UiPreferences = z.infer<typeof uiPreferences>;
 export type RecentDirectoryEntry = z.infer<typeof recentDirectoryEntry>;
 export type ProjectDirectoryEntry = z.infer<typeof projectDirectoryEntry>;
 export type DirectoryStateResult = z.infer<typeof directoryStateResult>;
 export type SelectDirectoryResult = z.infer<typeof selectDirectoryResult>;
+export type SaveScreenPrefsResult = z.infer<typeof saveScreenPrefsResult>;
 export type BrowseDirectoryEntry = z.infer<typeof browseDirectoryEntry>;
 export type BrowseDirectoryResult = z.infer<typeof browseDirectoryResult>;
+export type ScopeStatusLatest = z.infer<typeof scopeStatusLatest>;
+export type ScopeStatusEntry = z.infer<typeof scopeStatusEntry>;
+export type StatusEvent = z.infer<typeof statusEvent>;
 
 export type Adapter = z.infer<typeof adapter>;
 export type ActionKind = z.infer<typeof actionKind>;
