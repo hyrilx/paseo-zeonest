@@ -9,7 +9,8 @@ import type { Log, Run } from "../shared/contracts";
 import { Button, Caption, Chip, Code, styles } from "./panel-ui.tsx";
 import type { Colors } from "./panel-ui.tsx";
 import { isScrollingAway, outputGroups, pausedRows } from "./output-state";
-import type { OutputView, PausedOutput } from "./output-state";
+import type { PausedOutput } from "./output-state";
+import type { CachedOutputUi } from "./session-store";
 
 const ERROR_LINE_PATTERN = /(?:^|\b)(?:error:|failure:|exception|failed\b|fatal:|e:\s+file:\/\/|unresolved reference|could not resolve|build failed)/iu;
 const WARN_LINE_PATTERN = /(?:^|\b)(?:warning:|warn\b|w:\s+file:\/\/)/iu;
@@ -82,15 +83,28 @@ export const RunOutput = memo(function RunOutput({
   trimmed: boolean;
   height: number;
   tight: boolean;
-  view: OutputView;
+  view: CachedOutputUi;
 }) {
   const toast = useToast();
   const [open, setOpen] = useState(view.open);
   const [paused, setPaused] = useState<PausedOutput | undefined>(view.paused);
-  const [errorsOnly, setErrorsOnly] = useState(false);
-  const [filterText, setFilterText] = useState("");
-  const [deferredFilter, setDeferredFilter] = useState("");
-  const [visibleLinesLimit, setVisibleLinesLimit] = useState(INITIAL_VISIBLE_LINES);
+  const [errorsOnly, setErrorsOnly] = useState(() => view.errorsOnly ?? false);
+  const [filterText, setFilterText] = useState(() => view.filterText ?? "");
+  const [deferredFilter, setDeferredFilter] = useState(() => view.filterText ?? "");
+  const [visibleLinesLimit, setVisibleLinesLimit] = useState(() => view.visibleLinesLimit ?? INITIAL_VISIBLE_LINES);
+  const filterInitRef = useRef(true);
+
+  useEffect(() => {
+    view.errorsOnly = errorsOnly;
+  }, [view, errorsOnly]);
+
+  useEffect(() => {
+    view.filterText = filterText;
+  }, [view, filterText]);
+
+  useEffect(() => {
+    view.visibleLinesLimit = visibleLinesLimit;
+  }, [view, visibleLinesLimit]);
 
   useEffect(() => {
     if (!filterText) {
@@ -102,6 +116,10 @@ export const RunOutput = memo(function RunOutput({
   }, [filterText]);
 
   useEffect(() => {
+    if (filterInitRef.current) {
+      filterInitRef.current = false;
+      return;
+    }
     setVisibleLinesLimit(INITIAL_VISIBLE_LINES);
   }, [run.id, errorsOnly, deferredFilter]);
 

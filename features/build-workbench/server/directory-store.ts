@@ -4,10 +4,11 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import type { BrowseDirectoryResult, DirectoryStateResult, ProjectDirectoryEntry, RecentDirectoryEntry } from "../shared/contracts";
+import { uiPreferences, type BrowseDirectoryResult, type DirectoryStateResult, type ProjectDirectoryEntry, type RecentDirectoryEntry, type SaveScreenPrefsResult, type UiPreferences } from "../shared/contracts";
 import { missing, readBounded } from "./paths";
 
 const MAX_RECENT_DIRECTORIES = 12;
+const MAX_PREFERENCE_DIRECTORIES = 24;
 const MAX_BROWSE_ENTRIES = 300;
 const MAX_WORKSPACES = 10_000;
 const BUILD_MARKER_FILES = [
@@ -25,6 +26,7 @@ const screenStateSchema = z.object({
   version: z.literal(1),
   lastDirectory: z.string().min(1).max(2048).optional(),
   recentDirectories: z.array(z.string().min(1).max(2048)).max(MAX_RECENT_DIRECTORIES).default([]),
+  preferences: z.record(z.string(), uiPreferences).default({}),
 });
 
 type ScreenState = z.infer<typeof screenStateSchema>;
@@ -260,7 +262,7 @@ export class DirectoryStore {
 
   #load(): ScreenState {
     const file = this.#filePath();
-    if (!file) return { version: 1, recentDirectories: [] };
+    if (!file) return { version: 1, recentDirectories: [], preferences: {} };
     try {
       const raw = readBounded(file, 512 * 1024);
       const parsed = screenStateSchema.safeParse(JSON.parse(raw));
@@ -270,7 +272,7 @@ export class DirectoryStore {
         // Ignore corrupted optional state file and fall back cleanly.
       }
     }
-    return { version: 1, recentDirectories: [] };
+    return { version: 1, recentDirectories: [], preferences: {} };
   }
 
   #persist() {
@@ -313,6 +315,7 @@ export class DirectoryStore {
       homePath: homedir(),
       recentDirectories: this.#recentEntries(),
       projects,
+      preferences: { ...this.#state.preferences },
     };
   }
 
@@ -326,12 +329,38 @@ export class DirectoryStore {
       version: 1,
       lastDirectory: canonical,
       recentDirectories: nextRecent,
+      preferences: this.#state.preferences,
     };
     this.#persist();
     return {
       directory: canonical,
       name: directoryDisplayName(canonical),
       recentDirectories: this.#recentEntries(),
+    };
+  }
+
+  savePreferences(rawPath: string, prefs: UiPreferences): SaveScreenPrefsResult {
+    const canonical = resolveDirectoryPath(rawPath);
+    const parsed = uiPreferences.parse(prefs);
+    const nextPrefs: Record<string, UiPreferences> = {};
+    for (const [key, value] of Object.entries(this.#state.preferences)) {
+      if (key !== canonical) nextPrefs[key] = value;
+    }
+    nextPrefs[canonical] = parsed;
+    const keys = Object.keys(nextPrefs);
+    if (keys.length > MAX_PREFERENCE_DIRECTORIES) {
+      for (const oldest of keys.slice(0, keys.length - MAX_PREFERENCE_DIRECTORIES)) {
+        delete nextPrefs[oldest];
+      }
+    }
+    this.#state = {
+      ...this.#state,
+      preferences: nextPrefs,
+    };
+    this.#persist();
+    return {
+      directory: canonical,
+      preferences: parsed,
     };
   }
 }

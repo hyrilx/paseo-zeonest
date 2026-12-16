@@ -1,8 +1,8 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import * as rpc from "../shared/contracts";
-import type { Run, RunEvent, WorkbenchScope } from "../shared/contracts";
+import type { Run, RunEvent, ScopeStatusEntry, WorkbenchScope } from "../shared/contracts";
 import { activeWorkbench } from "./index";
-import { browseSystemDirectory, resolveDirectoryPath } from "./directory-store";
+import { browseSystemDirectory, listProjectDirectories, resolveDirectoryPath } from "./directory-store";
 import { digest, workspaceRoot } from "./paths";
 import { ConfigurationFieldError } from "./options";
 import type { Workspace } from "./workbench";
@@ -12,13 +12,14 @@ const toError = (error: unknown) => (error instanceof Error ? error : new Error(
 export async function resolveWorkspace(paseo: PluginHandlerContext["paseo"], id: string): Promise<Workspace> {
   const snapshot = await paseo.workspaces.ref(id).refresh();
   if (!snapshot || snapshot.id !== id || snapshot.archivingAt || !snapshot.workspaceDirectory) throw new Error("当前宿主找不到可用的工作区");
-  return { id, root: workspaceRoot(snapshot.workspaceDirectory), workspaceId: id };
+  const root = workspaceRoot(snapshot.workspaceDirectory);
+  return { id: root, root, workspaceId: id, legacyIds: [id, `dir:${digest(root)}`] };
 }
 
 export async function resolveTarget(paseo: PluginHandlerContext["paseo"], target: WorkbenchScope): Promise<Workspace> {
   if (target.directory) {
     const root = resolveDirectoryPath(target.directory);
-    return { id: `dir:${digest(root)}`, root, directory: root };
+    return { id: root, root, directory: root, legacyIds: [`dir:${digest(root)}`] };
   }
   if (target.workspaceId) {
     return resolveWorkspace(paseo, target.workspaceId);
@@ -43,6 +44,7 @@ export default function contribute(server: PluginServerContext) {
     const workspace = await resolveTarget(paseo, target);
     if (stopped || activeWorkbench() !== store) throw new Error("构建工作台已停止");
     store.accept();
+    if (workspace.workspaceId) store.registerWorkspaceAlias(workspace.workspaceId, workspace.root);
     return { store, workspace };
   }
 
@@ -53,6 +55,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(rpc.selectDirectory, async ({ directory }) => {
     const store = activeStore();
     return store.directories.selectDirectory(directory);
+  });
+  server.handle(rpc.saveScreenPrefs, async ({ directory, preferences }) => {
+    const store = activeStore();
+    return store.directories.savePreferences(directory, preferences);
   });
   server.handle(rpc.browseDirectory, async ({ path, showHidden }) => {
     activeStore();
@@ -102,14 +108,6 @@ export default function contribute(server: PluginServerContext) {
   server.handle(rpc.stop, async ({ workspaceId, directory, id }, { paseo }) => {
     const { store, workspace } = await access(paseo, { workspaceId, directory });
     return store.stop(workspace, id);
-  });
-  server.handle(rpc.list, async ({ workspaceId, directory }, { paseo }) => {
-    const { store, workspace } = await access(paseo, { workspaceId, directory });
-    return store.list(workspace);
-  });
-  server.handle(rpc.detail, async ({ workspaceId, directory, id, cursor }, { paseo }) => {
-    const { store, workspace } = await access(paseo, { workspaceId, directory });
-    return store.detail(workspace, id, cursor);
   });
   server.handle(rpc.androidDevices, async ({ workspaceId, directory }, { paseo }) => {
     const { store, workspace } = await access(paseo, { workspaceId, directory });
@@ -314,6 +312,87 @@ export default function contribute(server: PluginServerContext) {
       if (queue.length > 0) drain();
       else if (reachedTerminal) finish();
     }
+
+    const error = await done;
+    if (error) throw error;
+  });
+  server.handle(rpc.watchStatus, async (_input, context) => {
+    if (stopped) throw new Error("构建工作台已停止");
+    if (context.signal.aborted) return;
+    const store = activeStore();
+    // Best-effort warm workspaceId -> canonical root aliases so builds started from directory screen match workspace badges.
+    try {
+      const projects = await listProjectDirectories(context.paseo);
+      if (stopped || activeWorkbench() !== store || context.signal.aborted) return;
+      for (const item of projects) {
+        if (item.workspaceId && item.exists) {
+          store.registerWorkspaceAlias(item.workspaceId, item.path, false);
+        }
+      }
+    } catch { /* Non-fatal if host workspace listing is unavailable. */ }
+    if (stopped || activeWorkbench() !== store) throw new Error("构建工作台已停止");
+    if (context.signal.aborted) return;
+    store.accept();
+
+    let closed = false;
+    let pushing = true;
+    let pendingScopes: ScopeStatusEntry[] | undefined;
+    let unsubscribe: (() => void) | undefined;
+    let resolveDone!: (error?: Error) => void;
+    const done = new Promise<Error | undefined>((resolve) => { resolveDone = resolve; });
+
+    const onAbort = () => finish();
+    const closeOnStop = () => finish(new Error("构建工作台已停止"));
+    const finish = (error?: Error) => {
+      if (closed) return;
+      closed = true;
+      pendingScopes = undefined;
+      activeSubscriptions.delete(closeOnStop);
+      context.signal.removeEventListener("abort", onAbort);
+      unsubscribe?.();
+      resolveDone(error);
+    };
+    const drain = () => {
+      if (pushing || closed || context.signal.aborted) return;
+      pushing = true;
+      void (async () => {
+        try {
+          while (!closed && !context.signal.aborted && pendingScopes !== undefined) {
+            const scopes = pendingScopes;
+            pendingScopes = undefined;
+            await context.push({ kind: "snapshot", scopes });
+          }
+        } catch (error) {
+          if (!closed && !context.signal.aborted) finish(toError(error));
+        } finally {
+          pushing = false;
+          if (!closed && !context.signal.aborted && pendingScopes !== undefined) drain();
+        }
+      })();
+    };
+
+    const sub = store.subscribeStatus(
+      (scopes) => {
+        if (closed || context.signal.aborted) return;
+        pendingScopes = scopes;
+        drain();
+      },
+      () => {
+        if (context.signal.aborted) finish();
+        else finish(new Error("构建工作台已停止"));
+      },
+    );
+    unsubscribe = sub.unsubscribe;
+    activeSubscriptions.add(closeOnStop);
+    context.signal.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      await context.push({ kind: "snapshot", scopes: sub.initial });
+    } catch (error) {
+      finish(context.signal.aborted ? undefined : toError(error));
+    }
+    pushing = false;
+    if (!closed && !context.signal.aborted && pendingScopes !== undefined) drain();
 
     const error = await done;
     if (error) throw error;

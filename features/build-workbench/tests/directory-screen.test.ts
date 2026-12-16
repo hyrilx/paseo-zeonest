@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -7,8 +7,10 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import * as rpc from "../shared/contracts";
 import contributeIndex from "../server/index";
 import contributeRpc, { resolveTarget } from "../server/rpc";
+import { ArtifactStore } from "../server/artifact-store";
 import { browseSystemDirectory, DirectoryStore, listProjectDirectories, resolveDirectoryPath } from "../server/directory-store";
-import { buildRunNotification, type Workspace } from "../server/workbench";
+import { digest } from "../server/paths";
+import { buildRunNotification, Workbench, type Workspace } from "../server/workbench";
 
 function makeTempDir(prefix: string) {
   return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -97,6 +99,20 @@ test("build-workbench DirectoryStore persists lastDirectory across restarts, lis
   const restored = await store2.getState(fakePaseo);
   assert.equal(restored.lastDirectory, projA);
   assert.equal(restored.lastDirectoryValid, true);
+  assert.deepEqual(restored.preferences, {});
+
+  // Per-directory lightweight UI preferences persist across restarts
+  const savedPrefs = store2.savePreferences(projA, {
+    selection: JSON.stringify(["npm", ".", "build"]),
+    dockHeight: 240,
+    sidebarWidth: 300,
+    nav: "artifacts",
+    detailTab: "artifacts",
+  });
+  assert.equal(savedPrefs.directory, projA);
+  const store2b = new DirectoryStore(dataDir);
+  const restoredWithPrefs = await store2b.getState(fakePaseo);
+  assert.deepEqual(restoredWithPrefs.preferences[projA], savedPrefs.preferences);
 
   // Deleted lastDirectory is reported as invalid without crashing
   store2.selectDirectory(worktreeA);
@@ -148,7 +164,8 @@ test("build-workbench server RPCs support directory scope and directory notifica
   const resolved = await resolveTarget(fakeCtx.paseo, { directory: projectDir });
   assert.equal(resolved.root, projectDir);
   assert.equal(resolved.directory, projectDir);
-  assert.ok(resolved.id.startsWith("dir:"));
+  assert.equal(resolved.id, projectDir, "canonical scope id must be realpath");
+  assert.deepEqual(resolved.legacyIds, [`dir:${digest(projectDir)}`]);
 
   const discovered = (await handlers.get(rpc.discover.name)!(
     { directory: projectDir },
@@ -162,13 +179,21 @@ test("build-workbench server RPCs support directory scope and directory notifica
   )) as rpc.SelectDirectoryResult;
   assert.equal(sel.directory, projectDir);
 
+  const prefsSaved = (await handlers.get(rpc.saveScreenPrefs.name)!(
+    { directory: projectDir, preferences: { nav: "saved", dockHeight: 220 } },
+    fakeCtx,
+  )) as rpc.SaveScreenPrefsResult;
+  assert.equal(prefsSaved.directory, projectDir);
+  assert.equal(prefsSaved.preferences.nav, "saved");
+
   const state = (await handlers.get(rpc.directoryState.name)!({}, fakeCtx)) as rpc.DirectoryStateResult;
   assert.equal(state.lastDirectory, projectDir);
   assert.equal(state.lastDirectoryValid, true);
+  assert.equal(state.preferences[projectDir]?.nav, "saved");
 
-  // Verify directory-scoped build notification targets sidebar screen
+  // Verify directory-scoped build notification targets sidebar screen and never leaks realpath id as workspaceId
   const dirWorkspace: Workspace = { id: resolved.id, root: projectDir, directory: projectDir };
-  const notif = buildRunNotification(dirWorkspace, {
+  const sampleRun: rpc.Run = {
     id: "11111111-1111-4111-8111-111111111111",
     sequence: 1,
     status: "success",
@@ -176,10 +201,166 @@ test("build-workbench server RPCs support directory scope and directory notifica
     command: { cwd: ".", argv: ["npm", "run", "build"], source: "package.json", tool: { id: "npm", label: "npm", paths: [], requirement: "npm" } },
     fingerprint: "a".repeat(64),
     createdAt: Date.now(),
-  });
+  };
+  const notif = buildRunNotification(dirWorkspace, sampleRun);
   assert.deepEqual(notif.open, {
     type: "screen",
     screenId: "build-workbench-screen",
     params: { directory: projectDir, runId: "11111111-1111-4111-8111-111111111111" },
   });
+  const bareScopeNotif = buildRunNotification({ id: projectDir, root: projectDir }, sampleRun);
+  assert.equal(bareScopeNotif.open, undefined, "canonical path id must never be treated as workspaceId");
+  assert.deepEqual(bareScopeNotif.data, { kind: rpc.NOTIFICATION_KIND, runId: sampleRun.id });
+});
+
+test("canonical realpath scope unifies workspace panel and directory screen, keeps worktrees isolated, and lazily migrates legacy state and artifacts", async (t) => {
+  const root = makeTempDir("bw-unify-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const dataDir = join(root, "data");
+  const repoMain = join(root, "repo-main");
+  const repoWorktree = join(root, "repo-wt2");
+  mkdirSync(repoMain, { recursive: true });
+  mkdirSync(repoWorktree, { recursive: true });
+  writeFileSync(join(repoMain, "package.json"), JSON.stringify({ name: "app", scripts: { build: "echo ok" } }));
+  writeFileSync(join(repoWorktree, "package.json"), JSON.stringify({ name: "app", scripts: { build: "echo ok" } }));
+
+  const fakePaseo = {
+    workspaces: {
+      ref: (id: string) => ({
+        refresh: async () =>
+          id === "ws-main"
+            ? { id, workspaceDirectory: repoMain }
+            : id === "ws-wt2"
+              ? { id, workspaceDirectory: repoWorktree }
+              : undefined,
+      }),
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+
+  const wsMain = await resolveTarget(fakePaseo, { workspaceId: "ws-main" });
+  const dirMain = await resolveTarget(fakePaseo, { directory: repoMain });
+  const wsWt2 = await resolveTarget(fakePaseo, { workspaceId: "ws-wt2" });
+
+  // Same physical directory resolves to identical canonical id across both entrypoints; different worktree stays isolated
+  assert.equal(wsMain.id, repoMain);
+  assert.equal(dirMain.id, repoMain);
+  assert.equal(wsMain.workspaceId, "ws-main");
+  assert.equal(wsMain.directory, undefined);
+  assert.equal(dirMain.directory, repoMain);
+  assert.equal(dirMain.workspaceId, undefined);
+  assert.notEqual(wsMain.id, wsWt2.id);
+
+  // Seed legacy split state files (<sha256(workspaceId)>.json and <sha256("dir:" + sha256(realpath))>.json)
+  mkdirSync(dataDir, { recursive: true });
+  const targetKey = { adapter: "npm" as const, project: ".", name: "build" };
+  const legacyWsFile = join(dataDir, `${digest("ws-main")}.json`);
+  const legacyDirId = `dir:${digest(repoMain)}`;
+  const legacyDirFile = join(dataDir, `${digest(legacyDirId)}.json`);
+  writeFileSync(legacyWsFile, JSON.stringify({
+    sequence: 3,
+    configurations: [
+      { name: "共有预设", target: targetKey, tool: "npm-ws", options: [], artifacts: [] },
+      { name: "工作区预设", target: targetKey, tool: "npm-ws", options: [], artifacts: [] },
+    ],
+    tools: { npm: "npm-ws" },
+    history: [],
+  }));
+  writeFileSync(legacyDirFile, JSON.stringify({
+    sequence: 5,
+    configurations: [
+      { name: "共有预设", target: targetKey, tool: "npm-dir", options: ["--silent"], artifacts: [] },
+      { name: "目录预设", target: targetKey, tool: "npm-dir", options: [], artifacts: [] },
+    ],
+    tools: { cargo: "cargo-dir" },
+    history: [],
+  }));
+
+  // Seed legacy ArtifactStore directory with a pinned archived file
+  const artifactsRoot = join(dataDir, "artifacts");
+  const legacyArtDir = join(artifactsRoot, digest("ws-main"));
+  const legacyArtFileDir = join(legacyArtDir, "files", "art-pinned-1");
+  mkdirSync(legacyArtFileDir, { recursive: true });
+  const legacyArtBin = join(legacyArtFileDir, "app-debug.apk");
+  writeFileSync(legacyArtBin, "APK-BYTES");
+  writeFileSync(join(legacyArtDir, "index.json"), JSON.stringify({
+    version: 1,
+    items: [{
+      id: "art-pinned-1",
+      runId: "22222222-2222-4222-8222-222222222222",
+      runSequence: 1,
+      adapter: "android",
+      project: ".",
+      targetName: ":app (debug)",
+      kind: "apk",
+      name: "app-debug.apk",
+      sourcePath: "app/build/outputs/apk/debug/app-debug.apk",
+      storedPath: legacyArtBin,
+      sizeBytes: 9,
+      createdAt: 1_700_000_000_000,
+      pinned: true,
+      exists: true,
+    }],
+  }));
+
+  const wb = new Workbench(dataDir, process.env);
+  t.after(() => wb.close());
+
+  // Accessing via workspace panel merges BOTH legacy files (ws-main + dir:...) and deletes migrated legacy files
+  const discoveredFromWs = wb.discover(wsMain);
+  const presetNames = discoveredFromWs.configurations.map((c) => c.name);
+  assert.deepEqual(presetNames, ["共有预设", "工作区预设", "目录预设"]);
+  assert.equal(existsSync(legacyWsFile), false, "migrated legacy workspace state file should be cleaned up");
+  assert.equal(existsSync(legacyDirFile), false, "migrated legacy dir state file should be cleaned up");
+  assert.equal(existsSync(join(dataDir, `${digest(repoMain)}.json`)), true, "canonical state file must exist");
+
+  // Accessing same physical directory via directory screen sees the exact same merged presets & separate worktree does not
+  const discoveredFromDir = wb.discover(dirMain);
+  assert.deepEqual(discoveredFromDir.configurations.map((c) => c.name), presetNames);
+  assert.deepEqual(wb.discover(wsWt2).configurations, []);
+
+  // ArtifactStore lazily migrates legacy artifacts, rewrites storedPath to relative on disk & hydrated absolute path on return
+  const migratedArtifacts = wb.artifactsList(wsMain);
+  assert.equal(migratedArtifacts.length, 1);
+  assert.equal(migratedArtifacts[0]?.pinned, true);
+  assert.equal(migratedArtifacts[0]?.exists, true);
+  assert.ok(migratedArtifacts[0]?.storedPath && existsSync(migratedArtifacts[0].storedPath));
+  assert.ok(!migratedArtifacts[0].storedPath.includes(digest("ws-main")), "storedPath must point to canonical directory");
+  assert.equal(existsSync(legacyArtDir), false, "migrated legacy artifact dir should be removed");
+  const persistedIndex = JSON.parse(readFileSync(join(artifactsRoot, digest(repoMain), "index.json"), "utf8")) as {
+    items: Array<{ storedPath?: string }>;
+  };
+  assert.equal(persistedIndex.items[0]?.storedPath, join("files", "art-pinned-1", "app-debug.apk"));
+
+  // Directory screen sees the exact same artifacts immediately
+  assert.equal(wb.artifactsList(dirMain).length, 1);
+  assert.equal(wb.artifactsList(wsWt2).length, 0);
+
+  // Corrupt legacy state file must throw and NEVER be overwritten or deleted
+  const corruptDir = join(root, "repo-corrupt");
+  mkdirSync(corruptDir, { recursive: true });
+  writeFileSync(join(corruptDir, "package.json"), JSON.stringify({ name: "c", scripts: { build: "echo ok" } }));
+  const corruptLegacyFile = join(dataDir, `${digest("ws-corrupt")}.json`);
+  writeFileSync(corruptLegacyFile, "{corrupt json");
+  assert.throws(
+    () => wb.discover({ id: corruptDir, root: corruptDir, workspaceId: "ws-corrupt", legacyIds: ["ws-corrupt"] }),
+    /无法读取构建工作台的工作区记录/u,
+  );
+  assert.equal(readFileSync(corruptLegacyFile, "utf8"), "{corrupt json");
+
+  // Direct ArtifactStore smoke check: newly recorded artifact persists relative path on disk
+  const artStore = new ArtifactStore(join(root, "art-store-check"));
+  writeFileSync(join(repoMain, "sample.bin"), "BIN");
+  const rec = artStore.record(repoMain, repoMain, [{
+    runId: "33333333-3333-4333-8333-333333333333",
+    runSequence: 1,
+    adapter: "cargo",
+    project: ".",
+    targetName: "app",
+    kind: "binary",
+    name: "sample.bin",
+    sourcePath: "sample.bin",
+    archive: true,
+  }]);
+  assert.ok(rec[0]?.storedPath && existsSync(rec[0].storedPath));
 });

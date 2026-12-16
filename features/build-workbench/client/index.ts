@@ -1,20 +1,97 @@
-import { createElement } from "react";
-import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { SidebarRow } from "@getpaseo/plugin/client/ui";
+import { createElement, useSyncExternalStore } from "react";
+import { StyleSheet, Text, View } from "react-native";
+import {
+  useWorkspace,
+  type PluginClientContext,
+  type PluginSidebarItemProps,
+  type PluginWorkspaceRowBadgeItemProps,
+} from "@getpaseo/plugin/client";
+import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { notificationData } from "../shared/contracts";
 import { BuildPanel, buildPanelParams } from "./panel.tsx";
 import { BuildScreen } from "./screen.tsx";
+import { clearWorkbenchSessions } from "./session-store";
+import {
+  createBuildStatusStore,
+  resolveGlobalSidebarBadge,
+  resolveScopeBadge,
+  type BuildStatusStore,
+} from "./status-store";
 
 export const BUILD_WORKBENCH_SCREEN_ID = "build-workbench-screen";
 export const BUILD_WORKBENCH_SIDEBAR_ID = "build-workbench-sidebar";
+export const BUILD_WORKBENCH_BADGE_ID = "build-workbench-status";
 
-function BuildSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
-  return createElement(SidebarRow, {
-    icon: "Hammer",
-    label: "工作台：构建",
-    active: currentScreen?.screenId === BUILD_WORKBENCH_SCREEN_ID,
-    onPress: () => openScreen({ screenId: BUILD_WORKBENCH_SCREEN_ID }),
-  });
+const badgeStyles = StyleSheet.create({
+  pill: {
+    minWidth: 18,
+    height: 18,
+    paddingHorizontal: 5,
+    borderRadius: 9,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  pillText: {
+    fontSize: 10,
+    fontWeight: "700",
+    lineHeight: 12,
+  },
+});
+
+function createSidebarItem(statusStore: BuildStatusStore) {
+  return function BuildSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
+    const snapshot = useSyncExternalStore(statusStore.subscribe, statusStore.getSnapshot, statusStore.getSnapshot);
+    const indicator = resolveGlobalSidebarBadge(snapshot.scopes, snapshot.ackedByRoot);
+    const { colors } = theme;
+    const toneColor = indicator
+      ? indicator.tone === "danger"
+        ? colors.statusDanger
+        : indicator.tone === "warning"
+          ? colors.statusWarning
+          : indicator.tone === "success"
+            ? colors.statusSuccess
+            : colors.accent
+      : undefined;
+
+    const trailing = indicator && toneColor
+      ? createElement(
+          View,
+          {
+            accessibilityLabel: indicator.accessibilityLabel,
+            style: [badgeStyles.pill, { backgroundColor: toneColor }],
+          },
+          createElement(
+            Text,
+            { style: [badgeStyles.pillText, { color: colors.accentForeground }] },
+            indicator.text,
+          ),
+        )
+      : undefined;
+
+    return createElement(SidebarRow, {
+      icon: "Hammer",
+      label: "工作台：构建",
+      active: currentScreen?.screenId === BUILD_WORKBENCH_SCREEN_ID,
+      trailing,
+      onPress: () => openScreen({ screenId: BUILD_WORKBENCH_SCREEN_ID }),
+    });
+  };
+}
+
+function createWorkspaceRowBadge(statusStore: BuildStatusStore) {
+  return function BuildWorkspaceRowBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
+    const snapshot = useSyncExternalStore(statusStore.subscribe, statusStore.getSnapshot, statusStore.getSnapshot);
+    const workspaceDir = useWorkspace(workspaceId, (ws) => ws.directory);
+    const entry = statusStore.findScope(workspaceId, workspaceDir ?? undefined);
+    const badge = resolveScopeBadge(entry, entry ? snapshot.ackedByRoot.get(entry.root) : undefined);
+    if (!badge) return null;
+    return createElement(WorkspaceRowBadge, {
+      icon: badge.icon,
+      label: badge.label,
+      tone: badge.tone,
+      accessibilityLabel: badge.accessibilityLabel,
+    });
+  };
 }
 
 export default function contribute(client: PluginClientContext) {
@@ -23,6 +100,15 @@ export default function contribute(client: PluginClientContext) {
   const track = (cleanup: (() => void | Promise<void>) | void) => {
     if (typeof cleanup === "function") cleanups.push(cleanup);
   };
+
+  const statusStore = createBuildStatusStore(client);
+  track(() => {
+    statusStore.dispose();
+    clearWorkbenchSessions();
+  });
+
+  const BuildSidebarItem = createSidebarItem(statusStore);
+  const BuildWorkspaceRowBadge = createWorkspaceRowBadge(statusStore);
 
   try {
     track(client.addWorkspacePanel({
@@ -43,6 +129,14 @@ export default function contribute(client: PluginClientContext) {
       title: "工作台：构建",
       Component: BuildSidebarItem,
     }));
+    if (typeof client.addWorkspaceRowBadgeItem === "function") {
+      track(client.addWorkspaceRowBadgeItem({
+        id: BUILD_WORKBENCH_BADGE_ID,
+        title: "工作台：构建状态",
+        icon: "Hammer",
+        Component: BuildWorkspaceRowBadge,
+      }));
+    }
     track(client.addCommandCenterItem({
       id: "build-workbench-open",
       title: "工作台：构建",

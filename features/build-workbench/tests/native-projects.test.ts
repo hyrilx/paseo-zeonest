@@ -271,17 +271,28 @@ else {
   const product = derived + "/Build/Products/Custom Release-iphonesimulator/Fixture.app";
   const observed = await run(w, workspace, { ...configured, artifacts: [product] });
   assert.ok(observed.artifacts.some(({ path, state, origin }) => path.endsWith("Fixture.app/Fixture") && state === "new" && !origin));
+  // Independent XcodeCache persists probed schemes across restarts and survives history ring-buffer eviction (40+ builds).
+  for (let i = 0; i < 41; i++) {
+    await run(w, workspace, configured);
+  }
+  assert.equal(w.list(workspace).length, 40);
+  assert.ok(w.discover(workspace).targets.some((item) => item.project === name && item.name === "Fixture" && item.confirmed), "Xcode schemes must survive 40-run history eviction via independent cache");
+  await w.close();
+  const reopened = new Workbench(join(home, "records"), { DEVELOPER_DIR: developer, HOME: home, XCODE_XCCONFIG_FILE: join(home, "forced-signing.xcconfig") });
+  t.after(() => reopened.close());
+  assert.ok(reopened.discover(workspace).targets.some((item) => item.project === name && item.name === "Fixture" && item.confirmed), "Xcode schemes must survive Workbench restart");
+
   put(join(workspace.root, "ios/large-xcode-probe"), "");
-  const oversized = w.start(workspace, probe, w.preview(workspace, probe).fingerprint);
+  const oversized = reopened.start(workspace, probe, reopened.preview(workspace, probe).fingerprint);
   assert.equal(oversized.kind, "started");
-  for (let i = 0; i < 120 && !w.detail(workspace, oversized.run.id, 0).run.endedAt; i++) await wait(25);
-  const rejected = w.detail(workspace, oversized.run.id, 0).run;
+  for (let i = 0; i < 120 && !reopened.detail(workspace, oversized.run.id, 0).run.endedAt; i++) await wait(25);
+  const rejected = reopened.detail(workspace, oversized.run.id, 0).run;
   assert.equal(rejected.status, "failed");
   assert.match(rejected.result ?? "", /探测输出超过读取上限/u);
   assert.equal(rejected.confirmedTargets, undefined);
-  assert.ok(w.discover(workspace).targets.some((item) => item.project === name && item.name === "Fixture" && item.confirmed));
+  assert.ok(reopened.discover(workspace).targets.some((item) => item.project === name && item.name === "Fixture" && item.confirmed));
   put(join(workspace.root, name, "xcshareddata/xcschemes/Fixture.xcscheme"), "<Scheme/>");
-  assert.ok(!w.discover(workspace).targets.some((item) => item.project === name && item.name === "Fixture"));
+  assert.ok(!reopened.discover(workspace).targets.some((item) => item.project === name && item.name === "Fixture"));
   assert.deepEqual(parseXcodeProbe('{"workspace":{}}'), { names: [], limited: false });
   assert.throws(() => parseXcodeProbe('{"other":{}}'), /无法读取/u);
 });

@@ -59,8 +59,8 @@ if (process.argv[2] === "--versions") {
 `,
     { mode: 0o700 },
   );
-  const wsA = { id: "ws-a", root: join(base, "ws-a") };
-  const wsB = { id: "ws-b", root: join(base, "ws-b") };
+  const wsA = { id: join(base, "ws-a"), root: join(base, "ws-a"), workspaceId: "ws-a" };
+  const wsB = { id: join(base, "ws-b"), root: join(base, "ws-b"), workspaceId: "ws-b" };
   for (const ws of [wsA, wsB]) {
     mkdirSync(ws.root, { recursive: true });
     writeFileSync(
@@ -134,6 +134,9 @@ test("subscriptions are registered synchronously in server/rpc.ts and refuse cal
 
   assert.ok(handlers.has(rpc.watchRuns.name), "watchRuns must be registered synchronously");
   assert.ok(handlers.has(rpc.watchRun.name), "watchRun must be registered synchronously");
+  assert.ok(handlers.has(rpc.watchStatus.name), "watchStatus must be registered synchronously");
+  assert.equal(handlers.has("zeonest.build-workbench.list"), false, "legacy unary list RPC must be removed");
+  assert.equal(handlers.has("zeonest.build-workbench.detail"), false, "legacy unary detail RPC must be removed");
 
   const watchRunsHandler = handlers.get(rpc.watchRuns.name)! as (
     input: { workspaceId: string },
@@ -143,13 +146,17 @@ test("subscriptions are registered synchronously in server/rpc.ts and refuse cal
     input: { workspaceId: string; id: string },
     ctx: PluginSubscriptionContext<RunEvent>,
   ) => Promise<void>;
+  const watchStatusHandler = handlers.get(rpc.watchStatus.name)! as (
+    input: Record<string, never>,
+    ctx: PluginSubscriptionContext<rpc.StatusEvent>,
+  ) => Promise<void>;
 
-  const paseo = makePaseo({ [wsA.id]: wsA.root });
+  const paseo = makePaseo({ [wsA.workspaceId]: wsA.root });
   const disabledController = new AbortController();
   await assert.rejects(
     () =>
       watchRunsHandler(
-        { workspaceId: wsA.id },
+        { workspaceId: wsA.workspaceId },
         { paseo, signal: disabledController.signal, push: async () => {} },
       ),
     /未启用或已停止/u,
@@ -157,7 +164,15 @@ test("subscriptions are registered synchronously in server/rpc.ts and refuse cal
   await assert.rejects(
     () =>
       watchRunHandler(
-        { workspaceId: wsA.id, id: "00000000-0000-4000-8000-000000000001" },
+        { workspaceId: wsA.workspaceId, id: "00000000-0000-4000-8000-000000000001" },
+        { paseo, signal: disabledController.signal, push: async () => {} },
+      ),
+    /未启用或已停止/u,
+  );
+  await assert.rejects(
+    () =>
+      watchStatusHandler(
+        {},
         { paseo, signal: disabledController.signal, push: async () => {} },
       ),
     /未启用或已停止/u,
@@ -178,7 +193,7 @@ test("subscriptions are registered synchronously in server/rpc.ts and refuse cal
   const events: RunsEvent[] = [];
   const controller = new AbortController();
   const activePromise = watchRunsHandler(
-    { workspaceId: wsA.id },
+    { workspaceId: wsA.workspaceId },
     {
       paseo,
       signal: controller.signal,
@@ -196,7 +211,7 @@ test("subscriptions are registered synchronously in server/rpc.ts and refuse cal
   await assert.rejects(
     () =>
       watchRunsHandler(
-        { workspaceId: wsA.id },
+        { workspaceId: wsA.workspaceId },
         { paseo, signal: new AbortController().signal, push: async () => {} },
       ),
     /已停止/u,
@@ -221,7 +236,7 @@ test("watchRuns and watchRun stream snapshots, batched incremental logs, artifac
     await cleanupServer();
   });
 
-  const paseo = makePaseo({ [wsA.id]: wsA.root, [wsB.id]: wsB.root });
+  const paseo = makePaseo({ [wsA.workspaceId]: wsA.root, [wsB.workspaceId]: wsB.root });
   const toolsHandler = handlers.get(rpc.tools.name)! as (input: unknown, ctx: PluginHandlerContext) => Promise<{ candidates: Array<{ id: string }> }>;
   const verifyHandler = handlers.get(rpc.verify.name)! as (input: unknown, ctx: PluginHandlerContext) => Promise<unknown>;
   const previewHandler = handlers.get(rpc.preview.name)! as (input: unknown, ctx: PluginHandlerContext) => Promise<{ kind: string; fingerprint?: string }>;
@@ -239,7 +254,7 @@ test("watchRuns and watchRun stream snapshots, batched incremental logs, artifac
   const runsEvents: RunsEvent[] = [];
   const runsAbort = new AbortController();
   const runsSub = watchRunsHandler(
-    { workspaceId: wsA.id },
+    { workspaceId: wsA.workspaceId },
     {
       paseo,
       signal: runsAbort.signal,
@@ -252,12 +267,12 @@ test("watchRuns and watchRun stream snapshots, batched incremental logs, artifac
   assert.deepEqual(runsEvents[0]?.runs, []);
 
   const target = { adapter: "npm" as const, project: ".", name: "stream" };
-  const toolList = await toolsHandler({ workspaceId: wsA.id, target }, { paseo });
+  const toolList = await toolsHandler({ workspaceId: wsA.workspaceId, target }, { paseo });
   const cfg: Configuration = { target, tool: toolList.candidates[0]!.id, options: [], artifacts: ["out.txt"] };
-  await verifyHandler({ workspaceId: wsA.id, configuration: cfg }, { paseo });
-  const preview = await previewHandler({ workspaceId: wsA.id, configuration: cfg }, { paseo });
+  await verifyHandler({ workspaceId: wsA.workspaceId, configuration: cfg }, { paseo });
+  const preview = await previewHandler({ workspaceId: wsA.workspaceId, configuration: cfg }, { paseo });
   assert.equal(preview.kind, "ready");
-  const started = await startHandler({ workspaceId: wsA.id, configuration: cfg, fingerprint: preview.fingerprint }, { paseo });
+  const started = await startHandler({ workspaceId: wsA.workspaceId, configuration: cfg, fingerprint: preview.fingerprint }, { paseo });
   assert.equal(started.kind, "started");
   const run = started.run!;
 
@@ -265,7 +280,7 @@ test("watchRuns and watchRun stream snapshots, batched incremental logs, artifac
   await assert.rejects(
     () =>
       watchRunHandler(
-        { workspaceId: wsB.id, id: run.id },
+        { workspaceId: wsB.workspaceId, id: run.id },
         { paseo, signal: new AbortController().signal, push: async () => {} },
       ),
     /当前工作区没有这次运行记录/u,
@@ -275,7 +290,7 @@ test("watchRuns and watchRun stream snapshots, batched incremental logs, artifac
   const detailEvents: RunEvent[] = [];
   const detailAbort = new AbortController();
   await watchRunHandler(
-    { workspaceId: wsA.id, id: run.id },
+    { workspaceId: wsA.workspaceId, id: run.id },
     {
       paseo,
       signal: detailAbort.signal,
@@ -312,7 +327,7 @@ test("watchRuns and watchRun stream snapshots, batched incremental logs, artifac
   // Subscribing to an already-terminal run pushes one snapshot and closes immediately.
   const terminalEvents: RunEvent[] = [];
   await watchRunHandler(
-    { workspaceId: wsA.id, id: run.id },
+    { workspaceId: wsA.workspaceId, id: run.id },
     {
       paseo,
       signal: new AbortController().signal,
@@ -330,13 +345,13 @@ test("watchRuns and watchRun stream snapshots, batched incremental logs, artifac
 
   // Abort a live watchRun mid-flight and ensure it resolves cleanly without affecting the run.
   const hangCfg: Configuration = { ...cfg, target: { ...target, name: "hang" } };
-  const hangPreview = await previewHandler({ workspaceId: wsA.id, configuration: hangCfg }, { paseo });
-  const hangStarted = await startHandler({ workspaceId: wsA.id, configuration: hangCfg, fingerprint: hangPreview.fingerprint }, { paseo });
+  const hangPreview = await previewHandler({ workspaceId: wsA.workspaceId, configuration: hangCfg }, { paseo });
+  const hangStarted = await startHandler({ workspaceId: wsA.workspaceId, configuration: hangCfg, fingerprint: hangPreview.fingerprint }, { paseo });
   const hangRun = hangStarted.run!;
   const hangAbort = new AbortController();
   const hangEvents: RunEvent[] = [];
   const hangSub = watchRunHandler(
-    { workspaceId: wsA.id, id: hangRun.id },
+    { workspaceId: wsA.workspaceId, id: hangRun.id },
     {
       paseo,
       signal: hangAbort.signal,
@@ -355,7 +370,7 @@ test("watchRuns and watchRun stream snapshots, batched incremental logs, artifac
   );
   hangAbort.abort();
   await hangSub;
-  await stopHandler({ workspaceId: wsA.id, id: hangRun.id }, { paseo });
+  await stopHandler({ workspaceId: wsA.workspaceId, id: hangRun.id }, { paseo });
   await until(
     () => runsEvents.at(-1)?.runs.find((r) => r.id === hangRun.id)?.status,
     (status) => status === "stopped",
@@ -401,11 +416,117 @@ test("Workbench cleans up internal subscribers on finish, unsubscribe, and close
 
   // Close must notify and clear remaining subscribers.
   let closedNotified = false;
+  let statusClosedNotified = false;
   w.subscribeRuns(wsA, () => {}, () => { closedNotified = true; });
+  w.subscribeStatus(() => {}, () => { statusClosedNotified = true; });
   assert.equal(w.subscriberCounts().runs, 1);
+  assert.equal(w.subscriberCounts().status, 1);
   await w.close();
   assert.equal(closedNotified, true);
-  assert.deepEqual(w.subscriberCounts(), { runs: 0, run: 0 });
+  assert.equal(statusClosedNotified, true);
+  assert.deepEqual(w.subscriberCounts(), { runs: 0, run: 0, status: 0 });
+});
+
+test("watchStatus streams host-wide build status transitions across directory and workspace scopes", { skip: process.platform === "win32", timeout: 15_000 }, async (t) => {
+  const { wsA, env } = fixture(t);
+  const { server, handlers } = makeServerRegistry();
+  const cleanupRpc = contributeRpc(server);
+  const originalEnv = process.env;
+  process.env = { ...env };
+  const cleanupServer = (() => {
+    try {
+      return contribute(server);
+    } finally {
+      process.env = originalEnv;
+    }
+  })();
+  t.after(async () => {
+    cleanupRpc();
+    await cleanupServer();
+  });
+
+  const paseo = {
+    projects: { async list() { return { projects: [] }; } },
+    workspaces: {
+      ref: (id: string) => ({
+        refresh: async () => (id === wsA.workspaceId ? { id, workspaceDirectory: wsA.root } : undefined),
+      }),
+      async list() {
+        return {
+          entries: [{
+            id: wsA.workspaceId,
+            projectId: "p1",
+            projectDisplayName: "App A",
+            projectRootPath: wsA.root,
+            workspaceDirectory: wsA.root,
+            projectKind: "git",
+            name: "main",
+          }],
+          pageInfo: { hasMore: false },
+        };
+      },
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+
+  const watchStatusHandler = handlers.get(rpc.watchStatus.name)! as (
+    input: Record<string, never>,
+    ctx: PluginSubscriptionContext<rpc.StatusEvent>,
+  ) => Promise<void>;
+  const toolsHandler = handlers.get(rpc.tools.name)! as (input: unknown, ctx: unknown) => Promise<{ candidates: rpc.Candidate[] }>;
+  const verifyHandler = handlers.get(rpc.verify.name)! as (input: unknown, ctx: unknown) => Promise<unknown>;
+  const previewHandler = handlers.get(rpc.preview.name)! as (input: unknown, ctx: unknown) => Promise<{ kind: "ready"; fingerprint: string }>;
+  const startHandler = handlers.get(rpc.start.name)! as (input: unknown, ctx: unknown) => Promise<{ kind: "started"; run: rpc.Run }>;
+  const stopHandler = handlers.get(rpc.stop.name)! as (input: unknown, ctx: unknown) => Promise<rpc.Run>;
+
+  const statusEvents: rpc.StatusEvent[] = [];
+  const statusCtrl = new AbortController();
+  const statusPromise = watchStatusHandler(
+    {},
+    {
+      paseo,
+      signal: statusCtrl.signal,
+      push: async (event) => {
+        statusEvents.push(rpc.statusEvent.parse(event));
+      },
+    },
+  );
+  await until(() => statusEvents.length, (n) => n >= 1);
+  assert.deepEqual(statusEvents[0], { kind: "snapshot", scopes: [] });
+
+  // Start a hang build via directory scope (same physical directory as wsA) -> status stream should include wsA workspaceId alias!
+  const target = { adapter: "npm" as const, project: ".", name: "hang" };
+  const toolList = await toolsHandler({ directory: wsA.root, target }, { paseo });
+  const cfg: Configuration = { target, tool: toolList.candidates[0]!.id, options: [], artifacts: [] };
+  await verifyHandler({ directory: wsA.root, configuration: cfg }, { paseo });
+  const prev = await previewHandler({ directory: wsA.root, configuration: cfg }, { paseo });
+  const started = await startHandler({ directory: wsA.root, configuration: cfg, fingerprint: prev.fingerprint }, { paseo });
+
+  await until(
+    () => statusEvents.at(-1)?.scopes.find((s) => s.root === wsA.root && s.runningCount === 1),
+    Boolean,
+  );
+  const runningScope = statusEvents.at(-1)!.scopes.find((s) => s.root === wsA.root)!;
+  assert.ok(runningScope.workspaceIds.includes(wsA.workspaceId), "directory build must expose matching workspaceId alias");
+  assert.equal(runningScope.latest?.directory, wsA.root);
+
+  // Stop the build -> transitions cleanly to stopped with 0 active counts
+  await stopHandler({ directory: wsA.root, id: started.run.id }, { paseo });
+  await until(
+    () => statusEvents.at(-1)?.scopes.find((s) => s.root === wsA.root && s.runningCount === 0 && s.latest?.status === "stopped"),
+    Boolean,
+  );
+
+  // Run a failing build via workspaceId -> transitions to failed
+  const failCfg: Configuration = { ...cfg, target: { ...target, name: "fail" } };
+  const failPrev = await previewHandler({ workspaceId: wsA.workspaceId, configuration: failCfg }, { paseo });
+  await startHandler({ workspaceId: wsA.workspaceId, configuration: failCfg, fingerprint: failPrev.fingerprint }, { paseo });
+  await until(
+    () => statusEvents.at(-1)?.scopes.find((s) => s.root === wsA.root && s.latest?.status === "failed"),
+    Boolean,
+  );
+
+  statusCtrl.abort();
+  await statusPromise;
 });
 
 test("terminal build notifications fire for success and failure with dedup keys, skip stopped runs, and tolerate send failures", { skip: process.platform === "win32", timeout: 15_000 }, async (t) => {
@@ -430,11 +551,11 @@ test("terminal build notifications fire for success and failure with dedup keys,
   const fastDone = await until(() => w.detail(wsA, fastRun.id, 0).run, (r) => r.status === "success");
   assert.equal(sent.length, 1);
   assert.equal(sent[0]?.key, `build-workbench:${fastRun.id}:success`);
-  assert.deepEqual(sent[0]?.open, { type: "workspace", workspaceId: wsA.id });
-  assert.deepEqual(sent[0]?.data, { kind: rpc.NOTIFICATION_KIND, workspaceId: wsA.id, runId: fastRun.id });
+  assert.deepEqual(sent[0]?.open, { type: "workspace", workspaceId: wsA.workspaceId });
+  assert.deepEqual(sent[0]?.data, { kind: rpc.NOTIFICATION_KIND, workspaceId: wsA.workspaceId, runId: fastRun.id });
   assert.match(sent[0]!.title, /构建成功：fast/u);
   assert.match(sent[0]!.body, /#1/u);
-  assert.deepEqual(sent[0], buildRunNotification(wsA.id, fastDone));
+  assert.deepEqual(sent[0], buildRunNotification(wsA.workspaceId, fastDone));
 
   // 2) Failed notification with async rejection must not affect run state
   mode = "reject";
