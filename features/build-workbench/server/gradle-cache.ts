@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { PROBE_TARGET_LIMIT } from "../shared/contracts";
@@ -26,7 +26,7 @@ const documentV3 = z.object({
 
 type CacheEntry = z.infer<typeof entrySchema>;
 
-export type GradleScope = { directory: string; stamp: string; owner: string };
+export type GradleScope = { directory: string; stamp: string; owner: string; legacyOwners?: readonly string[] };
 export type NativeResult = {
   context: string;
   tool: string;
@@ -52,14 +52,57 @@ export type NativeResult = {
  * clean/verified deterministic builds and never leak raw -P/-D options.
  */
 export class GradleCache {
+  readonly #migrated = new Set<string>();
+
   constructor(private readonly directory: string) {}
 
   #sharedFile(project: string) {
     return join(this.directory, `shared-${digest(project)}.json`);
   }
 
+  #ownerFileFor(owner: string, directory: string) {
+    return join(this.directory, `ws-${digest(JSON.stringify([owner, directory]))}.json`);
+  }
+
   #ownerFile(scope: GradleScope) {
-    return join(this.directory, `ws-${digest(JSON.stringify([scope.owner, scope.directory]))}.json`);
+    return this.#ownerFileFor(scope.owner, scope.directory);
+  }
+
+  #ensureMigrated(scope: GradleScope) {
+    if (!scope.legacyOwners?.length) return;
+    const targetFile = this.#ownerFile(scope);
+    let current: CacheEntry[] | undefined;
+    let changed = false;
+    const toRemove: string[] = [];
+
+    for (const legacyOwner of scope.legacyOwners) {
+      if (!legacyOwner || legacyOwner === scope.owner) continue;
+      const migrationKey = `${scope.owner}\0${scope.directory}\0${legacyOwner}`;
+      if (this.#migrated.has(migrationKey)) continue;
+      this.#migrated.add(migrationKey);
+      const legacyFile = this.#ownerFileFor(legacyOwner, scope.directory);
+      if (legacyFile === targetFile || !existsSync(legacyFile)) continue;
+      const legacyEntries = this.#readFile(legacyFile);
+      if (!legacyEntries.length) continue;
+      current ??= this.#readFile(targetFile);
+      const seen = new Set(current.map((e) => JSON.stringify([e.stamp, e.context, e.filter ?? ""])));
+      for (const entry of legacyEntries) {
+        const key = JSON.stringify([entry.stamp, entry.context, entry.filter ?? ""]);
+        if (!seen.has(key)) {
+          seen.add(key);
+          current.push(entry);
+          changed = true;
+        }
+      }
+      toRemove.push(legacyFile);
+    }
+
+    if (changed && current) {
+      this.#writeFile(targetFile, current);
+    }
+    for (const file of toRemove) {
+      try { rmSync(file, { force: true }); } catch { /* Best effort */ }
+    }
   }
 
   #readFile(file: string): CacheEntry[] {
@@ -89,6 +132,7 @@ export class GradleCache {
   }
 
   read(scope: GradleScope, tools: ReadonlySet<string>): NativeResult[] {
+    this.#ensureMigrated(scope);
     const out: NativeResult[] = [];
     const seen = new Set<string>();
     const add = (entry: CacheEntry, stale: boolean) => {
@@ -140,6 +184,7 @@ export class GradleCache {
     ];
 
     // Always persist to the workspace-owned cache so complex Gradle/Android projects survive restarts & multiple builds!
+    this.#ensureMigrated(scope);
     const ownerFile = this.#ownerFile(scope);
     this.#writeFile(ownerFile, merge(this.#readFile(ownerFile)));
 

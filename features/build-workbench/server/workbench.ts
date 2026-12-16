@@ -1,16 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
 import type { PluginNotifications, PluginNotificationSendInput } from "@getpaseo/plugin/server";
 import { adapter, artifact, live, log, NOTIFICATION_KIND, retryable, run, saved, target, targetId, terminal, WORKSPACE_TARGET_LIMIT } from "../shared/contracts";
-import type { ActionKind, AndroidModule, Artifact, ArtifactKind, Command, Configuration, Log, Run, Saved, TargetKey } from "../shared/contracts";
+import type { ActionKind, AndroidModule, Artifact, ArtifactKind, Command, Configuration, Log, Run, Saved, ScopeStatusEntry, ScopeStatusLatest, TargetKey } from "../shared/contracts";
 import { changes, observe } from "./artifacts";
 import { ArtifactStore, type ArtifactRecordInput } from "./artifact-store";
 import { discoverAndroidBuildOutputs, mergeSyncedVariants } from "./android";
 import { androidInstallInvocations, detectAndroidSdk, launchAndroidEmulator, listAndroidDevices, stopAndroidApp } from "./android-sdk";
 import { finishCmake, prepareCmake } from "./cmake";
 import { GradleCache, type GradleScope, type NativeResult } from "./gradle-cache";
+import { XcodeCache, type XcodeScope } from "./xcode-cache";
 import { gradleProbe, gradleTaskPriority, nativeTarget, parseXcodeProbe } from "./native-projects";
 import { digest, inside, missing, readBounded, resolveWithin, workspaceRoot } from "./paths";
 import { DirectoryStore } from "./directory-store";
@@ -31,12 +32,18 @@ const DEFAULT_BATCH_MS = 35;
 const BATCH_ROWS = 32;
 const BATCH_CHARS = 16 * 1024;
 
+const runOriginSchema = z.object({
+  workspaceId: z.string().min(1).max(256).optional(),
+  directory: z.string().min(1).max(2048).optional(),
+});
+
 const entrySchema = z.object({
   run,
   rows: z.array(log),
   cursor: z.number(),
   artifacts: z.array(artifact),
   artifactsLimited: z.boolean(),
+  origin: runOriginSchema.optional(),
   probeStamp: z.string().optional(),
   probeRoot: z.string().optional(),
   probeContext: z.string().optional(),
@@ -44,7 +51,6 @@ const entrySchema = z.object({
   probeFilter: z.string().optional(),
   probeOptions: z.array(z.string()).optional(),
   probeSession: z.string().optional(),
-  consumed: z.boolean().optional(),
 });
 const document = z.object({
   sequence: z.number(),
@@ -59,7 +65,8 @@ const checksDocument = z.object({
 
 type State = z.infer<typeof document>;
 type Entry = z.infer<typeof entrySchema>;
-export type Workspace = { id: string; root: string; workspaceId?: string; directory?: string };
+export type RunOrigin = z.infer<typeof runOriginSchema>;
+export type Workspace = { id: string; root: string; workspaceId?: string; directory?: string; legacyIds?: readonly string[] };
 export type WorkbenchOptions = { notifications?: PluginNotifications; batchMs?: number };
 export type RunDetailSnapshot = { run: Run; rows: Log[]; cursor: number; truncated: boolean; artifacts: Artifact[]; artifactsLimited: boolean };
 export type RunUpdate =
@@ -67,8 +74,22 @@ export type RunUpdate =
   | { kind: "state"; run: Run; artifacts: Artifact[]; artifactsLimited: boolean };
 type RunsSubscriber = { onChange: (runs: Run[]) => void; onClose?: () => void };
 type RunSubscriber = { lastCursor: number; onUpdate: (event: RunUpdate) => void; onClose?: () => void };
+type StatusSubscriber = { onChange: (scopes: ScopeStatusEntry[]) => void; onClose?: () => void };
 type RunChannel = { workspaceId: string; entry: Entry; subscribers: Set<RunSubscriber>; timer?: ReturnType<typeof setTimeout>; pendingRows: number; pendingChars: number };
 const runKey = (workspaceId: string, id: string) => JSON.stringify([workspaceId, id]);
+
+function runDisplayTargetName(item: Run): string {
+  if (item.configuration.android && item.configuration.tool !== "adb") {
+    return `${item.configuration.android.module} (${item.configuration.android.variant})`;
+  }
+  return item.configuration.target.name;
+}
+
+function originFromWorkspace(w: Workspace): RunOrigin | undefined {
+  if (w.directory) return { directory: w.directory };
+  if (w.workspaceId) return { workspaceId: w.workspaceId };
+  return undefined;
+}
 
 function formatDuration(ms: number) {
   if (ms < 1000) return `${ms}ms`;
@@ -90,7 +111,7 @@ function actionVerb(item: Run): string {
   }
 }
 
-export function buildRunNotification(target: string | Workspace, item: Run): PluginNotificationSendInput {
+export function buildRunNotification(target: string | Workspace, item: Run, origin?: RunOrigin): PluginNotificationSendInput {
   const verb = actionVerb(item);
   const outcome = item.status === "success" ? "成功" : "失败";
   const project = item.configuration.target.project === "." ? "根目录" : item.configuration.target.project;
@@ -104,8 +125,9 @@ export function buildRunNotification(target: string | Workspace, item: Run): Plu
     .filter(Boolean)
     .join(" · ");
   const body = summary.length > 240 ? `${summary.slice(0, 237)}...` : summary;
-  const workspaceId = typeof target === "string" ? target : target.workspaceId ?? (!target.directory ? target.id : undefined);
-  const directory = typeof target === "string" ? undefined : target.directory;
+  // Never fall back to target.id (which is now canonical realpath) as a workspaceId.
+  const directory = typeof target === "string" ? undefined : origin?.directory ?? target.directory;
+  const workspaceId = typeof target === "string" ? target : directory ? undefined : origin?.workspaceId ?? target.workspaceId;
   return {
     title: `${verb}${outcome}：${androidLabel}`,
     body,
@@ -131,6 +153,7 @@ type NativeProbe = {
   filter?: string;
   options: string[];
   gradleScope?: GradleScope;
+  xcodeScope?: XcodeScope;
 };
 type AndroidBuildPlan = {
   module: AndroidModule;
@@ -227,10 +250,15 @@ export class Workbench {
   readonly #probes = new Set<OwnedProcess>();
   readonly #jobs: Job[] = [];
   readonly #states = new Map<string, State>();
+  readonly #migratedStates = new Set<string>();
   readonly #androidProjectDirs = new Map<string, { root: string; dir: string }>();
   readonly #runsSubscribers = new Map<string, Set<RunsSubscriber>>();
   readonly #runChannels = new Map<string, RunChannel>();
+  readonly #statusSubscribers = new Set<StatusSubscriber>();
+  readonly #statusByRoot = new Map<string, ScopeStatusEntry>();
+  readonly #workspaceAliases = new Map<string, Set<string>>();
   readonly #gradle: GradleCache;
+  readonly #xcode: XcodeCache;
   readonly #artifacts: ArtifactStore;
   readonly #directories: DirectoryStore;
   readonly #notifications?: PluginNotifications;
@@ -241,6 +269,7 @@ export class Workbench {
 
   constructor(private readonly data: string, private readonly environment: NodeJS.ProcessEnv = process.env, options?: WorkbenchOptions) {
     this.#gradle = new GradleCache(join(data, "gradle-tasks"));
+    this.#xcode = new XcodeCache(join(data, "xcode-schemes"));
     this.#artifacts = new ArtifactStore(join(data, "artifacts"));
     this.#directories = new DirectoryStore(data);
     this.#notifications = options?.notifications;
@@ -250,6 +279,22 @@ export class Workbench {
 
   get directories(): DirectoryStore {
     return this.#directories;
+  }
+
+  registerWorkspaceAlias(workspaceId: string, root: string, emit = true) {
+    if (!workspaceId || !root) return;
+    let aliases = this.#workspaceAliases.get(root);
+    if (!aliases) {
+      aliases = new Set();
+      this.#workspaceAliases.set(root, aliases);
+    }
+    if (aliases.has(workspaceId)) return;
+    aliases.add(workspaceId);
+    const existing = this.#statusByRoot.get(root);
+    if (existing) {
+      this.#statusByRoot.set(root, { ...existing, workspaceIds: [...aliases] });
+      if (emit) this.#emitStatus();
+    }
   }
 
   accept = () => { if (!this.#active) throw new Error("构建工作台未启用或已停止"); };
@@ -274,20 +319,88 @@ export class Workbench {
   }
 
   #file(id: string) { return join(this.data, digest(id) + ".json"); }
-  #state(id: string) {
+  #readStateFile(file: string): State {
+    const raw = readBounded(file, 24 * 1024 * 1024);
+    const parsed = document.parse(JSON.parse(raw));
+    for (const { run } of parsed.history) {
+      if (live(run.status)) Object.assign(run, { status: "interrupted", result: "工作台已重启，之前的进程状态未知", endedAt: Date.now() });
+    }
+    return parsed;
+  }
+
+  #mergeLegacyStates(id: string, state: State, legacyIds?: readonly string[]) {
+    if (!legacyIds?.length) return;
+    const targetFile = this.#file(id);
+    const cleanupFiles: string[] = [];
+    let merged = false;
+
+    for (const legacyId of legacyIds) {
+      if (!legacyId || legacyId === id) continue;
+      const migrationKey = `${id}\0${legacyId}`;
+      if (this.#migratedStates.has(migrationKey)) continue;
+      const legacyFile = this.#file(legacyId);
+      if (legacyFile === targetFile || !existsSync(legacyFile)) {
+        this.#migratedStates.add(migrationKey);
+        continue;
+      }
+      let legacy: State;
+      try {
+        legacy = this.#readStateFile(legacyFile);
+      } catch (error) {
+        throw new Error("无法读取构建工作台的工作区记录", { cause: error });
+      }
+      this.#migratedStates.add(migrationKey);
+
+      state.sequence = Math.max(state.sequence, legacy.sequence);
+      const seenNames = new Set(state.configurations.map((c) => c.name));
+      for (const preset of legacy.configurations) {
+        if (!seenNames.has(preset.name) && state.configurations.length < 24) {
+          seenNames.add(preset.name);
+          state.configurations.push(preset);
+        }
+      }
+      for (const [key, value] of Object.entries(legacy.tools)) {
+        const adapterKey = key as keyof State["tools"];
+        if (value && !state.tools[adapterKey]) state.tools[adapterKey] = value;
+      }
+      const seenRuns = new Set(state.history.map((item) => item.run.id));
+      for (const entry of legacy.history) {
+        if (!seenRuns.has(entry.run.id)) {
+          seenRuns.add(entry.run.id);
+          state.history.push(entry);
+        }
+      }
+      state.history.sort((a, b) => (b.run.createdAt - a.run.createdAt) || (b.run.sequence - a.run.sequence));
+      if (state.history.length > HISTORY) {
+        state.history = state.history.slice(0, HISTORY);
+      }
+      cleanupFiles.push(legacyFile);
+      merged = true;
+    }
+
+    if (merged) {
+      this.#persistState(id, state);
+      for (const file of cleanupFiles) {
+        try { rmSync(file, { force: true }); } catch { /* Best effort */ }
+      }
+    }
+  }
+
+  #state(w: Workspace) {
+    const id = w.id;
     const current = this.#states.get(id);
-    if (current) return current;
+    if (current) {
+      this.#mergeLegacyStates(id, current, w.legacyIds);
+      return current;
+    }
     let state: State;
     try {
-      const raw = readBounded(this.#file(id), 24 * 1024 * 1024);
-      state = document.parse(JSON.parse(raw));
+      state = this.#readStateFile(this.#file(id));
     } catch (error) {
       if (!missing(error)) throw new Error("无法读取构建工作台的工作区记录", { cause: error });
       state = { sequence: 0, configurations: [], tools: {}, history: [] };
     }
-    for (const { run } of state.history) {
-      if (live(run.status)) Object.assign(run, { status: "interrupted", result: "工作台已重启，之前的进程状态未知", endedAt: Date.now() });
-    }
+    this.#mergeLegacyStates(id, state, w.legacyIds);
     if (this.#states.size >= 16) {
       for (const key of this.#states.keys()) {
         if (!this.#jobs.some((job) => job.workspace.id === key)) { this.#states.delete(key); break; }
@@ -297,17 +410,21 @@ export class Workbench {
     return state;
   }
 
-  #persist(id: string) {
+  #persistState(id: string, state: State) {
     mkdirSync(this.data, { recursive: true, mode: 0o700 });
     const file = this.#file(id);
     const temp = `${file}.${randomUUID()}.tmp`;
-    writeFileSync(temp, JSON.stringify(this.#state(id)), { flag: "wx", mode: 0o600 });
+    writeFileSync(temp, JSON.stringify(state), { flag: "wx", mode: 0o600 });
     try { renameSync(temp, file); }
     finally { rmSync(temp, { force: true }); }
   }
 
+  #persist(w: Workspace) {
+    this.#persistState(w.id, this.#state(w));
+  }
+
   #checkpoint(job: Job) {
-    try { this.#persist(job.workspace.id); }
+    try { this.#persist(job.workspace); }
     catch { job.entry.run.result = [job.entry.run.result, "无法保存本次运行记录"].filter(Boolean).join("；"); }
   }
 
@@ -315,31 +432,47 @@ export class Workbench {
     const scoped = resolveWithin(w.root, t.cwd);
     const directory = workspaceRoot(scoped);
     if (directory !== scoped) throw new Error("Gradle 项目目录已变化，请刷新");
-    return { directory, stamp: t.stamp, owner: JSON.stringify([w.id, w.root]) };
+    const legacyOwners = w.legacyIds?.filter((lid) => lid !== w.id).map((lid) => JSON.stringify([lid, w.root]));
+    return { directory, stamp: t.stamp, owner: JSON.stringify([w.id, w.root]), legacyOwners };
+  }
+
+  #xcodeScope(w: Workspace, t: ProjectTarget): XcodeScope {
+    const legacyOwners = w.legacyIds?.filter((lid) => lid !== w.id).map((lid) => JSON.stringify([lid, w.root]));
+    return {
+      owner: JSON.stringify([w.id, w.root]),
+      project: t.project,
+      stamp: t.stamp,
+      volatile: t.xcode?.volatile,
+      legacyOwners,
+    };
   }
 
   #nativeResults(w: Workspace, t: ProjectTarget): NativeResult[] {
     const validTool = new Set(toolchains(t, this.environment, new Map(), w.root).map((tool) => tool.signature));
     if (t.gradle) {
       const scope = this.#gradleScope(w, t);
-      const history = this.#state(w.id).history;
+      const history = this.#state(w).history;
       return this.#gradle.read(scope, validTool).map((result) => {
         const own = history.find((entry) => entry.run.status === "success" && entry.probeRoot === scope.directory &&
           entry.probeContext === result.context && entry.probeFilter === result.filter);
         return { ...result, options: own?.probeOptions };
       });
     }
+    const xcodeScope = this.#xcodeScope(w, t);
+    const cached = this.#xcode.read(xcodeScope, validTool, this.#session);
+    if (cached.length) return cached;
+    // Backward compatibility: surface legacy Xcode probes stored in state history prior to independent XcodeCache.
     const key = targetId({ ...t, name: "list schemes" });
     const scopes = new Set<string>();
     const results: NativeResult[] = [];
-    for (const entry of this.#state(w.id).history) {
+    for (const entry of this.#state(w).history) {
       const context = entry.probeContext;
       if (entry.probeStamp !== t.stamp || entry.probeRoot !== w.root || !context || !entry.probeTool || !validTool.has(entry.probeTool) ||
           entry.run.status !== "success" || targetId(entry.run.configuration.target) !== key) continue;
       const scope = JSON.stringify([context, entry.probeFilter]);
       if (scopes.has(scope)) continue;
       scopes.add(scope);
-      if (t.xcode?.volatile && (entry.consumed || entry.probeSession !== this.#session)) continue;
+      if (t.xcode?.volatile && entry.probeSession !== this.#session) continue;
       results.push({ context, tool: entry.probeTool, filter: entry.probeFilter, options: entry.probeOptions, names: entry.run.confirmedTargets ?? [], limited: entry.run.confirmedTargetsLimited });
     }
     return results;
@@ -449,13 +582,34 @@ export class Workbench {
     return {
       targets: targets.map((t) => target.parse({ ...t, confirmed: t.confirmed ?? !!t.cmake?.tool })),
       notices,
-      configurations: this.#state(w.id).configurations,
+      configurations: this.#state(w).configurations,
     };
   }
 
   #cache(w: Workspace, t: TargetKey) {
     const prefix = JSON.stringify([w.id, w.root, t.adapter, t.project]) + ":";
-    return new Map([...this.#checks].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => [key.slice(prefix.length), value]));
+    const result = new Map<string, Checks extends Map<string, infer V> ? V : never>();
+    for (const [key, value] of this.#checks) {
+      if (key.startsWith(prefix)) result.set(key.slice(prefix.length), value);
+    }
+    if (w.legacyIds?.length) {
+      let migrated = false;
+      for (const legacyId of w.legacyIds) {
+        if (!legacyId || legacyId === w.id) continue;
+        const legacyPrefix = JSON.stringify([legacyId, w.root, t.adapter, t.project]) + ":";
+        for (const [key, value] of [...this.#checks]) {
+          if (!key.startsWith(legacyPrefix)) continue;
+          const sig = key.slice(legacyPrefix.length);
+          if (!result.has(sig)) {
+            result.set(sig, value);
+            this.#checks.set(prefix + sig, value);
+            migrated = true;
+          }
+        }
+      }
+      if (migrated) this.#persistChecks();
+    }
+    return result;
   }
 
   tools(w: Workspace, k: TargetKey) {
@@ -466,7 +620,7 @@ export class Workbench {
         p.context === nativeContext(signature, p.options));
       return match ? { ...candidate, probeOptions: match.options } : candidate;
     });
-    const state = this.#state(w.id);
+    const state = this.#state(w);
     const mirrored = t.adapter === "android" && state.tools.gradle && candidates.some((c) => c.id === state.tools.gradle)
       ? state.tools.gradle
       : undefined;
@@ -484,13 +638,13 @@ export class Workbench {
     const t = this.#lookup(w, key);
     const candidates = toolchains(t, this.environment, this.#cache(w, t), w.root).map(({ candidate }) => candidate);
     if (!candidates.some((tool) => tool.id === id)) throw new Error("所选工具不在工作区候选列表中");
-    const state = this.#state(w.id);
+    const state = this.#state(w);
     state.tools[key.adapter] = id;
     if (t.gradle?.androidProject && (key.adapter === "android" || key.adapter === "gradle")) {
       state.tools.android = id;
       state.tools.gradle = id;
     }
-    this.#persist(w.id);
+    this.#persist(w);
     return { selected: id };
   }
 
@@ -608,6 +762,7 @@ export class Workbench {
           filter: build.taskFilter,
           options: build.nativeOptions ?? [],
           gradleScope: (t.adapter === "gradle" || t.adapter === "android") ? this.#gradleScope(w, t) : undefined,
+          xcodeScope: t.adapter === "xcode" ? this.#xcodeScope(w, t) : undefined,
         }
       : undefined;
     const androidBuild: AndroidBuildPlan | undefined = build.androidRun
@@ -643,18 +798,18 @@ export class Workbench {
 
   save(w: Workspace, c: Saved) {
     this.#plan(w, c);
-    const state = this.#state(w.id);
+    const state = this.#state(w);
     const configurations = [c, ...state.configurations.filter((old) => old.name !== c.name)];
     if (configurations.length > 24) throw new Error("配置达到上限，请先删除不再使用的配置");
     state.configurations = configurations;
-    this.#persist(w.id);
+    this.#persist(w);
     return configurations;
   }
 
   remove(w: Workspace, name: string) {
-    const state = this.#state(w.id);
+    const state = this.#state(w);
     state.configurations = state.configurations.filter((c) => c.name !== name);
-    this.#persist(w.id);
+    this.#persist(w);
     return state.configurations;
   }
 
@@ -684,29 +839,29 @@ export class Workbench {
   // --- Persistent artifact library ---
   artifactsList(w: Workspace) {
     this.accept();
-    return this.#artifacts.list(w.id, w.root);
+    return this.#artifacts.list(w.id, w.root, w.legacyIds);
   }
 
   artifactUpdate(w: Workspace, id: string, patch: { pinned?: boolean; note?: string }) {
     this.accept();
-    return this.#artifacts.update(w.id, w.root, id, patch);
+    return this.#artifacts.update(w.id, w.root, id, patch, w.legacyIds);
   }
 
   artifactDelete(w: Workspace, id: string) {
     this.accept();
-    return this.#artifacts.remove(w.id, w.root, id);
+    return this.#artifacts.remove(w.id, w.root, id, w.legacyIds);
   }
 
   artifactReveal(w: Workspace, id: string) {
     this.accept();
-    return this.#artifacts.reveal(w.id, w.root, id);
+    return this.#artifacts.reveal(w.id, w.root, id, w.legacyIds);
   }
 
   artifactInstall(w: Workspace, artifactId: string, deviceSerial: string, launchApp = true) {
     this.accept();
     if (this.#jobs.length >= MAX_ACTIVE) throw new Error("排队与运行任务已达到宿主上限");
     if (process.platform === "win32") throw new Error("当前仅支持可管理 POSIX 进程组的宿主");
-    const { item, absolutePath } = this.#artifacts.resolveItem(w.id, w.root, artifactId);
+    const { item, absolutePath } = this.#artifacts.resolveItem(w.id, w.root, artifactId, w.legacyIds);
     if (item.kind !== "apk") throw new Error("仅 APK 产物支持直接安装到 Android 设备");
     const sdk = detectAndroidSdk(this.environment, w.root, item.project);
     if (!sdk?.adbPath) throw new Error("未检测到 adb 可执行文件，无法安装 APK");
@@ -760,7 +915,8 @@ export class Workbench {
       locks: [join(this.data, "adb-lock", deviceSerial)],
     };
 
-    const state = this.#state(w.id);
+    const state = this.#state(w);
+    const origin = originFromWorkspace(w);
     const entry: Entry = {
       run: {
         id: randomUUID(),
@@ -777,6 +933,7 @@ export class Workbench {
       cursor: 0,
       artifacts: [{ path: item.sourcePath, state: "existing", origin: "native" }],
       artifactsLimited: false,
+      origin,
     };
     const old = state.history;
     state.history = [entry, ...old];
@@ -785,18 +942,21 @@ export class Workbench {
       if (index < 0) break;
       state.history.splice(index, 1);
     }
-    try { this.#persist(w.id); }
+    try { this.#persist(w); }
     catch (e) { state.history = old; throw e; }
 
     this.#jobs.push({ workspace: w, plan, entry, androidInstalled: true });
     this.#pump();
-    if (entry.run.status === "queued") this.#emitRuns(w.id);
+    if (entry.run.status === "queued") {
+      this.#emitRuns(w.id);
+      this.#refreshScopeStatus(w, entry.run, entry.origin);
+    }
     return { kind: "started" as const, run: { ...entry.run } };
   }
 
-  list(w: Workspace) { return this.#state(w.id).history.map((item) => ({ ...item.run })); }
+  list(w: Workspace) { return this.#state(w).history.map((item) => ({ ...item.run })); }
   #entry(w: Workspace, id: string) {
-    const entry = this.#state(w.id).history.find((item) => item.run.id === id);
+    const entry = this.#state(w).history.find((item) => item.run.id === id);
     if (!entry) throw new Error("当前工作区没有这次运行记录");
     return entry;
   }
@@ -876,7 +1036,88 @@ export class Workbench {
     for (const set of this.#runsSubscribers.values()) runs += set.size;
     let runCount = 0;
     for (const channel of this.#runChannels.values()) runCount += channel.subscribers.size;
-    return { runs, run: runCount };
+    return { runs, run: runCount, status: this.#statusSubscribers.size };
+  }
+
+  statusSnapshot(): ScopeStatusEntry[] {
+    const out: ScopeStatusEntry[] = [];
+    for (const [root, entry] of this.#statusByRoot) {
+      const aliases = this.#workspaceAliases.get(root);
+      out.push({
+        ...entry,
+        workspaceIds: aliases ? [...aliases] : [...entry.workspaceIds],
+        latest: entry.latest ? { ...entry.latest } : undefined,
+      });
+    }
+    return out;
+  }
+
+  subscribeStatus(onChange: (scopes: ScopeStatusEntry[]) => void, onClose?: () => void) {
+    this.accept();
+    const initial = this.statusSnapshot();
+    const subscriber: StatusSubscriber = { onChange, onClose };
+    this.#statusSubscribers.add(subscriber);
+    let active = true;
+    const unsubscribe = () => {
+      if (!active) return;
+      active = false;
+      this.#statusSubscribers.delete(subscriber);
+    };
+    return { initial, unsubscribe };
+  }
+
+  #emitStatus() {
+    if (!this.#statusSubscribers.size) return;
+    const snapshot = this.statusSnapshot();
+    for (const sub of [...this.#statusSubscribers]) {
+      try {
+        sub.onChange(snapshot.map((entry) => ({
+          ...entry,
+          workspaceIds: [...entry.workspaceIds],
+          latest: entry.latest ? { ...entry.latest } : undefined,
+        })));
+      } catch { /* Isolate subscriber callback errors from workbench state. */ }
+    }
+  }
+
+  #refreshScopeStatus(w: Workspace, latestRun?: Run, latestOrigin?: RunOrigin) {
+    if (w.workspaceId) this.registerWorkspaceAlias(w.workspaceId, w.root, false);
+    let runningCount = 0;
+    let queuedCount = 0;
+    let stoppingCount = 0;
+    for (const job of this.#jobs) {
+      if (job.workspace.root !== w.root) continue;
+      if (job.entry.run.status === "stopping") stoppingCount++;
+      else if (job.entry.run.status === "running") runningCount++;
+      else if (job.entry.run.status === "queued") queuedCount++;
+    }
+    const prev = this.#statusByRoot.get(w.root);
+    let latest: ScopeStatusLatest | undefined = prev?.latest;
+    if (latestRun) {
+      latest = {
+        id: latestRun.id,
+        sequence: latestRun.sequence,
+        status: latestRun.status,
+        action: latestRun.action,
+        operation: latestRun.operation,
+        targetName: runDisplayTargetName(latestRun),
+        createdAt: latestRun.createdAt,
+        startedAt: latestRun.startedAt,
+        endedAt: latestRun.endedAt,
+        workspaceId: latestOrigin?.workspaceId ?? w.workspaceId,
+        directory: latestOrigin?.directory ?? w.directory,
+      };
+    }
+    const aliases = this.#workspaceAliases.get(w.root);
+    this.#statusByRoot.set(w.root, {
+      root: w.root,
+      workspaceIds: aliases ? [...aliases] : w.workspaceId ? [w.workspaceId] : [],
+      runningCount,
+      queuedCount,
+      stoppingCount,
+      latest,
+    });
+    this.#emitStatus();
   }
 
   #emitRuns(workspaceId: string) {
@@ -960,15 +1201,19 @@ export class Workbench {
       channel.subscribers.clear();
     }
     this.#runChannels.clear();
+    for (const sub of this.#statusSubscribers) {
+      if (sub.onClose) callbacks.push(sub.onClose);
+    }
+    this.#statusSubscribers.clear();
     for (const callback of callbacks) {
       try { callback(); } catch { /* Ignore teardown callback errors. */ }
     }
   }
 
-  #notifyFinished(workspace: Workspace, item: Run) {
+  #notifyFinished(workspace: Workspace, item: Run, origin?: RunOrigin) {
     if (!this.#active || !this.#notifications) return;
     if (item.status !== "success" && item.status !== "failed") return;
-    const payload = buildRunNotification(workspace, item);
+    const payload = buildRunNotification(workspace, item, origin);
     try {
       void Promise.resolve(this.#notifications.send(payload)).catch(() => {
         // Notification failures must never affect build task state.
@@ -988,7 +1233,8 @@ export class Workbench {
     if (!plan.command.tool.version) throw new Error("请先检查所选工具的实际版本");
     if (this.#jobs.length >= MAX_ACTIVE) throw new Error("排队与运行任务已达到宿主上限");
     if (process.platform === "win32") throw new Error("当前仅支持可管理 POSIX 进程组的宿主");
-    const state = this.#state(w.id);
+    const state = this.#state(w);
+    const origin = originFromWorkspace(w);
     const entry: Entry = {
       run: {
         id: randomUUID(),
@@ -1005,6 +1251,7 @@ export class Workbench {
       cursor: 0,
       artifacts: [],
       artifactsLimited: false,
+      origin,
     };
     const old = state.history;
     state.history = [entry, ...old];
@@ -1013,11 +1260,14 @@ export class Workbench {
       if (index < 0) break;
       state.history.splice(index, 1);
     }
-    try { this.#persist(w.id); }
+    try { this.#persist(w); }
     catch (e) { state.history = old; throw e; }
     this.#jobs.push({ workspace: w, plan, entry });
     this.#pump();
-    if (entry.run.status === "queued") this.#emitRuns(w.id);
+    if (entry.run.status === "queued") {
+      this.#emitRuns(w.id);
+      this.#refreshScopeStatus(w, entry.run, entry.origin);
+    }
     return { kind: "started" as const, run: { ...entry.run } };
   }
 
@@ -1057,6 +1307,7 @@ export class Workbench {
         this.#checkpoint(job);
         this.#emitRunState(job.workspace.id, job.entry);
         this.#emitRuns(job.workspace.id);
+        this.#refreshScopeStatus(job.workspace, job.entry.run, job.entry.origin);
         this.#step(job, steps, 0);
         running.push(job);
       } catch (e) { this.#finish(job, "failed", (e as Error).message); }
@@ -1153,7 +1404,7 @@ export class Workbench {
             name: item.name,
             sourcePath: item.sourcePath,
             archive: true,
-          })));
+          })), job.workspace.legacyIds);
           job.entry.run.rememberedArtifactIds = recorded.map((r) => r.id);
           job.entry.artifacts = outputs.map((o) => ({ path: o.sourcePath, state: "new" as const, origin: "native" as const }));
           result += `；已归档 ${recorded.length} 个 ${ab.format.toUpperCase()} 产物`;
@@ -1198,7 +1449,7 @@ export class Workbench {
       }
 
       if (status === "success" && job.plan.nativeProbe) {
-        const { stamp, context, tool, filter, options, gradleScope } = job.plan.nativeProbe;
+        const { stamp, context, tool, filter, options, gradleScope, xcodeScope } = job.plan.nativeProbe;
         try {
           if (xcodeOutput === undefined) throw new Error("探测输出超过读取上限");
           const reported = gradle ? gradle.finish() : parseXcodeProbe(xcodeOutput);
@@ -1220,6 +1471,12 @@ export class Workbench {
             this.#gradle.publish(current, { context, tool, filter, names: confirmed, limited: reported.limited }, shareable);
             Object.assign(job.entry, { probeStamp: stamp, probeContext: context, probeRoot: current.directory, probeFilter: filter ? digest(filter) : undefined, probeOptions: options });
           } else {
+            const currentXcode = xcodeScope ?? this.#xcodeScope(job.workspace, probe);
+            this.#xcode.publish(
+              currentXcode,
+              { context, tool, options, names: confirmed, limited: reported.limited },
+              this.#session,
+            );
             job.entry.probeStamp = stamp;
             job.entry.probeRoot = job.workspace.root;
             Object.assign(job.entry, { probeContext: context, probeTool: tool, probeFilter: filter, probeOptions: options, probeSession: this.#session });
@@ -1296,7 +1553,7 @@ export class Workbench {
     candidates.sort((a, b) => kindRank[a.kind] - kindRank[b.kind] || (a.name ?? "").localeCompare(b.name ?? ""));
     const top = candidates.slice(0, 8);
     if (top.length) {
-      const recorded = this.#artifacts.record(job.workspace.id, job.workspace.root, top);
+      const recorded = this.#artifacts.record(job.workspace.id, job.workspace.root, top, job.workspace.legacyIds);
       if (recorded.length) job.entry.run.rememberedArtifactIds = recorded.map((r) => r.id);
     }
   }
@@ -1333,7 +1590,8 @@ export class Workbench {
     if (jobIndex >= 0) this.#jobs.splice(jobIndex, 1);
     this.#emitRunState(job.workspace.id, job.entry, true);
     this.#emitRuns(job.workspace.id);
-    this.#notifyFinished(job.workspace, { ...job.entry.run });
+    this.#refreshScopeStatus(job.workspace, job.entry.run, job.entry.origin);
+    this.#notifyFinished(job.workspace, { ...job.entry.run }, job.entry.origin);
   }
 
   stop(w: Workspace, id: string) {
@@ -1355,11 +1613,13 @@ export class Workbench {
         this.#checkpoint(job);
         this.#emitRunState(job.workspace.id, job.entry);
         this.#emitRuns(job.workspace.id);
+        this.#refreshScopeStatus(job.workspace, job.entry.run, job.entry.origin);
       }, 5000);
       job.stopTimer.unref();
       this.#checkpoint(job);
       this.#emitRunState(job.workspace.id, job.entry);
       this.#emitRuns(job.workspace.id);
+      this.#refreshScopeStatus(job.workspace, job.entry.run, job.entry.origin);
     }
   }
 
