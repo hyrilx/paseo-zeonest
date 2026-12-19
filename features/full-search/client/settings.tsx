@@ -67,10 +67,11 @@ const toolCapOptions = [
 ] as const;
 
 const snippetLimitOptions = [
+  { label: "1 条（极简）", value: "1" },
+  { label: "2 条（推荐）", value: "2" },
   { label: "3 条", value: "3" },
-  { label: "5 条（推荐）", value: "5" },
+  { label: "5 条", value: "5" },
   { label: "10 条", value: "10" },
-  { label: "15 条", value: "15" },
 ] as const;
 
 const scopeSwitchItems: ReadonlyArray<{ key: SearchScope; label: string; hint: string }> = [

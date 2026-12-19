@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import type { AgentStatus, ContentKind } from "../shared/contracts";
 import type { SearchableChunk } from "../shared/query-language";
 
-const INDEX_SCHEMA_VERSION = "1";
+const INDEX_SCHEMA_VERSION = "2";
 
 export interface ConversationMetadataRow {
   agentId: string;
@@ -47,6 +47,8 @@ export interface IndexStoreStats {
   totalChunks: number;
 }
 
+export type AgentKindCountMap = Map<string, Map<ContentKind, number>>;
+
 export function resolveIndexDbPath(): string {
   let home = process.env.PASEO_HOME ?? "~/.paseo";
   if (home === "~") home = homedir();
@@ -54,8 +56,50 @@ export function resolveIndexDbPath(): string {
   return join(resolve(home), "zeonest", "full-search", "index.sqlite");
 }
 
-function escapeFtsTrigramTerm(term: string): string {
+function escapeFtsTerm(term: string): string {
   return `"${term.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Characters treated as indivisible word characters in our `unicode61 remove_diacritics 0 tokenchars _`
+ * bigram FTS5 index: ASCII [a-z0-9_], CJK Unified Ideographs, Hiragana/Katakana, and Hangul.
+ * Excludes CJK punctuation (0x3000-0x303f) so every 2-char bigram stays a single exact token.
+ */
+function isBigramWordCode(code: number): boolean {
+  if (code >= 0x30 && code <= 0x39) return true; // 0-9
+  if (code >= 0x61 && code <= 0x7a) return true; // a-z
+  if (code === 0x5f) return true; // _
+  if (code >= 0x4e00 && code <= 0x9fff) return true; // CJK Unified Ideographs
+  if (code >= 0x3400 && code <= 0x4dbf) return true; // CJK Extension A
+  if (code >= 0x3040 && code <= 0x30ff) return true; // Hiragana & Katakana
+  if (code >= 0xac00 && code <= 0xd7af) return true; // Hangul
+  return false;
+}
+
+export function canUseBigramIndex(term: string): boolean {
+  const lower = term.toLowerCase();
+  if (lower.length !== 2) return false;
+  return isBigramWordCode(lower.charCodeAt(0)) && isBigramWordCode(lower.charCodeAt(1));
+}
+
+export function extractUniqueBigrams(text: string): string {
+  if (text.length < 2) return "";
+  const lower = text.toLowerCase();
+  const seen = new Set<string>();
+  for (let i = 0; i < lower.length - 1; i++) {
+    if (isBigramWordCode(lower.charCodeAt(i)) && isBigramWordCode(lower.charCodeAt(i + 1))) {
+      seen.add(lower.slice(i, i + 2));
+    }
+  }
+  return seen.size > 0 ? [...seen].join(" ") : "";
+}
+
+function buildChunkBigrams(label: string, text: string): string {
+  const labelBi = extractUniqueBigrams(label);
+  const textBi = extractUniqueBigrams(text);
+  if (!labelBi) return textBi;
+  if (!textBi) return labelBi;
+  return `${labelBi} ${textBi}`;
 }
 
 function parseLabels(raw: string): Record<string, string> {
@@ -105,9 +149,23 @@ function mapDbConversation(row: Record<string, unknown>): StoredConversationRow 
   };
 }
 
+function addCountRow(map: AgentKindCountMap, agentId: string, kind: ContentKind, count: number): void {
+  if (count <= 0) return;
+  let byKind = map.get(agentId);
+  if (!byKind) {
+    byKind = new Map<ContentKind, number>();
+    map.set(agentId, byKind);
+  }
+  byKind.set(kind, (byKind.get(kind) ?? 0) + count);
+}
+
 export class SearchIndexStore {
   private db: DatabaseSync;
   private closed = false;
+  private revision = 0;
+  private conversationsCache: StoredConversationRow[] | null = null;
+  private conversationsByIdCache: Map<string, StoredConversationRow> | null = null;
+  private statsCache: IndexStoreStats | null = null;
 
   constructor(readonly dbPath: string = resolveIndexDbPath()) {
     if (dbPath !== ":memory:") {
@@ -121,11 +179,180 @@ export class SearchIndexStore {
     if (this.closed) throw new Error("搜索索引库已关闭。");
   }
 
+  private invalidateCaches(): void {
+    this.revision++;
+    this.conversationsCache = null;
+    this.conversationsByIdCache = null;
+    this.statsCache = null;
+  }
+
+  getRevision(): number {
+    return this.revision;
+  }
+
+  private createV2ContentTables(): void {
+    this.db.exec(`
+      CREATE TABLE chunks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        agent_id TEXT NOT NULL REFERENCES conversations(agent_id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        label TEXT NOT NULL,
+        timestamp TEXT
+      );
+
+      CREATE INDEX idx_chunks_agent_kind ON chunks(agent_id, kind, seq);
+      CREATE INDEX idx_chunks_kind_agent ON chunks(kind, agent_id);
+
+      CREATE TABLE chunk_bodies (
+        chunk_id INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+        text TEXT NOT NULL
+      );
+
+      CREATE VIRTUAL TABLE chunks_fts USING fts5(
+        label,
+        text,
+        content='',
+        contentless_delete=1,
+        tokenize='trigram'
+      );
+
+      CREATE VIRTUAL TABLE chunks_bigram_fts USING fts5(
+        bigrams,
+        content='',
+        contentless_delete=1,
+        detail=none,
+        tokenize='unicode61 remove_diacritics 0 tokenchars _'
+      );
+    `);
+  }
+
+  private hasLegacyV1ChunksTable(): boolean {
+    const convTbl = this.db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversations'")
+      .get() as { name?: string } | undefined;
+    if (!convTbl?.name) return false;
+    const cols = this.db.prepare("PRAGMA table_info(chunks)").all() as Array<{ name?: string }>;
+    return cols.some((col) => col.name === "text");
+  }
+
+  private migrateV1ToV2(): void {
+    this.db.exec("BEGIN");
+    try {
+      this.db.exec(`
+        DROP TRIGGER IF EXISTS chunks_ai;
+        DROP TRIGGER IF EXISTS chunks_ad;
+        DROP TRIGGER IF EXISTS chunks_au;
+        DROP TABLE IF EXISTS chunks_fts;
+        DROP TABLE IF EXISTS chunks_bigram_fts;
+        DROP TABLE IF EXISTS chunk_bodies;
+        DROP INDEX IF EXISTS idx_chunks_agent_kind;
+        DROP INDEX IF EXISTS idx_chunks_kind_agent;
+        ALTER TABLE chunks RENAME TO chunks_v1_legacy;
+      `);
+
+      this.createV2ContentTables();
+
+      const insertMeta = this.prepareMutation(
+        "INSERT INTO chunks (id, agent_id, seq, kind, label, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+      );
+      const insertBody = this.prepareMutation("INSERT INTO chunk_bodies (chunk_id, text) VALUES (?, ?)");
+      const insertFts = this.prepareMutation("INSERT INTO chunks_fts (rowid, label, text) VALUES (?, ?, ?)");
+      const insertBigram = this.prepareMutation("INSERT INTO chunks_bigram_fts (rowid, bigrams) VALUES (?, ?)");
+
+      const legacyIter = this.db
+        .prepare("SELECT id, agent_id, seq, kind, label, text, timestamp FROM chunks_v1_legacy ORDER BY id ASC")
+        .iterate() as Iterable<Record<string, unknown>>;
+
+      for (const row of legacyIter) {
+        const id = Number(row.id);
+        const agentId = String(row.agent_id);
+        const seq = Number(row.seq);
+        const kind = String(row.kind);
+        const label = String(row.label);
+        const text = String(row.text ?? "");
+        const timestamp = typeof row.timestamp === "string" ? row.timestamp : null;
+
+        insertMeta.run(id, agentId, seq, kind, label, timestamp);
+        insertBody.run(id, text);
+        insertFts.run(id, label, text);
+        const bigrams = buildChunkBigrams(label, text);
+        if (bigrams) insertBigram.run(id, bigrams);
+      }
+
+      this.db.exec("DROP TABLE chunks_v1_legacy;");
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_conversations_activity ON conversations(last_activity_at DESC);");
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_conversations_archived ON conversations(archived);");
+      this.db
+        .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)")
+        .run(INDEX_SCHEMA_VERSION);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private createFreshV2Schema(): void {
+    this.db.exec(`
+      DROP TRIGGER IF EXISTS chunks_ai;
+      DROP TRIGGER IF EXISTS chunks_ad;
+      DROP TRIGGER IF EXISTS chunks_au;
+      DROP TABLE IF EXISTS chunks_fts;
+      DROP TABLE IF EXISTS chunks_bigram_fts;
+      DROP TABLE IF EXISTS chunk_bodies;
+      DROP TABLE IF EXISTS chunks;
+      DROP TABLE IF EXISTS chunks_v1_legacy;
+      DROP TABLE IF EXISTS conversations;
+
+      CREATE TABLE conversations (
+        agent_id TEXT PRIMARY KEY,
+        short_id TEXT NOT NULL,
+        workspace_id TEXT,
+        workspace_name TEXT,
+        project_key TEXT,
+        project_name TEXT,
+        title TEXT NOT NULL,
+        branch TEXT,
+        cwd TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        status TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0,
+        archived_at TEXT,
+        background INTEGER NOT NULL DEFAULT 0,
+        requires_attention INTEGER NOT NULL DEFAULT 0,
+        attention_reason TEXT,
+        labels_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        last_activity_at TEXT NOT NULL,
+        last_user_message_at TEXT,
+        timeline_epoch TEXT,
+        timeline_indexed_updated_at TEXT,
+        content_indexed INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX idx_conversations_activity ON conversations(last_activity_at DESC);
+      CREATE INDEX idx_conversations_archived ON conversations(archived);
+    `);
+
+    this.createV2ContentTables();
+
+    this.db
+      .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)")
+      .run(INDEX_SCHEMA_VERSION);
+  }
+
   private initSchema(): void {
     if (this.dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
       this.db.exec("PRAGMA synchronous = NORMAL;");
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      this.db.exec("PRAGMA cache_size = -32768;");
+      this.db.exec("PRAGMA mmap_size = 268435456;");
     }
+    this.db.exec("PRAGMA temp_store = MEMORY;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS schema_meta (
@@ -138,90 +365,38 @@ export class SearchIndexStore {
       .prepare("SELECT value FROM schema_meta WHERE key = 'version'")
       .get() as { value?: string } | undefined;
 
-    if (currentVersion?.value !== INDEX_SCHEMA_VERSION) {
-      this.db.exec(`
-        DROP TRIGGER IF EXISTS chunks_ai;
-        DROP TRIGGER IF EXISTS chunks_ad;
-        DROP TRIGGER IF EXISTS chunks_au;
-        DROP TABLE IF EXISTS chunks_fts;
-        DROP TABLE IF EXISTS chunks;
-        DROP TABLE IF EXISTS conversations;
-
-        CREATE TABLE conversations (
-          agent_id TEXT PRIMARY KEY,
-          short_id TEXT NOT NULL,
-          workspace_id TEXT,
-          workspace_name TEXT,
-          project_key TEXT,
-          project_name TEXT,
-          title TEXT NOT NULL,
-          branch TEXT,
-          cwd TEXT NOT NULL,
-          provider TEXT NOT NULL,
-          model TEXT,
-          status TEXT NOT NULL,
-          archived INTEGER NOT NULL DEFAULT 0,
-          archived_at TEXT,
-          background INTEGER NOT NULL DEFAULT 0,
-          requires_attention INTEGER NOT NULL DEFAULT 0,
-          attention_reason TEXT,
-          labels_json TEXT NOT NULL DEFAULT '{}',
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL,
-          last_activity_at TEXT NOT NULL,
-          last_user_message_at TEXT,
-          timeline_epoch TEXT,
-          timeline_indexed_updated_at TEXT,
-          content_indexed INTEGER NOT NULL DEFAULT 0
-        );
-
-        CREATE INDEX idx_conversations_activity ON conversations(last_activity_at DESC);
-        CREATE INDEX idx_conversations_archived ON conversations(archived);
-
-        CREATE TABLE chunks (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          agent_id TEXT NOT NULL REFERENCES conversations(agent_id) ON DELETE CASCADE,
-          seq INTEGER NOT NULL,
-          kind TEXT NOT NULL,
-          label TEXT NOT NULL,
-          text TEXT NOT NULL,
-          timestamp TEXT
-        );
-
-        CREATE INDEX idx_chunks_agent_kind ON chunks(agent_id, kind, seq);
-
-        CREATE VIRTUAL TABLE chunks_fts USING fts5(
-          agent_id UNINDEXED,
-          kind UNINDEXED,
-          label,
-          text,
-          content='chunks',
-          content_rowid='id',
-          tokenize='trigram'
-        );
-
-        CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
-          INSERT INTO chunks_fts(rowid, agent_id, kind, label, text)
-          VALUES (new.id, new.agent_id, new.kind, new.label, new.text);
-        END;
-
-        CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
-          INSERT INTO chunks_fts(chunks_fts, rowid, agent_id, kind, label, text)
-          VALUES ('delete', old.id, old.agent_id, old.kind, old.label, old.text);
-        END;
-
-        CREATE TRIGGER chunks_au AFTER UPDATE ON chunks BEGIN
-          INSERT INTO chunks_fts(chunks_fts, rowid, agent_id, kind, label, text)
-          VALUES ('delete', old.id, old.agent_id, old.kind, old.label, old.text);
-          INSERT INTO chunks_fts(rowid, agent_id, kind, label, text)
-          VALUES (new.id, new.agent_id, new.kind, new.label, new.text);
-        END;
-      `);
-
-      this.db
-        .prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)")
-        .run(INDEX_SCHEMA_VERSION);
+    if (currentVersion?.value === INDEX_SCHEMA_VERSION) {
+      return;
     }
+
+    if (currentVersion?.value === "1" && this.hasLegacyV1ChunksTable()) {
+      this.migrateV1ToV2();
+      return;
+    }
+
+    this.createFreshV2Schema();
+  }
+
+  private prepareMutation(sql: string) {
+    // FTS5 shadow-table tombstones/merges can leave SQLite's connection-wide last_insert_rowid
+    // at a 64-bit internal key > Number.MAX_SAFE_INTEGER, which makes node:sqlite .run() throw
+    // ERR_OUT_OF_RANGE unless readBigInts is enabled on mutations.
+    const stmt = this.db.prepare(sql);
+    stmt.setReadBigInts(true);
+    return stmt;
+  }
+
+  private deleteChunksForAgentInTx(agentId: string): void {
+    this.prepareMutation("DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE agent_id = ?)").run(
+      agentId,
+    );
+    this.prepareMutation(
+      "DELETE FROM chunks_bigram_fts WHERE rowid IN (SELECT id FROM chunks WHERE agent_id = ?)",
+    ).run(agentId);
+    this.prepareMutation("DELETE FROM chunk_bodies WHERE chunk_id IN (SELECT id FROM chunks WHERE agent_id = ?)").run(
+      agentId,
+    );
+    this.prepareMutation("DELETE FROM chunks WHERE agent_id = ?").run(agentId);
   }
 
   getConfigMarker(key: string): string | null {
@@ -234,7 +409,7 @@ export class SearchIndexStore {
 
   setConfigMarker(key: string, value: string): void {
     this.assertOpen();
-    this.db.prepare("INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)").run(key, value);
+    this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)").run(key, value);
   }
 
   upsertConversationsMetadata(
@@ -257,7 +432,7 @@ export class SearchIndexStore {
       });
     }
 
-    const upsert = this.db.prepare(`
+    const upsert = this.prepareMutation(`
       INSERT INTO conversations (
         agent_id, short_id, workspace_id, workspace_name, project_key, project_name,
         title, branch, cwd, provider, model, status, archived, archived_at,
@@ -331,10 +506,11 @@ export class SearchIndexStore {
       }
 
       if (options.fullSnapshot) {
-        const del = this.db.prepare("DELETE FROM conversations WHERE agent_id = ?");
+        const delConv = this.prepareMutation("DELETE FROM conversations WHERE agent_id = ?");
         for (const oldId of existingMap.keys()) {
           if (!incomingIds.has(oldId)) {
-            del.run(oldId);
+            this.deleteChunksForAgentInTx(oldId);
+            delConv.run(oldId);
             removedCount++;
           }
         }
@@ -346,6 +522,7 @@ export class SearchIndexStore {
       throw error;
     }
 
+    this.invalidateCaches();
     return { staleAgentIds, removedCount };
   }
 
@@ -356,11 +533,13 @@ export class SearchIndexStore {
     chunks: readonly SearchableChunk[],
   ): void {
     this.assertOpen();
-    const deleteChunks = this.db.prepare("DELETE FROM chunks WHERE agent_id = ?");
-    const insertChunk = this.db.prepare(
-      "INSERT INTO chunks (agent_id, seq, kind, label, text, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
+    const insertChunk = this.prepareMutation(
+      "INSERT INTO chunks (agent_id, seq, kind, label, timestamp) VALUES (?, ?, ?, ?, ?)",
     );
-    const markIndexed = this.db.prepare(`
+    const insertBody = this.prepareMutation("INSERT INTO chunk_bodies (chunk_id, text) VALUES (?, ?)");
+    const insertFts = this.prepareMutation("INSERT INTO chunks_fts (rowid, label, text) VALUES (?, ?, ?)");
+    const insertBigram = this.prepareMutation("INSERT INTO chunks_bigram_fts (rowid, bigrams) VALUES (?, ?)");
+    const markIndexed = this.prepareMutation(`
       UPDATE conversations
       SET timeline_epoch = ?, timeline_indexed_updated_at = ?, content_indexed = 1
       WHERE agent_id = ?
@@ -368,9 +547,14 @@ export class SearchIndexStore {
 
     this.db.exec("BEGIN");
     try {
-      deleteChunks.run(agentId);
+      this.deleteChunksForAgentInTx(agentId);
       for (const chunk of chunks) {
-        insertChunk.run(agentId, chunk.seq, chunk.kind, chunk.label, chunk.text, chunk.timestamp);
+        const res = insertChunk.run(agentId, chunk.seq, chunk.kind, chunk.label, chunk.timestamp);
+        const chunkId = Number(res.lastInsertRowid);
+        insertBody.run(chunkId, chunk.text);
+        insertFts.run(chunkId, chunk.label, chunk.text);
+        const bigrams = buildChunkBigrams(chunk.label, chunk.text);
+        if (bigrams) insertBigram.run(chunkId, bigrams);
       }
       markIndexed.run(epoch, indexedUpdatedAt, agentId);
       this.db.exec("COMMIT");
@@ -378,49 +562,265 @@ export class SearchIndexStore {
       this.db.exec("ROLLBACK");
       throw error;
     }
+
+    this.invalidateCaches();
   }
 
   clearAllContentIndex(): void {
     this.assertOpen();
     this.db.exec("BEGIN");
     try {
+      this.db.exec("DELETE FROM chunks_fts;");
+      this.db.exec("DELETE FROM chunks_bigram_fts;");
+      this.db.exec("DELETE FROM chunk_bodies;");
       this.db.exec("DELETE FROM chunks;");
-      this.db.exec("UPDATE conversations SET timeline_epoch = NULL, timeline_indexed_updated_at = NULL, content_indexed = 0;");
+      this.db.exec(
+        "UPDATE conversations SET timeline_epoch = NULL, timeline_indexed_updated_at = NULL, content_indexed = 0;",
+      );
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+    this.invalidateCaches();
   }
 
-  getAllConversations(): StoredConversationRow[] {
+  private ensureConversationsLoaded(): StoredConversationRow[] {
     this.assertOpen();
+    if (this.conversationsCache) return this.conversationsCache;
     const rows = this.db
       .prepare("SELECT * FROM conversations ORDER BY last_activity_at DESC, agent_id ASC")
       .all() as Array<Record<string, unknown>>;
-    return rows.map(mapDbConversation);
+    const mapped = rows.map(mapDbConversation);
+    const byId = new Map<string, StoredConversationRow>();
+    for (const item of mapped) byId.set(item.agentId, item);
+    this.conversationsCache = mapped;
+    this.conversationsByIdCache = byId;
+    return mapped;
+  }
+
+  getAllConversations(): StoredConversationRow[] {
+    return this.ensureConversationsLoaded();
   }
 
   getConversation(agentId: string): StoredConversationRow | null {
-    this.assertOpen();
-    const row = this.db.prepare("SELECT * FROM conversations WHERE agent_id = ?").get(agentId) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? mapDbConversation(row) : null;
+    this.ensureConversationsLoaded();
+    return this.conversationsByIdCache?.get(agentId) ?? null;
   }
 
-  findAgentIdsByTrigram(term: string, kinds: readonly ContentKind[]): Set<string> {
+  findAgentIdsWithKind(kind: ContentKind): Set<string> {
     this.assertOpen();
     const result = new Set<string>();
-    if (!kinds.length || [...term].length < 3) return result;
-    const stmt = this.db.prepare(
-      "SELECT DISTINCT agent_id FROM chunks_fts WHERE chunks_fts MATCH ? AND kind IN (SELECT value FROM json_each(?))",
-    );
-    const rows = stmt.all(escapeFtsTrigramTerm(term), JSON.stringify(kinds)) as Array<{ agent_id?: string }>;
+    const rows = this.db
+      .prepare("SELECT DISTINCT agent_id FROM chunks WHERE kind = ?")
+      .all(kind) as Array<{ agent_id?: string }>;
     for (const row of rows) {
       if (typeof row.agent_id === "string") result.add(row.agent_id);
     }
     return result;
+  }
+
+  findChunkCountsByTrigram(term: string, kinds: readonly ContentKind[]): AgentKindCountMap {
+    this.assertOpen();
+    const map: AgentKindCountMap = new Map();
+    if (!kinds.length || [...term].length < 3) return map;
+    const rows = this.db
+      .prepare(
+        `SELECT c.agent_id, c.kind, COUNT(*) AS cnt
+         FROM chunks_fts f
+         JOIN chunks c ON c.id = f.rowid
+         WHERE chunks_fts MATCH ?
+           AND c.kind IN (SELECT value FROM json_each(?))
+         GROUP BY c.agent_id, c.kind`,
+      )
+      .all(escapeFtsTerm(term), JSON.stringify(kinds)) as Array<{
+      agent_id?: string;
+      kind?: string;
+      cnt?: number;
+    }>;
+    for (const row of rows) {
+      if (typeof row.agent_id === "string" && typeof row.kind === "string") {
+        addCountRow(map, row.agent_id, row.kind as ContentKind, Number(row.cnt ?? 0));
+      }
+    }
+    return map;
+  }
+
+  findChunkCountsByBigram(term: string, kinds: readonly ContentKind[]): AgentKindCountMap {
+    this.assertOpen();
+    const map: AgentKindCountMap = new Map();
+    if (!kinds.length || !canUseBigramIndex(term)) return map;
+    const rows = this.db
+      .prepare(
+        `SELECT c.agent_id, c.kind, COUNT(*) AS cnt
+         FROM chunks_bigram_fts f
+         JOIN chunks c ON c.id = f.rowid
+         WHERE chunks_bigram_fts MATCH ?
+           AND c.kind IN (SELECT value FROM json_each(?))
+         GROUP BY c.agent_id, c.kind`,
+      )
+      .all(escapeFtsTerm(term.toLowerCase()), JSON.stringify(kinds)) as Array<{
+      agent_id?: string;
+      kind?: string;
+      cnt?: number;
+    }>;
+    for (const row of rows) {
+      if (typeof row.agent_id === "string" && typeof row.kind === "string") {
+        addCountRow(map, row.agent_id, row.kind as ContentKind, Number(row.cnt ?? 0));
+      }
+    }
+    return map;
+  }
+
+  findChunkCountsByInstr(
+    term: string,
+    kinds: readonly ContentKind[],
+    agentIds: readonly string[],
+  ): AgentKindCountMap {
+    this.assertOpen();
+    const map: AgentKindCountMap = new Map();
+    const needle = term.toLowerCase();
+    if (!needle || !kinds.length || !agentIds.length) return map;
+    const kindsJson = JSON.stringify(kinds);
+    const stmt = this.db.prepare(
+      `SELECT c.agent_id, c.kind, COUNT(*) AS cnt
+       FROM chunks c
+       JOIN chunk_bodies b ON b.chunk_id = c.id
+       WHERE c.agent_id IN (SELECT value FROM json_each(?))
+         AND c.kind IN (SELECT value FROM json_each(?))
+         AND (INSTR(lower(b.text), ?) > 0 OR INSTR(lower(c.label), ?) > 0)
+       GROUP BY c.agent_id, c.kind`,
+    );
+    const batchSize = 500;
+    for (let i = 0; i < agentIds.length; i += batchSize) {
+      const batch = agentIds.slice(i, i + batchSize);
+      const rows = stmt.all(JSON.stringify(batch), kindsJson, needle, needle) as Array<{
+        agent_id?: string;
+        kind?: string;
+        cnt?: number;
+      }>;
+      for (const row of rows) {
+        if (typeof row.agent_id === "string" && typeof row.kind === "string") {
+          addCountRow(map, row.agent_id, row.kind as ContentKind, Number(row.cnt ?? 0));
+        }
+      }
+    }
+    return map;
+  }
+
+  findAgentIdsByTrigram(term: string, kinds: readonly ContentKind[]): Set<string> {
+    return new Set(this.findChunkCountsByTrigram(term, kinds).keys());
+  }
+
+  findChunkIdsByTrigramForAgents(
+    term: string,
+    kinds: readonly ContentKind[],
+    agentIds: readonly string[],
+    perAgentLimit: number,
+  ): number[] {
+    this.assertOpen();
+    if (!kinds.length || !agentIds.length || [...term].length < 3) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT c.id, c.agent_id
+         FROM chunks_fts f
+         JOIN chunks c ON c.id = f.rowid
+         WHERE chunks_fts MATCH ?
+           AND c.agent_id IN (SELECT value FROM json_each(?))
+           AND c.kind IN (SELECT value FROM json_each(?))
+         ORDER BY CASE c.kind WHEN 'user' THEN 1 WHEN 'assistant' THEN 2 WHEN 'tool' THEN 3 ELSE 4 END, c.seq ASC, c.id ASC`,
+      )
+      .all(escapeFtsTerm(term), JSON.stringify(agentIds), JSON.stringify(kinds)) as Array<{
+      id?: number;
+      agent_id?: string;
+    }>;
+    return capChunkIdsPerAgent(rows, perAgentLimit);
+  }
+
+  findChunkIdsByBigramForAgents(
+    term: string,
+    kinds: readonly ContentKind[],
+    agentIds: readonly string[],
+    perAgentLimit: number,
+  ): number[] {
+    this.assertOpen();
+    if (!kinds.length || !agentIds.length || !canUseBigramIndex(term)) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT c.id, c.agent_id
+         FROM chunks_bigram_fts f
+         JOIN chunks c ON c.id = f.rowid
+         WHERE chunks_bigram_fts MATCH ?
+           AND c.agent_id IN (SELECT value FROM json_each(?))
+           AND c.kind IN (SELECT value FROM json_each(?))
+         ORDER BY CASE c.kind WHEN 'user' THEN 1 WHEN 'assistant' THEN 2 WHEN 'tool' THEN 3 ELSE 4 END, c.seq ASC, c.id ASC`,
+      )
+      .all(escapeFtsTerm(term.toLowerCase()), JSON.stringify(agentIds), JSON.stringify(kinds)) as Array<{
+      id?: number;
+      agent_id?: string;
+    }>;
+    return capChunkIdsPerAgent(rows, perAgentLimit);
+  }
+
+  findChunkIdsByInstrForAgents(
+    term: string,
+    kinds: readonly ContentKind[],
+    agentIds: readonly string[],
+    perAgentLimit: number,
+  ): number[] {
+    this.assertOpen();
+    const needle = term.toLowerCase();
+    if (!needle || !kinds.length || !agentIds.length) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT c.id, c.agent_id
+         FROM chunks c
+         JOIN chunk_bodies b ON b.chunk_id = c.id
+         WHERE c.agent_id IN (SELECT value FROM json_each(?))
+           AND c.kind IN (SELECT value FROM json_each(?))
+           AND (INSTR(lower(b.text), ?) > 0 OR INSTR(lower(c.label), ?) > 0)
+         ORDER BY CASE c.kind WHEN 'user' THEN 1 WHEN 'assistant' THEN 2 WHEN 'tool' THEN 3 ELSE 4 END, c.seq ASC, c.id ASC`,
+      )
+      .all(JSON.stringify(agentIds), JSON.stringify(kinds), needle, needle) as Array<{
+      id?: number;
+      agent_id?: string;
+    }>;
+    return capChunkIdsPerAgent(rows, perAgentLimit);
+  }
+
+  getChunkBodiesByIds(chunkIds: readonly number[]): Map<string, SearchableChunk[]> {
+    this.assertOpen();
+    const map = new Map<string, SearchableChunk[]>();
+    if (!chunkIds.length) return map;
+    const unique = [...new Set(chunkIds)];
+    const stmt = this.db.prepare(
+      `SELECT c.agent_id, c.seq, c.kind, c.label, c.timestamp, b.text
+       FROM chunks c
+       JOIN chunk_bodies b ON b.chunk_id = c.id
+       WHERE c.id IN (SELECT value FROM json_each(?))
+       ORDER BY c.agent_id ASC, c.seq ASC, c.id ASC`,
+    );
+    const batchSize = 500;
+    for (let i = 0; i < unique.length; i += batchSize) {
+      const batch = unique.slice(i, i + batchSize);
+      const rows = stmt.all(JSON.stringify(batch)) as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        const id = String(row.agent_id);
+        let list = map.get(id);
+        if (!list) {
+          list = [];
+          map.set(id, list);
+        }
+        list.push({
+          seq: Number(row.seq),
+          kind: String(row.kind) as ContentKind,
+          label: String(row.label),
+          text: String(row.text),
+          timestamp: typeof row.timestamp === "string" ? row.timestamp : null,
+        });
+      }
+    }
+    return map;
   }
 
   getChunksForAgents(agentIds: readonly string[], kinds: readonly ContentKind[]): Map<string, SearchableChunk[]> {
@@ -430,7 +830,12 @@ export class SearchIndexStore {
 
     const kindsJson = JSON.stringify(kinds);
     const stmt = this.db.prepare(
-      "SELECT agent_id, seq, kind, label, text, timestamp FROM chunks WHERE agent_id IN (SELECT value FROM json_each(?)) AND kind IN (SELECT value FROM json_each(?)) ORDER BY agent_id ASC, seq ASC, id ASC",
+      `SELECT c.agent_id, c.seq, c.kind, c.label, c.timestamp, b.text
+       FROM chunks c
+       JOIN chunk_bodies b ON b.chunk_id = c.id
+       WHERE c.agent_id IN (SELECT value FROM json_each(?))
+         AND c.kind IN (SELECT value FROM json_each(?))
+       ORDER BY c.agent_id ASC, c.seq ASC, c.id ASC`,
     );
     const batchSize = 500;
     for (let i = 0; i < agentIds.length; i += batchSize) {
@@ -457,6 +862,7 @@ export class SearchIndexStore {
 
   getStats(): IndexStoreStats {
     this.assertOpen();
+    if (this.statsCache) return this.statsCache;
     const conv = this.db
       .prepare(
         `SELECT
@@ -473,18 +879,38 @@ export class SearchIndexStore {
     const totalConversations = Number(conv?.total ?? 0);
     const indexedConversations = Number(conv?.indexed ?? 0);
     const archivedConversations = Number(conv?.archived ?? 0);
-    return {
+    this.statsCache = {
       totalConversations,
       indexedConversations,
       pendingConversations: Math.max(0, totalConversations - indexedConversations),
       archivedConversations,
       totalChunks: Number(chunkRow?.total ?? 0),
     };
+    return this.statsCache;
   }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.conversationsCache = null;
+    this.conversationsByIdCache = null;
+    this.statsCache = null;
     this.db.close();
   }
+}
+
+function capChunkIdsPerAgent(
+  rows: ReadonlyArray<{ id?: number; agent_id?: string }>,
+  perAgentLimit: number,
+): number[] {
+  const counts = new Map<string, number>();
+  const result: number[] = [];
+  for (const row of rows) {
+    if (typeof row.id !== "number" || typeof row.agent_id !== "string") continue;
+    const prev = counts.get(row.agent_id) ?? 0;
+    if (prev >= perAgentLimit) continue;
+    counts.set(row.agent_id, prev + 1);
+    result.push(row.id);
+  }
+  return result;
 }

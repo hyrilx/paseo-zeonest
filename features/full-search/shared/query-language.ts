@@ -232,7 +232,12 @@ function tryReadRegex(input: string, start: number): { matcher: TextMatcher; nex
     }
     index++;
   }
-  const closeIdx = foundClose !== -1 ? foundClose : inClass ? fallbackClose : -1;
+  let closeIdx = -1;
+  if (foundClose !== -1) {
+    closeIdx = foundClose;
+  } else if (inClass) {
+    closeIdx = fallbackClose;
+  }
   if (closeIdx === -1) return null;
   const rawPattern = input.slice(start + 1, closeIdx);
   let flagEnd = closeIdx + 1;
@@ -483,12 +488,12 @@ export function parseDateExpression(raw: string, now = Date.now()): DateBounds |
     let max: number | null = null;
     if (leftRaw && leftRaw !== "*") {
       const rel = parseRelativeDurationMs(leftRaw);
-      min = rel !== null ? now - rel : parseAbsolutePoint(leftRaw, "start");
+      min = rel === null ? parseAbsolutePoint(leftRaw, "start") : now - rel;
       if (min === null) return null;
     }
     if (rightRaw && rightRaw !== "*") {
       const rel = parseRelativeDurationMs(rightRaw);
-      max = rel !== null ? now - rel : parseAbsolutePoint(rightRaw, "end");
+      max = rel === null ? parseAbsolutePoint(rightRaw, "end") : now - rel;
       if (max === null) return null;
     }
     if (min !== null && max !== null && min > max) return null;
@@ -884,8 +889,8 @@ export function findTextMatches(text: string, matcher: TextMatcher, maxMatches =
     } catch {
       return [];
     }
-    let match: RegExpExecArray | null;
-    while ((match = regex.exec(text)) !== null) {
+    let match = regex.exec(text);
+    while (match !== null) {
       const length = match[0]?.length ?? 0;
       if (length > 0) {
         ranges.push({ start: match.index, length });
@@ -893,6 +898,7 @@ export function findTextMatches(text: string, matcher: TextMatcher, maxMatches =
       } else {
         regex.lastIndex++;
       }
+      match = regex.exec(text);
     }
     return ranges;
   }
@@ -911,7 +917,7 @@ export function findTextMatches(text: string, matcher: TextMatcher, maxMatches =
   return ranges;
 }
 
-function checkDateBounds(iso: string | null, bounds: DateBounds): boolean {
+export function checkDateBounds(iso: string | null, bounds: DateBounds): boolean {
   if (!iso) return false;
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return false;
@@ -937,7 +943,7 @@ const META_FIELD_WEIGHTS: Record<Exclude<TextFieldKey, ContentKind>, number> = {
   label: 6,
 };
 
-const CONTENT_KIND_WEIGHTS: Record<ContentKind, number> = {
+export const CONTENT_KIND_WEIGHTS: Record<ContentKind, number> = {
   user: 7,
   assistant: 5,
   thinking: 3.5,
@@ -984,7 +990,7 @@ function getMetaFieldText(doc: SearchableConversation, field: Exclude<TextFieldK
   }
 }
 
-function matchMetaField(
+export function matchMetaField(
   doc: SearchableConversation,
   field: Exclude<TextFieldKey, ContentKind>,
   matcher: TextMatcher,
@@ -1009,7 +1015,7 @@ function matchMetaField(
   ];
 }
 
-function matchMetaTimes(doc: SearchableConversation, matcher: TextMatcher): EvaluatedHit[] {
+export function matchMetaTimes(doc: SearchableConversation, matcher: TextMatcher): EvaluatedHit[] {
   const timeText = `创建 ${doc.createdAt} · 活跃 ${doc.lastActivityAt}`;
   const ranges = findTextMatches(timeText, matcher, 4);
   if (!ranges.length) return [];
@@ -1052,7 +1058,7 @@ function matchContentKind(doc: SearchableConversation, kind: ContentKind, matche
   return hits;
 }
 
-const ALL_META_FIELDS: readonly Exclude<TextFieldKey, ContentKind>[] = [
+export const ALL_META_FIELDS: readonly Exclude<TextFieldKey, ContentKind>[] = [
   "title",
   "workspace",
   "project",
@@ -1065,16 +1071,16 @@ const ALL_META_FIELDS: readonly Exclude<TextFieldKey, ContentKind>[] = [
   "label",
 ];
 
-function mergeHits(lists: readonly EvaluatedHit[][]): EvaluatedHit[] {
+export function mergeHits(lists: readonly EvaluatedHit[][]): EvaluatedHit[] {
   const byId = new Map<string, EvaluatedHit>();
   for (const list of lists) {
     for (const hit of list) {
       const existing = byId.get(hit.id);
-      if (!existing) {
-        byId.set(hit.id, { ...hit, ranges: [...hit.ranges] });
-      } else {
+      if (existing) {
         existing.weight += hit.weight * 0.7;
         existing.ranges = mergeRanges([...existing.ranges, ...hit.ranges]);
+      } else {
+        byId.set(hit.id, { ...hit, ranges: [...hit.ranges] });
       }
     }
   }
@@ -1244,4 +1250,125 @@ export function extractFtsPrefilterClauses(
 
   collect(ast);
   return clauses;
+}
+
+/**
+ * Returns true only when the parsed query is a bare single-character free literal
+ * (typical mid-typing input such as "s" or "搜") with no explicit content/field qualifiers.
+ */
+export function isBareSingleCharQuery(parsed: ParsedSearchQuery): boolean {
+  if (!parsed.ast) return false;
+  if (parsed.referencesContent || parsed.inScopes.length > 0) return false;
+  if (parsed.ast.type !== "free") return false;
+  if (parsed.ast.matcher.kind !== "literal") return false;
+  return [...parsed.ast.matcher.value].length === 1;
+}
+
+const REGEX_META_CHARS = new Set([".", "^", "$", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|", "\\"]);
+
+function hasTopLevelAlternation(pattern: string): boolean {
+  let parenDepth = 0;
+  let inCharClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === "\\" && i + 1 < pattern.length) {
+      i++;
+      continue;
+    }
+    if (ch === "[" && !inCharClass) {
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "]" && inCharClass) {
+      inCharClass = false;
+      continue;
+    }
+    if (inCharClass) continue;
+    if (ch === "(") parenDepth++;
+    else if (ch === ")" && parenDepth > 0) parenDepth--;
+    else if (ch === "|" && parenDepth === 0) return true;
+  }
+  return false;
+}
+
+function isOptionalQuantifierAt(pattern: string, index: number): boolean {
+  const ch = pattern[index];
+  if (ch === "?" || ch === "*") return true;
+  return ch === "{" && pattern.slice(index).startsWith("{0");
+}
+
+/**
+ * Conservatively extracts the longest mandatory plain literal substring (>= 3 code points)
+ * from a regex pattern so FTS5 trigram can narrow candidates without false negatives.
+ * Returns null if the pattern has top-level alternation or no safe mandatory literal run.
+ */
+export function extractSafeRegexLiteral(pattern: string): string | null {
+  if (!pattern || hasTopLevelAlternation(pattern)) return null;
+
+  let best = "";
+  let current = "";
+  let parenDepth = 0;
+  let inCharClass = false;
+
+  const flush = () => {
+    if ([...current].length > [...best].length) best = current;
+    current = "";
+  };
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (inCharClass) {
+      if (ch === "\\" && i + 1 < pattern.length) i++;
+      else if (ch === "]") inCharClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      flush();
+      inCharClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      flush();
+      parenDepth++;
+      continue;
+    }
+    if (ch === ")") {
+      flush();
+      if (parenDepth > 0) parenDepth--;
+      continue;
+    }
+    if (parenDepth > 0) {
+      if (ch === "\\" && i + 1 < pattern.length) i++;
+      continue;
+    }
+
+    let literalChar: string | null = null;
+    let nextIdx = i + 1;
+    if (ch === "\\" && i + 1 < pattern.length) {
+      const escaped = pattern[i + 1]!;
+      if (!REGEX_META_CHARS.has(escaped)) {
+        flush();
+        i++;
+        continue;
+      }
+      literalChar = escaped;
+      nextIdx = i + 2;
+    } else if (REGEX_META_CHARS.has(ch)) {
+      flush();
+      continue;
+    } else {
+      literalChar = ch;
+    }
+
+    if (isOptionalQuantifierAt(pattern, nextIdx)) {
+      flush();
+      i = nextIdx - 1;
+      continue;
+    }
+    current += literalChar;
+    i = nextIdx - 1;
+  }
+  flush();
+
+  return [...best].length >= 3 ? best : null;
 }

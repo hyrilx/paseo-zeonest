@@ -87,6 +87,7 @@ const compiled = await build({
                 import React from "react";
                 const comp = (name) => (props) => React.createElement(name, props, props.children);
                 export const Icon = comp("Icon");
+                export const ProviderIcon = comp("ProviderIcon");
                 export const ScrollView = comp("ScrollView");
                 export const TextInput = comp("TextInput");
                 export const SidebarRow = comp("SidebarRow");
@@ -231,6 +232,9 @@ function makeHit(overrides: Partial<ConversationSearchHit> = {}): ConversationSe
     totalMatches: 4,
     matchedScopes: ["meta", "tool"],
     matchedFields: ["title", "tool"],
+    titleRanges: [{ start: 0, length: 4 }],
+    branchRanges: [],
+    workspaceRanges: [],
     snippets: [
       {
         id: "chunk:1:tool",
@@ -249,12 +253,17 @@ function makeHit(overrides: Partial<ConversationSearchHit> = {}): ConversationSe
   };
 }
 
-function makeSearchOutput(hits: ConversationSearchHit[] = [makeHit()]): SearchConversationsOutput {
+function makeSearchOutput(
+  hits: ConversationSearchHit[] = [makeHit()],
+  overrides: Partial<SearchConversationsOutput> = {},
+): SearchConversationsOutput {
   return {
     ok: true,
     parseError: null,
     elapsedMs: 3,
     searchMode: "full-text",
+    shortQueryDeferred: false,
+    cached: false,
     totalHits: hits.length,
     totalConversations: 2,
     truncated: false,
@@ -268,6 +277,7 @@ function makeSearchOutput(hits: ConversationSearchHit[] = [makeHit()]): SearchCo
       archivedCounts: { all: 2, active: 1, archived: 1 },
     },
     indexStatus: baseIndexStatus,
+    ...overrides,
   };
 }
 
@@ -284,13 +294,28 @@ function setupHost(overrides: Partial<HostMock> = {}) {
         const typed = input as SearchConversationsInput;
         searchCalls.push(typed);
         if (typed.query === "bad(") {
-          return {
-            ...makeSearchOutput([]),
+          return makeSearchOutput([], {
             ok: false,
             parseError: { message: '存在未闭合的左括号 "("。', start: 3, end: 4 },
-          };
+          });
         }
-        return makeSearchOutput();
+        if (typed.query === "搜" && typed.allowSingleCharFullText === false) {
+          return makeSearchOutput([makeHit()], {
+            searchMode: "metadata-fast",
+            shortQueryDeferred: true,
+          });
+        }
+        return makeSearchOutput([
+          makeHit(),
+          makeHit({
+            agentId: "ag-2",
+            shortId: "ag-2",
+            title: "另一场归档优化会话",
+            archived: true,
+            status: "closed",
+            totalMatches: 2,
+          }),
+        ]);
       },
       [getConversationMatchesRpc.name]: async (input) => {
         matchCalls.push(input);
@@ -448,7 +473,7 @@ test("contribute registers screen, sidebar item, action, keybinding, commands an
   ]);
 });
 
-test("FullSearchScreen searches, switches scopes, expands snippets, handles syntax error, and navigates to agent/workspace", async (t) => {
+test("FullSearchScreen wide master-detail, client-side grouping, single-char force full-text, compact expand and navigation", async (t) => {
   const { searchCalls, matchCalls } = setupHost();
   const openedAgents: unknown[] = [];
   const openedWorkspaces: unknown[] = [];
@@ -468,9 +493,24 @@ test("FullSearchScreen searches, switches scopes, expands snippets, handles synt
   const root = await mount(t, React.createElement(FullSearchScreen, screenProps));
   // Wait for initial debounced search
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 230));
+    await new Promise((r) => setTimeout(r, 220));
   });
   assert.ok(searchCalls.length >= 1);
+
+  // Wide layout renders master-detail split view with inspector
+  assert.ok(root.root.findByProps({ testID: "full-search-split-layout" }));
+  assert.ok(root.root.findByProps({ testID: "full-search-inspector" }));
+
+  // Switching pure client-side groupBy MUST NOT trigger a server search RPC!
+  const callsBeforeGroup = searchCalls.length;
+  const groupWsBtn = root.root.findByProps({ testID: "full-search-group-workspace" });
+  await act(async () => {
+    groupWsBtn.props.onPress();
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+  assert.equal(searchCalls.length, callsBeforeGroup);
 
   // Switch to metadata-fast preset
   const metaBtn = root.root.findByProps({ testID: "full-search-scope-meta-fast" });
@@ -478,54 +518,80 @@ test("FullSearchScreen searches, switches scopes, expands snippets, handles synt
     metaBtn.props.onPress();
   });
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 230));
+    await new Promise((r) => setTimeout(r, 220));
   });
   assert.deepEqual(searchCalls.at(-1)?.scopes, ["meta"]);
 
-  // Click result card -> navigates via navigation.openAgent({ agentId, serverId })
-  const card = root.root.findByProps({ testID: "full-search-result-ag-1" });
+  // Select second row on left pane -> updates inspector selection; quick-open arrow opens directly
+  const row2 = root.root.findByProps({ testID: "full-search-result-ag-2" });
   await act(async () => {
-    card.props.onPress();
+    row2.props.onPress();
+  });
+  const openRow1 = root.root.findByProps({ testID: "full-search-open-ag-1" });
+  await act(async () => {
+    openRow1.props.onPress();
   });
   assert.deepEqual(openedAgents, [{ agentId: "ag-1", serverId: "srv-preview" }]);
 
-  // Click workspace quick jump
-  const wsBtn = root.root.find(
-    (node) => node.type === ("Pressable" as never) && node.props.accessibilityLabel === "打开工作区：paltry-jellyfish",
-  );
-  wsBtn.props.onPress();
+  // Inspector primary CTA & workspace CTA work cleanly
+  const openInspectorBtn = root.root.findByProps({ testID: "full-search-inspector-open-agent" });
+  await act(async () => {
+    openInspectorBtn.props.onPress();
+  });
+  assert.equal(openedAgents.length, 2);
+
+  const wsInspectorBtn = root.root.findByProps({ testID: "full-search-inspector-open-workspace" });
+  wsInspectorBtn.props.onPress();
   assert.deepEqual(openedWorkspaces, [{ workspaceId: "ws-1", serverId: "srv-preview" }]);
 
-  // Expand additional matches inline (must have non-empty query for expand handler)
+  // Non-empty query auto-loads full matches in wide inspector and supports scope tab filtering
   const input = root.root.findByProps({ testID: "full-search-input" });
   await act(async () => {
     input.props.onChangeText("check");
   });
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 230));
+    await new Promise((r) => setTimeout(r, 220));
   });
-  const expandBtn = root.root.findByProps({ testID: "full-search-expand-ag-1" });
+  assert.ok(matchCalls.length >= 1);
+  const wideJson = JSON.stringify(root.toJSON());
+  assert.match(wideJson, /展开后的/);
+  const thinkingTab = root.root.findByProps({ testID: "full-search-inspector-tab-thinking" });
   await act(async () => {
-    await expandBtn.props.onPress();
+    thinkingTab.props.onPress();
   });
-  assert.equal(matchCalls.length, 1);
-  const treeJson = JSON.stringify(root.toJSON());
-  assert.match(treeJson, /展开后的/);
-  assert.match(treeJson, /额外命中/);
-  assert.match(treeJson, /片段内容/);
+  assert.match(JSON.stringify(root.toJSON()), /额外命中/);
+
+  // Single-character live input shows metadata-fast notice and supports one-click force full-text
+  await act(async () => {
+    input.props.onChangeText("搜");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+  assert.equal(searchCalls.at(-1)?.allowSingleCharFullText, false);
+  assert.ok(root.root.findByProps({ testID: "full-search-single-char-notice" }));
+
+  const forceBtn = root.root.findByProps({ testID: "full-search-force-fulltext" });
+  await act(async () => {
+    forceBtn.props.onPress();
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 50));
+  });
+  assert.equal(searchCalls.at(-1)?.allowSingleCharFullText, true);
 
   // Malformed query displays inline syntax error without crashing
   await act(async () => {
     input.props.onChangeText("bad(");
   });
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 230));
+    await new Promise((r) => setTimeout(r, 220));
   });
   const errBanner = root.root.findByProps({ testID: "full-search-syntax-error" });
   assert.ok(errBanner);
   assert.match(JSON.stringify(root.toJSON()), /未闭合的左括号/);
 
-  // Compact layout renders cleanly
+  // Compact layout renders single-column cards, direct card press opens agent, inline expand loads matches
   await act(async () => {
     root.update(
       React.createElement(FullSearchScreen, {
@@ -534,7 +600,22 @@ test("FullSearchScreen searches, switches scopes, expands snippets, handles synt
       }),
     );
   });
-  assert.ok(root.root.findByProps({ testID: "full-search-screen" }));
+  await act(async () => {
+    root.root.findByProps({ testID: "full-search-input" }).props.onChangeText("check");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+  const compactCard = root.root.findByProps({ testID: "full-search-result-ag-1" });
+  await act(async () => {
+    compactCard.props.onPress();
+  });
+  assert.equal(openedAgents.length, 3);
+  const expandBtn = root.root.findByProps({ testID: "full-search-expand-ag-1" });
+  await act(async () => {
+    await expandBtn.props.onPress();
+  });
+  assert.match(JSON.stringify(root.toJSON()), /额外命中/);
 });
 
 test("FullSearchSettings follows kit/client save & non-destructive restore defaults and triggers reindex", async (t) => {
@@ -682,7 +763,7 @@ test("FullSearchScreen preserves state across remount within TTL, highlights las
     await new Promise((r) => setTimeout(r, 220));
   });
   await act(async () => {
-    root1.root.findByProps({ testID: "full-search-result-ag-1" }).props.onPress();
+    root1.root.findByProps({ testID: "full-search-open-ag-1" }).props.onPress();
   });
   assert.equal(openedAgents.length, 1);
 

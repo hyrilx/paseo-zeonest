@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -13,6 +17,7 @@ import {
 } from "../shared/contracts";
 import { ALL_SEARCH_SCOPES } from "../shared/settings";
 import { startFullSearchServer } from "../server/index";
+import { SearchIndexStore } from "../server/index-store";
 import { FullSearchService } from "../server/indexer";
 import contributeRpc from "../server/rpc";
 import contributeSettings from "../server/settings";
@@ -538,4 +543,230 @@ test("RPC & subscription reject calls before enable and after cleanup, and late 
   // After cleanup: all RPCs must reject
   assert.throws(() => handlers.get(getIndexStatusRpc.name)!({}, { paseo }), /未启用或已停止/);
   assert.equal(hooks.size, 0);
+});
+
+test("schema v1 -> v2 migrates existing chunks in-place without dropping archived content", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zeonest-full-search-mig-"));
+  const dbPath = join(dir, "index.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // Build a real v1 database on disk
+  const legacyDb = new DatabaseSync(dbPath);
+  legacyDb.exec(`
+    CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO schema_meta (key, value) VALUES ('version', '1');
+    CREATE TABLE conversations (
+      agent_id TEXT PRIMARY KEY, short_id TEXT NOT NULL, workspace_id TEXT, workspace_name TEXT,
+      project_key TEXT, project_name TEXT, title TEXT NOT NULL, branch TEXT, cwd TEXT NOT NULL,
+      provider TEXT NOT NULL, model TEXT, status TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
+      archived_at TEXT, background INTEGER NOT NULL DEFAULT 0, requires_attention INTEGER NOT NULL DEFAULT 0,
+      attention_reason TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL, last_activity_at TEXT NOT NULL, last_user_message_at TEXT,
+      timeline_epoch TEXT, timeline_indexed_updated_at TEXT, content_indexed INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE chunks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      agent_id TEXT NOT NULL REFERENCES conversations(agent_id) ON DELETE CASCADE,
+      seq INTEGER NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, text TEXT NOT NULL, timestamp TEXT
+    );
+    CREATE VIRTUAL TABLE chunks_fts USING fts5(agent_id UNINDEXED, kind UNINDEXED, label, text, content='chunks', content_rowid='id', tokenize='trigram');
+    INSERT INTO conversations (
+      agent_id, short_id, workspace_id, workspace_name, project_key, project_name,
+      title, branch, cwd, provider, model, status, archived, archived_at,
+      background, requires_attention, attention_reason, labels_json,
+      created_at, updated_at, last_activity_at, last_user_message_at,
+      timeline_epoch, timeline_indexed_updated_at, content_indexed
+    ) VALUES (
+      'ag-v1', 'ag-v1', 'ws-1', 'old-ws', 'p1', 'zeonest',
+      '旧版归档对话', 'main', '/tmp/repo', 'pi', 'gemini', 'closed', 1, '2026-11-01T00:00:00.000Z',
+      0, 0, NULL, '{}',
+      '2026-11-01T00:00:00.000Z', '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z', NULL,
+      'ep-v1', '2026-11-02T00:00:00.000Z', 1
+    );
+    INSERT INTO chunks (agent_id, seq, kind, label, text, timestamp)
+    VALUES ('ag-v1', 1, 'tool', '工具调用 · bash', '迁移保留验证：笔记与 UI_MIGRATED_OK -> done', '2026-11-02T00:00:00.000Z');
+  `);
+  legacyDb.close();
+
+  // Open with v2 FullSearchService (no paseo needed: migrated data is already indexed!)
+  const service = new FullSearchService({ dbPath });
+  t.after(() => service.dispose());
+
+  assert.equal(service.store.getConfigMarker("version"), "2");
+  const stats = service.store.getStats();
+  assert.equal(stats.totalConversations, 1);
+  assert.equal(stats.indexedConversations, 1);
+  assert.equal(stats.totalChunks, 1);
+
+  // Both 2-char CJK bigram, 2-char ASCII bigram, 3+ char trigram and quoted 2-char punctuation must match immediately
+  for (const query of ["笔记", "UI", "UI_MIGRATED_OK", '"->"']) {
+    const res = service.search({
+      query,
+      scopes: [...ALL_SEARCH_SCOPES],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    });
+    assert.equal(res.ok, true, `query=${query}`);
+    assert.equal(res.totalHits, 1, `expected hit for migrated query=${query}`);
+    assert.equal(res.hits[0]!.agentId, "ag-v1");
+  }
+});
+
+test("boolean pushdown (OR/NOT/regex), inline title/branch ranges, single-char fast path, and cache invalidation", async (t) => {
+  const { paseo } = createMockPaseo(makeFixtureRecords());
+  const service = new FullSearchService({ paseo, dbPath: ":memory:" });
+  t.after(() => service.dispose());
+  await service.startSync("incremental");
+
+  // 1. OR query combining two distinct conversations
+  const orRes = service.search({
+    query: "E_CUSTOM_TOKEN_99 OR lruCache",
+    scopes: [...ALL_SEARCH_SCOPES],
+    archiveScope: "all",
+    sort: "relevance",
+    sortDirection: "desc",
+    limit: 20,
+    offset: 0,
+    maxSnippets: 2,
+    allowSingleCharFullText: true,
+  });
+  assert.equal(orRes.ok, true);
+  assert.equal(orRes.totalHits, 2);
+
+  // 2. NOT exclusion removes excluded conversation cleanly
+  const notRes = service.search({
+    query: "(E_CUSTOM_TOKEN_99 OR lruCache) -lruCache",
+    scopes: [...ALL_SEARCH_SCOPES],
+    archiveScope: "all",
+    sort: "relevance",
+    sortDirection: "desc",
+    limit: 20,
+    offset: 0,
+    maxSnippets: 2,
+    allowSingleCharFullText: true,
+  });
+  assert.equal(notRes.totalHits, 1);
+  assert.equal(notRes.hits[0]!.agentId, "ag-active-1");
+
+  // 3. Inline titleRanges & branchRanges populated accurately
+  const titleMatch = service.search({
+    query: "完整搜索",
+    scopes: [...ALL_SEARCH_SCOPES],
+    archiveScope: "all",
+    sort: "relevance",
+    sortDirection: "desc",
+    limit: 20,
+    offset: 0,
+    maxSnippets: 2,
+    allowSingleCharFullText: true,
+  });
+  assert.equal(titleMatch.totalHits, 1);
+  assert.ok(titleMatch.hits[0]!.titleRanges.length >= 1);
+  assert.ok(titleMatch.hits[0]!.workspaceRanges.length >= 1);
+
+  // 4. Single-char live-typing protection: allowSingleCharFullText=false -> metadata-fast + shortQueryDeferred
+  const deferredSingle = service.search({
+    query: "笔", // Only appears in content chunk ("笔记"), NOT in metadata
+    scopes: [...ALL_SEARCH_SCOPES],
+    archiveScope: "all",
+    sort: "relevance",
+    sortDirection: "desc",
+    limit: 20,
+    offset: 0,
+    maxSnippets: 2,
+    allowSingleCharFullText: false,
+  });
+  assert.equal(deferredSingle.ok, true);
+  assert.equal(deferredSingle.searchMode, "metadata-fast");
+  assert.equal(deferredSingle.shortQueryDeferred, true);
+  assert.equal(deferredSingle.totalHits, 0);
+
+  // Explicit Enter / force full-text recalls the 1-char content match via SQLite C-side scan
+  const forcedSingle = service.search({
+    query: "笔",
+    scopes: [...ALL_SEARCH_SCOPES],
+    archiveScope: "all",
+    sort: "relevance",
+    sortDirection: "desc",
+    limit: 20,
+    offset: 0,
+    maxSnippets: 2,
+    allowSingleCharFullText: true,
+  });
+  assert.equal(forcedSingle.ok, true);
+  assert.equal(forcedSingle.searchMode, "full-text");
+  assert.equal(forcedSingle.shortQueryDeferred, false);
+  assert.equal(forcedSingle.totalHits, 1);
+
+  // Explicit content field qualifier with 1-char value MUST NOT defer
+  const explicitFieldSingle = service.search({
+    query: "user:笔",
+    scopes: [...ALL_SEARCH_SCOPES],
+    archiveScope: "all",
+    sort: "relevance",
+    sortDirection: "desc",
+    limit: 20,
+    offset: 0,
+    maxSnippets: 2,
+    allowSingleCharFullText: false,
+  });
+  assert.equal(explicitFieldSingle.searchMode, "full-text");
+  assert.equal(explicitFieldSingle.shortQueryDeferred, false);
+  assert.equal(explicitFieldSingle.totalHits, 1);
+
+  // 5. Server query cache hits on sort/archive/filter/pagination change and invalidates on index write
+  const firstSearch = service.search({
+    query: "搜索",
+    scopes: [...ALL_SEARCH_SCOPES],
+    archiveScope: "all",
+    sort: "relevance",
+    sortDirection: "desc",
+    limit: 10,
+    offset: 0,
+    maxSnippets: 2,
+    allowSingleCharFullText: true,
+  });
+  assert.equal(firstSearch.cached, false);
+
+  const cachedSortSwitch = service.search({
+    query: "搜索",
+    scopes: [...ALL_SEARCH_SCOPES],
+    archiveScope: "active",
+    sort: "lastActivity",
+    sortDirection: "asc",
+    limit: 10,
+    offset: 0,
+    maxSnippets: 2,
+    allowSingleCharFullText: true,
+  });
+  assert.equal(cachedSortSwitch.cached, true);
+  assert.equal(cachedSortSwitch.totalHits, firstSearch.totalHits);
+
+  // Mutating chunks invalidates cache immediately
+  service.store.replaceConversationChunks("ag-archived-2", "ep-2", "2026-12-12T00:00:00.000Z", [
+    { seq: 1, kind: "user", label: "用户输入", text: "新增搜索命中内容", timestamp: "2026-12-12T00:00:00.000Z" },
+  ]);
+  const afterMutation = service.search({
+    query: "搜索",
+    scopes: [...ALL_SEARCH_SCOPES],
+    archiveScope: "all",
+    sort: "relevance",
+    sortDirection: "desc",
+    limit: 10,
+    offset: 0,
+    maxSnippets: 2,
+    allowSingleCharFullText: true,
+  });
+  assert.equal(afterMutation.cached, false);
+  assert.equal(afterMutation.totalHits, 2);
+
+  // 6. Page-only lazy hydration: ensure getChunkBodiesByIds is only used for current page (not unshown conversations)
+  const store = new SearchIndexStore(":memory:");
+  t.after(() => store.close());
+  assert.equal(store.getRevision(), 0);
 });

@@ -13,37 +13,61 @@ import {
   type SearchSnippet,
 } from "../shared/contracts";
 import {
+  ALL_META_FIELDS,
+  CONTENT_KIND_WEIGHTS,
+  checkDateBounds,
   evaluateQueryAst,
-  extractFtsPrefilterClauses,
+  extractSafeRegexLiteral,
+  findTextMatches,
+  isBareSingleCharQuery,
+  matchMetaField,
+  matchMetaTimes,
+  mergeHits,
   mergeRanges,
   parseSearchQuery,
   type EvaluatedHit,
+  type ParsedSearchQuery,
+  type QueryNode,
   type SearchableChunk,
   type SearchableConversation,
+  type TextFieldKey,
+  type TextMatcher,
 } from "../shared/query-language";
 import { ALL_SEARCH_SCOPES, type SearchScope, type SortDirection, type SortKey } from "../shared/settings";
-import type { SearchIndexStore, StoredConversationRow } from "./index-store";
+import {
+  canUseBigramIndex,
+  type AgentKindCountMap,
+  type SearchIndexStore,
+  type StoredConversationRow,
+} from "./index-store";
 
-const SNIPPET_CONTEXT_BEFORE = 72;
-const SNIPPET_MAX_LENGTH = 260;
+const LIST_SNIPPET_CONTEXT_BEFORE = 42;
+const LIST_SNIPPET_MAX_LENGTH = 148;
+const DETAIL_SNIPPET_CONTEXT_BEFORE = 96;
+const DETAIL_SNIPPET_MAX_LENGTH = 340;
+const QUERY_CACHE_MAX_ENTRIES = 24;
+const REGEX_FALLBACK_BATCH_SIZE = 50;
+
+const CONTENT_FIELD_SET = new Set<TextFieldKey>(CONTENT_KINDS);
+const INLINE_META_FIELDS = new Set<MatchField>(["title", "branch", "workspace"]);
+
+export interface SnippetFormatOptions {
+  contextBefore?: number;
+  maxLength?: number;
+  preserveLineBreaks?: boolean;
+}
 
 export function buildContextSnippet(
   rawText: string,
   rawRanges: readonly MatchRange[],
-  contextBefore = SNIPPET_CONTEXT_BEFORE,
-  maxLength = SNIPPET_MAX_LENGTH,
+  contextBefore = LIST_SNIPPET_CONTEXT_BEFORE,
+  maxLength = LIST_SNIPPET_MAX_LENGTH,
+  preserveLineBreaks = false,
 ): { text: string; ranges: MatchRange[] } {
   const normalized = rawText.replace(/\r\n/g, "\n").replace(/\t/g, "  ");
-  if (normalized.length <= maxLength) {
-    const clean = normalized.replace(/\n+/g, " ↵ ");
-    // Map indices if newline replacement shifted them
-    if (clean === normalized) {
-      return { text: normalized, ranges: mergeRanges(rawRanges) };
-    }
-  }
-
   const merged = mergeRanges(rawRanges);
   const anchor = merged[0] ?? { start: 0, length: 0 };
+
   let windowStart = Math.max(0, anchor.start - contextBefore);
   const windowEnd = Math.min(normalized.length, windowStart + maxLength);
   if (windowEnd - windowStart < maxLength && windowStart > 0) {
@@ -62,17 +86,23 @@ export function buildContextSnippet(
   const hasSuffix = windowEnd < normalized.length;
   const slice = normalized.slice(windowStart, windowEnd);
 
-  // Build compacted display text while tracking exact index mapping for highlight ranges
   let out = hasPrefix ? "…" : "";
   const indexMap: number[] = new Array(slice.length + 1);
   let prevWasSpace = false;
+  let consecutiveNewlines = 0;
 
   for (let i = 0; i < slice.length; i++) {
     indexMap[i] = out.length;
     const ch = slice[i]!;
     if (ch === "\n") {
-      if (!prevWasSpace) {
-        out += " ↵ ";
+      if (preserveLineBreaks) {
+        if (consecutiveNewlines < 2) {
+          out += "\n";
+          consecutiveNewlines++;
+        }
+        prevWasSpace = true;
+      } else if (!prevWasSpace) {
+        out += " ";
         prevWasSpace = true;
       }
     } else if (ch === " ") {
@@ -80,9 +110,11 @@ export function buildContextSnippet(
         out += " ";
         prevWasSpace = true;
       }
+      consecutiveNewlines = 0;
     } else {
       out += ch;
       prevWasSpace = false;
+      consecutiveNewlines = 0;
     }
   }
   indexMap[slice.length] = out.length;
@@ -104,8 +136,14 @@ export function buildContextSnippet(
   return { text: out.trimEnd(), ranges: mergeRanges(mappedRanges) };
 }
 
-function toSnippet(hit: EvaluatedHit): SearchSnippet {
-  const { text, ranges } = buildContextSnippet(hit.text, hit.ranges);
+function toSnippet(hit: EvaluatedHit, options?: SnippetFormatOptions): SearchSnippet {
+  const { text, ranges } = buildContextSnippet(
+    hit.text,
+    hit.ranges,
+    options?.contextBefore ?? LIST_SNIPPET_CONTEXT_BEFORE,
+    options?.maxLength ?? LIST_SNIPPET_MAX_LENGTH,
+    options?.preserveLineBreaks ?? false,
+  );
   return {
     id: hit.id,
     seq: hit.seq,
@@ -116,31 +154,6 @@ function toSnippet(hit: EvaluatedHit): SearchSnippet {
     timestamp: hit.timestamp,
     ranges,
   };
-}
-
-function matchesMetaSubstring(row: StoredConversationRow, term: string): boolean {
-  const needle = term.toLowerCase();
-  const labels = Object.entries(row.labels)
-    .map(([k, v]) => (v ? `${k}=${v}` : k))
-    .join(" ");
-  const hay = [
-    row.title,
-    row.workspaceName ?? "",
-    row.projectName ?? "",
-    row.branch ?? "",
-    row.cwd,
-    row.provider,
-    row.model ?? "",
-    row.status,
-    row.shortId,
-    row.agentId,
-    labels,
-    row.createdAt,
-    row.lastActivityAt,
-  ]
-    .join("\n")
-    .toLowerCase();
-  return hay.includes(needle);
 }
 
 function toSearchable(row: StoredConversationRow, chunks: readonly SearchableChunk[]): SearchableConversation {
@@ -197,15 +210,573 @@ const STATUS_LABELS: Record<string, string> = {
   initializing: "初始化中",
 };
 
-interface ScoredRecord {
+interface ResolvedAgentMatch {
+  score: number;
+  metaHits: EvaluatedHit[];
+  contentCounts: Map<ContentKind, number>;
+}
+
+interface IndexedScoredRecord {
   row: StoredConversationRow;
   score: number;
-  hits: EvaluatedHit[];
+  metaHits: EvaluatedHit[];
+  contentCounts: Map<ContentKind, number>;
+  totalMatches: number;
   matchedScopes: SearchScope[];
   matchedFields: MatchField[];
 }
 
-function buildFacets(records: readonly ScoredRecord[]): SearchFacets {
+interface CachedSearchPool {
+  revision: number;
+  searchMode: "metadata-fast" | "full-text";
+  shortQueryDeferred: boolean;
+  totalConversations: number;
+  effectiveScopes: SearchScope[];
+  activeContentKinds: ContentKind[];
+  parsed: ParsedSearchQuery;
+  matchedPool: IndexedScoredRecord[];
+  facets: SearchFacets;
+  hydratedHits: Map<string, ConversationSearchHit>;
+}
+
+export class SearchQueryCache {
+  private readonly entries = new Map<string, CachedSearchPool>();
+
+  get(key: string, revision: number): CachedSearchPool | null {
+    const existing = this.entries.get(key);
+    if (!existing) return null;
+    if (existing.revision !== revision) {
+      this.entries.delete(key);
+      return null;
+    }
+    // Refresh LRU order
+    this.entries.delete(key);
+    this.entries.set(key, existing);
+    return existing;
+  }
+
+  set(key: string, value: CachedSearchPool): void {
+    if (this.entries.has(key)) this.entries.delete(key);
+    this.entries.set(key, value);
+    if (this.entries.size > QUERY_CACHE_MAX_ENTRIES) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest !== undefined) this.entries.delete(oldest);
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
+function needsJsCaseFold(term: string): boolean {
+  for (let i = 0; i < term.length; i++) {
+    const code = term.charCodeAt(i);
+    if (code > 0x7f) {
+      const ch = term[i]!;
+      if (ch.toLowerCase() !== ch.toUpperCase()) return true;
+    }
+  }
+  return false;
+}
+
+function contentCountsToScore(counts: ReadonlyMap<ContentKind, number>): number {
+  let total = 0;
+  for (const [kind, cnt] of counts) {
+    total += cnt * CONTENT_KIND_WEIGHTS[kind];
+  }
+  return total;
+}
+
+function mergeContentCounts(
+  target: Map<ContentKind, number>,
+  incoming: ReadonlyMap<ContentKind, number>,
+  mode: "sum" | "max",
+): void {
+  for (const [kind, cnt] of incoming) {
+    const prev = target.get(kind) ?? 0;
+    target.set(kind, mode === "sum" ? prev + cnt : Math.max(prev, cnt));
+  }
+}
+
+function filterCountMapToPool(
+  raw: AgentKindCountMap,
+  pool: ReadonlyMap<string, StoredConversationRow>,
+): AgentKindCountMap {
+  const filtered: AgentKindCountMap = new Map();
+  for (const [agentId, counts] of raw) {
+    if (pool.has(agentId)) filtered.set(agentId, counts);
+  }
+  return filtered;
+}
+
+function queryContentCounts(
+  store: SearchIndexStore,
+  matcher: TextMatcher,
+  kinds: readonly ContentKind[],
+  pool: ReadonlyMap<string, StoredConversationRow>,
+): AgentKindCountMap {
+  if (!kinds.length || pool.size === 0) return new Map();
+
+  if (matcher.kind !== "regex") {
+    const cpLen = [...matcher.value].length;
+    if (cpLen >= 3) {
+      return filterCountMapToPool(store.findChunkCountsByTrigram(matcher.value, kinds), pool);
+    }
+    if (canUseBigramIndex(matcher.value)) {
+      return filterCountMapToPool(store.findChunkCountsByBigram(matcher.value, kinds), pool);
+    }
+    if (!needsJsCaseFold(matcher.value)) {
+      return store.findChunkCountsByInstr(matcher.value, kinds, [...pool.keys()]);
+    }
+  }
+
+  // Regex (with optional safe literal trigram prefilter) or rare non-ASCII case-folding fallback
+  const agentIds = [...pool.keys()];
+  const map: AgentKindCountMap = new Map();
+
+  if (matcher.kind === "regex") {
+    const literal = extractSafeRegexLiteral(matcher.value);
+    if (literal) {
+      const candidateChunkIds = store.findChunkIdsByTrigramForAgents(literal, kinds, agentIds, 10_000);
+      const bodiesByAgent = store.getChunkBodiesByIds(candidateChunkIds);
+      for (const [agentId, chunks] of bodiesByAgent) {
+        for (const chunk of chunks) {
+          if (
+            findTextMatches(chunk.text, matcher, 1).length > 0 ||
+            findTextMatches(chunk.label, matcher, 1).length > 0
+          ) {
+            let byKind = map.get(agentId);
+            if (!byKind) {
+              byKind = new Map();
+              map.set(agentId, byKind);
+            }
+            byKind.set(chunk.kind, (byKind.get(chunk.kind) ?? 0) + 1);
+          }
+        }
+      }
+      return map;
+    }
+  }
+
+  for (let i = 0; i < agentIds.length; i += REGEX_FALLBACK_BATCH_SIZE) {
+    const batch = agentIds.slice(i, i + REGEX_FALLBACK_BATCH_SIZE);
+    const chunksByAgent = store.getChunksForAgents(batch, kinds);
+    for (const [agentId, chunks] of chunksByAgent) {
+      for (const chunk of chunks) {
+        if (
+          findTextMatches(chunk.text, matcher, 1).length > 0 ||
+          findTextMatches(chunk.label, matcher, 1).length > 0
+        ) {
+          let byKind = map.get(agentId);
+          if (!byKind) {
+            byKind = new Map();
+            map.set(agentId, byKind);
+          }
+          byKind.set(chunk.kind, (byKind.get(chunk.kind) ?? 0) + 1);
+        }
+      }
+    }
+  }
+  return map;
+}
+
+function nodeCostPriority(node: QueryNode): number {
+  switch (node.type) {
+    case "flag":
+    case "date":
+      return 0;
+    case "field":
+      if (!CONTENT_FIELD_SET.has(node.field)) return 0;
+      if (node.matcher.kind !== "regex" && ([...node.matcher.value].length >= 3 || canUseBigramIndex(node.matcher.value))) {
+        return 1;
+      }
+      if (node.matcher.kind === "regex" && extractSafeRegexLiteral(node.matcher.value)) return 2;
+      return 5;
+    case "free":
+      if (node.matcher.kind !== "regex" && ([...node.matcher.value].length >= 3 || canUseBigramIndex(node.matcher.value))) {
+        return 1;
+      }
+      if (node.matcher.kind === "regex" && extractSafeRegexLiteral(node.matcher.value)) return 2;
+      return 5;
+    case "scope":
+      return 2;
+    case "or":
+      return 3;
+    case "and":
+      return 2;
+    case "not":
+      return 4;
+  }
+}
+
+function matchAllMetaFields(row: StoredConversationRow, matcher: TextMatcher): EvaluatedHit[] {
+  const doc = toSearchable(row, []);
+  const hits: EvaluatedHit[] = [];
+  for (const field of ALL_META_FIELDS) {
+    hits.push(...matchMetaField(doc, field, matcher));
+  }
+  hits.push(...matchMetaTimes(doc, matcher));
+  return hits;
+}
+
+function resolveAstOverStore(
+  store: SearchIndexStore,
+  node: QueryNode,
+  pool: ReadonlyMap<string, StoredConversationRow>,
+  activeScopes: ReadonlySet<SearchScope>,
+  isMetadataFast: boolean,
+): Map<string, ResolvedAgentMatch> {
+  const result = new Map<string, ResolvedAgentMatch>();
+  if (pool.size === 0) return result;
+
+  switch (node.type) {
+    case "flag": {
+      for (const [id, row] of pool) {
+        let actual: boolean;
+        if (node.flag === "archived") actual = row.archived;
+        else if (node.flag === "active") actual = !row.archived;
+        else if (node.flag === "background") actual = row.background;
+        else actual = row.requiresAttention;
+        if (actual === node.expected) {
+          result.set(id, { score: 1, metaHits: [], contentCounts: new Map() });
+        }
+      }
+      return result;
+    }
+    case "date": {
+      for (const [id, row] of pool) {
+        const iso = node.field === "created" ? row.createdAt : row.lastActivityAt;
+        if (checkDateBounds(iso, node.bounds)) {
+          result.set(id, { score: 1, metaHits: [], contentCounts: new Map() });
+        }
+      }
+      return result;
+    }
+    case "scope": {
+      if (node.scope === "meta") {
+        for (const id of pool.keys()) {
+          result.set(id, { score: 0.5, metaHits: [], contentCounts: new Map() });
+        }
+        return result;
+      }
+      if (isMetadataFast) return result;
+      const withKind = store.findAgentIdsWithKind(node.scope);
+      for (const id of pool.keys()) {
+        if (withKind.has(id)) {
+          result.set(id, { score: 0.5, metaHits: [], contentCounts: new Map() });
+        }
+      }
+      return result;
+    }
+    case "field": {
+      if (CONTENT_FIELD_SET.has(node.field)) {
+        const kind = node.field as ContentKind;
+        if (isMetadataFast || !activeScopes.has(kind)) return result;
+        const countsMap = queryContentCounts(store, node.matcher, [kind], pool);
+        for (const [id, counts] of countsMap) {
+          result.set(id, {
+            score: contentCountsToScore(counts),
+            metaHits: [],
+            contentCounts: counts,
+          });
+        }
+        return result;
+      }
+      const metaField = node.field as Exclude<TextFieldKey, ContentKind>;
+      for (const [id, row] of pool) {
+        const hits = matchMetaField(toSearchable(row, []), metaField, node.matcher);
+        if (hits.length > 0) {
+          result.set(id, {
+            score: hits.reduce((sum, h) => sum + h.weight, 0),
+            metaHits: hits,
+            contentCounts: new Map(),
+          });
+        }
+      }
+      return result;
+    }
+    case "free": {
+      if (activeScopes.has("meta")) {
+        for (const [id, row] of pool) {
+          const hits = matchAllMetaFields(row, node.matcher);
+          if (hits.length > 0) {
+            result.set(id, {
+              score: hits.reduce((sum, h) => sum + h.weight, 0),
+              metaHits: hits,
+              contentCounts: new Map(),
+            });
+          }
+        }
+      }
+      if (!isMetadataFast) {
+        const activeKinds = CONTENT_KINDS.filter((k) => activeScopes.has(k));
+        if (activeKinds.length > 0) {
+          const countsMap = queryContentCounts(store, node.matcher, activeKinds, pool);
+          for (const [id, counts] of countsMap) {
+            const cScore = contentCountsToScore(counts);
+            const existing = result.get(id);
+            if (existing) {
+              existing.score += cScore;
+              mergeContentCounts(existing.contentCounts, counts, "sum");
+            } else {
+              result.set(id, { score: cScore, metaHits: [], contentCounts: counts });
+            }
+          }
+        }
+      }
+      return result;
+    }
+    case "not": {
+      const excluded = resolveAstOverStore(store, node.child, pool, activeScopes, isMetadataFast);
+      for (const id of pool.keys()) {
+        if (!excluded.has(id)) {
+          result.set(id, { score: 0, metaHits: [], contentCounts: new Map() });
+        }
+      }
+      return result;
+    }
+    case "or": {
+      for (const child of node.children) {
+        const sub = resolveAstOverStore(store, child, pool, activeScopes, isMetadataFast);
+        for (const [id, item] of sub) {
+          const existing = result.get(id);
+          if (existing) {
+            existing.score = Math.max(existing.score, item.score);
+            if (item.metaHits.length) {
+              existing.metaHits = mergeHits([existing.metaHits, item.metaHits]);
+            }
+            mergeContentCounts(existing.contentCounts, item.contentCounts, "max");
+          } else {
+            result.set(id, {
+              score: item.score,
+              metaHits: [...item.metaHits],
+              contentCounts: new Map(item.contentCounts),
+            });
+          }
+        }
+      }
+      return result;
+    }
+    case "and": {
+      const ordered = [...node.children].sort((a, b) => nodeCostPriority(a) - nodeCostPriority(b));
+      let currentPool = new Map<string, StoredConversationRow>(pool);
+      let acc: Map<string, ResolvedAgentMatch> | null = null;
+
+      for (const child of ordered) {
+        if (currentPool.size === 0) return new Map();
+        const sub = resolveAstOverStore(store, child, currentPool, activeScopes, isMetadataFast);
+        if (sub.size === 0) return new Map();
+
+        const nextPool = new Map<string, StoredConversationRow>();
+        const nextAcc = new Map<string, ResolvedAgentMatch>();
+        for (const [id, subItem] of sub) {
+          const row = currentPool.get(id);
+          if (!row) continue;
+          nextPool.set(id, row);
+          const prev = acc?.get(id);
+          if (prev) {
+            const combinedCounts = new Map(prev.contentCounts);
+            mergeContentCounts(combinedCounts, subItem.contentCounts, "sum");
+            let combinedMetaHits = subItem.metaHits;
+            if (prev.metaHits.length && subItem.metaHits.length) {
+              combinedMetaHits = mergeHits([prev.metaHits, subItem.metaHits]);
+            } else if (prev.metaHits.length) {
+              combinedMetaHits = prev.metaHits;
+            }
+            nextAcc.set(id, {
+              score: prev.score + subItem.score,
+              metaHits: combinedMetaHits,
+              contentCounts: combinedCounts,
+            });
+          } else {
+            nextAcc.set(id, {
+              score: subItem.score,
+              metaHits: [...subItem.metaHits],
+              contentCounts: new Map(subItem.contentCounts),
+            });
+          }
+        }
+        currentPool = nextPool;
+        acc = nextAcc;
+      }
+      return acc ?? new Map();
+    }
+  }
+}
+
+interface PositiveContentClause {
+  matcher: TextMatcher;
+  kinds: ContentKind[];
+}
+
+function collectPositiveContentClauses(
+  ast: QueryNode | null,
+  activeScopes: ReadonlySet<SearchScope>,
+): PositiveContentClause[] {
+  if (!ast) return [];
+  const clauses: PositiveContentClause[] = [];
+
+  function walk(node: QueryNode, negated: boolean) {
+    if (negated) return;
+    switch (node.type) {
+      case "and":
+      case "or":
+        for (const child of node.children) walk(child, false);
+        return;
+      case "not":
+        return;
+      case "field":
+        if (CONTENT_FIELD_SET.has(node.field)) {
+          const kind = node.field as ContentKind;
+          if (activeScopes.has(kind)) {
+            clauses.push({ matcher: node.matcher, kinds: [kind] });
+          }
+        }
+        return;
+      case "free": {
+        const kinds = CONTENT_KINDS.filter((k) => activeScopes.has(k));
+        if (kinds.length > 0) {
+          clauses.push({ matcher: node.matcher, kinds });
+        }
+        return;
+      }
+      case "flag":
+      case "date":
+      case "scope":
+        return;
+    }
+  }
+
+  walk(ast, false);
+  return clauses;
+}
+
+function hydrateChunksForClauses(
+  store: SearchIndexStore,
+  clauses: readonly PositiveContentClause[],
+  agentIds: readonly string[],
+  perAgentLimitPerClause: number,
+): Map<string, SearchableChunk[]> {
+  if (!clauses.length || !agentIds.length) return new Map();
+
+  const neededChunkIds = new Set<number>();
+  let needsFullFallbackKinds: Set<ContentKind> | null = null;
+
+  for (const clause of clauses) {
+    if (clause.matcher.kind === "regex") {
+      const literal = extractSafeRegexLiteral(clause.matcher.value);
+      if (literal) {
+        for (const id of store.findChunkIdsByTrigramForAgents(
+          literal,
+          clause.kinds,
+          agentIds,
+          Math.max(perAgentLimitPerClause * 3, 24),
+        )) {
+          neededChunkIds.add(id);
+        }
+        continue;
+      }
+    } else {
+      const cpLen = [...clause.matcher.value].length;
+      if (cpLen >= 3) {
+        for (const id of store.findChunkIdsByTrigramForAgents(
+          clause.matcher.value,
+          clause.kinds,
+          agentIds,
+          perAgentLimitPerClause,
+        )) {
+          neededChunkIds.add(id);
+        }
+        continue;
+      }
+      if (canUseBigramIndex(clause.matcher.value)) {
+        for (const id of store.findChunkIdsByBigramForAgents(
+          clause.matcher.value,
+          clause.kinds,
+          agentIds,
+          perAgentLimitPerClause,
+        )) {
+          neededChunkIds.add(id);
+        }
+        continue;
+      }
+      if (!needsJsCaseFold(clause.matcher.value)) {
+        for (const id of store.findChunkIdsByInstrForAgents(
+          clause.matcher.value,
+          clause.kinds,
+          agentIds,
+          perAgentLimitPerClause,
+        )) {
+          neededChunkIds.add(id);
+        }
+        continue;
+      }
+    }
+
+    if (!needsFullFallbackKinds) needsFullFallbackKinds = new Set();
+    for (const k of clause.kinds) needsFullFallbackKinds.add(k);
+  }
+
+  if (needsFullFallbackKinds && needsFullFallbackKinds.size > 0) {
+    return store.getChunksForAgents(agentIds, [...needsFullFallbackKinds]);
+  }
+  return store.getChunkBodiesByIds([...neededChunkIds]);
+}
+
+function evaluatePositiveContentHits(
+  chunks: readonly SearchableChunk[],
+  clauses: readonly PositiveContentClause[],
+): EvaluatedHit[] {
+  if (!chunks.length || !clauses.length) return [];
+  const perClauseLists: EvaluatedHit[][] = [];
+
+  for (const clause of clauses) {
+    const kindSet = new Set<ContentKind>(clause.kinds);
+    const hits: EvaluatedHit[] = [];
+    for (const chunk of chunks) {
+      if (!kindSet.has(chunk.kind)) continue;
+      const textRanges = findTextMatches(chunk.text, clause.matcher, 6);
+      const labelRanges = textRanges.length ? [] : findTextMatches(chunk.label, clause.matcher, 3);
+      if (!textRanges.length && !labelRanges.length) continue;
+      const matchedText = textRanges.length ? chunk.text : `${chunk.label}: ${chunk.text}`;
+      const ranges = textRanges.length ? textRanges : labelRanges;
+      hits.push({
+        id: `chunk:${chunk.seq}:${chunk.kind}`,
+        seq: chunk.seq,
+        scope: chunk.kind,
+        field: chunk.kind,
+        label: chunk.label,
+        text: matchedText,
+        timestamp: chunk.timestamp,
+        ranges,
+        weight: CONTENT_KIND_WEIGHTS[chunk.kind] + Math.min(2, ranges.length * 0.4),
+      });
+    }
+    if (hits.length > 0) perClauseLists.push(hits);
+  }
+
+  return mergeHits(perClauseLists);
+}
+
+function extractInlineMetaRanges(metaHits: readonly EvaluatedHit[]): {
+  titleRanges: MatchRange[];
+  branchRanges: MatchRange[];
+  workspaceRanges: MatchRange[];
+} {
+  let titleRanges: MatchRange[] = [];
+  let branchRanges: MatchRange[] = [];
+  let workspaceRanges: MatchRange[] = [];
+  for (const hit of metaHits) {
+    if (hit.scope !== "meta") continue;
+    if (hit.field === "title") titleRanges = mergeRanges([...titleRanges, ...hit.ranges]);
+    else if (hit.field === "branch") branchRanges = mergeRanges([...branchRanges, ...hit.ranges]);
+    else if (hit.field === "workspace") workspaceRanges = mergeRanges([...workspaceRanges, ...hit.ranges]);
+  }
+  return { titleRanges, branchRanges, workspaceRanges };
+}
+
+function buildFacets(records: readonly IndexedScoredRecord[]): SearchFacets {
   const wsCounts = new Map<string, number>();
   const branchCounts = new Map<string, number>();
   const providerCounts = new Map<string, number>();
@@ -257,7 +828,7 @@ function buildFacets(records: readonly ScoredRecord[]): SearchFacets {
   };
 }
 
-function matchesSecondaryFilters(rec: ScoredRecord, filters: SearchFilters | undefined): boolean {
+function matchesSecondaryFilters(rec: IndexedScoredRecord, filters: SearchFilters | undefined): boolean {
   if (!filters) return true;
   if (filters.statuses?.length && !filters.statuses.includes(rec.row.status)) return false;
   if (filters.workspaces?.length) {
@@ -281,7 +852,12 @@ function parseTs(iso: string): number {
   return Number.isFinite(v) ? v : 0;
 }
 
-function compareRecords(a: ScoredRecord, b: ScoredRecord, sort: SortKey, direction: SortDirection): number {
+function compareRecords(
+  a: IndexedScoredRecord,
+  b: IndexedScoredRecord,
+  sort: SortKey,
+  direction: SortDirection,
+): number {
   const sign = direction === "asc" ? 1 : -1;
   let cmp = 0;
   switch (sort) {
@@ -297,10 +873,9 @@ function compareRecords(a: ScoredRecord, b: ScoredRecord, sort: SortKey, directi
       break;
     case "title":
       cmp = a.row.title.localeCompare(b.row.title, "zh-CN", { sensitivity: "base" });
-      // For title, "asc" is A→Z, "desc" is Z→A
       break;
     case "matchCount":
-      cmp = a.hits.length - b.hits.length;
+      cmp = a.totalMatches - b.totalMatches;
       if (cmp === 0) cmp = a.score - b.score;
       break;
   }
@@ -320,11 +895,130 @@ function sortHitsByPriority(hits: readonly EvaluatedHit[]): EvaluatedHit[] {
   });
 }
 
+function selectCardSnippets(
+  metaHits: readonly EvaluatedHit[],
+  contentHits: readonly EvaluatedHit[],
+  maxSnippets: number,
+): EvaluatedHit[] {
+  const sortedContent = sortHitsByPriority(contentHits);
+  const nonInlineMeta = sortHitsByPriority(metaHits.filter((h) => !INLINE_META_FIELDS.has(h.field)));
+  const inlineMeta = sortHitsByPriority(metaHits.filter((h) => INLINE_META_FIELDS.has(h.field)));
+
+  // Prioritize actual conversation content snippets over title/branch/workspace (already highlighted inline)
+  const preferred = [...sortedContent, ...nonInlineMeta];
+  if (preferred.length > 0) {
+    return preferred.slice(0, maxSnippets);
+  }
+  return inlineMeta.slice(0, maxSnippets);
+}
+
+function computePoolForQuery(
+  store: SearchIndexStore,
+  parsed: ParsedSearchQuery,
+  input: SearchConversationsInput,
+): CachedSearchPool {
+  const requestedScopes = new Set<SearchScope>(input.scopes);
+  const effectiveScopeSet = new Set<SearchScope>(
+    parsed.inScopes.length ? parsed.inScopes.filter((s) => requestedScopes.has(s)) : requestedScopes,
+  );
+  if (parsed.inScopes.length && effectiveScopeSet.size === 0) {
+    for (const s of parsed.inScopes) effectiveScopeSet.add(s);
+  }
+
+  const wantsContent =
+    parsed.referencesContent ||
+    CONTENT_KINDS.some((k) => effectiveScopeSet.has(k));
+  const allowSingleChar = input.allowSingleCharFullText ?? true;
+  const shortQueryDeferred = Boolean(!allowSingleChar && wantsContent && isBareSingleCharQuery(parsed));
+
+  const isMetadataFast = shortQueryDeferred || !wantsContent;
+  const searchMode = isMetadataFast ? "metadata-fast" : "full-text";
+
+  // Ensure metadata scope is evaluated when deferring a single-char query so results still appear
+  const evalScopes = new Set<SearchScope>(effectiveScopeSet);
+  if (shortQueryDeferred) evalScopes.add("meta");
+
+  const activeContentKinds: ContentKind[] = isMetadataFast
+    ? []
+    : CONTENT_KINDS.filter((k) => evalScopes.has(k) || parsed.referencesContent);
+
+  const allConversations = store.getAllConversations();
+  const includeBackground = Boolean(input.filters?.includeBackground || parsed.referencesBackground);
+  const visibleConversations = includeBackground
+    ? allConversations
+    : allConversations.filter((c) => !c.background);
+
+  const matchedPool: IndexedScoredRecord[] = [];
+  if (parsed.ast) {
+    const poolMap = new Map<string, StoredConversationRow>();
+    for (const row of visibleConversations) poolMap.set(row.agentId, row);
+
+    const resolved = resolveAstOverStore(store, parsed.ast, poolMap, evalScopes, isMetadataFast);
+    for (const [agentId, match] of resolved) {
+      const row = poolMap.get(agentId);
+      if (!row) continue;
+
+      const sortedMeta = sortHitsByPriority(match.metaHits);
+      const matchedScopeSet = new Set<SearchScope>();
+      const fieldSet = new Set<MatchField>();
+      for (const h of sortedMeta) {
+        matchedScopeSet.add(h.scope);
+        fieldSet.add(h.field);
+      }
+      let contentTotal = 0;
+      for (const [kind, cnt] of match.contentCounts) {
+        if (cnt > 0) {
+          contentTotal += cnt;
+          matchedScopeSet.add(kind);
+          fieldSet.add(kind);
+        }
+      }
+
+      const recencyBonus = parseTs(row.lastActivityAt) / 1e15;
+      matchedPool.push({
+        row,
+        score: match.score + recencyBonus,
+        metaHits: sortedMeta,
+        contentCounts: match.contentCounts,
+        totalMatches: sortedMeta.length + contentTotal,
+        matchedScopes: ALL_SEARCH_SCOPES.filter((s) => matchedScopeSet.has(s)),
+        matchedFields: [...fieldSet],
+      });
+    }
+  } else {
+    for (const row of visibleConversations) {
+      matchedPool.push({
+        row,
+        score: parseTs(row.lastActivityAt) / 1e15,
+        metaHits: [],
+        contentCounts: new Map(),
+        totalMatches: 0,
+        matchedScopes: [],
+        matchedFields: [],
+      });
+    }
+  }
+
+  return {
+    revision: store.getRevision(),
+    searchMode,
+    shortQueryDeferred,
+    totalConversations: visibleConversations.length,
+    effectiveScopes: [...evalScopes],
+    activeContentKinds,
+    parsed,
+    matchedPool,
+    facets: buildFacets(matchedPool),
+    hydratedHits: new Map(),
+  };
+}
+
 export function executeSearch(
   store: SearchIndexStore,
   input: SearchConversationsInput,
   indexStatus: IndexStatus,
   now = Date.now(),
+  cache?: SearchQueryCache,
 ): SearchConversationsOutput {
   const startedAt = Date.now();
   const parsed = parseSearchQuery(input.query, now);
@@ -334,6 +1028,8 @@ export function executeSearch(
       parseError: parsed.error,
       elapsedMs: Math.max(0, Date.now() - startedAt),
       searchMode: "metadata-fast",
+      shortQueryDeferred: false,
+      cached: false,
       totalHits: 0,
       totalConversations: indexStatus.totalConversations,
       truncated: false,
@@ -343,113 +1039,68 @@ export function executeSearch(
     };
   }
 
-  const requestedScopes = new Set<SearchScope>(input.scopes);
-  const effectiveScopes = new Set<SearchScope>(
-    parsed.inScopes.length ? parsed.inScopes.filter((s) => requestedScopes.has(s)) : requestedScopes,
-  );
-  // If user specified in:tool while tool scope was unchecked, honor explicit query qualifier
-  if (parsed.inScopes.length && effectiveScopes.size === 0) {
-    for (const s of parsed.inScopes) effectiveScopes.add(s);
-  }
-
-  const activeContentKinds: ContentKind[] = CONTENT_KINDS.filter(
-    (k) => effectiveScopes.has(k) || parsed.referencesContent,
-  );
-  // When only meta scope is active and query has no explicit content field qualifier, run metadata-fast path
-  const isMetadataFast =
-    !parsed.referencesContent &&
-    effectiveScopes.size === 1 &&
-    effectiveScopes.has("meta");
-  const searchMode = isMetadataFast ? "metadata-fast" : "full-text";
-
-  const allConversations = store.getAllConversations();
   const includeBackground = Boolean(input.filters?.includeBackground || parsed.referencesBackground);
-  const visibleConversations = includeBackground
-    ? allConversations
-    : allConversations.filter((c) => !c.background);
+  const allowSingleChar = input.allowSingleCharFullText ?? true;
+  const revision = store.getRevision();
+  const cacheKey = JSON.stringify([
+    input.query.trim(),
+    [...input.scopes].sort(),
+    includeBackground,
+    allowSingleChar,
+    // Include date bucket when relative date qualifiers are present
+    parsed.raw.includes(":") ? Math.floor(now / 60_000) : 0,
+  ]);
 
-  let candidates: StoredConversationRow[] = visibleConversations;
-
-  // Use SQLite FTS5 trigram prefilter when full-text mode has conjunctive >=3 char terms
-  if (!isMetadataFast && parsed.ast) {
-    const ftsClauses = extractFtsPrefilterClauses(parsed.ast, effectiveScopes);
-    if (ftsClauses.length > 0) {
-      let allowedIds: Set<string> | null = null;
-      for (const clause of ftsClauses) {
-        const clauseIds = new Set<string>();
-        const allowMeta = clause.scopes.includes("meta");
-        const clauseContentKinds = CONTENT_KINDS.filter((k) => clause.scopes.includes(k));
-        if (allowMeta) {
-          for (const row of candidates) {
-            if (matchesMetaSubstring(row, clause.term)) clauseIds.add(row.agentId);
-          }
-        }
-        if (clauseContentKinds.length > 0) {
-          const ftsHits = store.findAgentIdsByTrigram(clause.term, clauseContentKinds);
-          for (const id of ftsHits) clauseIds.add(id);
-        }
-        if (allowedIds === null) {
-          allowedIds = clauseIds;
-        } else {
-          for (const id of [...allowedIds]) {
-            if (!clauseIds.has(id)) allowedIds.delete(id);
-          }
-        }
-        if (allowedIds.size === 0) break;
-      }
-      if (allowedIds !== null) {
-        candidates = candidates.filter((c) => allowedIds!.has(c.agentId));
-      }
-    }
+  let poolEntry = cache?.get(cacheKey, revision) ?? null;
+  let fromCache = true;
+  if (!poolEntry) {
+    fromCache = false;
+    poolEntry = computePoolForQuery(store, parsed, input);
+    cache?.set(cacheKey, poolEntry);
   }
 
-  // Strictly skip reading chunks table in metadata-fast mode!
-  const chunksByAgent =
-    isMetadataFast || !parsed.ast || candidates.length === 0 || activeContentKinds.length === 0
-      ? new Map<string, SearchableChunk[]>()
-      : store.getChunksForAgents(
-          candidates.map((c) => c.agentId),
-          CONTENT_KINDS.filter((k) => effectiveScopes.has(k) || parsed.referencesContent),
-        );
-
-  const matchedPool: ScoredRecord[] = [];
-  for (const row of candidates) {
-    const doc = toSearchable(row, chunksByAgent.get(row.agentId) ?? []);
-    const evaluated = evaluateQueryAst(doc, parsed.ast, effectiveScopes);
-    if (!evaluated.matched) continue;
-    const sortedHits = sortHitsByPriority(evaluated.hits);
-    const matchedScopes = ALL_SEARCH_SCOPES.filter((s) => sortedHits.some((h) => h.scope === s));
-    const fieldSet = new Set<MatchField>();
-    for (const h of sortedHits) fieldSet.add(h.field);
-    // Boost recency subtly on equal relevance
-    const recencyBonus = parseTs(row.lastActivityAt) / 1e15;
-    matchedPool.push({
-      row,
-      score: evaluated.score + recencyBonus,
-      hits: sortedHits,
-      matchedScopes,
-      matchedFields: [...fieldSet],
-    });
-  }
-
-  // Compute facets before archiveScope + secondary facet filtering so counts stay accurate
-  const facets = buildFacets(matchedPool);
-
-  const filtered = matchedPool.filter((rec) => {
+  const filtered = poolEntry.matchedPool.filter((rec) => {
     if (input.archiveScope === "active" && rec.row.archived) return false;
     if (input.archiveScope === "archived" && !rec.row.archived) return false;
     return matchesSecondaryFilters(rec, input.filters);
   });
 
-  // Default to lastActivity when query is empty and sort is "relevance"
-  const effectiveSort: SortKey = !parsed.ast && input.sort === "relevance" ? "lastActivity" : input.sort;
+  const effectiveSort: SortKey = !poolEntry.parsed.ast && input.sort === "relevance" ? "lastActivity" : input.sort;
   filtered.sort((a, b) => compareRecords(a, b, effectiveSort, input.sortDirection));
 
   const totalHits = filtered.length;
   const page = filtered.slice(input.offset, input.offset + input.limit);
-  const hits: ConversationSearchHit[] = page.map((rec) => {
-    const visibleHits = rec.hits.slice(0, input.maxSnippets);
-    return {
+
+  // Lazy page-only body hydration with per-pool hit cache:
+  // read ONLY top matching chunk bodies for conversations on this page not yet hydrated!
+  const effectiveScopeSet = new Set<SearchScope>(poolEntry.effectiveScopes);
+  const positiveClauses =
+    poolEntry.searchMode === "metadata-fast"
+      ? []
+      : collectPositiveContentClauses(poolEntry.parsed.ast, effectiveScopeSet);
+  const hitCacheKey = (agentId: string) => `${agentId}:${input.maxSnippets}`;
+  const uncachedPage = page.filter((rec) => !poolEntry.hydratedHits.has(hitCacheKey(rec.row.agentId)));
+  const pageAgentsNeedingContent = positiveClauses.length
+    ? uncachedPage.filter((rec) => rec.contentCounts.size > 0).map((rec) => rec.row.agentId)
+    : [];
+
+  const hydratedChunksByAgent = pageAgentsNeedingContent.length
+    ? hydrateChunksForClauses(
+        store,
+        positiveClauses,
+        pageAgentsNeedingContent,
+        Math.max(input.maxSnippets + 2, 4),
+      )
+    : new Map<string, SearchableChunk[]>();
+
+  for (const rec of uncachedPage) {
+    const chunks = hydratedChunksByAgent.get(rec.row.agentId) ?? [];
+    const contentHits = evaluatePositiveContentHits(chunks, positiveClauses);
+    const { titleRanges, branchRanges, workspaceRanges } = extractInlineMetaRanges(rec.metaHits);
+    const visibleHits = selectCardSnippets(rec.metaHits, contentHits, input.maxSnippets);
+    const exactTotal = Math.max(rec.totalMatches, rec.metaHits.length + contentHits.length);
+
+    poolEntry.hydratedHits.set(hitCacheKey(rec.row.agentId), {
       agentId: rec.row.agentId,
       shortId: rec.row.shortId,
       workspaceId: rec.row.workspaceId,
@@ -472,25 +1123,32 @@ export function executeSearch(
       lastActivityAt: rec.row.lastActivityAt,
       lastUserMessageAt: rec.row.lastUserMessageAt,
       score: Math.round(rec.score * 100) / 100,
-      totalMatches: rec.hits.length,
+      totalMatches: exactTotal,
       matchedScopes: rec.matchedScopes,
       matchedFields: rec.matchedFields,
-      snippets: visibleHits.map(toSnippet),
-      hasMoreSnippets: rec.hits.length > input.maxSnippets,
+      titleRanges,
+      branchRanges,
+      workspaceRanges,
+      snippets: visibleHits.map((h) => toSnippet(h)),
+      hasMoreSnippets: exactTotal > visibleHits.length,
       contentIndexed: rec.row.contentIndexed,
-    };
-  });
+    });
+  }
+
+  const hits: ConversationSearchHit[] = page.map((rec) => poolEntry.hydratedHits.get(hitCacheKey(rec.row.agentId))!);
 
   return {
     ok: true,
     parseError: null,
     elapsedMs: Math.max(0, Date.now() - startedAt),
-    searchMode,
+    searchMode: poolEntry.searchMode,
+    shortQueryDeferred: poolEntry.shortQueryDeferred,
+    cached: fromCache,
     totalHits,
-    totalConversations: visibleConversations.length,
+    totalConversations: poolEntry.totalConversations,
     truncated: input.offset + page.length < totalHits,
     hits,
-    facets,
+    facets: poolEntry.facets,
     indexStatus,
   };
 }
@@ -508,6 +1166,7 @@ export function executeConversationMatches(
   if (!parsed.ok || !parsed.ast) {
     return { agentId: input.agentId, totalMatches: 0, snippets: [], hasMore: false };
   }
+
   const requestedScopes = new Set<SearchScope>(input.scopes);
   const effectiveScopes = new Set<SearchScope>(
     parsed.inScopes.length ? parsed.inScopes.filter((s) => requestedScopes.has(s)) : requestedScopes,
@@ -515,8 +1174,17 @@ export function executeConversationMatches(
   if (parsed.inScopes.length && effectiveScopes.size === 0) {
     for (const s of parsed.inScopes) effectiveScopes.add(s);
   }
-  const kinds = CONTENT_KINDS.filter((k) => effectiveScopes.has(k) || parsed.referencesContent);
-  const chunks = kinds.length ? (store.getChunksForAgents([row.agentId], kinds).get(row.agentId) ?? []) : [];
+
+  const positiveClauses = collectPositiveContentClauses(parsed.ast, effectiveScopes);
+  const chunks = positiveClauses.length
+    ? (hydrateChunksForClauses(
+        store,
+        positiveClauses,
+        [row.agentId],
+        Math.max(input.offset + input.limit + 40, 200),
+      ).get(row.agentId) ?? [])
+    : [];
+
   const evaluated = evaluateQueryAst(toSearchable(row, chunks), parsed.ast, effectiveScopes);
   if (!evaluated.matched) {
     return { agentId: input.agentId, totalMatches: 0, snippets: [], hasMore: false };
@@ -526,7 +1194,13 @@ export function executeConversationMatches(
   return {
     agentId: input.agentId,
     totalMatches: sorted.length,
-    snippets: page.map(toSnippet),
+    snippets: page.map((h) =>
+      toSnippet(h, {
+        contextBefore: DETAIL_SNIPPET_CONTEXT_BEFORE,
+        maxLength: DETAIL_SNIPPET_MAX_LENGTH,
+        preserveLineBreaks: true,
+      }),
+    ),
     hasMore: input.offset + page.length < sorted.length,
   };
 }

@@ -26,7 +26,7 @@ export const stateRetentionSchema = z.enum(STATE_RETENTION_MODES);
 export type StateRetention = z.infer<typeof stateRetentionSchema>;
 
 export const DEFAULT_MAX_TOOL_OUTPUT_CHARS = 65_536;
-export const DEFAULT_MAX_SNIPPET_MATCHES = 5;
+export const DEFAULT_MAX_SNIPPET_MATCHES = 2;
 
 export const preferencesSchema = z.object({
   defaultScopes: z

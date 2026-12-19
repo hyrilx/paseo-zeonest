@@ -41,6 +41,7 @@ export interface SearchViewSnapshot extends SearchCriteria {
   showFilters: boolean;
   collapsedGroups: Record<string, boolean>;
   scrollY: number;
+  selectedAgentId: string | null;
   lastOpenedAgentId: string | null;
   lastResult: SearchConversationsOutput | null;
 }
@@ -94,6 +95,7 @@ export function createDefaultSnapshot(prefs: Preferences, pageSize: number, quer
     showFilters: false,
     collapsedGroups: {},
     scrollY: 0,
+    selectedAgentId: null,
     lastOpenedAgentId: null,
     lastResult: null,
   };

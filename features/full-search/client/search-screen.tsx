@@ -41,13 +41,16 @@ import {
 import {
   ARCHIVE_OPTIONS,
   formatRelativeTime,
-  formatShortDate,
   GROUP_OPTIONS,
   groupSearchHits,
   SCOPE_OPTIONS,
   SORT_OPTIONS,
 } from "./format";
-import { ConversationResultCard } from "./result-card";
+import {
+  ConversationDetailInspector,
+  ConversationListRow,
+  ConversationResultCard,
+} from "./result-card";
 import {
   createSearchSessionStore,
   hasCustomCriteria,
@@ -55,8 +58,9 @@ import {
   type SearchSessionStore,
   type SearchViewSnapshot,
 } from "./session-store";
+import { resolveSearchPalette } from "./theme-tone";
 
-const SEARCH_DEBOUNCE_MS = 180;
+const SEARCH_DEBOUNCE_MS = 160;
 const PAGE_SIZE = 50;
 
 const EMPTY_SUB_INPUT = {};
@@ -67,44 +71,49 @@ const styles = StyleSheet.create({
     minHeight: 0,
   },
   headerSection: {
-    borderBottomWidth: 1,
-    paddingHorizontal: 18,
-    paddingTop: 14,
-    paddingBottom: 10,
-    gap: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 9,
+    gap: 8,
   },
   headerSectionCompact: {
-    paddingHorizontal: 12,
-    paddingTop: 10,
-    paddingBottom: 8,
-    gap: 8,
+    paddingHorizontal: 11,
+    paddingTop: 9,
+    paddingBottom: 7,
+    gap: 7,
   },
   searchBarRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-    borderRadius: 10,
+    gap: 7,
+    borderRadius: 9,
     borderWidth: 1,
     paddingHorizontal: 11,
-    minHeight: 40,
+    minHeight: 38,
   },
   searchInput: {
     flex: 1,
     minWidth: 0,
     fontSize: 14,
     lineHeight: 20,
-    paddingVertical: 8,
+    paddingVertical: 7,
   },
-  iconBtn: {
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    flexShrink: 0,
+  },
+  ghostBtn: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
     paddingHorizontal: 8,
-    paddingVertical: 5,
+    paddingVertical: 4.5,
     borderRadius: 6,
-    borderWidth: 1,
   },
-  iconBtnText: {
+  ghostBtnText: {
     fontSize: 12,
     lineHeight: 16,
     fontWeight: "500",
@@ -112,11 +121,11 @@ const styles = StyleSheet.create({
   errorBanner: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 10,
+    gap: 7,
+    paddingHorizontal: 11,
     paddingVertical: 7,
     borderRadius: 7,
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
   },
   errorText: {
     fontSize: 12,
@@ -125,10 +134,9 @@ const styles = StyleSheet.create({
   },
   syntaxPanel: {
     borderRadius: 8,
-    borderWidth: 1,
     padding: 10,
     gap: 8,
-    maxHeight: 220,
+    maxHeight: 210,
   },
   syntaxGrid: {
     flexDirection: "row",
@@ -137,7 +145,6 @@ const styles = StyleSheet.create({
   },
   syntaxChip: {
     borderRadius: 6,
-    borderWidth: 1,
     paddingHorizontal: 8,
     paddingVertical: 5,
     gap: 2,
@@ -159,9 +166,8 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 8,
     paddingHorizontal: 10,
-    paddingVertical: 7,
+    paddingVertical: 6,
     borderRadius: 7,
-    borderWidth: 1,
   },
   retentionInfo: {
     flexDirection: "row",
@@ -177,10 +183,9 @@ const styles = StyleSheet.create({
   },
   historyPanel: {
     borderRadius: 8,
-    borderWidth: 1,
     padding: 10,
     gap: 6,
-    maxHeight: 200,
+    maxHeight: 190,
   },
   historyRow: {
     flexDirection: "row",
@@ -190,7 +195,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: 9,
     paddingVertical: 6,
     borderRadius: 6,
-    borderWidth: 1,
   },
   historySummary: {
     fontSize: 12,
@@ -203,37 +207,39 @@ const styles = StyleSheet.create({
     lineHeight: 15,
     flexShrink: 0,
   },
-  controlsRow: {
+
+  // --- Borderless De-noised Control Strips ---
+  controlStrip: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
   },
-  pillGroup: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 5,
-  },
-  pillRowHorizontal: {
+  tray: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 5,
+    borderRadius: 7,
+    padding: 2,
+    gap: 2,
   },
-  chip: {
+  trayItem: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
     paddingHorizontal: 8,
     paddingVertical: 4,
-    borderRadius: 6,
-    borderWidth: 1,
+    borderRadius: 5.5,
   },
-  chipText: {
+  trayText: {
     fontSize: 12,
     lineHeight: 16,
     fontWeight: "500",
+  },
+  hairlineDivider: {
+    width: 1,
+    height: 14,
+    marginHorizontal: 4,
   },
   toolbarRow: {
     flexDirection: "row",
@@ -242,16 +248,56 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 8,
   },
-  toolbarLabel: {
+  inlineTabRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+  inlineTabLabel: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: "600",
+    marginRight: 3,
+  },
+  inlineTab: {
+    paddingHorizontal: 7,
+    paddingVertical: 3.5,
+    borderRadius: 5,
+  },
+  inlineTabText: {
     fontSize: 11.5,
     lineHeight: 16,
-    fontWeight: "600",
+    fontWeight: "500",
+  },
+  toolbarRight: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flexShrink: 0,
+  },
+  summaryText: {
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  progressStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  progressTrack: {
+    height: 3,
+    borderRadius: 2,
+    overflow: "hidden",
+    width: 120,
+  },
+  progressFill: {
+    height: "100%",
+    borderRadius: 2,
   },
   filterDrawer: {
     borderRadius: 8,
-    borderWidth: 1,
     padding: 10,
-    gap: 8,
+    gap: 7,
   },
   filterRow: {
     flexDirection: "row",
@@ -259,46 +305,46 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 5,
   },
-  statusStrip: {
+  filterChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+    borderRadius: 5.5,
+  },
+  deferredNotice: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 8,
-    paddingTop: 2,
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  statusMeta: {
+
+  // --- Wide Split View Body ---
+  splitContainer: {
+    flex: 1,
     flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 8,
-    flexShrink: 1,
+    minHeight: 0,
   },
-  statusText: {
-    fontSize: 11.5,
-    lineHeight: 16,
+  leftPane: {
+    width: "42%",
+    minWidth: 320,
+    maxWidth: 480,
+    borderRightWidth: StyleSheet.hairlineWidth,
+    minHeight: 0,
   },
-  progressTrack: {
-    height: 4,
-    borderRadius: 2,
-    overflow: "hidden",
-    width: 110,
-  },
-  progressFill: {
-    height: "100%",
-    borderRadius: 2,
+  rightPane: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: 0,
   },
   resultsScroll: {
     flex: 1,
     minHeight: 0,
   },
-  resultsContent: {
-    paddingHorizontal: 18,
-    paddingVertical: 14,
-    gap: 10,
-  },
-  resultsContentCompact: {
-    paddingHorizontal: 12,
+  compactResultsContent: {
+    paddingHorizontal: 11,
     paddingVertical: 10,
     gap: 8,
   },
@@ -306,25 +352,30 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    paddingVertical: 6,
+    paddingVertical: 7,
+    paddingHorizontal: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  groupHeaderCompact: {
+    paddingVertical: 5,
     paddingHorizontal: 4,
-    marginTop: 4,
+    borderBottomWidth: 0,
   },
   groupTitleRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 5,
     flexShrink: 1,
   },
   groupTitle: {
-    fontSize: 12.5,
-    lineHeight: 17,
+    fontSize: 12,
+    lineHeight: 16,
     fontWeight: "700",
   },
   emptyBox: {
     alignItems: "center",
     justifyContent: "center",
-    paddingVertical: 42,
+    paddingVertical: 46,
     paddingHorizontal: 20,
     gap: 8,
   },
@@ -338,18 +389,17 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     lineHeight: 18,
     textAlign: "center",
-    maxWidth: 420,
+    maxWidth: 400,
   },
   loadMoreBtn: {
     alignSelf: "center",
     flexDirection: "row",
     alignItems: "center",
-    gap: 6,
+    gap: 5,
     paddingHorizontal: 14,
     paddingVertical: 8,
-    borderRadius: 8,
-    borderWidth: 1,
-    marginTop: 6,
+    borderRadius: 7,
+    marginVertical: 10,
   },
 });
 
@@ -362,6 +412,37 @@ function toggleArrayItem<T>(list: readonly T[], value: T): T[] {
   return list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
 }
 
+function ghostSurfaceBg(
+  active: boolean,
+  pressed: boolean,
+  colors: PluginScreenProps["theme"]["colors"],
+  activeChipBg: string,
+): string {
+  if (active) return activeChipBg;
+  if (pressed) return colors.surface2;
+  return "transparent";
+}
+
+function archiveCountFor(
+  key: ArchiveScope,
+  result: SearchConversationsOutput | null,
+): number | undefined {
+  if (!result) return undefined;
+  if (key === "all") return result.facets.archivedCounts.all;
+  if (key === "active") return result.facets.archivedCounts.active;
+  return result.facets.archivedCounts.archived;
+}
+
+function resolveEmptyHint(shortQueryDeferred: boolean, isMetaOnly: boolean): string {
+  if (shortQueryDeferred) {
+    return "当前仅匹配了单字符元数据，可继续输入第 2 字或点击「立即全文检索」检索对话正文。";
+  }
+  if (isMetaOnly) {
+    return "当前处于「仅元数据」加速模式，可切换「全量」以检索对话正文、思考过程与工具调用。";
+  }
+  return "可尝试调整关键字、清空筛选条件，或使用 OR / 归档范围扩大检索。";
+}
+
 export function FullSearchScreen({
   theme,
   host,
@@ -372,6 +453,7 @@ export function FullSearchScreen({
   sessionStore,
 }: PluginScreenProps & FullSearchScreenExtraProps) {
   const { colors } = theme;
+  const palette = useMemo(() => resolveSearchPalette(colors), [colors]);
   const compact = layout.compact;
 
   const [fallbackStore] = useState(() => createSearchSessionStore());
@@ -404,18 +486,25 @@ export function FullSearchScreen({
   const [sort, setSort] = useState<SortKey>(entry.snapshot.sort);
   const [sortDirection, setSortDirection] = useState<SortDirection>(entry.snapshot.sortDirection);
   const [groupBy, setGroupBy] = useState<GroupByKey>(entry.snapshot.groupBy);
+  const groupByRef = useRef(groupBy);
+  groupByRef.current = groupBy;
+
   const [filters, setFilters] = useState<SearchFilters>(() => ({ ...entry.snapshot.filters }));
   const [limit, setLimit] = useState(entry.snapshot.limit);
   const [showFilters, setShowFilters] = useState(entry.snapshot.showFilters);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(() => ({
     ...entry.snapshot.collapsedGroups,
   }));
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(
+    entry.snapshot.selectedAgentId ?? entry.snapshot.lastResult?.hits[0]?.agentId ?? null,
+  );
   const [lastOpenedAgentId, setLastOpenedAgentId] = useState<string | null>(
     entry.snapshot.lastOpenedAgentId,
   );
   const [autoResetFrom, setAutoResetFrom] = useState<RecentSearchEntry | null>(entry.autoResetFrom);
   const [autoResetReason, setAutoResetReason] = useState<string | null>(entry.autoResetReason);
   const [recentSearches, setRecentSearches] = useState<RecentSearchEntry[]>(() => entry.recent);
+  const [forcedFullTextQuery, setForcedFullTextQuery] = useState<string | null>(null);
 
   const [showSyntax, setShowSyntax] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -433,7 +522,11 @@ export function FullSearchScreen({
   const [refreshNonce, setRefreshNonce] = useState(0);
 
   const buildCurrentSnapshot = useCallback(
-    (overrideResult?: SearchConversationsOutput | null, overrideOpened?: string | null): SearchViewSnapshot => ({
+    (
+      overrideResult?: SearchConversationsOutput | null,
+      overrideOpened?: string | null,
+      overrideSelected?: string | null,
+    ): SearchViewSnapshot => ({
       query,
       scopes,
       archiveScope,
@@ -445,8 +538,9 @@ export function FullSearchScreen({
       showFilters,
       collapsedGroups,
       scrollY: scrollYRef.current,
-      lastOpenedAgentId: overrideOpened !== undefined ? overrideOpened : lastOpenedAgentId,
-      lastResult: overrideResult !== undefined ? overrideResult : result,
+      selectedAgentId: overrideSelected === undefined ? selectedAgentId : overrideSelected,
+      lastOpenedAgentId: overrideOpened === undefined ? lastOpenedAgentId : overrideOpened,
+      lastResult: overrideResult === undefined ? result : overrideResult,
     }),
     [
       query,
@@ -459,6 +553,7 @@ export function FullSearchScreen({
       limit,
       showFilters,
       collapsedGroups,
+      selectedAgentId,
       lastOpenedAgentId,
       result,
     ],
@@ -467,7 +562,6 @@ export function FullSearchScreen({
   const latestSnapshotRef = useRef<SearchViewSnapshot>(entry.snapshot);
   latestSnapshotRef.current = buildCurrentSnapshot();
 
-  // Persist live view state & record leave timestamp on unmount
   useEffect(() => {
     store.save(latestSnapshotRef.current);
   }, [
@@ -482,6 +576,7 @@ export function FullSearchScreen({
     limit,
     showFilters,
     collapsedGroups,
+    selectedAgentId,
     lastOpenedAgentId,
     result,
   ]);
@@ -492,7 +587,6 @@ export function FullSearchScreen({
     };
   }, [store]);
 
-  // Restore scroll offset when returning to a preserved search session
   useEffect(() => {
     if (entry.mode === "restored" && entry.snapshot.scrollY > 0) {
       const targetY = entry.snapshot.scrollY;
@@ -504,7 +598,6 @@ export function FullSearchScreen({
     return undefined;
   }, [entry]);
 
-  // Sync defaults once when settings finish loading (only if not restored from active session)
   useEffect(() => {
     if (initializedFromPrefs.current || settingsState.status !== "ready") return;
     initializedFromPrefs.current = true;
@@ -517,20 +610,15 @@ export function FullSearchScreen({
     setFilters((prev) => ({ ...prev, includeBackground: vals.includeBackground }));
   }, [settingsState]);
 
-  // Live index status subscription
   useSubscription(indexStatusSubscription, EMPTY_SUB_INPUT, (status) => {
     setIndexStatus(status);
     const prev = prevPhaseRef.current;
     prevPhaseRef.current = status.phase;
-    if (
-      (prev === "syncing-meta" || prev === "indexing-content") &&
-      status.phase === "idle"
-    ) {
+    if ((prev === "syncing-meta" || prev === "indexing-content") && status.phase === "idle") {
       setRefreshNonce((n) => n + 1);
     }
   });
 
-  // Fallback initial status read in case subscription connects slowly
   useEffect(() => {
     let active = true;
     void fetchStatusRpcRef
@@ -544,6 +632,8 @@ export function FullSearchScreen({
     };
   }, []);
 
+  // Notice: groupBy is intentionally read from groupByRef so switching pure client-side grouping
+  // NEVER re-triggers a server search RPC!
   const executeQuery = useCallback(
     async (
       currentQuery: string,
@@ -553,6 +643,7 @@ export function FullSearchScreen({
       currentSort: SortKey,
       currentDir: SortDirection,
       currentLimit: number,
+      allowSingleCharFullText: boolean,
     ) => {
       const seq = ++requestSeq.current;
       setSearching(true);
@@ -568,6 +659,7 @@ export function FullSearchScreen({
           limit: currentLimit,
           offset: 0,
           maxSnippets: effectivePrefs.maxSnippetMatches,
+          allowSingleCharFullText,
         });
         if (seq !== requestSeq.current) return;
         setResult(res);
@@ -580,7 +672,7 @@ export function FullSearchScreen({
               archiveScope: currentArchive,
               sort: currentSort,
               sortDirection: currentDir,
-              groupBy,
+              groupBy: groupByRef.current,
               filters: currentFilters,
             },
             effectivePrefsRef.current,
@@ -595,21 +687,62 @@ export function FullSearchScreen({
         if (seq === requestSeq.current) setSearching(false);
       }
     },
-    [effectivePrefs.maxSnippetMatches, groupBy, store],
+    [effectivePrefs.maxSnippetMatches, store],
   );
+
+  const allowSingleChar = forcedFullTextQuery !== null && forcedFullTextQuery === query.trim();
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      void executeQuery(query, scopes, archiveScope, filters, sort, sortDirection, limit);
+      void executeQuery(
+        query,
+        scopes,
+        archiveScope,
+        filters,
+        sort,
+        sortDirection,
+        limit,
+        allowSingleChar,
+      );
     }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [query, scopes, archiveScope, filters, sort, sortDirection, limit, refreshNonce, executeQuery]);
+  }, [
+    query,
+    scopes,
+    archiveScope,
+    filters,
+    sort,
+    sortDirection,
+    limit,
+    allowSingleChar,
+    refreshNonce,
+    executeQuery,
+  ]);
+
+  // Keep selectedAgentId pointing to a valid hit in wide split view
+  useEffect(() => {
+    const hits = result?.hits ?? [];
+    if (hits.length === 0) {
+      setSelectedAgentId(null);
+      return;
+    }
+    setSelectedAgentId((prev) =>
+      prev && hits.some((h) => h.agentId === prev) ? prev : hits[0]!.agentId,
+    );
+  }, [result?.hits]);
+
+  const handleForceFullText = useCallback(() => {
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    setForcedFullTextQuery(trimmed);
+    void executeQuery(query, scopes, archiveScope, filters, sort, sortDirection, limit, true);
+  }, [query, scopes, archiveScope, filters, sort, sortDirection, limit, executeQuery]);
 
   const handleToggleScope = (target: SearchScope) => {
     setLimit(PAGE_SIZE);
     setScopes((prev) => {
       if (prev.includes(target)) {
-        if (prev.length === 1) return prev; // Keep at least one scope enabled
+        if (prev.length === 1) return prev;
         return prev.filter((s) => s !== target);
       }
       return ALL_SEARCH_SCOPES.filter((s) => prev.includes(s) || s === target);
@@ -642,7 +775,20 @@ export function FullSearchScreen({
     }
   };
 
-  const handleLoadAllMatches = useCallback(
+  const handleLoadInspectorMatches = useCallback(
+    async (agentId: string, offset: number, batchLimit: number) => {
+      return loadMatchesRpc({
+        agentId,
+        query,
+        scopes,
+        limit: batchLimit,
+        offset,
+      });
+    },
+    [loadMatchesRpc, query, scopes],
+  );
+
+  const handleLoadAllCompactMatches = useCallback(
     async (agentId: string) => {
       const res = await loadMatchesRpc({
         agentId,
@@ -670,10 +816,17 @@ export function FullSearchScreen({
     setArchiveScope("all");
   };
 
-  const groups = useMemo(
-    () => groupSearchHits(result?.hits ?? [], groupBy),
-    [result?.hits, groupBy],
-  );
+  const groups = useMemo(() => groupSearchHits(result?.hits ?? [], groupBy), [result?.hits, groupBy]);
+
+  const selectedHit = useMemo(() => {
+    const hits = result?.hits ?? [];
+    if (!hits.length) return null;
+    if (selectedAgentId) {
+      const exact = hits.find((h) => h.agentId === selectedAgentId);
+      if (exact) return exact;
+    }
+    return hits[0] ?? null;
+  }, [result?.hits, selectedAgentId]);
 
   const applySnapshot = (next: SearchViewSnapshot) => {
     setQuery(next.query);
@@ -686,7 +839,9 @@ export function FullSearchScreen({
     setLimit(next.limit);
     setShowFilters(next.showFilters);
     setCollapsedGroups({ ...next.collapsedGroups });
+    setSelectedAgentId(next.selectedAgentId);
     setLastOpenedAgentId(next.lastOpenedAgentId);
+    setForcedFullTextQuery(null);
     scrollYRef.current = next.scrollY;
     scrollRef.current?.scrollTo?.({ y: next.scrollY, animated: false });
   };
@@ -710,6 +865,25 @@ export function FullSearchScreen({
     setShowHistory(false);
   };
 
+  const handleOpenAgent = useCallback(
+    (agentId: string) => {
+      setLastOpenedAgentId(agentId);
+      setSelectedAgentId(agentId);
+      store.save(buildCurrentSnapshot(undefined, agentId, agentId));
+      store.markOpenedAgent(agentId);
+      navigation?.openAgent({ agentId, serverId: host.id });
+    },
+    [buildCurrentSnapshot, host.id, navigation, store],
+  );
+
+  const handleOpenWorkspace = useCallback(
+    (workspaceId: string) => {
+      store.save(latestSnapshotRef.current);
+      navigation?.openWorkspace({ workspaceId, serverId: host.id });
+    },
+    [host.id, navigation, store],
+  );
+
   const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     scrollYRef.current = event.nativeEvent.contentOffset.y;
   };
@@ -719,6 +893,7 @@ export function FullSearchScreen({
     effectivePrefs,
   );
 
+  const isAllScopes = scopes.length === ALL_SEARCH_SCOPES.length;
   const isMetaOnly = scopes.length === 1 && scopes[0] === "meta";
   const effectiveStatus = indexStatus ?? result?.indexStatus ?? null;
   const isIndexing =
@@ -728,34 +903,125 @@ export function FullSearchScreen({
       ? Math.min(1, effectiveStatus.indexedConversations / effectiveStatus.totalConversations)
       : 0;
 
-  let searchBarBorderColor = colors.border;
+  let searchBarBorderColor = palette.subtleDivider;
   if (result?.parseError) {
     searchBarBorderColor = colors.statusDanger;
   } else if (inputFocused) {
     searchBarBorderColor = colors.accent;
   }
 
+  const renderEmptyAndErrors = () => (
+    <>
+      {rpcError ? (
+        <View
+          testID="full-search-rpc-error"
+          style={[
+            styles.errorBanner,
+            { backgroundColor: colors.surface1, borderColor: colors.statusDanger, margin: 12 },
+          ]}
+        >
+          <Icon name="AlertTriangle" size={14} color={colors.statusDanger} />
+          <Text style={[styles.errorText, { color: colors.statusDanger }]}>{rpcError}</Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="重试搜索"
+            onPress={() => {
+              void executeQuery(
+                query,
+                scopes,
+                archiveScope,
+                filters,
+                sort,
+                sortDirection,
+                limit,
+                allowSingleChar,
+              );
+            }}
+            style={[styles.ghostBtn, { backgroundColor: colors.surface0 }]}
+          >
+            <Text style={[styles.ghostBtnText, { color: colors.foreground }]}>重试</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {effectiveStatus?.phase === "error" && effectiveStatus.error ? (
+        <View
+          style={[
+            styles.errorBanner,
+            { backgroundColor: colors.surface1, borderColor: colors.statusWarning, marginHorizontal: 12, marginTop: 8 },
+          ]}
+        >
+          <Icon name="AlertTriangle" size={14} color={colors.statusWarning} />
+          <Text style={[styles.errorText, { color: colors.foreground }]}>
+            索引同步异常：{effectiveStatus.error}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="重新同步索引"
+            onPress={() => {
+              void handleTriggerReindex("incremental");
+            }}
+            style={[styles.ghostBtn, { backgroundColor: colors.surface0 }]}
+          >
+            <Text style={[styles.ghostBtnText, { color: colors.foreground }]}>重试同步</Text>
+          </Pressable>
+        </View>
+      ) : null}
+
+      {result?.ok && result.hits.length === 0 ? (
+        <View testID="full-search-empty" style={styles.emptyBox}>
+          <Icon name="SearchX" size={26} color={colors.foregroundMuted} />
+          <Text style={[styles.emptyTitle, { color: colors.foreground }]}>
+            {query.trim() ? "没有找到匹配的对话" : "当前范围内暂无对话"}
+          </Text>
+          <Text style={[styles.emptyHint, { color: colors.foregroundMuted }]}>
+            {resolveEmptyHint(Boolean(result.shortQueryDeferred), isMetaOnly)}
+          </Text>
+          {result.shortQueryDeferred ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={handleForceFullText}
+              style={[styles.ghostBtn, { backgroundColor: colors.accent }]}
+            >
+              <Text style={[styles.ghostBtnText, { color: colors.accentForeground }]}>
+                立即全文检索
+              </Text>
+            </Pressable>
+          ) : null}
+          {!result.shortQueryDeferred && isMetaOnly ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={handleAllScopesPreset}
+              style={[styles.ghostBtn, { backgroundColor: colors.accent }]}
+            >
+              <Text style={[styles.ghostBtnText, { color: colors.accentForeground }]}>
+                切换为全量范围搜索
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+    </>
+  );
+
   return (
     <View testID="full-search-screen" style={[styles.root, { backgroundColor: colors.surface0 }]}>
-      {/* Sticky Top Control Surface */}
+      {/* Sticky Top Control Surface (De-noised, Borderless Segmented Trays) */}
       <View
         style={[
           styles.headerSection,
           compact && styles.headerSectionCompact,
-          { backgroundColor: colors.surface0, borderBottomColor: colors.border },
+          { backgroundColor: colors.surface0, borderBottomColor: palette.subtleDivider },
         ]}
       >
-        {/* Search Input Bar */}
+        {/* Row 1: Primary Search Input + Quiet Utility Triggers */}
         <View
           style={[
             styles.searchBarRow,
-            {
-              backgroundColor: colors.surface1,
-              borderColor: searchBarBorderColor,
-            },
+            { backgroundColor: colors.surface1, borderColor: searchBarBorderColor },
           ]}
         >
-          <Icon name="Search" size={16} color={colors.foregroundMuted} />
+          <Icon name="Search" size={15} color={colors.foregroundMuted} />
           <TextInput
             ref={inputRef}
             testID="full-search-input"
@@ -765,18 +1031,21 @@ export function FullSearchScreen({
             onChangeText={(text) => {
               setLimit(PAGE_SIZE);
               setQuery(text);
+              setForcedFullTextQuery(null);
               if (autoResetFrom) {
                 setAutoResetFrom(null);
                 setAutoResetReason(null);
               }
             }}
             onSubmitEditing={() => {
-              void executeQuery(query, scopes, archiveScope, filters, sort, sortDirection, limit);
+              const trimmed = query.trim();
+              if (trimmed.length > 0) setForcedFullTextQuery(trimmed);
+              void executeQuery(query, scopes, archiveScope, filters, sort, sortDirection, limit, true);
             }}
             placeholder={
               compact
                 ? "搜索全部对话… 支持 title: tool: OR -排除"
-                : "搜索标题、分支、Workspace、目录、用户输入、Agent 输出、思考、工具调用… 支持 Query Language"
+                : "搜索全部对话标题、分支、正文、思考与工具调用… 支持 Query Language（单字回车可强制全文）"
             }
             placeholderTextColor={colors.foregroundMuted}
             returnKeyType="search"
@@ -792,125 +1061,153 @@ export function FullSearchScreen({
               onPress={() => {
                 setLimit(PAGE_SIZE);
                 setQuery("");
+                setForcedFullTextQuery(null);
               }}
               style={{ padding: 4 }}
             >
-              <Icon name="X" size={15} color={colors.foregroundMuted} />
+              <Icon name="X" size={14} color={colors.foregroundMuted} />
             </Pressable>
           ) : null}
-          {isCustomSearch ? (
+
+          <View style={styles.headerActions}>
+            {isCustomSearch ? (
+              <Pressable
+                testID="full-search-new-search"
+                accessibilityRole="button"
+                accessibilityLabel="新建搜索并重置全部条件"
+                onPress={handleStartNewSearch}
+                style={({ pressed }) => [
+                  styles.ghostBtn,
+                  { backgroundColor: pressed ? colors.surface2 : "transparent" },
+                ]}
+              >
+                <Icon name="RotateCcw" size={12} color={colors.foregroundMuted} />
+                <Text style={[styles.ghostBtnText, { color: colors.foreground }]}>
+                  {compact ? "新搜索" : "新建搜索"}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {recentSearches.length > 0 ? (
+              <Pressable
+                testID="full-search-history-toggle"
+                accessibilityRole="button"
+                accessibilityLabel="最近搜索记录"
+                onPress={() => {
+                  setShowHistory((v) => !v);
+                  setShowSyntax(false);
+                }}
+                style={({ pressed }) => [
+                  styles.ghostBtn,
+                  { backgroundColor: ghostSurfaceBg(showHistory, pressed, colors, palette.activeChipBg) },
+                ]}
+              >
+                <Icon
+                  name="History"
+                  size={13}
+                  color={showHistory ? palette.activeChipFg : colors.foregroundMuted}
+                />
+                {compact ? null : (
+                  <Text
+                    style={[
+                      styles.ghostBtnText,
+                      { color: showHistory ? palette.activeChipFg : colors.foregroundMuted },
+                    ]}
+                  >
+                    最近
+                  </Text>
+                )}
+              </Pressable>
+            ) : null}
+
             <Pressable
-              testID="full-search-new-search"
+              testID="full-search-syntax-toggle"
               accessibilityRole="button"
-              accessibilityLabel="新建搜索并重置全部条件"
-              onPress={handleStartNewSearch}
-              style={[
-                styles.iconBtn,
-                {
-                  borderColor: colors.border,
-                  backgroundColor: colors.surface0,
-                },
-              ]}
-            >
-              <Icon name="RotateCcw" size={12} color={colors.foregroundMuted} />
-              <Text style={[styles.iconBtnText, { color: colors.foreground }]}>
-                {compact ? "新搜索" : "新建搜索"}
-              </Text>
-            </Pressable>
-          ) : null}
-          {recentSearches.length > 0 ? (
-            <Pressable
-              testID="full-search-history-toggle"
-              accessibilityRole="button"
-              accessibilityLabel="最近搜索记录"
+              accessibilityLabel="高级搜索语法帮助"
               onPress={() => {
-                setShowHistory((v) => !v);
-                setShowSyntax(false);
+                setShowSyntax((v) => !v);
+                setShowHistory(false);
               }}
-              style={[
-                styles.iconBtn,
-                {
-                  borderColor: showHistory ? colors.accent : colors.border,
-                  backgroundColor: showHistory ? colors.accent : colors.surface0,
-                },
+              style={({ pressed }) => [
+                styles.ghostBtn,
+                { backgroundColor: ghostSurfaceBg(showSyntax, pressed, colors, palette.activeChipBg) },
               ]}
             >
               <Icon
-                name="History"
+                name="Code2"
                 size={13}
-                color={showHistory ? colors.accentForeground : colors.foregroundMuted}
+                color={showSyntax ? palette.activeChipFg : colors.foregroundMuted}
               />
               {compact ? null : (
                 <Text
                   style={[
-                    styles.iconBtnText,
-                    { color: showHistory ? colors.accentForeground : colors.foreground },
+                    styles.ghostBtnText,
+                    { color: showSyntax ? palette.activeChipFg : colors.foregroundMuted },
                   ]}
                 >
-                  最近
+                  语法
                 </Text>
               )}
             </Pressable>
-          ) : null}
-          <Pressable
-            testID="full-search-syntax-toggle"
-            accessibilityRole="button"
-            accessibilityLabel="高级搜索语法帮助"
-            onPress={() => {
-              setShowSyntax((v) => !v);
-              setShowHistory(false);
-            }}
-            style={[
-              styles.iconBtn,
-              {
-                borderColor: showSyntax ? colors.accent : colors.border,
-                backgroundColor: showSyntax ? colors.accent : colors.surface0,
-              },
-            ]}
-          >
-            <Icon
-              name="Code2"
-              size={13}
-              color={showSyntax ? colors.accentForeground : colors.foregroundMuted}
-            />
-            <Text
-              style={[
-                styles.iconBtnText,
-                { color: showSyntax ? colors.accentForeground : colors.foreground },
+
+            <Pressable
+              testID="full-search-refresh-index"
+              accessibilityRole="button"
+              accessibilityLabel="增量刷新索引"
+              disabled={isIndexing}
+              onPress={() => {
+                void handleTriggerReindex("incremental");
+              }}
+              style={({ pressed }) => [
+                styles.ghostBtn,
+                {
+                  backgroundColor: pressed ? colors.surface2 : "transparent",
+                  opacity: isIndexing ? 0.45 : 1,
+                },
               ]}
             >
-              语法
-            </Text>
-          </Pressable>
+              <Icon name="RefreshCw" size={13} color={colors.foregroundMuted} />
+            </Pressable>
+
+            {onOpenSettings ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="打开完整搜索设置"
+                onPress={onOpenSettings}
+                style={({ pressed }) => [
+                  styles.ghostBtn,
+                  { backgroundColor: pressed ? colors.surface2 : "transparent" },
+                ]}
+              >
+                <Icon name="Settings" size={13} color={colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
+          </View>
         </View>
 
         {/* Auto-reset / Undo New Search Banner */}
         {autoResetFrom ? (
           <View
             testID="full-search-auto-reset-banner"
-            style={[
-              styles.retentionBanner,
-              { backgroundColor: colors.surface1, borderColor: colors.border },
-            ]}
+            style={[styles.retentionBanner, { backgroundColor: colors.surface1 }]}
           >
             <View style={styles.retentionInfo}>
-              <Icon name="History" size={14} color={colors.accent} />
+              <Icon name="History" size={13} color={colors.accent} />
               <Text style={[styles.retentionText, { color: colors.foreground }]} numberOfLines={2}>
                 {autoResetReason ?? "已开启新搜索"} · 上次：{autoResetFrom.summary}
               </Text>
             </View>
-            <View style={styles.pillGroup}>
+            <View style={styles.headerActions}>
               <Pressable
                 testID="full-search-restore-previous"
                 accessibilityRole="button"
                 accessibilityLabel="恢复上次搜索"
                 onPress={() => handleRestoreRecent(autoResetFrom.id)}
-                style={[
-                  styles.iconBtn,
-                  { borderColor: colors.accent, backgroundColor: colors.accent },
-                ]}
+                style={[styles.ghostBtn, { backgroundColor: palette.activeChipBg }]}
               >
-                <Text style={[styles.iconBtnText, { color: colors.accentForeground }]}>恢复上次</Text>
+                <Text style={[styles.ghostBtnText, { color: palette.activeChipFg, fontWeight: "600" }]}>
+                  恢复上次
+                </Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -921,7 +1218,7 @@ export function FullSearchScreen({
                 }}
                 style={{ padding: 4 }}
               >
-                <Icon name="X" size={14} color={colors.foregroundMuted} />
+                <Icon name="X" size={13} color={colors.foregroundMuted} />
               </Pressable>
             </View>
           </View>
@@ -931,16 +1228,13 @@ export function FullSearchScreen({
         {showHistory && recentSearches.length > 0 ? (
           <View
             testID="full-search-history-panel"
-            style={[
-              styles.historyPanel,
-              { backgroundColor: colors.surface1, borderColor: colors.border },
-            ]}
+            style={[styles.historyPanel, { backgroundColor: colors.surface1 }]}
           >
-            <Text style={[styles.toolbarLabel, { color: colors.foregroundMuted }]}>
-              最近搜索快照（点击恢复全部查询、范围与筛选）
+            <Text style={[styles.inlineTabLabel, { color: colors.foregroundMuted }]}>
+              最近搜索快照（点击恢复全部条件）
             </Text>
             <ScrollView nestedScrollEnabled>
-              <View style={{ gap: 5 }}>
+              <View style={{ gap: 4 }}>
                 {recentSearches.map((item) => (
                   <Pressable
                     key={item.id}
@@ -950,17 +1244,14 @@ export function FullSearchScreen({
                     onPress={() => handleRestoreRecent(item.id)}
                     style={({ pressed }) => [
                       styles.historyRow,
-                      {
-                        borderColor: colors.border,
-                        backgroundColor: pressed ? colors.surface2 : colors.surface0,
-                      },
+                      { backgroundColor: pressed ? colors.surface2 : colors.surface0 },
                     ]}
                   >
                     <Text style={[styles.historySummary, { color: colors.foreground }]} numberOfLines={1}>
                       {item.summary}
                     </Text>
                     <Text style={[styles.historyMeta, { color: colors.foregroundMuted }]}>
-                      {item.totalHits !== null ? `${item.totalHits} 场 · ` : ""}
+                      {item.totalHits === null ? "" : `${item.totalHits} 场 · `}
                       {formatRelativeTime(new Date(item.savedAt).toISOString())}
                     </Text>
                   </Pressable>
@@ -990,13 +1281,10 @@ export function FullSearchScreen({
         {showSyntax ? (
           <View
             testID="full-search-syntax-panel"
-            style={[
-              styles.syntaxPanel,
-              { backgroundColor: colors.surface1, borderColor: colors.border },
-            ]}
+            style={[styles.syntaxPanel, { backgroundColor: colors.surface1 }]}
           >
-            <Text style={[styles.toolbarLabel, { color: colors.foregroundMuted }]}>
-              高级查询语法（点击词条插入搜索框）
+            <Text style={[styles.inlineTabLabel, { color: colors.foregroundMuted }]}>
+              高级查询语法（点击插入搜索框）
             </Text>
             <ScrollView nestedScrollEnabled>
               <View style={styles.syntaxGrid}>
@@ -1008,10 +1296,7 @@ export function FullSearchScreen({
                     onPress={() => handleInsertSyntax(item.token)}
                     style={({ pressed }) => [
                       styles.syntaxChip,
-                      {
-                        borderColor: colors.border,
-                        backgroundColor: pressed ? colors.surface2 : colors.surface0,
-                      },
+                      { backgroundColor: pressed ? colors.surface2 : colors.surface0 },
                     ]}
                   >
                     <Text style={[styles.syntaxToken, { color: colors.accent }]}>{item.token}</Text>
@@ -1025,66 +1310,63 @@ export function FullSearchScreen({
           </View>
         ) : null}
 
-        {/* Scope Acceleration & Archive Scope Row */}
-        <View style={styles.controlsRow}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-            <View style={styles.pillRowHorizontal}>
-              <Text style={[styles.toolbarLabel, { color: colors.foregroundMuted }]}>范围:</Text>
+        {/* Row 2: Borderless Segmented Scope Tray + Archive Segmented Tray */}
+        <View style={styles.controlStrip}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}>
+            <View style={[styles.tray, { backgroundColor: colors.surface1 }]}>
               <Pressable
                 testID="full-search-scope-all"
                 accessibilityRole="button"
                 accessibilityLabel="全量范围"
                 onPress={handleAllScopesPreset}
                 style={[
-                  styles.chip,
-                  {
-                    borderColor: scopes.length === ALL_SEARCH_SCOPES.length ? colors.accent : colors.border,
-                    backgroundColor:
-                      scopes.length === ALL_SEARCH_SCOPES.length ? colors.accent : colors.surface1,
-                  },
+                  styles.trayItem,
+                  isAllScopes ? { backgroundColor: palette.activeChipBg } : null,
                 ]}
               >
                 <Text
                   style={[
-                    styles.chipText,
+                    styles.trayText,
                     {
-                      color:
-                        scopes.length === ALL_SEARCH_SCOPES.length
-                          ? colors.accentForeground
-                          : colors.foreground,
+                      color: isAllScopes ? palette.activeChipFg : colors.foregroundMuted,
+                      fontWeight: isAllScopes ? "600" : "500",
                     },
                   ]}
                 >
                   全量
                 </Text>
               </Pressable>
+
               <Pressable
                 testID="full-search-scope-meta-fast"
                 accessibilityRole="button"
                 accessibilityLabel="仅元数据极速模式"
                 onPress={handleMetaFastPreset}
                 style={[
-                  styles.chip,
-                  {
-                    borderColor: isMetaOnly ? colors.accent : colors.border,
-                    backgroundColor: isMetaOnly ? colors.accent : colors.surface1,
-                  },
+                  styles.trayItem,
+                  isMetaOnly ? { backgroundColor: palette.activeChipBg } : null,
                 ]}
               >
                 <Icon
                   name="Zap"
-                  size={12}
-                  color={isMetaOnly ? colors.accentForeground : colors.statusWarning}
+                  size={11}
+                  color={isMetaOnly ? palette.activeChipFg : colors.statusWarning}
                 />
                 <Text
                   style={[
-                    styles.chipText,
-                    { color: isMetaOnly ? colors.accentForeground : colors.foreground },
+                    styles.trayText,
+                    {
+                      color: isMetaOnly ? palette.activeChipFg : colors.foregroundMuted,
+                      fontWeight: isMetaOnly ? "600" : "500",
+                    },
                   ]}
                 >
                   仅元数据
                 </Text>
               </Pressable>
+
+              <View style={[styles.hairlineDivider, { backgroundColor: palette.subtleDivider }]} />
+
               {SCOPE_OPTIONS.map((opt) => {
                 const active = scopes.includes(opt.key);
                 return (
@@ -1095,22 +1377,24 @@ export function FullSearchScreen({
                     accessibilityLabel={`切换范围 ${opt.label}`}
                     onPress={() => handleToggleScope(opt.key)}
                     style={[
-                      styles.chip,
-                      {
-                        borderColor: active ? colors.accent : colors.border,
-                        backgroundColor: active ? colors.surface2 : colors.surface1,
-                      },
+                      styles.trayItem,
+                      active && !isAllScopes && !isMetaOnly
+                        ? { backgroundColor: colors.surface0 }
+                        : null,
                     ]}
                   >
                     <Icon
                       name={opt.icon}
-                      size={12}
-                      color={active ? colors.accent : colors.foregroundMuted}
+                      size={11}
+                      color={active ? colors.foreground : colors.foregroundMuted}
                     />
                     <Text
                       style={[
-                        styles.chipText,
-                        { color: active ? colors.foreground : colors.foregroundMuted },
+                        styles.trayText,
+                        {
+                          color: active ? colors.foreground : colors.foregroundMuted,
+                          opacity: active ? 1 : 0.68,
+                        },
                       ]}
                     >
                       {compact ? opt.shortLabel : opt.label}
@@ -1121,16 +1405,10 @@ export function FullSearchScreen({
             </View>
           </ScrollView>
 
-          {/* Archive Scope Switcher */}
-          <View style={styles.pillGroup}>
+          <View style={[styles.tray, { backgroundColor: colors.surface1 }]}>
             {ARCHIVE_OPTIONS.map((opt) => {
               const active = archiveScope === opt.key;
-              const count =
-                opt.key === "all"
-                  ? result?.facets.archivedCounts.all
-                  : opt.key === "active"
-                    ? result?.facets.archivedCounts.active
-                    : result?.facets.archivedCounts.archived;
+              const count = archiveCountFor(opt.key, result);
               return (
                 <Pressable
                   key={opt.key}
@@ -1142,17 +1420,17 @@ export function FullSearchScreen({
                     setArchiveScope(opt.key);
                   }}
                   style={[
-                    styles.chip,
-                    {
-                      borderColor: active ? colors.accent : colors.border,
-                      backgroundColor: active ? colors.accent : colors.surface1,
-                    },
+                    styles.trayItem,
+                    active ? { backgroundColor: palette.activeChipBg } : null,
                   ]}
                 >
                   <Text
                     style={[
-                      styles.chipText,
-                      { color: active ? colors.accentForeground : colors.foreground },
+                      styles.trayText,
+                      {
+                        color: active ? palette.activeChipFg : colors.foregroundMuted,
+                        fontWeight: active ? "600" : "500",
+                      },
                     ]}
                   >
                     {opt.label}
@@ -1164,11 +1442,11 @@ export function FullSearchScreen({
           </View>
         </View>
 
-        {/* Sort + Group + Filter Toggle Toolbar */}
+        {/* Row 3: Quiet Borderless Sort & Group Tabs + Filter Trigger + Concise Status */}
         <View style={styles.toolbarRow}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-            <View style={styles.pillRowHorizontal}>
-              <Text style={[styles.toolbarLabel, { color: colors.foregroundMuted }]}>排序:</Text>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0, flexShrink: 1 }}>
+            <View style={styles.inlineTabRow}>
+              <Text style={[styles.inlineTabLabel, { color: colors.foregroundMuted }]}>排序</Text>
               {SORT_OPTIONS.map((opt) => {
                 const active = sort === opt.key;
                 return (
@@ -1186,29 +1464,30 @@ export function FullSearchScreen({
                       }
                     }}
                     style={[
-                      styles.chip,
-                      {
-                        borderColor: active ? colors.accent : colors.border,
-                        backgroundColor: active ? colors.surface2 : colors.surface1,
-                      },
+                      styles.inlineTab,
+                      active ? { backgroundColor: palette.activeChipBg } : null,
                     ]}
                   >
                     <Text
                       style={[
-                        styles.chipText,
-                        { color: active ? colors.accent : colors.foregroundMuted },
+                        styles.inlineTabText,
+                        {
+                          color: active ? palette.activeChipFg : colors.foregroundMuted,
+                          fontWeight: active ? "600" : "500",
+                        },
                       ]}
                     >
                       {opt.label}
-                      {active ? (sortDirection === "desc" ? " ↓" : " ↑") : ""}
+                      {active && sortDirection === "desc" ? " ↓" : ""}
+                      {active && sortDirection === "asc" ? " ↑" : ""}
                     </Text>
                   </Pressable>
                 );
               })}
 
-              <Text style={[styles.toolbarLabel, { color: colors.foregroundMuted, marginLeft: 8 }]}>
-                分组:
-              </Text>
+              <View style={[styles.hairlineDivider, { backgroundColor: palette.subtleDivider }]} />
+
+              <Text style={[styles.inlineTabLabel, { color: colors.foregroundMuted }]}>分组</Text>
               {GROUP_OPTIONS.map((opt) => {
                 const active = groupBy === opt.key;
                 return (
@@ -1219,17 +1498,17 @@ export function FullSearchScreen({
                     accessibilityLabel={`按${opt.label}分组`}
                     onPress={() => setGroupBy(opt.key)}
                     style={[
-                      styles.chip,
-                      {
-                        borderColor: active ? colors.accent : colors.border,
-                        backgroundColor: active ? colors.surface2 : colors.surface1,
-                      },
+                      styles.inlineTab,
+                      active ? { backgroundColor: palette.activeChipBg } : null,
                     ]}
                   >
                     <Text
                       style={[
-                        styles.chipText,
-                        { color: active ? colors.accent : colors.foregroundMuted },
+                        styles.inlineTabText,
+                        {
+                          color: active ? palette.activeChipFg : colors.foregroundMuted,
+                          fontWeight: active ? "600" : "500",
+                        },
                       ]}
                     >
                       {opt.label}
@@ -1240,29 +1519,52 @@ export function FullSearchScreen({
             </View>
           </ScrollView>
 
-          <View style={styles.pillGroup}>
+          <View style={styles.toolbarRight}>
+            {result?.ok ? (
+              <Text
+                testID="full-search-summary"
+                style={[styles.summaryText, { color: colors.foregroundMuted }]}
+              >
+                {result.totalHits}/{result.totalConversations} ·{" "}
+                {result.searchMode === "metadata-fast" ? "元数据" : "全文"} · {result.elapsedMs}ms
+              </Text>
+            ) : null}
+            {!result?.ok && searching ? (
+              <Text style={[styles.summaryText, { color: colors.foregroundMuted }]}>检索中…</Text>
+            ) : null}
+
             <Pressable
               testID="full-search-filters-toggle"
               accessibilityRole="button"
               accessibilityLabel="展开筛选条件"
               onPress={() => setShowFilters((v) => !v)}
               style={[
-                styles.iconBtn,
+                styles.ghostBtn,
                 {
-                  borderColor: showFilters || activeFilterCount > 0 ? colors.accent : colors.border,
-                  backgroundColor: showFilters ? colors.accent : colors.surface1,
+                  backgroundColor:
+                    showFilters || activeFilterCount > 0 ? palette.activeChipBg : colors.surface1,
                 },
               ]}
             >
               <Icon
                 name="SlidersHorizontal"
                 size={12}
-                color={showFilters ? colors.accentForeground : colors.foregroundMuted}
+                color={
+                  showFilters || activeFilterCount > 0
+                    ? palette.activeChipFg
+                    : colors.foregroundMuted
+                }
               />
               <Text
                 style={[
-                  styles.iconBtnText,
-                  { color: showFilters ? colors.accentForeground : colors.foreground },
+                  styles.ghostBtnText,
+                  {
+                    color:
+                      showFilters || activeFilterCount > 0
+                        ? palette.activeChipFg
+                        : colors.foreground,
+                    fontWeight: showFilters || activeFilterCount > 0 ? "600" : "500",
+                  },
                 ]}
               >
                 筛选{activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}
@@ -1275,26 +1577,42 @@ export function FullSearchScreen({
                 accessibilityRole="button"
                 accessibilityLabel="清空筛选"
                 onPress={resetFilters}
-                style={[styles.iconBtn, { borderColor: colors.border, backgroundColor: colors.surface1 }]}
+                style={[styles.ghostBtn, { backgroundColor: colors.surface1 }]}
               >
-                <Text style={[styles.iconBtnText, { color: colors.foregroundMuted }]}>清空</Text>
+                <Text style={[styles.ghostBtnText, { color: colors.foregroundMuted }]}>清空</Text>
               </Pressable>
             ) : null}
           </View>
         </View>
 
+        {/* Active Indexing Progress Line (Only shown while syncing) */}
+        {isIndexing && effectiveStatus ? (
+          <View style={styles.progressStrip}>
+            <View style={[styles.progressTrack, { backgroundColor: colors.surface2 }]}>
+              <View
+                style={[
+                  styles.progressFill,
+                  { backgroundColor: colors.accent, width: `${Math.round(progressRatio * 100)}%` },
+                ]}
+              />
+            </View>
+            <Text style={[styles.summaryText, { color: colors.foregroundMuted }]}>
+              {effectiveStatus.phase === "syncing-meta"
+                ? "正在同步会话目录…"
+                : `正在建立正文索引 ${effectiveStatus.indexedConversations}/${effectiveStatus.totalConversations}`}
+            </Text>
+          </View>
+        ) : null}
+
         {/* Expandable Dynamic Facet Filters */}
         {showFilters && result ? (
           <View
             testID="full-search-filter-drawer"
-            style={[
-              styles.filterDrawer,
-              { backgroundColor: colors.surface1, borderColor: colors.border },
-            ]}
+            style={[styles.filterDrawer, { backgroundColor: colors.surface1 }]}
           >
             {result.facets.statuses.length > 0 ? (
               <View style={styles.filterRow}>
-                <Text style={[styles.toolbarLabel, { color: colors.foregroundMuted }]}>状态:</Text>
+                <Text style={[styles.inlineTabLabel, { color: colors.foregroundMuted }]}>状态</Text>
                 {result.facets.statuses.map((b) => {
                   const val = b.value as AgentStatus;
                   const active = filters.statuses?.includes(val) ?? false;
@@ -1309,17 +1627,17 @@ export function FullSearchScreen({
                         }))
                       }
                       style={[
-                        styles.chip,
-                        {
-                          borderColor: active ? colors.accent : colors.border,
-                          backgroundColor: active ? colors.accent : colors.surface0,
-                        },
+                        styles.filterChip,
+                        { backgroundColor: active ? palette.activeChipBg : colors.surface0 },
                       ]}
                     >
                       <Text
                         style={[
-                          styles.chipText,
-                          { color: active ? colors.accentForeground : colors.foreground },
+                          styles.inlineTabText,
+                          {
+                            color: active ? palette.activeChipFg : colors.foreground,
+                            fontWeight: active ? "600" : "500",
+                          },
                         ]}
                       >
                         {b.label} ({b.count})
@@ -1332,8 +1650,8 @@ export function FullSearchScreen({
 
             {result.facets.workspaces.length > 0 ? (
               <View style={styles.filterRow}>
-                <Text style={[styles.toolbarLabel, { color: colors.foregroundMuted }]}>
-                  Workspace:
+                <Text style={[styles.inlineTabLabel, { color: colors.foregroundMuted }]}>
+                  Workspace
                 </Text>
                 {result.facets.workspaces.slice(0, 12).map((b) => {
                   const active = filters.workspaces?.includes(b.value) ?? false;
@@ -1348,17 +1666,17 @@ export function FullSearchScreen({
                         }))
                       }
                       style={[
-                        styles.chip,
-                        {
-                          borderColor: active ? colors.accent : colors.border,
-                          backgroundColor: active ? colors.accent : colors.surface0,
-                        },
+                        styles.filterChip,
+                        { backgroundColor: active ? palette.activeChipBg : colors.surface0 },
                       ]}
                     >
                       <Text
                         style={[
-                          styles.chipText,
-                          { color: active ? colors.accentForeground : colors.foreground },
+                          styles.inlineTabText,
+                          {
+                            color: active ? palette.activeChipFg : colors.foreground,
+                            fontWeight: active ? "600" : "500",
+                          },
                         ]}
                       >
                         {b.label} ({b.count})
@@ -1371,7 +1689,7 @@ export function FullSearchScreen({
 
             {result.facets.branches.length > 0 ? (
               <View style={styles.filterRow}>
-                <Text style={[styles.toolbarLabel, { color: colors.foregroundMuted }]}>分支:</Text>
+                <Text style={[styles.inlineTabLabel, { color: colors.foregroundMuted }]}>分支</Text>
                 {result.facets.branches.slice(0, 12).map((b) => {
                   const active = filters.branches?.includes(b.value) ?? false;
                   return (
@@ -1385,17 +1703,17 @@ export function FullSearchScreen({
                         }))
                       }
                       style={[
-                        styles.chip,
-                        {
-                          borderColor: active ? colors.accent : colors.border,
-                          backgroundColor: active ? colors.accent : colors.surface0,
-                        },
+                        styles.filterChip,
+                        { backgroundColor: active ? palette.activeChipBg : colors.surface0 },
                       ]}
                     >
                       <Text
                         style={[
-                          styles.chipText,
-                          { color: active ? colors.accentForeground : colors.foreground },
+                          styles.inlineTabText,
+                          {
+                            color: active ? palette.activeChipFg : colors.foreground,
+                            fontWeight: active ? "600" : "500",
+                          },
                         ]}
                       >
                         {b.label} ({b.count})
@@ -1408,8 +1726,8 @@ export function FullSearchScreen({
 
             {result.facets.providers.length > 0 ? (
               <View style={styles.filterRow}>
-                <Text style={[styles.toolbarLabel, { color: colors.foregroundMuted }]}>
-                  Provider:
+                <Text style={[styles.inlineTabLabel, { color: colors.foregroundMuted }]}>
+                  Provider
                 </Text>
                 {result.facets.providers.map((b) => {
                   const active = filters.providers?.includes(b.value) ?? false;
@@ -1424,17 +1742,17 @@ export function FullSearchScreen({
                         }))
                       }
                       style={[
-                        styles.chip,
-                        {
-                          borderColor: active ? colors.accent : colors.border,
-                          backgroundColor: active ? colors.accent : colors.surface0,
-                        },
+                        styles.filterChip,
+                        { backgroundColor: active ? palette.activeChipBg : colors.surface0 },
                       ]}
                     >
                       <Text
                         style={[
-                          styles.chipText,
-                          { color: active ? colors.accentForeground : colors.foreground },
+                          styles.inlineTabText,
+                          {
+                            color: active ? palette.activeChipFg : colors.foreground,
+                            fontWeight: active ? "600" : "500",
+                          },
                         ]}
                       >
                         {b.label} ({b.count})
@@ -1447,8 +1765,8 @@ export function FullSearchScreen({
 
             {result.facets.scopes.length > 0 ? (
               <View style={styles.filterRow}>
-                <Text style={[styles.toolbarLabel, { color: colors.foregroundMuted }]}>
-                  命中来源:
+                <Text style={[styles.inlineTabLabel, { color: colors.foregroundMuted }]}>
+                  命中来源
                 </Text>
                 {result.facets.scopes.map((b) => {
                   const val = b.value as SearchScope;
@@ -1464,17 +1782,17 @@ export function FullSearchScreen({
                         }))
                       }
                       style={[
-                        styles.chip,
-                        {
-                          borderColor: active ? colors.accent : colors.border,
-                          backgroundColor: active ? colors.accent : colors.surface0,
-                        },
+                        styles.filterChip,
+                        { backgroundColor: active ? palette.activeChipBg : colors.surface0 },
                       ]}
                     >
                       <Text
                         style={[
-                          styles.chipText,
-                          { color: active ? colors.accentForeground : colors.foreground },
+                          styles.inlineTabText,
+                          {
+                            color: active ? palette.activeChipFg : colors.foreground,
+                            fontWeight: active ? "600" : "500",
+                          },
                         ]}
                       >
                         {b.label} ({b.count})
@@ -1496,20 +1814,20 @@ export function FullSearchScreen({
                   }))
                 }
                 style={[
-                  styles.chip,
+                  styles.filterChip,
                   {
-                    borderColor: filters.includeBackground ? colors.accent : colors.border,
-                    backgroundColor: filters.includeBackground ? colors.accent : colors.surface0,
+                    backgroundColor: filters.includeBackground
+                      ? palette.activeChipBg
+                      : colors.surface0,
                   },
                 ]}
               >
                 <Text
                   style={[
-                    styles.chipText,
+                    styles.inlineTabText,
                     {
-                      color: filters.includeBackground
-                        ? colors.accentForeground
-                        : colors.foreground,
+                      color: filters.includeBackground ? palette.activeChipFg : colors.foreground,
+                      fontWeight: filters.includeBackground ? "600" : "500",
                     },
                   ]}
                 >
@@ -1519,254 +1837,230 @@ export function FullSearchScreen({
             </View>
           </View>
         ) : null}
-
-        {/* Index Status & Summary Strip */}
-        <View style={styles.statusStrip}>
-          <View style={styles.statusMeta}>
-            {result?.ok ? (
-              <Text testID="full-search-summary" style={[styles.statusText, { color: colors.foreground }]}>
-                命中 {result.totalHits} / {result.totalConversations} 场对话 ·{" "}
-                {result.searchMode === "metadata-fast" ? "仅元数据极速" : "全文检索"} ·{" "}
-                {result.elapsedMs}ms
-              </Text>
-            ) : searching ? (
-              <Text style={[styles.statusText, { color: colors.foregroundMuted }]}>正在检索…</Text>
-            ) : null}
-
-            {isIndexing && effectiveStatus ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <View style={[styles.progressTrack, { backgroundColor: colors.surface2 }]}>
-                  <View
-                    style={[
-                      styles.progressFill,
-                      {
-                        backgroundColor: colors.accent,
-                        width: `${Math.round(progressRatio * 100)}%`,
-                      },
-                    ]}
-                  />
-                </View>
-                <Text style={[styles.statusText, { color: colors.foregroundMuted }]}>
-                  {effectiveStatus.phase === "syncing-meta"
-                    ? "正在同步会话列表…"
-                    : `正文索引 ${effectiveStatus.indexedConversations}/${effectiveStatus.totalConversations}`}
-                </Text>
-              </View>
-            ) : effectiveStatus?.lastSyncedAt ? (
-              <Text style={[styles.statusText, { color: colors.foregroundMuted }]}>
-                已索引 {effectiveStatus.indexedConversations}/{effectiveStatus.totalConversations}（归档{" "}
-                {effectiveStatus.archivedConversations}）· 同步于{" "}
-                {formatShortDate(effectiveStatus.lastSyncedAt)}
-              </Text>
-            ) : null}
-          </View>
-
-          <View style={styles.pillGroup}>
-            <Pressable
-              testID="full-search-refresh-index"
-              accessibilityRole="button"
-              accessibilityLabel="增量刷新索引"
-              disabled={isIndexing}
-              onPress={() => {
-                void handleTriggerReindex("incremental");
-              }}
-              style={[
-                styles.iconBtn,
-                {
-                  borderColor: colors.border,
-                  backgroundColor: colors.surface1,
-                  opacity: isIndexing ? 0.55 : 1,
-                },
-              ]}
-            >
-              <Icon name="RefreshCw" size={12} color={colors.foregroundMuted} />
-              <Text style={[styles.iconBtnText, { color: colors.foreground }]}>刷新索引</Text>
-            </Pressable>
-            {onOpenSettings ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="打开完整搜索设置"
-                onPress={onOpenSettings}
-                style={[styles.iconBtn, { borderColor: colors.border, backgroundColor: colors.surface1 }]}
-              >
-                <Icon name="Settings" size={12} color={colors.foregroundMuted} />
-                {!compact ? (
-                  <Text style={[styles.iconBtnText, { color: colors.foreground }]}>设置</Text>
-                ) : null}
-              </Pressable>
-            ) : null}
-          </View>
-        </View>
       </View>
 
-      {/* Main Scrollable Results Canvas */}
-      <ScrollView
-        ref={scrollRef}
-        onScroll={handleScroll}
-        scrollEventThrottle={100}
-        style={styles.resultsScroll}
-        contentContainerStyle={[
-          styles.resultsContent,
-          compact && styles.resultsContentCompact,
-        ]}
-      >
-        {rpcError ? (
-          <View
-            testID="full-search-rpc-error"
-            style={[
-              styles.errorBanner,
-              { backgroundColor: colors.surface1, borderColor: colors.statusDanger },
-            ]}
-          >
-            <Icon name="AlertTriangle" size={15} color={colors.statusDanger} />
-            <Text style={[styles.errorText, { color: colors.statusDanger }]}>{rpcError}</Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="重试搜索"
-              onPress={() => {
-                void executeQuery(query, scopes, archiveScope, filters, sort, sortDirection, limit);
-              }}
-              style={[styles.iconBtn, { borderColor: colors.border, backgroundColor: colors.surface0 }]}
-            >
-              <Text style={[styles.iconBtnText, { color: colors.foreground }]}>重试</Text>
-            </Pressable>
-          </View>
-        ) : null}
-
-        {effectiveStatus?.phase === "error" && effectiveStatus.error ? (
-          <View
-            style={[
-              styles.errorBanner,
-              { backgroundColor: colors.surface1, borderColor: colors.statusWarning },
-            ]}
-          >
-            <Icon name="AlertTriangle" size={15} color={colors.statusWarning} />
-            <Text style={[styles.errorText, { color: colors.foreground }]}>
-              索引同步异常：{effectiveStatus.error}
+      {/* Single-Character Live-Typing Metadata-Fast Notice */}
+      {result?.ok && result.shortQueryDeferred ? (
+        <View
+          testID="full-search-single-char-notice"
+          style={[
+            styles.deferredNotice,
+            { backgroundColor: colors.surface1, borderBottomColor: palette.subtleDivider },
+          ]}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 180 }}>
+            <Icon name="Zap" size={12} color={colors.statusWarning} />
+            <Text style={[styles.summaryText, { color: colors.foregroundMuted, flex: 1 }]}>
+              单字符输入已优先返回极速元数据结果 · 继续输入第 2 字自动全文检索，或按回车立即全文
             </Text>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="重新同步索引"
-              onPress={() => {
-                void handleTriggerReindex("incremental");
-              }}
-              style={[styles.iconBtn, { borderColor: colors.border, backgroundColor: colors.surface0 }]}
-            >
-              <Text style={[styles.iconBtnText, { color: colors.foreground }]}>重试同步</Text>
-            </Pressable>
           </View>
-        ) : null}
-
-        {result?.ok && result.hits.length === 0 ? (
-          <View testID="full-search-empty" style={styles.emptyBox}>
-            <Icon name="SearchX" size={28} color={colors.foregroundMuted} />
-            <Text style={[styles.emptyTitle, { color: colors.foreground }]}>
-              {query.trim() ? "没有找到匹配的对话" : "当前范围内暂无对话"}
-            </Text>
-            <Text style={[styles.emptyHint, { color: colors.foregroundMuted }]}>
-              {isMetaOnly
-                ? "当前处于「仅元数据」加速模式，可切换「全量」以检索对话正文、思考过程与工具调用。"
-                : "可尝试缩短关键字、清空次级筛选条件，或使用 OR / 归档范围扩大检索。"}
-            </Text>
-            {isMetaOnly ? (
-              <Pressable
-                accessibilityRole="button"
-                onPress={handleAllScopesPreset}
-                style={[styles.iconBtn, { borderColor: colors.accent, backgroundColor: colors.accent }]}
-              >
-                <Text style={[styles.iconBtnText, { color: colors.accentForeground }]}>
-                  切换为全量范围搜索
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : null}
-
-        {result?.ok &&
-          groups.map((group) => {
-            const isCollapsed = Boolean(groupBy !== "none" && collapsedGroups[group.key]);
-            return (
-              <View key={group.key} style={{ gap: 8 }}>
-                {groupBy !== "none" ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`切换分组 ${group.label}`}
-                    onPress={() =>
-                      setCollapsedGroups((prev) => ({
-                        ...prev,
-                        [group.key]: !prev[group.key],
-                      }))
-                    }
-                    style={styles.groupHeader}
-                  >
-                    <View style={styles.groupTitleRow}>
-                      <Icon
-                        name={isCollapsed ? "ChevronRight" : "ChevronDown"}
-                        size={14}
-                        color={colors.foregroundMuted}
-                      />
-                      <Text style={[styles.groupTitle, { color: colors.foreground }]}>
-                        {group.label}
-                      </Text>
-                    </View>
-                    <Text style={[styles.statusText, { color: colors.foregroundMuted }]}>
-                      {group.hits.length} 场对话
-                    </Text>
-                  </Pressable>
-                ) : null}
-
-                {!isCollapsed &&
-                  group.hits.map((hit) => (
-                    <ConversationResultCard
-                      key={hit.agentId}
-                      hit={hit}
-                      theme={theme}
-                      compact={compact}
-                      lastOpened={lastOpenedAgentId === hit.agentId}
-                      canOpenAgent={Boolean(navigation?.openAgent)}
-                      canOpenWorkspace={Boolean(navigation?.openWorkspace)}
-                      onOpenAgent={(agentId) => {
-                        setLastOpenedAgentId(agentId);
-                        store.save(buildCurrentSnapshot(undefined, agentId));
-                        store.markOpenedAgent(agentId);
-                        navigation?.openAgent({ agentId, serverId: host.id });
-                      }}
-                      onOpenWorkspace={
-                        navigation?.openWorkspace
-                          ? (workspaceId) => {
-                              store.save(latestSnapshotRef.current);
-                              navigation.openWorkspace({ workspaceId, serverId: host.id });
-                            }
-                          : undefined
-                      }
-                      onLoadAllMatches={query.trim() ? handleLoadAllMatches : undefined}
-                    />
-                  ))}
-              </View>
-            );
-          })}
-
-        {result?.ok && result.truncated ? (
           <Pressable
-            testID="full-search-load-more"
+            testID="full-search-force-fulltext"
             accessibilityRole="button"
-            accessibilityLabel="加载更多搜索结果"
-            onPress={() => setLimit((prev) => Math.min(200, prev + PAGE_SIZE))}
-            style={({ pressed }) => [
-              styles.loadMoreBtn,
-              {
-                borderColor: colors.border,
-                backgroundColor: pressed ? colors.surface2 : colors.surface1,
-              },
-            ]}
+            accessibilityLabel="立即执行单字符全文检索"
+            onPress={handleForceFullText}
+            style={[styles.ghostBtn, { backgroundColor: palette.activeChipBg }]}
           >
-            <Icon name="ChevronDown" size={14} color={colors.foregroundMuted} />
-            <Text style={[styles.iconBtnText, { color: colors.foreground }]}>
-              加载更多（已显示 {result.hits.length} / {result.totalHits}）
+            <Text style={[styles.ghostBtnText, { color: palette.activeChipFg, fontWeight: "600" }]}>
+              立即全文检索
             </Text>
           </Pressable>
-        ) : null}
-      </ScrollView>
+        </View>
+      ) : null}
+
+      {/* Main Content Area: Wide Master-Detail Split View vs Compact Single-Column List */}
+      {compact ? (
+        <ScrollView
+          ref={scrollRef}
+          onScroll={handleScroll}
+          scrollEventThrottle={100}
+          style={styles.resultsScroll}
+          contentContainerStyle={styles.compactResultsContent}
+        >
+          {renderEmptyAndErrors()}
+
+          {result?.ok &&
+            groups.map((group) => {
+              const isGrouped = groupBy !== "none";
+              const isCollapsed = Boolean(isGrouped && collapsedGroups[group.key]);
+              return (
+                <View key={group.key} style={{ gap: 7 }}>
+                  {isGrouped ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`切换分组 ${group.label}`}
+                      onPress={() =>
+                        setCollapsedGroups((prev) => ({
+                          ...prev,
+                          [group.key]: !prev[group.key],
+                        }))
+                      }
+                      style={[styles.groupHeader, styles.groupHeaderCompact]}
+                    >
+                      <View style={styles.groupTitleRow}>
+                        <Icon
+                          name={isCollapsed ? "ChevronRight" : "ChevronDown"}
+                          size={13}
+                          color={colors.foregroundMuted}
+                        />
+                        <Text style={[styles.groupTitle, { color: colors.foreground }]}>
+                          {group.label}
+                        </Text>
+                      </View>
+                      <Text style={[styles.summaryText, { color: colors.foregroundMuted }]}>
+                        {group.hits.length} 场
+                      </Text>
+                    </Pressable>
+                  ) : null}
+
+                  {!isCollapsed &&
+                    group.hits.map((hit) => (
+                      <ConversationResultCard
+                        key={hit.agentId}
+                        hit={hit}
+                        theme={theme}
+                        hostId={host.id}
+                        compact={compact}
+                        lastOpened={lastOpenedAgentId === hit.agentId}
+                        canOpenAgent={Boolean(navigation?.openAgent)}
+                        canOpenWorkspace={Boolean(navigation?.openWorkspace)}
+                        onOpenAgent={handleOpenAgent}
+                        onOpenWorkspace={navigation?.openWorkspace ? handleOpenWorkspace : undefined}
+                        onLoadAllMatches={query.trim() ? handleLoadAllCompactMatches : undefined}
+                      />
+                    ))}
+                </View>
+              );
+            })}
+
+          {result?.ok && result.truncated ? (
+            <Pressable
+              testID="full-search-load-more"
+              accessibilityRole="button"
+              accessibilityLabel="加载更多搜索结果"
+              onPress={() => setLimit((prev) => Math.min(200, prev + PAGE_SIZE))}
+              style={({ pressed }) => [
+                styles.loadMoreBtn,
+                { backgroundColor: pressed ? colors.surface2 : colors.surface1 },
+              ]}
+            >
+              <Icon name="ChevronDown" size={13} color={colors.foregroundMuted} />
+              <Text style={[styles.ghostBtnText, { color: colors.foreground }]}>
+                加载更多（已显示 {result.hits.length} / {result.totalHits}）
+              </Text>
+            </Pressable>
+          ) : null}
+        </ScrollView>
+      ) : (
+        <View testID="full-search-split-layout" style={styles.splitContainer}>
+          {/* Left Pane: High-Scan Conversation List */}
+          <View
+            testID="full-search-list-pane"
+            style={[styles.leftPane, { borderRightColor: palette.subtleDivider }]}
+          >
+            <ScrollView
+              ref={scrollRef}
+              onScroll={handleScroll}
+              scrollEventThrottle={100}
+              style={styles.resultsScroll}
+            >
+              {renderEmptyAndErrors()}
+
+              {result?.ok &&
+                groups.map((group) => {
+                  const isGrouped = groupBy !== "none";
+                  const isCollapsed = Boolean(isGrouped && collapsedGroups[group.key]);
+                  return (
+                    <View key={group.key}>
+                      {isGrouped ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`切换分组 ${group.label}`}
+                          onPress={() =>
+                            setCollapsedGroups((prev) => ({
+                              ...prev,
+                              [group.key]: !prev[group.key],
+                            }))
+                          }
+                          style={[
+                            styles.groupHeader,
+                            {
+                              backgroundColor: colors.surface1,
+                              borderBottomColor: palette.subtleDivider,
+                            },
+                          ]}
+                        >
+                          <View style={styles.groupTitleRow}>
+                            <Icon
+                              name={isCollapsed ? "ChevronRight" : "ChevronDown"}
+                              size={13}
+                              color={colors.foregroundMuted}
+                            />
+                            <Text style={[styles.groupTitle, { color: colors.foreground }]}>
+                              {group.label}
+                            </Text>
+                          </View>
+                          <Text style={[styles.summaryText, { color: colors.foregroundMuted }]}>
+                            {group.hits.length}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+
+                      {!isCollapsed &&
+                        group.hits.map((hit) => (
+                          <ConversationListRow
+                            key={hit.agentId}
+                            hit={hit}
+                            theme={theme}
+                            selected={selectedHit?.agentId === hit.agentId}
+                            lastOpened={lastOpenedAgentId === hit.agentId}
+                            canOpenAgent={Boolean(navigation?.openAgent)}
+                            onSelect={(id) => setSelectedAgentId(id)}
+                            onOpenAgent={handleOpenAgent}
+                          />
+                        ))}
+                    </View>
+                  );
+                })}
+
+              {result?.ok && result.truncated ? (
+                <Pressable
+                  testID="full-search-load-more"
+                  accessibilityRole="button"
+                  accessibilityLabel="加载更多搜索结果"
+                  onPress={() => setLimit((prev) => Math.min(200, prev + PAGE_SIZE))}
+                  style={({ pressed }) => [
+                    styles.loadMoreBtn,
+                    { backgroundColor: pressed ? colors.surface2 : colors.surface1 },
+                  ]}
+                >
+                  <Icon name="ChevronDown" size={13} color={colors.foregroundMuted} />
+                  <Text style={[styles.ghostBtnText, { color: colors.foreground }]}>
+                    加载更多（{result.hits.length} / {result.totalHits}）
+                  </Text>
+                </Pressable>
+              ) : null}
+            </ScrollView>
+          </View>
+
+          {/* Right Pane: Focused Match Inspector */}
+          <View style={styles.rightPane}>
+            <ConversationDetailInspector
+              hit={selectedHit}
+              query={query}
+              shortQueryDeferred={Boolean(result?.shortQueryDeferred)}
+              theme={theme}
+              hostId={host.id}
+              lastOpened={Boolean(selectedHit && lastOpenedAgentId === selectedHit.agentId)}
+              canOpenAgent={Boolean(navigation?.openAgent)}
+              canOpenWorkspace={Boolean(navigation?.openWorkspace)}
+              onOpenAgent={handleOpenAgent}
+              onOpenWorkspace={navigation?.openWorkspace ? handleOpenWorkspace : undefined}
+              onLoadMatches={handleLoadInspectorMatches}
+            />
+          </View>
+        </View>
+      )}
     </View>
   );
 }
