@@ -78,6 +78,13 @@ Paseo 0.20.0 支持 manifest `build` 的 argv 数组，准备命令与目录归�
 
 覆盖默认关闭、未知 ID、待生效状态与撤销、固定服务端快照、客户端重试与单功能启动错误隔离、透明 `openSettings` 子配置直达、原生 `Modal` 浮层侧边栏折叠卷轴区与实时排序/常驻、两端异步关闭、清理顺序/幂等与失败、配置积木草稿/校验/冲突/恢复默认/重新读取，以及空功能集、脚手架（含 `--settings` / `--rpc`）、元信息/README/配置 ID 冲突、分端类型隔离、源码边界、打包集成测试与多 Agent 独立预览宿主互斥租约/FIFO 队列轮转。
 
+## 独立子 Agent 审查闭环
+
+在确定性 `npm run check` 与真实宿主预览验收之间，仓库对 **L1 / L2 任务与非 L0 疑难修复** 引入基于宿主 `paseo-advisor`（`/skill:paseo-advisor`）的零人工介入独立审查闭环（完整规范见 [.agents/skills/zeonest-review/SKILL.md](../.agents/skills/zeonest-review/SKILL.md)，架构取舍见 [ADR-0007](adr/0007-subagent-review-and-discretionary-convergence.md)）：
+
+- **分级卡点与时序**：L0 微改免审；L2 与重型 L1 在契约/ADR 草案落盘后、大规模编码前执行 1 轮方案前审；所有 L1/L2 与非 L0 排障严格按 `npm run check 全绿 → 独立审查与修复复测 → git commit → npm run preview 排队验收` 推进，不在持有预览互斥锁期间空等审查推理，也严禁共享 worktree 的只读审查子 Agent 执行 `npm run build`、`npm run check`、`npm run docs:features`、`npm run preview` 或写文件。
+- **有据自由裁量与防死循环收敛**：优先跨底层模型家族选取高推理审查 Profile；主 Agent 保有最终裁量权（`采纳修复` / `有据驳回` / `延后登记` / `升级确认`），驳回 `P0`/`P1` 须在提交正文与交付报告的 `Review` 账本写明一句源码或 `spec.md`/`ADR` 反证；以「无未决有效 `P0`/`P1`」而非「0 条评论」为收敛出口，仅在 `P0` 或非平凡 `P1` 修复后复用同一 Advisor 会话做严格定界的增量复审（常规 ≤2 轮、硬上限 3 轮，拒绝虚构场景与过度防御牛角尖问题，退出必 `archive_agent`）。
+
 ## 真实 Paseo 验收
 
 > 本文节为 Zeonest 仓库内端到端与视觉验收的**唯一权威参考**；独立验收技能见 [.agents/skills/zeonest-preview/SKILL.md](../.agents/skills/zeonest-preview/SKILL.md)（`zeonest-shell`、`zeonest-feature`、`zeonest-git`、`zeonest-diagnose` 统一委托该技能执行）。架构决策见 [ADR-0006](adr/0006-preview-host-mutex-fifo-queue.md)。

@@ -3,7 +3,7 @@ import test from "node:test";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { checkDocs, MAX_SPEC_LINES } from "../tools/docs-check.mjs";
+import { checkDocs, MAX_SPEC_LINES, parseFrontmatter } from "../tools/docs-check.mjs";
 import { projectRoot } from "../tools/features.mjs";
 import { createFeature } from "../tools/new-feature.mjs";
 
@@ -55,10 +55,20 @@ async function docsFixture(t: { after(fn: () => Promise<void>): void }) {
 
 test("repository baseline ADRs, skills, UPSTREAM ledger and links pass docs-check", async () => {
   const result = await checkDocs(projectRoot);
-  assert.ok(result.adrCount >= 5);
+  assert.ok(result.adrCount >= 7);
   assert.ok(result.featureCount >= 13);
   assert.equal(result.specCount, result.featureCount);
   assert.deepEqual(result.warnings, []);
+  const reviewSkill = await readFile(
+    path.join(projectRoot, ".agents", "skills", "zeonest-review", "SKILL.md"),
+    "utf8",
+  );
+  const { fields, body } = parseFrontmatter(reviewSkill, ".agents/skills/zeonest-review/SKILL.md");
+  assert.equal(fields.name, "zeonest-review");
+  assert.ok(fields.description && fields.description.length > 20);
+  assert.match(body, /\/skill:paseo-advisor/);
+  assert.match(body, /list_profiles/);
+  assert.match(body, /archive_agent/);
 });
 
 test("scaffolded features generate valid docs/spec.md across runtimes and options", async (t) => {

@@ -1,6 +1,6 @@
 ---
 name: zeonest-feature
-description: 在 Zeonest 仓库新增、修改或移除静态集成的 Paseo 子功能；处理原生贡献、配置页、元信息和验证。必须使用 zeonest-git 管理任务分支、worktree、逐轮提交、远端同步及合并后清理；预览宿主部署与浏览器视觉验收按 zeonest-preview 执行。
+description: 在 Zeonest 仓库新增、修改或移除静态集成的 Paseo 子功能；处理原生贡献、配置页、元信息和验证。必须使用 zeonest-git 管理任务分支、worktree、逐轮提交、远端同步及合并后清理；L1 提交前独立审查按 zeonest-review 执行，预览宿主部署与浏览器视觉验收按 zeonest-preview 执行。
 ---
 
 # Zeonest 子功能开发
@@ -27,9 +27,9 @@ description: 在 Zeonest 仓库新增、修改或移除静态集成的 Paseo 子
 8. **双轨文档同步**：
    - `features/<id>/docs/spec.md`（面向 Agent 与维护者）：维护领域术语/非目标、分端与宿主契约、绑定测试文件相对链接的核心不变量及否决决策表（控制在 80～220 行）。
    - `features/<id>/README.md`（纯用户与运维视角）：记录入口行为、配置生效方式、文件/网络/凭据访问及验证命令（不堆砌单轮开发日志或易漂移的硬编码宿主版本号），更新功能版本并运行 `npm run docs:features` 更新根 README 目录。
-9. **全量校验与提交前双轴自审**：运行 `npm run check`（含 `docs:check`）和 `npm pack --dry-run --ignore-scripts`（有 LSP 工具时检查变更文件，否则以 `npm run typecheck` 为准）。新增可打包第三方库放在根 `devDependencies` 并同步 lockfile，宿主库保持 external。提交前对本轮 diff 独立核查两轴（复杂改动可派两个并行只读子 Agent 分轴审查）：
-   - **规范轴（Standards）**：分端边界、RPC 守卫、cleanup 倒序幂等、`kit/client` 约定，以及常见代码坏味道（命名晦涩、重复逻辑、散弹式修改、过度预设通用性）；
-   - **契约轴（Spec）**：逐条对照 `docs/spec.md` 确认无漏项、无越出 `Non-Goals` 的擅自扩权，且新增红线已绑定有效测试。
+9. **全量校验与提交前独立子 Agent 审查**：运行 `npm run check`（含 `docs:check`）和 `npm pack --dry-run --ignore-scripts`（有 LSP 工具时检查变更文件，否则以 `npm run typecheck` 为准）。新增可打包第三方库放在根 `devDependencies` 并同步 lockfile，宿主库保持 external。确定性校验全绿后、执行 `git commit` 与 `npm run preview` 抢锁前：
+   - **L1 变更**必须加载并遵循 [独立子 Agent 审查技能](../zeonest-review/SKILL.md)，自主调用宿主 `paseo-advisor`（`/skill:paseo-advisor`）围绕**规范轴**（分端边界、RPC 守卫、cleanup 倒序幂等与世代拦截、`kit/client` 约定、代码坏味道）与**契约轴**（对照 `docs/spec.md` 核查漏项、`Non-Goals` 越界与公开接缝测试覆盖）完成独立审查、主 Agent 四态有据裁量、修复复测与 `archive_agent` 归档，并在提交正文与交付说明输出 `Review` 裁决账本；
+   - **L0 微改**免拉起审查子 Agent，主 Agent 自检上述两轴并在账本标注 `Review: skipped (L0)`。
 10. 修改现有功能时保持不相关功能与壳不变；删除功能只需移除 `features/<id>/` 并运行 `npm run docs:features` 与 `npm run check`。
 
 ## 预览宿主与 UI 视觉验收
