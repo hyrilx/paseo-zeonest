@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View, type GestureResponderEvent } from "react-native";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, ProviderIcon, ScrollView, copyText, useToast } from "@getpaseo/plugin/client/ui";
@@ -605,6 +605,7 @@ export interface ConversationDetailInspectorProps {
   hit: ConversationSearchHit | null;
   query: string;
   shortQueryDeferred: boolean;
+  committedGeneration: number;
   theme: Theme;
   hostId: string;
   lastOpened: boolean;
@@ -623,6 +624,7 @@ export function ConversationDetailInspector({
   hit,
   query,
   shortQueryDeferred,
+  committedGeneration,
   theme,
   hostId,
   lastOpened,
@@ -641,16 +643,25 @@ export function ConversationDetailInspector({
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [scopeTab, setScopeTab] = useState<"all" | SearchScope>("all");
 
   const hasQuery = query.trim().length > 0;
   const agentId = hit?.agentId ?? null;
+  const contextKey = `${agentId ?? ""}\0${query}\0${committedGeneration}\0${shortQueryDeferred ? "1" : "0"}`;
+  const inspectorSeqRef = useRef(0);
+  const activeKeyRef = useRef(contextKey);
+  activeKeyRef.current = contextKey;
 
   useEffect(() => {
+    const seq = ++inspectorSeqRef.current;
     setScopeTab("all");
     setLoadedSnippets(null);
     setLoadedTotal(null);
     setHasMore(false);
+    setLoadingMore(false);
+    setLoadError(null);
 
     if (!agentId || !hasQuery || shortQueryDeferred || !onLoadMatches) {
       setLoading(false);
@@ -661,36 +672,50 @@ export function ConversationDetailInspector({
     setLoading(true);
     void onLoadMatches(agentId, 0, 60)
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || seq !== inspectorSeqRef.current || activeKeyRef.current !== contextKey) return;
         setLoadedSnippets(res.snippets);
         setLoadedTotal(res.totalMatches);
         setHasMore(res.hasMore);
+        setLoadError(null);
       })
-      .catch(() => {
-        if (!cancelled) setLoadedSnippets(null);
+      .catch((error) => {
+        if (cancelled || seq !== inspectorSeqRef.current || activeKeyRef.current !== contextKey) return;
+        setLoadedSnippets(null);
+        setLoadError(error instanceof Error ? error.message : "加载全部命中片段失败");
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && seq === inspectorSeqRef.current && activeKeyRef.current === contextKey) {
+          setLoading(false);
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [agentId, query, hasQuery, shortQueryDeferred, onLoadMatches]);
+  }, [agentId, query, hasQuery, shortQueryDeferred, committedGeneration, reloadNonce, contextKey, onLoadMatches]);
 
   async function handleLoadMore() {
-    if (!agentId || !onLoadMatches || loadingMore) return;
+    if (!agentId || !onLoadMatches || loadingMore || loading) return;
+    const expectedKey = activeKeyRef.current;
+    const seq = ++inspectorSeqRef.current;
     const current = loadedSnippets ?? [];
     setLoadingMore(true);
     try {
       const next = await onLoadMatches(agentId, current.length, 60);
-      setLoadedSnippets([...current, ...next.snippets]);
+      if (seq !== inspectorSeqRef.current || activeKeyRef.current !== expectedKey) return;
+      const seenIds = new Set(current.map((item) => item.id));
+      const merged = [...current, ...next.snippets.filter((item) => !seenIds.has(item.id))];
+      setLoadedSnippets(merged);
       setLoadedTotal(next.totalMatches);
       setHasMore(next.hasMore);
     } catch {
-      toast.error("加载更多命中失败，请重试。");
+      if (seq === inspectorSeqRef.current && activeKeyRef.current === expectedKey) {
+        toast.error("加载更多命中失败，请重试。");
+      }
     } finally {
-      setLoadingMore(false);
+      if (seq === inspectorSeqRef.current && activeKeyRef.current === expectedKey) {
+        setLoadingMore(false);
+      }
     }
   }
 
@@ -959,6 +984,33 @@ export function ConversationDetailInspector({
           </View>
         )}
 
+        {hasQuery && loadError ? (
+          <View
+            testID="full-search-inspector-error"
+            style={[
+              styles.overviewCard,
+              {
+                backgroundColor: colors.surface1,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+              },
+            ]}
+          >
+            <Text style={[styles.inspectorMetaText, { color: colors.statusDanger, flex: 1 }]}>
+              完整命中加载失败（当前仅显示预览片段）：{loadError}
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="重试加载命中详情"
+              onPress={() => setReloadNonce((n) => n + 1)}
+              style={[styles.ghostBtn, { backgroundColor: colors.surface0 }]}
+            >
+              <Text style={[styles.ghostBtnText, { color: colors.foreground }]}>重试</Text>
+            </Pressable>
+          </View>
+        ) : null}
+
         {hasQuery && loading && allSnippets.length === 0 ? (
           <Text style={[styles.inspectorMetaText, { color: colors.foregroundMuted }]}>
             正在加载全部命中片段…
@@ -1070,18 +1122,24 @@ export interface ConversationResultCardProps {
   theme: Theme;
   hostId?: string;
   compact: boolean;
+  committedGeneration?: number;
   lastOpened?: boolean;
   canOpenAgent: boolean;
   canOpenWorkspace: boolean;
   onOpenAgent: (agentId: string) => void;
   onOpenWorkspace?: (workspaceId: string) => void;
-  onLoadAllMatches?: (agentId: string) => Promise<SearchSnippet[]>;
+  onLoadAllMatches?: (agentId: string, offset: number, limit: number) => Promise<{
+    totalMatches: number;
+    snippets: SearchSnippet[];
+    hasMore: boolean;
+  }>;
 }
 
 export function ConversationResultCard({
   hit,
   theme,
   hostId,
+  committedGeneration = 0,
   lastOpened = false,
   canOpenAgent,
   canOpenWorkspace,
@@ -1093,11 +1151,20 @@ export function ConversationResultCard({
   const palette = useMemo(() => resolveSearchPalette(colors), [colors]);
   const toast = useToast();
   const [expandedSnippets, setExpandedSnippets] = useState<SearchSnippet[] | null>(null);
+  const [expandedHasMore, setExpandedHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
 
+  const cardContextKey = `${hit.agentId}\0${committedGeneration}`;
+  const expandSeqRef = useRef(0);
+  const activeCardKeyRef = useRef(cardContextKey);
+  activeCardKeyRef.current = cardContextKey;
+
   useEffect(() => {
+    expandSeqRef.current++;
     setExpandedSnippets(null);
-  }, [hit.snippets]);
+    setExpandedHasMore(false);
+    setLoadingMore(false);
+  }, [hit.agentId, hit.snippets, committedGeneration]);
 
   const visibleSnippets = expandedSnippets ?? hit.snippets;
   const remainingCount = Math.max(0, hit.totalMatches - hit.snippets.length);
@@ -1105,18 +1172,52 @@ export function ConversationResultCard({
   async function handleToggleExpand(event?: GestureResponderEvent) {
     event?.stopPropagation?.();
     if (expandedSnippets) {
+      expandSeqRef.current++;
       setExpandedSnippets(null);
+      setExpandedHasMore(false);
       return;
     }
     if (!onLoadAllMatches) return;
+    const expectedKey = activeCardKeyRef.current;
+    const seq = ++expandSeqRef.current;
     setLoadingMore(true);
     try {
-      const loaded = await onLoadAllMatches(hit.agentId);
-      setExpandedSnippets(loaded);
+      const loaded = await onLoadAllMatches(hit.agentId, 0, 60);
+      if (seq !== expandSeqRef.current || activeCardKeyRef.current !== expectedKey) return;
+      setExpandedSnippets(loaded.snippets);
+      setExpandedHasMore(loaded.hasMore);
     } catch {
-      toast.error("加载更多命中片段失败，请重试。");
+      if (seq === expandSeqRef.current && activeCardKeyRef.current === expectedKey) {
+        toast.error("加载更多命中片段失败，请重试。");
+      }
     } finally {
-      setLoadingMore(false);
+      if (seq === expandSeqRef.current && activeCardKeyRef.current === expectedKey) {
+        setLoadingMore(false);
+      }
+    }
+  }
+
+  async function handleLoadMoreCompact(event?: GestureResponderEvent) {
+    event?.stopPropagation?.();
+    if (!onLoadAllMatches || !expandedSnippets || !expandedHasMore || loadingMore) return;
+    const expectedKey = activeCardKeyRef.current;
+    const seq = ++expandSeqRef.current;
+    const current = expandedSnippets;
+    setLoadingMore(true);
+    try {
+      const next = await onLoadAllMatches(hit.agentId, current.length, 60);
+      if (seq !== expandSeqRef.current || activeCardKeyRef.current !== expectedKey) return;
+      const seen = new Set(current.map((s) => s.id));
+      setExpandedSnippets([...current, ...next.snippets.filter((s) => !seen.has(s.id))]);
+      setExpandedHasMore(next.hasMore);
+    } catch {
+      if (seq === expandSeqRef.current && activeCardKeyRef.current === expectedKey) {
+        toast.error("加载更多命中片段失败，请重试。");
+      }
+    } finally {
+      if (seq === expandSeqRef.current && activeCardKeyRef.current === expectedKey) {
+        setLoadingMore(false);
+      }
     }
   }
 
@@ -1276,6 +1377,25 @@ export function ConversationResultCard({
               />
               <Text style={[styles.quietTime, { color: colors.foreground, fontWeight: "500" }]}>
                 {expandLabel}
+              </Text>
+            </Pressable>
+          ) : null}
+          {expandedSnippets && expandedHasMore && onLoadAllMatches ? (
+            <Pressable
+              testID={`full-search-expand-more-${hit.agentId}`}
+              accessibilityRole="button"
+              accessibilityLabel="继续加载更多命中片段"
+              disabled={loadingMore}
+              onPress={(e) => {
+                void handleLoadMoreCompact(e);
+              }}
+              style={({ pressed }) => [
+                styles.compactActionBtn,
+                { backgroundColor: pressed ? colors.surface2 : colors.surface0 },
+              ]}
+            >
+              <Text style={[styles.quietTime, { color: palette.activeChipFg, fontWeight: "500" }]}>
+                继续加载
               </Text>
             </Pressable>
           ) : null}

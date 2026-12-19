@@ -25,7 +25,7 @@ updated: 2026-12-13
   - 正文与范围限定符：`user:`、`assistant:`/`agent:`、`thinking:`/`reasoning:`、`tool:`、`in:meta|user|assistant|thinking|tool`（收窄自由词检索范围）。
   - 时间限定符：`created:` / `active:` / `updated:` 支持 `today`、`yesterday`、`this-week`、`this-month`、绝对日期 `YYYY-MM-DD`、开闭区间 `date1..date2` / `*..date` 以及相对时长 `7d` / `24h` / `30m`（其中 `active:7d` 与 `active:<=7d` 表示最近 7 天内，`active:>7d` 表示早于 7 天前）。
 - **双索引增量持久存储（`SearchIndexStore` & `FullSearchService`）**：服务端基于 Node 内置 `node:sqlite`（WAL + 32 MB 页缓存 + 256 MB `mmap_size`）在 `$PASEO_HOME/zeonest/full-search/index.sqlite` 维护 `v2` 结构：将轻量分片元表 `chunks` 与重正文表 `chunk_bodies` 分离，配两张无正文副本（`content=''`, `contentless_delete=1`）的 FTS5 索引——`chunks_fts`（`trigram`，覆盖 ≥3 字符子串/短语）与 `chunks_bigram_fts`（`unicode61` + `detail=none`，覆盖 2 字符中文与字母数字二元组），并支持 `v1 → v2` 库内原地迁移（不重拉既有归档时间线）。完全通过 Paseo 官方 SDK 增量同步，不直接读取宿主私有 `paseo.db`。
-- **布尔索引下推、按页懒加载与查询缓存**：检索引擎优先在内存元数据缓存中剪枝元条件与时间/标志位，随后将 `AND` / `OR` / `NOT` 布尔树下推至 `chunks_fts` / `chunks_bigram_fts`（正则与含符号极短词回退至 SQLite C 层筛选），仅在完成全部对话评分、分面聚合与分页后，按 `chunk_id` 懒加载**当前页所需展示摘录**的正文文本；并按 `(indexRevision, query, scopes, includeBackground, allowSingleCharFullText)` 缓存匹配池，使切换排序、归档、次级筛选与翻页在毫秒内完成。
+- **布尔索引下推、精确分片身份与按页懒加载**：检索引擎优先在内存元数据缓存中剪枝元条件与时间/标志位，随后将 `AND` / `OR` / `NOT` 布尔树下推至 `chunks_fts` / `chunks_bigram_fts`（1 字符或含标点 2 字符字面量走 SQLite C 层 `INSTR`；含可证明必填 ≥3 字符字面量的正则先经 `chunks_fts` 预筛候选分片再于 JS 校验，无安全必填字面量的通用正则则按批次扫描候选对话正文校验）。引擎按真实匹配分支保留精确分片 ID 集合做集合并/交/差，从而保证 `totalMatches`、`matchedScopes`、分面计数与相关性评分（不同命中分片按来源权重累计 + 元数据权重 + 活跃时间微调）精确一致且不受 `maxSnippets` 影响；对于非正则与字面量路径，仅在完成聚合与分页后按 `chunk_id` 懒加载**当前页所需展示摘录**的正文文本，并按 `(indexRevision, query, scopes, includeBackground, allowSingleCharFullText)` 缓存非相对日期查询的匹配池。
 - **对话聚合命中卡（`ConversationSearchHit`）**：按对话聚合的结果单元，包含元数据、内联标题/分支高亮区间（`titleRanges` / `branchRanges`）、总命中数、命中来源与前 `N` 条带上下文窗口的高亮摘录，支持按需调用 RPC 展开该对话全部命中片段。
 - **重入状态保活与自动焕新（`SearchSessionStore` & `StateRetention`）**：客户端按插件安装实例持有的内存态工作台快照（不跨插件重载持久化）。离开工作台后在保活窗口内（默认 `10m`，可在配置切换 `5m` / `10m` / `30m` / `always` / `reset`）重入时无闪烁恢复查询词、范围、归档、排序、分组、筛选、选中预览对话、滚动位置与「上次查看」卡片高亮；超时重入自动焕新为默认新搜索，同时将旧条件归档至「最近搜索」快照（最多 8 条）并展示一键「恢复上次」横幅；随时可点「新建搜索」一键重置全部条件并保留撤销恢复入口。
 
@@ -70,7 +70,7 @@ updated: 2026-12-13
 ## 核心不变量
 
 - Query Language 解析器必须正确处理自由词 `AND`、引号短语、`-` 排除、`OR`、嵌套括号、字段限定符、时间区间与正则字面量，将 Unix 路径保持为普通字面量，并对未闭合引号、空括号或非法/回溯风险正则返回带位置的结构化错误而非抛未捕获异常（验证：[query-language.test.ts](../tests/query-language.test.ts)）。
-- 仅选择 `meta` 范围且无显式正文字段时，或实时输入裸单字符且 `allowSingleCharFullText: false` 时，搜索必须走 `metadata-fast` 路径且不得读取分片正文表；全文模式下 2 字中文/字母数字经 `chunks_bigram_fts`、3 字以上经 `chunks_fts`（含 `AND` / `OR` / `NOT` 布尔下推）与 1 字/正则经 SQLite C 层筛选均须零漏召回，且仅对当前页命中按需懒加载正文分片（验证：[server.test.ts](../tests/server.test.ts)）。
+- 仅选择 `meta` 范围且无显式正文字段时，或实时输入裸单字符且 `allowSingleCharFullText: false` 时，搜索必须走 `metadata-fast` 路径且不得读取分片正文表；全文模式下 2 字中文/字母数字经 `chunks_bigram_fts`、3 字以上经 `chunks_fts`（含 `AND` / `OR` / `NOT` 精确分片集合下推）、含标点极短词经 SQLite `INSTR` 及正则经安全字面量预筛或 JS 分批校验均须与完整文档 `evaluateQueryAst` 语义零漏召回对齐，且非正则/非通用回退路径仅对当前页命中按需懒加载正文分片（验证：[server.test.ts](../tests/server.test.ts)）。
 - 服务端增量同步必须同时覆盖未归档与已归档对话，已归档且 `updatedAt` 未变的对话在后续同步中不得重复拉取时间线，既有 `v1` SQLite 索引库升级至 `v2` 时须原地迁移已索引分片而不丢失正文，被宿主删除的对话须从索引剔除，且单条超长工具输出必须按配置上限截断；索引变更必须立即使服务端搜索结果缓存失效（验证：[server.test.ts](../tests/server.test.ts)）。
 - 未启用、启动失败或执行 cleanup 后，所有业务 RPC 与索引状态订阅必须立即拒绝调用，且 cleanup 后的迟到同步回调不得写入或重开已关闭的索引库（验证：[server.test.ts](../tests/server.test.ts)）。
 - 客户端宽屏下支持双栏主从预览（左侧选中对话后右侧自动加载该对话全部命中并支持按来源筛选，点击打开按钮或行内直达图标向 `navigation.openAgent` 传入目标 `agentId` 与当前 `host.id`），窄屏下点击卡片直接跳转并支持就地展开其余命中；切换纯客户端分组不得重发服务端搜索 RPC，单字符输入显示元数据极速提示并支持回车/点击强制全文；配置页须严格遵循 `kit/client` 校验与非破坏性恢复默认语义（验证：[client.test.tsx](../tests/client.test.tsx)）。
@@ -87,3 +87,4 @@ updated: 2026-12-13
 | 2026-12-13 | 宽屏采用双栏主从预览视图（左精简列表 + 右命中详情）、窄屏单列精简卡，顶部保留常用控制常驻但去框降噪 | 否决单列每卡直出 5 条 260 字带框摘录（单卡占满整屏、层次扁平难以扫视）与将排序/分组收进二级菜单（增加高频切换步数） | 宿主提供原生多栏分屏搜索模板时重评 |
 | 2026-12-12 | 点击结果调用 `navigation.openAgent({ agentId, serverId })` 跳转到对话本身 | 否决伪造锚点或私有路由参数（`@getpaseo/plugin@0.20.0` 未暴露消息级 `seq` 跳转参数） | Paseo SDK `openAgent` 新增 `seq` / `messageId` 定位参数时重评 |
 | 2026-12-12 | 采用「短时保活（默认 10m）+ 超时自动焕新 + 一键新建搜索 + 最近搜索快照 + 上次查看标记」 | 否决永久不重置（新搜索需逐项清筛选）与多搜索标签页（compact 窄屏垂直开销大） | 宿主支持独立多页签插件容器时重评 |
+| 2026-12-13 | **[待演进 · 存量继承]** 暂保留既有 `FullSearchService` 增量同步与启动顺序（单会话 hook 刷新与全量同步并发写排序、时间线分页中途报错仍写 `content_indexed=1`、`startFullSearchServer` 挂钩中途抛错局部回滚、零宽正则 + `/u` 在代理对上的推进保护） | 本轮聚焦 `v2` 检索加速与结果页 UI 迭代，刻意避免扩大后台同步器与生命周期重构面 | 下次迭代后台同步可靠性或正则引擎时集中收敛 |

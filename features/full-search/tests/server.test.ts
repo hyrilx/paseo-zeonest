@@ -15,12 +15,14 @@ import {
   triggerReindexRpc,
   type IndexStatus,
 } from "../shared/contracts";
+import { evaluateQueryAst, parseSearchQuery, type SearchableChunk, type SearchableConversation } from "../shared/query-language";
 import { ALL_SEARCH_SCOPES } from "../shared/settings";
 import { startFullSearchServer } from "../server/index";
-import { SearchIndexStore } from "../server/index-store";
+import { SearchIndexStore, type ConversationMetadataRow } from "../server/index-store";
 import { FullSearchService } from "../server/indexer";
 import contributeRpc from "../server/rpc";
 import contributeSettings from "../server/settings";
+import { buildContextSnippet, executeConversationMatches, executeSearch, SearchQueryCache } from "../server/search-engine";
 import { extractTimelineChunks } from "../server/timeline-extract";
 
 interface MockAgentRecord {
@@ -765,8 +767,518 @@ test("boolean pushdown (OR/NOT/regex), inline title/branch ranges, single-char f
   assert.equal(afterMutation.cached, false);
   assert.equal(afterMutation.totalHits, 2);
 
-  // 6. Page-only lazy hydration: ensure getChunkBodiesByIds is only used for current page (not unshown conversations)
+  // 6. Real page-only lazy hydration verification: body reads occur ONLY for the 2 conversations on page 1
+  const lazyStore = new SearchIndexStore(":memory:");
+  t.after(() => lazyStore.close());
+  const lazyMetas: ConversationMetadataRow[] = [];
+  for (let i = 0; i < 30; i++) {
+    const ts = new Date(Date.parse("2026-12-12T10:00:00.000Z") - i * 60_000).toISOString();
+    lazyMetas.push({
+      agentId: `lazy-${i}`,
+      shortId: `lazy-${i}`,
+      workspaceId: "ws-lazy",
+      workspaceName: "lazy-ws",
+      projectKey: "p1",
+      projectName: "proj",
+      title: `会话 ${i}`,
+      branch: "main",
+      cwd: "/tmp/lazy",
+      provider: "pi",
+      model: "gemini",
+      status: "idle",
+      archived: i >= 15,
+      archivedAt: i >= 15 ? ts : null,
+      background: false,
+      requiresAttention: false,
+      attentionReason: null,
+      labels: {},
+      createdAt: ts,
+      updatedAt: ts,
+      lastActivityAt: ts,
+      lastUserMessageAt: ts,
+    });
+  }
+  lazyStore.upsertConversationsMetadata(lazyMetas, { fullSnapshot: true });
+  for (let i = 0; i < 30; i++) {
+    const chunks: SearchableChunk[] = Array.from({ length: 10 }, (_, c) => ({
+      seq: c + 1,
+      kind: c % 2 === 0 ? "user" : "assistant",
+      label: c % 2 === 0 ? "用户输入" : "Agent 输出",
+      text: `第 ${c} 段包含搜索与分页测试内容`,
+      timestamp: lazyMetas[i]!.createdAt,
+    }));
+    lazyStore.replaceConversationChunks(`lazy-${i}`, "ep", lazyMetas[i]!.updatedAt, chunks);
+  }
+
+  let getChunksForAgentsCalls = 0;
+  const hydratedChunkIds: number[] = [];
+  const origGetForAgents = lazyStore.getChunksForAgents.bind(lazyStore);
+  const origGetByIds = lazyStore.getChunkBodiesByIds.bind(lazyStore);
+  lazyStore.getChunksForAgents = (...args) => {
+    getChunksForAgentsCalls++;
+    return origGetForAgents(...args);
+  };
+  lazyStore.getChunkBodiesByIds = (ids) => {
+    hydratedChunkIds.push(...ids);
+    return origGetByIds(ids);
+  };
+
+  const lazyStats = lazyStore.getStats();
+  const lazyRes = executeSearch(
+    lazyStore,
+    {
+      query: "搜索",
+      scopes: [...ALL_SEARCH_SCOPES],
+      archiveScope: "all",
+      sort: "lastActivity",
+      sortDirection: "desc",
+      limit: 2,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    },
+    { phase: "idle", metadataReady: true, ...lazyStats, lastSyncedAt: null, error: null },
+  );
+  assert.equal(lazyRes.ok, true);
+  assert.equal(lazyRes.totalHits, 30);
+  assert.equal(lazyRes.facets.archivedCounts.all, 30);
+  assert.equal(lazyRes.hits.length, 2);
+  assert.equal(getChunksForAgentsCalls, 0);
+  // 2 conversations on page 1 * maxSnippets(2) = at most 4 chunk bodies hydrated out of 300!
+  assert.ok(hydratedChunkIds.length > 0 && hydratedChunkIds.length <= 4, `hydrated ${hydratedChunkIds.length} chunks`);
+});
+
+test("differential parity against reference evaluateQueryAst across boolean identity, regex, Unicode, pagination and tab/CRLF highlights", (t) => {
   const store = new SearchIndexStore(":memory:");
   t.after(() => store.close());
-  assert.equal(store.getRevision(), 0);
+  const cache = new SearchQueryCache();
+
+  const baseNow = Date.parse("2026-12-12T12:00:05.000Z");
+  const docs: Array<{ meta: ConversationMetadataRow; chunks: SearchableChunk[] }> = [
+    {
+      meta: {
+        agentId: "d-overlap",
+        shortId: "d-over",
+        workspaceId: "ws-1",
+        workspaceName: "alpha-ws",
+        projectKey: "p1",
+        projectName: "proj",
+        title: "alpha 标题",
+        branch: "main",
+        cwd: "/tmp/a",
+        provider: "pi",
+        model: "gemini",
+        status: "idle",
+        archived: false,
+        archivedAt: null,
+        background: false,
+        requiresAttention: false,
+        attentionReason: null,
+        labels: {},
+        createdAt: "2026-12-12T10:00:00.000Z",
+        updatedAt: "2026-12-12T11:30:20.000Z",
+        lastActivityAt: "2026-12-12T11:30:20.000Z",
+        lastUserMessageAt: "2026-12-12T11:30:20.000Z",
+      },
+      chunks: [
+        { seq: 1, kind: "user", label: "用户输入", text: "alpha beta 同一分片命中 42 abc", timestamp: "2026-12-12T10:01:00.000Z" },
+        { seq: 2, kind: "tool", label: "工具调用 · bash", text: "\t\r\n\tport 8080 ready", timestamp: "2026-12-12T10:02:00.000Z" },
+      ],
+    },
+    {
+      meta: {
+        agentId: "d-or-branch",
+        shortId: "d-orb",
+        workspaceId: "ws-2",
+        workspaceName: "beta-ws",
+        projectKey: "p1",
+        projectName: "proj",
+        title: "无absent词的标题",
+        branch: "dev",
+        cwd: "/tmp/b",
+        provider: "claude",
+        model: "sonnet",
+        status: "idle",
+        archived: false,
+        archivedAt: null,
+        background: false,
+        requiresAttention: false,
+        attentionReason: null,
+        labels: {},
+        createdAt: "2026-12-12T09:00:00.000Z",
+        updatedAt: "2026-12-12T09:00:00.000Z",
+        lastActivityAt: "2026-12-12T09:00:00.000Z",
+        lastUserMessageAt: "2026-12-12T09:00:00.000Z",
+      },
+      chunks: [
+        ...Array.from({ length: 6 }, (_, i) => ({
+          seq: i + 1,
+          kind: "user" as const,
+          label: "用户输入",
+          text: `foo_item_${i} 独立命中`,
+          timestamp: "2026-12-12T09:01:00.000Z",
+        })),
+        ...Array.from({ length: 6 }, (_, i) => ({
+          seq: i + 10,
+          kind: "user" as const,
+          label: "用户输入",
+          text: `bar_item_${i} 另一组独立命中`,
+          timestamp: "2026-12-12T09:02:00.000Z",
+        })),
+        { seq: 30, kind: "assistant", label: "Agent 输出", text: "assistant_only_hit 命中", timestamp: "2026-12-12T09:03:00.000Z" },
+        { seq: 31, kind: "tool", label: "工具调用 · check", text: "forbidden_err 1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", timestamp: "2026-12-12T09:04:00.000Z" },
+      ],
+    },
+    {
+      meta: {
+        agentId: "d-unicode-regex",
+        shortId: "d-uni",
+        workspaceId: "ws-3",
+        workspaceName: "uni-ws",
+        projectKey: "p1",
+        projectName: "proj",
+        title: "Unicode与正则边界测试",
+        branch: "unicode",
+        cwd: "/tmp/u",
+        provider: "pi",
+        model: "gemini",
+        status: "idle",
+        archived: true,
+        archivedAt: "2026-12-12T08:30:00.000Z",
+        background: false,
+        requiresAttention: false,
+        attentionReason: null,
+        labels: {},
+        createdAt: "2026-12-12T08:00:00.000Z",
+        updatedAt: "2026-12-12T08:00:00.000Z",
+        lastActivityAt: "2026-12-12T08:00:00.000Z",
+        lastUserMessageAt: "2026-12-12T08:00:00.000Z",
+      },
+      chunks: [
+        { seq: 1, kind: "user", label: "用户输入", text: "Kelvin K · ・・ · ア・ · アー · Σigma · İstanbul · 🔥🚀✨ · 𐐀bc", timestamp: "2026-12-12T08:01:00.000Z" },
+        // 30 plain "foo" chunks followed by ONE true regex match "foo7" (verifies no 24-candidate cap drop)
+        ...Array.from({ length: 30 }, (_, i) => ({
+          seq: i + 2,
+          kind: "assistant" as const,
+          label: "Agent 输出",
+          text: `plain foo text without digit #${i}`,
+          timestamp: "2026-12-12T08:02:00.000Z",
+        })),
+        { seq: 40, kind: "assistant", label: "Agent 输出", text: "finally foo7 matched here", timestamp: "2026-12-12T08:03:00.000Z" },
+      ],
+    },
+  ];
+
+  store.upsertConversationsMetadata(
+    docs.map((d) => d.meta),
+    { fullSnapshot: true },
+  );
+  for (const d of docs) {
+    store.replaceConversationChunks(d.meta.agentId, "ep", d.meta.updatedAt, d.chunks);
+  }
+
+  const refDocs: SearchableConversation[] = docs.map((d) => ({ ...d.meta, chunks: d.chunks }));
+  const stats = store.getStats();
+  const status: IndexStatus = { phase: "idle", metadataReady: true, ...stats, lastSyncedAt: null, error: null };
+
+  const diffQueries = [
+    "user:alpha user:beta",
+    "user:foo_item OR user:bar_item",
+    "(title:absent user:foo_item) OR assistant:assistant_only_hit",
+    "user:alpha tool:/[0-9]{2,4}/",
+    "user:/\\d{1,3}/",
+    "tool:/\\d{100}/",
+    "user:/\\u0061bc/",
+    "user:/\\x61bc/",
+    "in:user title:alpha",
+    "user:foo_item -tool:forbidden_err",
+    "assistant:/foo\\d/",
+    "user:k",
+    "user:・・",
+    "user:ア・",
+    "user:・ア",
+    "user:アー",
+    "user:σigma",
+    "user:i\u0307stanbul",
+    "user:🔥🚀✨",
+    "user:𐐨bc",
+  ];
+
+  const allScopes = new Set(ALL_SEARCH_SCOPES);
+  for (const query of diffQueries) {
+    const parsed = parseSearchQuery(query, baseNow);
+    assert.equal(parsed.ok, true, `parse failed: ${query}`);
+    if (!parsed.ok) continue;
+    const effScopes = parsed.inScopes.length ? new Set(parsed.inScopes) : allScopes;
+
+    const expectedByAgent = new Map<string, { total: number; scopes: string[] }>();
+    for (const doc of refDocs) {
+      const ev = evaluateQueryAst(doc, parsed.ast, effScopes);
+      if (ev.matched) {
+        const scopes = ALL_SEARCH_SCOPES.filter((s) => ev.hits.some((h) => h.scope === s));
+        expectedByAgent.set(doc.agentId, { total: ev.hits.length, scopes });
+      }
+    }
+
+    const actual = executeSearch(
+      store,
+      {
+        query,
+        scopes: [...ALL_SEARCH_SCOPES],
+        archiveScope: "all",
+        sort: "relevance",
+        sortDirection: "desc",
+        limit: 50,
+        offset: 0,
+        maxSnippets: 2,
+        allowSingleCharFullText: true,
+      },
+      status,
+      baseNow,
+      cache,
+    );
+    assert.equal(actual.ok, true, `search failed: ${query}`);
+    assert.deepEqual(
+      new Set(actual.hits.map((h) => h.agentId)),
+      new Set(expectedByAgent.keys()),
+      `membership mismatch for query: ${query}`,
+    );
+
+    for (const hit of actual.hits) {
+      const exp = expectedByAgent.get(hit.agentId)!;
+      assert.equal(hit.totalMatches, exp.total, `totalMatches mismatch for ${query} on ${hit.agentId}`);
+      assert.deepEqual(hit.matchedScopes, exp.scopes, `matchedScopes mismatch for ${query} on ${hit.agentId}`);
+
+      // Verify detail endpoint agrees with list & reference evaluator
+      const detail = executeConversationMatches(
+        store,
+        { agentId: hit.agentId, query, scopes: [...ALL_SEARCH_SCOPES], limit: 100, offset: 0 },
+        baseNow,
+      );
+      assert.equal(detail.totalMatches, exp.total, `detail totalMatches mismatch for ${query} on ${hit.agentId}`);
+      assert.equal(detail.snippets.length, exp.total, `detail snippet count mismatch for ${query} on ${hit.agentId}`);
+    }
+  }
+
+  // Verify AND same-chunk overlap sets hasMoreSnippets=false and merges both highlights
+  const overlap = executeSearch(
+    store,
+    {
+      query: "user:alpha user:beta",
+      scopes: [...ALL_SEARCH_SCOPES],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    },
+    status,
+    baseNow,
+    cache,
+  );
+  assert.equal(overlap.hits[0]!.totalMatches, 1);
+  assert.equal(overlap.hits[0]!.hasMoreSnippets, false);
+  assert.equal(overlap.hits[0]!.snippets[0]!.ranges.length, 2);
+
+  // Verify OR totalMatches is independent of maxSnippets (2 vs 10 both yield 12!)
+  const orMax2 = executeSearch(
+    store,
+    {
+      query: "user:foo_item OR user:bar_item",
+      scopes: [...ALL_SEARCH_SCOPES],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    },
+    status,
+    baseNow,
+    cache,
+  );
+  const orMax10 = executeSearch(
+    store,
+    {
+      query: "user:foo_item OR user:bar_item",
+      scopes: [...ALL_SEARCH_SCOPES],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 10,
+      allowSingleCharFullText: true,
+    },
+    status,
+    baseNow,
+    cache,
+  );
+  assert.equal(orMax2.hits[0]!.totalMatches, 12);
+  assert.equal(orMax10.hits[0]!.totalMatches, 12);
+
+  // Verify Tab + CRLF before match does NOT shift highlight range
+  const rawWithTabs = "\t\r\n\tport 8080 ready";
+  const matchIdx = rawWithTabs.indexOf("8080");
+  const compactSnip = buildContextSnippet(rawWithTabs, [{ start: matchIdx, length: 4 }], 40, 120, false);
+  const detailSnip = buildContextSnippet(rawWithTabs, [{ start: matchIdx, length: 4 }], 40, 120, true);
+  assert.equal(
+    compactSnip.text.slice(compactSnip.ranges[0]!.start, compactSnip.ranges[0]!.start + compactSnip.ranges[0]!.length),
+    "8080",
+  );
+  assert.equal(
+    detailSnip.text.slice(detailSnip.ranges[0]!.start, detailSnip.ranges[0]!.start + detailSnip.ranges[0]!.length),
+    "8080",
+  );
+
+  // Verify relative-date query is never served stale within the same minute
+  const t1 = Date.parse("2026-12-12T12:00:05.000Z"); // d-overlap (11:30:20) is 29m45s ago -> IN
+  const t2 = Date.parse("2026-12-12T12:00:45.000Z"); // d-overlap (11:30:20) is 30m25s ago -> OUT
+  const rel1 = executeSearch(
+    store,
+    {
+      query: "active:30m",
+      scopes: [...ALL_SEARCH_SCOPES],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    },
+    status,
+    t1,
+    cache,
+  );
+  const rel2 = executeSearch(
+    store,
+    {
+      query: "active:30m",
+      scopes: [...ALL_SEARCH_SCOPES],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    },
+    status,
+    t2,
+    cache,
+  );
+  assert.equal(rel1.totalHits, 1);
+  assert.equal(rel2.totalHits, 0);
+
+  // Verify >200 matching chunks detail pagination has exact stable total & zero duplicate/omitted IDs
+  const bigChunks: SearchableChunk[] = Array.from({ length: 260 }, (_, idx) => ({
+    seq: idx + 1,
+    kind: "assistant",
+    label: "Agent 输出",
+    text: `chunk_bulk_needle_${idx}`,
+    timestamp: "2026-12-12T10:00:00.000Z",
+  }));
+  store.replaceConversationChunks("d-overlap", "ep-big", "2026-12-12T11:30:20.000Z", bigChunks);
+  const seenIds = new Set<string>();
+  let offset = 0;
+  let pages = 0;
+  while (true) {
+    const p = executeConversationMatches(
+      store,
+      { agentId: "d-overlap", query: "chunk_bulk_needle", scopes: [...ALL_SEARCH_SCOPES], limit: 60, offset },
+      baseNow,
+    );
+    assert.equal(p.totalMatches, 260);
+    for (const s of p.snippets) {
+      assert.equal(seenIds.has(s.id), false, `duplicate snippet ${s.id}`);
+      seenIds.add(s.id);
+    }
+    pages++;
+    if (!p.hasMore) break;
+    offset += p.snippets.length;
+  }
+  assert.equal(seenIds.size, 260);
+  assert.equal(pages, 5);
+});
+
+test("v1 migration handles triggers, orphan rows, reopen, empty DB and repeated FTS delete/replace mutations", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zeonest-full-search-mig-full-"));
+  const dbPath = join(dir, "index.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    PRAGMA foreign_keys = OFF;
+    CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO schema_meta (key, value) VALUES ('version', '1');
+    CREATE TABLE conversations (
+      agent_id TEXT PRIMARY KEY, short_id TEXT NOT NULL, workspace_id TEXT, workspace_name TEXT,
+      project_key TEXT, project_name TEXT, title TEXT NOT NULL, branch TEXT, cwd TEXT NOT NULL,
+      provider TEXT NOT NULL, model TEXT, status TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
+      archived_at TEXT, background INTEGER NOT NULL DEFAULT 0, requires_attention INTEGER NOT NULL DEFAULT 0,
+      attention_reason TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL, last_activity_at TEXT NOT NULL, last_user_message_at TEXT,
+      timeline_epoch TEXT, timeline_indexed_updated_at TEXT, content_indexed INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE chunks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      agent_id TEXT NOT NULL,
+      seq INTEGER NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, text TEXT NOT NULL, timestamp TEXT
+    );
+    CREATE INDEX idx_chunks_agent_kind ON chunks(agent_id, kind, seq);
+    CREATE VIRTUAL TABLE chunks_fts USING fts5(agent_id UNINDEXED, kind UNINDEXED, label, text, content='chunks', content_rowid='id', tokenize='trigram');
+    CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+      INSERT INTO chunks_fts(rowid, agent_id, kind, label, text) VALUES (new.id, new.agent_id, new.kind, new.label, new.text);
+    END;
+    CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
+      INSERT INTO chunks_fts(chunks_fts, rowid, agent_id, kind, label, text) VALUES ('delete', old.id, old.agent_id, old.kind, old.label, old.text);
+    END;
+    CREATE TRIGGER chunks_au AFTER UPDATE ON chunks BEGIN
+      INSERT INTO chunks_fts(chunks_fts, rowid, agent_id, kind, label, text) VALUES ('delete', old.id, old.agent_id, old.kind, old.label, old.text);
+      INSERT INTO chunks_fts(rowid, agent_id, kind, label, text) VALUES (new.id, new.agent_id, new.kind, new.label, new.text);
+    END;
+    INSERT INTO conversations (
+      agent_id, short_id, workspace_id, workspace_name, project_key, project_name,
+      title, branch, cwd, provider, model, status, archived, archived_at,
+      background, requires_attention, attention_reason, labels_json,
+      created_at, updated_at, last_activity_at, last_user_message_at,
+      timeline_epoch, timeline_indexed_updated_at, content_indexed
+    ) VALUES (
+      'ag-keep', 'ag-keep', 'ws-1', 'ws', 'p1', 'proj', '保留会话', 'main', '/tmp', 'pi', 'gemini', 'closed', 1, '2026-11-01T00:00:00.000Z',
+      0, 0, NULL, '{}', '2026-11-01T00:00:00.000Z', '2026-11-02T00:00:00.000Z', '2026-11-02T00:00:00.000Z', NULL,
+      'ep-1', '2026-11-02T00:00:00.000Z', 1
+    );
+    INSERT INTO chunks (agent_id, seq, kind, label, text, timestamp) VALUES ('ag-keep', 1, 'user', '用户输入', '旧版触发器与孤儿分片迁移测试', '2026-11-02T00:00:00.000Z');
+    INSERT INTO chunks (agent_id, seq, kind, label, text, timestamp) VALUES ('ag-orphan', 1, 'user', '用户输入', 'ORPHAN_SHOULD_BE_DROPPED', '2026-11-02T00:00:00.000Z');
+  `);
+  legacy.close();
+
+  // First open migrates cleanly without choking on triggers or orphan row
+  const s1 = new SearchIndexStore(dbPath);
+  assert.equal(s1.getConfigMarker("version"), "2");
+  assert.equal(s1.getStats().totalChunks, 1);
+  assert.equal(s1.findChunkRefsByTrigram("ORPHAN_SHOULD_BE_DROPPED", ["user"]).size, 0);
+  assert.equal(s1.findChunkRefsByBigram("迁移", ["user"]).size, 1);
+  s1.close();
+
+  // Second open reuses migrated v2 schema cleanly and survives repeated FTS tombstone/delete/replace cycles
+  const s2 = new SearchIndexStore(dbPath);
+  t.after(() => s2.close());
+  for (let round = 0; round < 12; round++) {
+    s2.replaceConversationChunks("ag-keep", `ep-${round}`, `2026-11-0${(round % 9) + 1}T00:00:00.000Z`, [
+      { seq: 1, kind: "user", label: "用户输入", text: `轮次${round} TOKEN_ROUND_${round} 短词${round}`, timestamp: null },
+      { seq: 2, kind: "tool", label: "工具调用", text: "...", timestamp: null }, // zero eligible bigrams
+    ]);
+  }
+  assert.equal(s2.findChunkRefsByTrigram("TOKEN_ROUND_11", ["user"]).size, 1);
+  assert.equal(s2.findChunkRefsByTrigram("TOKEN_ROUND_0", ["user"]).size, 0);
+  assert.equal(s2.findChunkRefsByBigram("迁移", ["user"]).size, 0);
+
+  s2.clearAllContentIndex();
+  assert.equal(s2.getStats().totalChunks, 0);
+  assert.equal(s2.findChunkRefsByTrigram("TOKEN_ROUND_11", ["user"]).size, 0);
 });

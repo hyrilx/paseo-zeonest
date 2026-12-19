@@ -43,6 +43,7 @@ export interface SearchViewSnapshot extends SearchCriteria {
   scrollY: number;
   selectedAgentId: string | null;
   lastOpenedAgentId: string | null;
+  forcedFullTextQuery: string | null;
   lastResult: SearchConversationsOutput | null;
 }
 
@@ -97,8 +98,19 @@ export function createDefaultSnapshot(prefs: Preferences, pageSize: number, quer
     scrollY: 0,
     selectedAgentId: null,
     lastOpenedAgentId: null,
+    forcedFullTextQuery: null,
     lastResult: null,
   };
+}
+
+function hasPreservableViewState(snapshot: SearchViewSnapshot, prefs: Preferences): boolean {
+  return (
+    hasCustomCriteria(snapshot, prefs) ||
+    snapshot.scrollY > 0 ||
+    snapshot.selectedAgentId !== null ||
+    snapshot.lastOpenedAgentId !== null ||
+    snapshot.forcedFullTextQuery !== null
+  );
 }
 
 export function hasCustomCriteria(criteria: SearchCriteria, prefs: Preferences): boolean {
@@ -172,6 +184,7 @@ export interface SearchSessionStore {
   enter(prefs: Preferences, pageSize: number, routeQuery?: string): SessionEntryResolution;
   save(snapshot: SearchViewSnapshot): void;
   leave(snapshot: SearchViewSnapshot): void;
+  updateScrollY(scrollY: number): void;
   markOpenedAgent(agentId: string): void;
   recordRecent(criteria: SearchCriteria, prefs: Preferences, totalHits: number | null): RecentSearchEntry[];
   startNewSearch(
@@ -225,7 +238,7 @@ export function createSearchSessionStore(clock: () => number = () => Date.now())
         };
       }
 
-      if (!savedSnapshot || !hasCustomCriteria(savedSnapshot, prefs)) {
+      if (!savedSnapshot || !hasPreservableViewState(savedSnapshot, prefs)) {
         const fresh = createDefaultSnapshot(prefs, pageSize);
         savedSnapshot = cloneSnapshot(fresh);
         leftAt = null;
@@ -260,10 +273,10 @@ export function createSearchSessionStore(clock: () => number = () => Date.now())
         const fresh = createDefaultSnapshot(prefs, pageSize);
         savedSnapshot = cloneSnapshot(fresh);
         return {
-          mode: "auto-reset",
+          mode: archived ? "auto-reset" : "fresh",
           snapshot: fresh,
           autoResetFrom: archived,
-          autoResetReason,
+          autoResetReason: archived ? autoResetReason : null,
           recent: [...recent],
         };
       }
@@ -284,6 +297,11 @@ export function createSearchSessionStore(clock: () => number = () => Date.now())
     leave(snapshot) {
       savedSnapshot = cloneSnapshot(snapshot);
       leftAt = clock();
+    },
+
+    updateScrollY(scrollY) {
+      if (!savedSnapshot) return;
+      savedSnapshot = { ...savedSnapshot, scrollY };
     },
 
     markOpenedAgent(agentId) {

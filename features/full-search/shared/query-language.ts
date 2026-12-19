@@ -56,6 +56,7 @@ export interface ParsedSearchQuery {
   inScopes: SearchScope[];
   referencesContent: boolean;
   referencesBackground: boolean;
+  hasDateFilter: boolean;
   highlightMatchers: TextMatcher[];
 }
 
@@ -625,6 +626,7 @@ export function parseSearchQuery(raw: string, now = Date.now()): ParseSearchQuer
       inScopes: [],
       referencesContent: false,
       referencesBackground: false,
+      hasDateFilter: false,
       highlightMatchers: [],
     };
   }
@@ -640,6 +642,7 @@ export function parseSearchQuery(raw: string, now = Date.now()): ParseSearchQuer
       inScopes: [],
       referencesContent: false,
       referencesBackground: false,
+      hasDateFilter: false,
       highlightMatchers: [],
     };
   }
@@ -783,6 +786,7 @@ export function parseSearchQuery(raw: string, now = Date.now()): ParseSearchQuer
   const inScopeSet = new Set<SearchScope>();
   let referencesContent = false;
   let referencesBackground = false;
+  let hasDateFilter = false;
   const highlightMatchers: TextMatcher[] = [];
 
   function inspect(node: QueryNode, negated: boolean) {
@@ -809,6 +813,7 @@ export function parseSearchQuery(raw: string, now = Date.now()): ParseSearchQuer
         if (node.flag === "background") referencesBackground = true;
         return;
       case "date":
+        hasDateFilter = true;
         return;
     }
   }
@@ -822,6 +827,7 @@ export function parseSearchQuery(raw: string, now = Date.now()): ParseSearchQuer
     inScopes: ALL_SEARCH_SCOPES.filter((s) => inScopeSet.has(s)),
     referencesContent,
     referencesBackground,
+    hasDateFilter,
     highlightMatchers,
   };
 }
@@ -1265,40 +1271,99 @@ export function isBareSingleCharQuery(parsed: ParsedSearchQuery): boolean {
 }
 
 const REGEX_META_CHARS = new Set([".", "^", "$", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|", "\\"]);
+const ESCAPABLE_LITERAL_PUNCTUATION = new Set([
+  ".",
+  "^",
+  "$",
+  "*",
+  "+",
+  "?",
+  "(",
+  ")",
+  "[",
+  "]",
+  "{",
+  "}",
+  "|",
+  "\\",
+  "/",
+  "-",
+]);
+
+function consumeRegexEscape(pattern: string, backslashIndex: number): { literal: string | null; nextIndex: number } {
+  const next = pattern[backslashIndex + 1];
+  if (next === undefined) return { literal: null, nextIndex: pattern.length };
+  if (ESCAPABLE_LITERAL_PUNCTUATION.has(next)) {
+    return { literal: next, nextIndex: backslashIndex + 2 };
+  }
+  if (next === "x") {
+    return { literal: null, nextIndex: Math.min(pattern.length, backslashIndex + 4) };
+  }
+  if (next === "u") {
+    if (pattern[backslashIndex + 2] === "{") {
+      const close = pattern.indexOf("}", backslashIndex + 3);
+      return { literal: null, nextIndex: close === -1 ? pattern.length : close + 1 };
+    }
+    return { literal: null, nextIndex: Math.min(pattern.length, backslashIndex + 6) };
+  }
+  if (next === "p" || next === "P") {
+    if (pattern[backslashIndex + 2] === "{") {
+      const close = pattern.indexOf("}", backslashIndex + 3);
+      return { literal: null, nextIndex: close === -1 ? pattern.length : close + 1 };
+    }
+    return { literal: null, nextIndex: backslashIndex + 2 };
+  }
+  if (next === "k" && pattern[backslashIndex + 2] === "<") {
+    const close = pattern.indexOf(">", backslashIndex + 3);
+    return { literal: null, nextIndex: close === -1 ? pattern.length : close + 1 };
+  }
+  if (next === "c") {
+    return { literal: null, nextIndex: Math.min(pattern.length, backslashIndex + 3) };
+  }
+  return { literal: null, nextIndex: backslashIndex + 2 };
+}
+
+function consumeBraceBlock(pattern: string, openBraceIndex: number): { optional: boolean; nextIndex: number } {
+  const close = pattern.indexOf("}", openBraceIndex + 1);
+  if (close === -1) return { optional: true, nextIndex: pattern.length };
+  const inner = pattern.slice(openBraceIndex + 1, close);
+  const optional = inner.startsWith("0");
+  let nextIndex = close + 1;
+  if (pattern[nextIndex] === "?") nextIndex++;
+  return { optional, nextIndex };
+}
 
 function hasTopLevelAlternation(pattern: string): boolean {
   let parenDepth = 0;
   let inCharClass = false;
-  for (let i = 0; i < pattern.length; i++) {
+  let i = 0;
+  while (i < pattern.length) {
     const ch = pattern[i]!;
-    if (ch === "\\" && i + 1 < pattern.length) {
+    if (ch === "\\") {
+      i = consumeRegexEscape(pattern, i).nextIndex;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
       i++;
       continue;
     }
-    if (ch === "[" && !inCharClass) {
+    if (ch === "[") {
       inCharClass = true;
-      continue;
+    } else if (ch === "(") {
+      parenDepth++;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth--;
+    } else if (ch === "|" && parenDepth === 0) {
+      return true;
     }
-    if (ch === "]" && inCharClass) {
-      inCharClass = false;
-      continue;
-    }
-    if (inCharClass) continue;
-    if (ch === "(") parenDepth++;
-    else if (ch === ")" && parenDepth > 0) parenDepth--;
-    else if (ch === "|" && parenDepth === 0) return true;
+    i++;
   }
   return false;
 }
 
-function isOptionalQuantifierAt(pattern: string, index: number): boolean {
-  const ch = pattern[index];
-  if (ch === "?" || ch === "*") return true;
-  return ch === "{" && pattern.slice(index).startsWith("{0");
-}
-
 /**
- * Conservatively extracts the longest mandatory plain literal substring (>= 3 code points)
+ * Conservatively extracts the longest provably mandatory plain literal substring (>= 3 code points)
  * from a regex pattern so FTS5 trigram can narrow candidates without false negatives.
  * Returns null if the pattern has top-level alternation or no safe mandatory literal run.
  */
@@ -1315,58 +1380,93 @@ export function extractSafeRegexLiteral(pattern: string): string | null {
     current = "";
   };
 
-  for (let i = 0; i < pattern.length; i++) {
+  let i = 0;
+  while (i < pattern.length) {
     const ch = pattern[i]!;
     if (inCharClass) {
-      if (ch === "\\" && i + 1 < pattern.length) i++;
-      else if (ch === "]") inCharClass = false;
+      if (ch === "\\") {
+        i = consumeRegexEscape(pattern, i).nextIndex;
+      } else {
+        if (ch === "]") inCharClass = false;
+        i++;
+      }
       continue;
     }
     if (ch === "[") {
       flush();
       inCharClass = true;
+      i++;
       continue;
     }
     if (ch === "(") {
       flush();
       parenDepth++;
+      i++;
       continue;
     }
     if (ch === ")") {
       flush();
       if (parenDepth > 0) parenDepth--;
+      i++;
       continue;
     }
     if (parenDepth > 0) {
-      if (ch === "\\" && i + 1 < pattern.length) i++;
+      if (ch === "\\") i = consumeRegexEscape(pattern, i).nextIndex;
+      else i++;
+      continue;
+    }
+    if (ch === "{") {
+      flush();
+      i = consumeBraceBlock(pattern, i).nextIndex;
       continue;
     }
 
-    let literalChar: string | null = null;
+    let literalToken: string | null = null;
     let nextIdx = i + 1;
-    if (ch === "\\" && i + 1 < pattern.length) {
-      const escaped = pattern[i + 1]!;
-      if (!REGEX_META_CHARS.has(escaped)) {
+    if (ch === "\\") {
+      const esc = consumeRegexEscape(pattern, i);
+      literalToken = esc.literal;
+      nextIdx = esc.nextIndex;
+      if (literalToken === null) {
         flush();
-        i++;
+        i = nextIdx;
         continue;
       }
-      literalChar = escaped;
-      nextIdx = i + 2;
     } else if (REGEX_META_CHARS.has(ch)) {
       flush();
+      i++;
       continue;
     } else {
-      literalChar = ch;
+      const cp = pattern.codePointAt(i) ?? 0;
+      const charLen = cp > 0xffff ? 2 : 1;
+      literalToken = pattern.slice(i, i + charLen);
+      nextIdx = i + charLen;
     }
 
-    if (isOptionalQuantifierAt(pattern, nextIdx)) {
+    const follower = pattern[nextIdx];
+    if (follower === "?" || follower === "*") {
       flush();
-      i = nextIdx - 1;
+      i = nextIdx + 1;
+      if (pattern[i] === "?") i++;
       continue;
     }
-    current += literalChar;
-    i = nextIdx - 1;
+    if (follower === "{") {
+      const brace = consumeBraceBlock(pattern, nextIdx);
+      if (brace.optional) {
+        flush();
+        i = brace.nextIndex;
+        continue;
+      }
+      // Quantifier requires >= 1 occurrence, so literalToken itself is mandatory,
+      // but anything after it is not contiguous unless it was {1}.
+      current += literalToken;
+      flush();
+      i = brace.nextIndex;
+      continue;
+    }
+
+    current += literalToken;
+    i = nextIdx;
   }
   flush();
 

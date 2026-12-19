@@ -259,4 +259,19 @@ test("extractSafeRegexLiteral conservatively extracts mandatory literal runs for
   assert.equal(extractSafeRegexLiteral("(foo)?bar"), "bar");
   assert.equal(extractSafeRegexLiteral("ab?cd"), null);
   assert.equal(extractSafeRegexLiteral("\\d+"), null);
+  // Quantifier contents and multi-char escape sequences must NEVER leak as mandatory literals
+  assert.equal(extractSafeRegexLiteral("\\d{1,3}"), null);
+  assert.equal(extractSafeRegexLiteral("\\d{100}"), null);
+  assert.equal(extractSafeRegexLiteral("\\u0061bc"), null);
+  assert.equal(extractSafeRegexLiteral("\\x61bc"), null);
+  assert.equal(extractSafeRegexLiteral("\\u{1F600}abc"), "abc");
+  assert.equal(extractSafeRegexLiteral("\\p{Script=Han}abc"), "abc");
+  assert.equal(extractSafeRegexLiteral("abc{0,2}"), null);
+  assert.equal(extractSafeRegexLiteral("abc{1,3}"), "abc");
+  assert.equal(extractSafeRegexLiteral("\\.ts"), ".ts");
+
+  const withDate = parseSearchQuery("active:30m foo", NOW);
+  assert.equal(withDate.ok && withDate.hasDateFilter, true);
+  const withoutDate = parseSearchQuery("title:foo", NOW);
+  assert.equal(withoutDate.ok && withoutDate.hasDateFilter, false);
 });

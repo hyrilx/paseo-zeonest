@@ -72,6 +72,7 @@ const snippetLimitOptions = [
   { label: "3 条", value: "3" },
   { label: "5 条", value: "5" },
   { label: "10 条", value: "10" },
+  { label: "15 条", value: "15" },
 ] as const;
 
 const scopeSwitchItems: ReadonlyArray<{ key: SearchScope; label: string; hint: string }> = [

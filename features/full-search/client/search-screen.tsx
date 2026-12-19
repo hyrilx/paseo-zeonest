@@ -504,7 +504,9 @@ export function FullSearchScreen({
   const [autoResetFrom, setAutoResetFrom] = useState<RecentSearchEntry | null>(entry.autoResetFrom);
   const [autoResetReason, setAutoResetReason] = useState<string | null>(entry.autoResetReason);
   const [recentSearches, setRecentSearches] = useState<RecentSearchEntry[]>(() => entry.recent);
-  const [forcedFullTextQuery, setForcedFullTextQuery] = useState<string | null>(null);
+  const [forcedFullTextQuery, setForcedFullTextQuery] = useState<string | null>(
+    entry.snapshot.forcedFullTextQuery,
+  );
 
   const [showSyntax, setShowSyntax] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
@@ -514,10 +516,43 @@ export function FullSearchScreen({
     entry.snapshot.lastResult?.indexStatus ?? null,
   );
   const [result, setResult] = useState<SearchConversationsOutput | null>(entry.snapshot.lastResult);
+  const [committedSearch, setCommittedSearch] = useState<{
+    query: string;
+    scopes: SearchScope[];
+    archiveScope: ArchiveScope;
+    filters: SearchFilters;
+    sort: SortKey;
+    sortDirection: SortDirection;
+    shortQueryDeferred: boolean;
+    allowSingleChar: boolean;
+    generation: number;
+  } | null>(() =>
+    entry.snapshot.lastResult
+      ? {
+          query: entry.snapshot.query,
+          scopes: [...entry.snapshot.scopes],
+          archiveScope: entry.snapshot.archiveScope,
+          filters: { ...entry.snapshot.filters },
+          sort: entry.snapshot.sort,
+          sortDirection: entry.snapshot.sortDirection,
+          shortQueryDeferred: Boolean(entry.snapshot.lastResult.shortQueryDeferred),
+          allowSingleChar:
+            entry.snapshot.forcedFullTextQuery !== null &&
+            entry.snapshot.forcedFullTextQuery === entry.snapshot.query.trim(),
+          generation: 0,
+        }
+      : null,
+  );
+  const committedSearchRef = useRef(committedSearch);
+  committedSearchRef.current = committedSearch;
+
   const [searching, setSearching] = useState(false);
+  const [loadingMoreResults, setLoadingMoreResults] = useState(false);
   const [rpcError, setRpcError] = useState<string | null>(null);
 
   const requestSeq = useRef(0);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const skipNextDebounceRef = useRef(false);
   const prevPhaseRef = useRef<IndexStatus["phase"] | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
@@ -540,6 +575,7 @@ export function FullSearchScreen({
       scrollY: scrollYRef.current,
       selectedAgentId: overrideSelected === undefined ? selectedAgentId : overrideSelected,
       lastOpenedAgentId: overrideOpened === undefined ? lastOpenedAgentId : overrideOpened,
+      forcedFullTextQuery,
       lastResult: overrideResult === undefined ? result : overrideResult,
     }),
     [
@@ -555,6 +591,7 @@ export function FullSearchScreen({
       collapsedGroups,
       selectedAgentId,
       lastOpenedAgentId,
+      forcedFullTextQuery,
       result,
     ],
   );
@@ -578,6 +615,7 @@ export function FullSearchScreen({
     collapsedGroups,
     selectedAgentId,
     lastOpenedAgentId,
+    forcedFullTextQuery,
     result,
   ]);
 
@@ -644,9 +682,11 @@ export function FullSearchScreen({
       currentDir: SortDirection,
       currentLimit: number,
       allowSingleCharFullText: boolean,
+      presetSeq?: number,
     ) => {
-      const seq = ++requestSeq.current;
+      const seq = presetSeq ?? ++requestSeq.current;
       setSearching(true);
+      setLoadingMoreResults(false);
       setRpcError(null);
       try {
         const res = await runSearchRpcRef.current({
@@ -663,6 +703,17 @@ export function FullSearchScreen({
         });
         if (seq !== requestSeq.current) return;
         setResult(res);
+        setCommittedSearch({
+          query: currentQuery,
+          scopes: [...currentScopes],
+          archiveScope: currentArchive,
+          filters: { ...currentFilters },
+          sort: currentSort,
+          sortDirection: currentDir,
+          shortQueryDeferred: Boolean(res.shortQueryDeferred),
+          allowSingleChar: allowSingleCharFullText,
+          generation: seq,
+        });
         setIndexStatus(res.indexStatus);
         if (res.ok && currentQuery.trim().length > 0) {
           const updatedRecent = store.recordRecent(
@@ -693,7 +744,16 @@ export function FullSearchScreen({
   const allowSingleChar = forcedFullTextQuery !== null && forcedFullTextQuery === query.trim();
 
   useEffect(() => {
-    const timer = setTimeout(() => {
+    if (skipNextDebounceRef.current) {
+      skipNextDebounceRef.current = false;
+      return;
+    }
+    // Immediately invalidate any in-flight search from earlier input so stale responses cannot land during debounce.
+    const scheduledSeq = ++requestSeq.current;
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      if (scheduledSeq !== requestSeq.current) return;
       void executeQuery(
         query,
         scopes,
@@ -703,9 +763,15 @@ export function FullSearchScreen({
         sortDirection,
         limit,
         allowSingleChar,
+        scheduledSeq,
       );
     }, SEARCH_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
+    return () => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+    };
   }, [
     query,
     scopes,
@@ -733,10 +799,56 @@ export function FullSearchScreen({
 
   const handleForceFullText = useCallback(() => {
     const trimmed = query.trim();
-    if (!trimmed) return;
-    setForcedFullTextQuery(trimmed);
+    if (debounceTimerRef.current) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (trimmed.length > 0 && forcedFullTextQuery !== trimmed) {
+      skipNextDebounceRef.current = true;
+      setForcedFullTextQuery(trimmed);
+    }
     void executeQuery(query, scopes, archiveScope, filters, sort, sortDirection, limit, true);
-  }, [query, scopes, archiveScope, filters, sort, sortDirection, limit, executeQuery]);
+  }, [query, forcedFullTextQuery, scopes, archiveScope, filters, sort, sortDirection, limit, executeQuery]);
+
+  const handleLoadMoreResults = useCallback(async () => {
+    const active = committedSearchRef.current;
+    if (!result?.ok || !result.truncated || !active || loadingMoreResults) return;
+    const expectedSeq = requestSeq.current;
+    setLoadingMoreResults(true);
+    try {
+      const next = await runSearchRpcRef.current({
+        query: active.query,
+        scopes: active.scopes,
+        archiveScope: active.archiveScope,
+        filters: active.filters,
+        sort: active.sort,
+        sortDirection: active.sortDirection,
+        limit: PAGE_SIZE,
+        offset: result.hits.length,
+        maxSnippets: effectivePrefs.maxSnippetMatches,
+        allowSingleCharFullText: active.allowSingleChar,
+      });
+      if (expectedSeq !== requestSeq.current) return;
+      if (next.ok) {
+        setResult((prev) => {
+          if (!prev) return next;
+          const seen = new Set(prev.hits.map((h) => h.agentId));
+          const mergedHits = [...prev.hits, ...next.hits.filter((h) => !seen.has(h.agentId))];
+          return {
+            ...next,
+            hits: mergedHits,
+            truncated: mergedHits.length < next.totalHits && next.hits.length > 0,
+          };
+        });
+      }
+    } catch (error) {
+      if (expectedSeq === requestSeq.current) {
+        setRpcError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      if (expectedSeq === requestSeq.current) setLoadingMoreResults(false);
+    }
+  }, [result, loadingMoreResults, effectivePrefs.maxSnippetMatches]);
 
   const handleToggleScope = (target: SearchScope) => {
     setLimit(PAGE_SIZE);
@@ -775,31 +887,21 @@ export function FullSearchScreen({
     }
   };
 
-  const handleLoadInspectorMatches = useCallback(
+  const handleLoadCommittedMatches = useCallback(
     async (agentId: string, offset: number, batchLimit: number) => {
+      const active = committedSearchRef.current;
+      if (!active || active.shortQueryDeferred || !active.query.trim()) {
+        return { agentId, totalMatches: 0, snippets: [], hasMore: false };
+      }
       return loadMatchesRpc({
         agentId,
-        query,
-        scopes,
+        query: active.query,
+        scopes: active.scopes,
         limit: batchLimit,
         offset,
       });
     },
-    [loadMatchesRpc, query, scopes],
-  );
-
-  const handleLoadAllCompactMatches = useCallback(
-    async (agentId: string) => {
-      const res = await loadMatchesRpc({
-        agentId,
-        query,
-        scopes,
-        limit: 60,
-        offset: 0,
-      });
-      return res.snippets;
-    },
-    [loadMatchesRpc, query, scopes],
+    [loadMatchesRpc],
   );
 
   const activeFilterCount =
@@ -841,7 +943,24 @@ export function FullSearchScreen({
     setCollapsedGroups({ ...next.collapsedGroups });
     setSelectedAgentId(next.selectedAgentId);
     setLastOpenedAgentId(next.lastOpenedAgentId);
-    setForcedFullTextQuery(null);
+    setForcedFullTextQuery(next.forcedFullTextQuery);
+    setResult(next.lastResult);
+    setCommittedSearch(
+      next.lastResult
+        ? {
+            query: next.query,
+            scopes: [...next.scopes],
+            archiveScope: next.archiveScope,
+            filters: { ...next.filters },
+            sort: next.sort,
+            sortDirection: next.sortDirection,
+            shortQueryDeferred: Boolean(next.lastResult.shortQueryDeferred),
+            allowSingleChar:
+              next.forcedFullTextQuery !== null && next.forcedFullTextQuery === next.query.trim(),
+            generation: requestSeq.current,
+          }
+        : null,
+    );
     scrollYRef.current = next.scrollY;
     scrollRef.current?.scrollTo?.({ y: next.scrollY, animated: false });
   };
@@ -885,7 +1004,10 @@ export function FullSearchScreen({
   );
 
   const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    scrollYRef.current = event.nativeEvent.contentOffset.y;
+    const y = event.nativeEvent.contentOffset.y;
+    scrollYRef.current = y;
+    latestSnapshotRef.current = { ...latestSnapshotRef.current, scrollY: y };
+    store.updateScrollY(y);
   };
 
   const isCustomSearch = hasCustomCriteria(
@@ -1037,11 +1159,7 @@ export function FullSearchScreen({
                 setAutoResetReason(null);
               }
             }}
-            onSubmitEditing={() => {
-              const trimmed = query.trim();
-              if (trimmed.length > 0) setForcedFullTextQuery(trimmed);
-              void executeQuery(query, scopes, archiveScope, filters, sort, sortDirection, limit, true);
-            }}
+            onSubmitEditing={handleForceFullText}
             placeholder={
               compact
                 ? "搜索全部对话… 支持 title: tool: OR -排除"
@@ -1921,12 +2039,19 @@ export function FullSearchScreen({
                         theme={theme}
                         hostId={host.id}
                         compact={compact}
+                        committedGeneration={committedSearch?.generation ?? 0}
                         lastOpened={lastOpenedAgentId === hit.agentId}
                         canOpenAgent={Boolean(navigation?.openAgent)}
                         canOpenWorkspace={Boolean(navigation?.openWorkspace)}
                         onOpenAgent={handleOpenAgent}
                         onOpenWorkspace={navigation?.openWorkspace ? handleOpenWorkspace : undefined}
-                        onLoadAllMatches={query.trim() ? handleLoadAllCompactMatches : undefined}
+                        onLoadAllMatches={
+                          committedSearch &&
+                          !committedSearch.shortQueryDeferred &&
+                          committedSearch.query.trim().length > 0
+                            ? handleLoadCommittedMatches
+                            : undefined
+                        }
                       />
                     ))}
                 </View>
@@ -1938,7 +2063,10 @@ export function FullSearchScreen({
               testID="full-search-load-more"
               accessibilityRole="button"
               accessibilityLabel="加载更多搜索结果"
-              onPress={() => setLimit((prev) => Math.min(200, prev + PAGE_SIZE))}
+              disabled={loadingMoreResults}
+              onPress={() => {
+                void handleLoadMoreResults();
+              }}
               style={({ pressed }) => [
                 styles.loadMoreBtn,
                 { backgroundColor: pressed ? colors.surface2 : colors.surface1 },
@@ -1946,7 +2074,9 @@ export function FullSearchScreen({
             >
               <Icon name="ChevronDown" size={13} color={colors.foregroundMuted} />
               <Text style={[styles.ghostBtnText, { color: colors.foreground }]}>
-                加载更多（已显示 {result.hits.length} / {result.totalHits}）
+                {loadingMoreResults
+                  ? "加载中…"
+                  : `加载更多（已显示 ${result.hits.length} / ${result.totalHits}）`}
               </Text>
             </Pressable>
           ) : null}
@@ -2028,7 +2158,10 @@ export function FullSearchScreen({
                   testID="full-search-load-more"
                   accessibilityRole="button"
                   accessibilityLabel="加载更多搜索结果"
-                  onPress={() => setLimit((prev) => Math.min(200, prev + PAGE_SIZE))}
+                  disabled={loadingMoreResults}
+                  onPress={() => {
+                    void handleLoadMoreResults();
+                  }}
                   style={({ pressed }) => [
                     styles.loadMoreBtn,
                     { backgroundColor: pressed ? colors.surface2 : colors.surface1 },
@@ -2036,7 +2169,9 @@ export function FullSearchScreen({
                 >
                   <Icon name="ChevronDown" size={13} color={colors.foregroundMuted} />
                   <Text style={[styles.ghostBtnText, { color: colors.foreground }]}>
-                    加载更多（{result.hits.length} / {result.totalHits}）
+                    {loadingMoreResults
+                      ? "加载中…"
+                      : `加载更多（${result.hits.length} / ${result.totalHits}）`}
                   </Text>
                 </Pressable>
               ) : null}
@@ -2047,8 +2182,9 @@ export function FullSearchScreen({
           <View style={styles.rightPane}>
             <ConversationDetailInspector
               hit={selectedHit}
-              query={query}
-              shortQueryDeferred={Boolean(result?.shortQueryDeferred)}
+              query={committedSearch?.query ?? ""}
+              shortQueryDeferred={Boolean(committedSearch?.shortQueryDeferred)}
+              committedGeneration={committedSearch?.generation ?? 0}
               theme={theme}
               hostId={host.id}
               lastOpened={Boolean(selectedHit && lastOpenedAgentId === selectedHit.agentId)}
@@ -2056,7 +2192,7 @@ export function FullSearchScreen({
               canOpenWorkspace={Boolean(navigation?.openWorkspace)}
               onOpenAgent={handleOpenAgent}
               onOpenWorkspace={navigation?.openWorkspace ? handleOpenWorkspace : undefined}
-              onLoadMatches={handleLoadInspectorMatches}
+              onLoadMatches={handleLoadCommittedMatches}
             />
           </View>
         </View>
