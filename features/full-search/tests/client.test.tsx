@@ -1019,3 +1019,293 @@ test("async race guards reject stale inspector pagination, stale debounced searc
   assert.equal(reentered.mode, "restored");
   assert.equal(reentered.snapshot.scrollY, 412);
 });
+
+test("pagination generation guard, draft-on-leave single-char protection, page-2 remount preservation, and drift recovery", async (t) => {
+  type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void };
+  const defer = <T,>(): Deferred<T> => {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  // --- Scenario A: P1-3 (load-more from A resolving after query B MUST NOT pollute B) ---
+  let delayedPage2A: Deferred<SearchConversationsOutput> | null = null;
+  setupHost({
+    rpc: {
+      [searchConversationsRpc.name]: (input) => {
+        const typed = input as SearchConversationsInput;
+        if (typed.query === "queryA" && typed.offset === 0) {
+          return Promise.resolve(makeSearchOutput([makeHit({ agentId: "a1", title: "结果A1" })], { totalHits: 2, truncated: true }));
+        }
+        if (typed.query === "queryA" && typed.offset > 0) {
+          delayedPage2A = defer();
+          return delayedPage2A.promise;
+        }
+        if (typed.query === "queryB") {
+          return Promise.resolve(makeSearchOutput([makeHit({ agentId: "b1", title: "结果B1" })], { totalHits: 1, truncated: false }));
+        }
+        return Promise.resolve(makeSearchOutput([makeHit({ agentId: "init1", title: "初始" })]));
+      },
+      [getConversationMatchesRpc.name]: async () => ({ agentId: "b1", totalMatches: 0, snippets: [], hasMore: false }),
+      [getIndexStatusRpc.name]: async () => baseIndexStatus,
+      [triggerReindexRpc.name]: async () => baseIndexStatus,
+    },
+  });
+
+  const propsA: PluginScreenProps = {
+    theme,
+    host: { id: "srv-preview", label: "Preview" },
+    layout: { compact: false, platform: "web" },
+    params: {},
+    openScreen() {},
+    navigation: { openAgent() {}, openWorkspace() {} },
+  };
+  const rootA = await mount(t, React.createElement(FullSearchScreen, propsA));
+  const inputA = rootA.root.findByProps({ testID: "full-search-input" });
+  await act(async () => {
+    inputA.props.onChangeText("queryA");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  // Start page-2 load for queryA, then switch to queryB before page-2A resolves
+  await act(async () => {
+    rootA.root.findByProps({ testID: "full-search-load-more" }).props.onPress();
+  });
+  assert.ok(delayedPage2A);
+  await act(async () => {
+    inputA.props.onChangeText("queryB");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  // Now resolve stale page-2A -> MUST NOT pollute queryB!
+  await act(async () => {
+    delayedPage2A!.resolve(makeSearchOutput([makeHit({ agentId: "a2", title: "迟到污染A2" })], { totalHits: 2, truncated: false }));
+    await Promise.resolve();
+  });
+  const jsonB = JSON.stringify(rootA.toJSON());
+  assert.match(jsonB, /结果B1/);
+  assert.doesNotMatch(jsonB, /迟到污染A2/);
+
+  // --- Scenario B: P1-4 (draft '搜' before debounce -> unmount -> remount MUST NOT fire detail RPC for '搜') ---
+  const detailCallsB: unknown[] = [];
+  setupHost({
+    rpc: {
+      [searchConversationsRpc.name]: async (input) => {
+        const typed = input as SearchConversationsInput;
+        if (typed.query === "搜" && typed.allowSingleCharFullText === false) {
+          return makeSearchOutput([makeHit({ agentId: "ag-meta", title: "元数据搜" })], {
+            searchMode: "metadata-fast",
+            shortQueryDeferred: true,
+          });
+        }
+        return makeSearchOutput([makeHit({ agentId: "ag-full", title: "全文结果A" })], {
+          searchMode: "full-text",
+          shortQueryDeferred: false,
+        });
+      },
+      [getConversationMatchesRpc.name]: async (input) => {
+        detailCallsB.push(input);
+        return { agentId: "ag-full", totalMatches: 0, snippets: [], hasMore: false };
+      },
+      [getIndexStatusRpc.name]: async () => baseIndexStatus,
+      [triggerReindexRpc.name]: async () => baseIndexStatus,
+    },
+  });
+
+  const storeB = createSearchSessionStore(() => 6_000_000);
+  const propsB: PluginScreenProps & { sessionStore: typeof storeB } = {
+    ...propsA,
+    sessionStore: storeB,
+  };
+  let rB1!: ReactTestRenderer;
+  await act(async () => {
+    rB1 = create(React.createElement(FullSearchScreen, propsB));
+  });
+  await act(async () => {
+    rB1.root.findByProps({ testID: "full-search-input" }).props.onChangeText("fullA");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  const detailBeforeDraft = detailCallsB.length;
+  // Type bare single-char '搜' and immediately unmount BEFORE 160ms debounce finishes
+  await act(async () => {
+    rB1.root.findByProps({ testID: "full-search-input" }).props.onChangeText("搜");
+  });
+  await act(async () => {
+    rB1.unmount();
+  });
+  // Remount immediately within TTL: inspector MUST NOT fire detail RPC for draft '搜'!
+  const rB2 = await mount(t, React.createElement(FullSearchScreen, propsB));
+  assert.equal(detailCallsB.length, detailBeforeDraft);
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  assert.equal(detailCallsB.length, detailBeforeDraft);
+  assert.ok(rB2.root.findByProps({ testID: "full-search-single-char-notice" }));
+
+  // --- Scenario C: P1-5 & P1-6 (page-2 remount preservation + drift recovery without infinite loop) ---
+  let driftTriggered = false;
+  setupHost({
+    rpc: {
+      [searchConversationsRpc.name]: async (input) => {
+        const typed = input as SearchConversationsInput;
+        if (!driftTriggered) {
+          if (typed.offset === 0) {
+            return makeSearchOutput(
+              [makeHit({ agentId: "p1-1", title: "页1首条" }), makeHit({ agentId: "p1-2", title: "页1二条" })],
+              { totalHits: 3, truncated: true },
+            );
+          }
+          // Simulate index drift where offset page returns only an already-seen item (zero new progress!)
+          driftTriggered = true;
+          return makeSearchOutput([makeHit({ agentId: "p1-2", title: "页1二条" })], {
+            totalHits: 3,
+            truncated: true,
+            indexStatus: { ...baseIndexStatus, lastSyncedAt: "2026-12-12T10:05:00.000Z" },
+          });
+        }
+        // Consistent prefix recovery returns all 3 items cleanly including shifted p2-new!
+        const allThree = [
+          makeHit({ agentId: "p2-new", title: "漂移置顶新条目" }),
+          makeHit({ agentId: "p1-1", title: "页1首条" }),
+          makeHit({ agentId: "p1-2", title: "页1二条" }),
+        ];
+        const slice = allThree.slice(typed.offset, typed.offset + typed.limit);
+        return makeSearchOutput(slice, {
+          totalHits: 3,
+          truncated: typed.offset + slice.length < 3,
+          indexStatus: { ...baseIndexStatus, lastSyncedAt: "2026-12-12T10:05:00.000Z" },
+        });
+      },
+      [getConversationMatchesRpc.name]: async () => ({ agentId: "p2-new", totalMatches: 0, snippets: [], hasMore: false }),
+      [getIndexStatusRpc.name]: async () => baseIndexStatus,
+      [triggerReindexRpc.name]: async () => baseIndexStatus,
+    },
+  });
+
+  const storeC = createSearchSessionStore(() => 7_000_000);
+  const propsC: PluginScreenProps & { sessionStore: typeof storeC } = { ...propsA, sessionStore: storeC };
+  let rC1!: ReactTestRenderer;
+  await act(async () => {
+    rC1 = create(React.createElement(FullSearchScreen, propsC));
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  // Click load more -> hits drift overlap -> automatically recovers consistent prefix including p2-new!
+  await act(async () => {
+    await rC1.root.findByProps({ testID: "full-search-load-more" }).props.onPress();
+  });
+  assert.ok(rC1.root.findByProps({ testID: "full-search-result-p2-new" }));
+  // Select the newly loaded item, unmount, and remount within TTL -> must keep all 3 items and selection!
+  await act(async () => {
+    rC1.root.findByProps({ testID: "full-search-result-p2-new" }).props.onPress();
+  });
+  await act(async () => {
+    rC1.unmount();
+  });
+  const rC2 = await mount(t, React.createElement(FullSearchScreen, propsC));
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  assert.ok(rC2.root.findByProps({ testID: "full-search-result-p2-new" }));
+  assert.equal(rC2.root.findByProps({ testID: "full-search-result-p2-new" }).props.accessibilityState.selected, true);
+
+  // --- Scenario D: P1-3b (empty Enter preserves remount depth), P1-4b (away index drift refreshes), P1-5b (zero-hit drift clears cleanly) ---
+  let awaySyncDone = false;
+  let zeroHitExpired = false;
+  setupHost({
+    rpc: {
+      [searchConversationsRpc.name]: async (input) => {
+        const typed = input as SearchConversationsInput;
+        if (zeroHitExpired) {
+          return makeSearchOutput([], { totalHits: 0, truncated: false });
+        }
+        const statusNow: IndexStatus = awaySyncDone
+          ? { ...baseIndexStatus, indexedConversations: 3, totalConversations: 3, totalChunks: 20, lastSyncedAt: "2026-12-12T10:15:00.000Z" }
+          : { ...baseIndexStatus, indexedConversations: 1, totalConversations: 3, totalChunks: 10, lastSyncedAt: "2026-12-12T10:00:00.000Z" };
+        const pool = awaySyncDone
+          ? [
+              makeHit({ agentId: "d-new", title: "离场期间新入库对话" }),
+              makeHit({ agentId: "d-1", title: "旧首条" }),
+              makeHit({ agentId: "d-2", title: "旧二条" }),
+            ]
+          : [makeHit({ agentId: "d-1", title: "旧首条" }), makeHit({ agentId: "d-2", title: "旧二条" })];
+        const slice = typed.offset === 0 ? pool.slice(0, 1) : pool.slice(typed.offset, typed.offset + 2);
+        return makeSearchOutput(slice, {
+          totalHits: pool.length,
+          truncated: typed.offset + slice.length < pool.length,
+          indexStatus: statusNow,
+        });
+      },
+      [getConversationMatchesRpc.name]: async () => ({ agentId: "d-1", totalMatches: 0, snippets: [], hasMore: false }),
+      [getIndexStatusRpc.name]: async () =>
+        awaySyncDone
+          ? { ...baseIndexStatus, indexedConversations: 3, totalConversations: 3, totalChunks: 20, lastSyncedAt: "2026-12-12T10:15:00.000Z" }
+          : { ...baseIndexStatus, indexedConversations: 1, totalConversations: 3, totalChunks: 10, lastSyncedAt: "2026-12-12T10:00:00.000Z" },
+      [triggerReindexRpc.name]: async () => baseIndexStatus,
+    },
+    subscribe: (_name, _input, observer) => {
+      observer.event(
+        awaySyncDone
+          ? { ...baseIndexStatus, indexedConversations: 3, totalConversations: 3, totalChunks: 20, lastSyncedAt: "2026-12-12T10:15:00.000Z" }
+          : { ...baseIndexStatus, indexedConversations: 1, totalConversations: 3, totalChunks: 10, lastSyncedAt: "2026-12-12T10:00:00.000Z" },
+      );
+      return () => {};
+    },
+  });
+
+  const storeD = createSearchSessionStore(() => 8_000_000);
+  const propsD: PluginScreenProps & { sessionStore: typeof storeD } = { ...propsA, sessionStore: storeD };
+  let rD1!: ReactTestRenderer;
+  await act(async () => {
+    rD1 = create(React.createElement(FullSearchScreen, propsD));
+  });
+  // Press Enter on empty query, load page 2 (d-2), select d-2, then unmount
+  await act(async () => {
+    rD1.root.findByProps({ testID: "full-search-input" }).props.onSubmitEditing();
+  });
+  await act(async () => {
+    await rD1.root.findByProps({ testID: "full-search-load-more" }).props.onPress();
+  });
+  await act(async () => {
+    rD1.root.findByProps({ testID: "full-search-result-d-2" }).props.onPress();
+  });
+  await act(async () => {
+    rD1.unmount();
+  });
+
+  // Remount with unchanged index: empty-Enter cache MUST still match and preserve page-2 d-2 & selection!
+  let rD2!: ReactTestRenderer;
+  await act(async () => {
+    rD2 = create(React.createElement(FullSearchScreen, propsD));
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  assert.ok(rD2.root.findByProps({ testID: "full-search-result-d-2" }));
+  assert.equal(rD2.root.findByProps({ testID: "full-search-result-d-2" }).props.accessibilityState.selected, true);
+  await act(async () => {
+    rD2.unmount();
+  });
+
+  // Now index finishes syncing while away; remounting MUST detect drift and refresh to reveal d-new!
+  awaySyncDone = true;
+  const rD3 = await mount(t, React.createElement(FullSearchScreen, propsD));
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 240));
+  });
+  assert.ok(rD3.root.findByProps({ testID: "full-search-result-d-new" }));
+
+  // Zero-hit drift during load-more: clears stale hits & shows empty state instead of stalling!
+  zeroHitExpired = true;
+  await act(async () => {
+    await rD3.root.findByProps({ testID: "full-search-load-more" }).props.onPress();
+  });
+  assert.ok(rD3.root.findByProps({ testID: "full-search-empty" }));
+});

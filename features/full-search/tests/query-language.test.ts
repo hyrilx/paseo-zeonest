@@ -265,10 +265,17 @@ test("extractSafeRegexLiteral conservatively extracts mandatory literal runs for
   assert.equal(extractSafeRegexLiteral("\\u0061bc"), null);
   assert.equal(extractSafeRegexLiteral("\\x61bc"), null);
   assert.equal(extractSafeRegexLiteral("\\u{1F600}abc"), "abc");
-  assert.equal(extractSafeRegexLiteral("\\p{Script=Han}abc"), "abc");
+  assert.equal(extractSafeRegexLiteral("\\p{Script=Han}abc"), null);
+  assert.equal(extractSafeRegexLiteral("\\P{N}abc"), null);
+  assert.equal(extractSafeRegexLiteral("\\k<a|b>xyz"), null);
   assert.equal(extractSafeRegexLiteral("abc{0,2}"), null);
   assert.equal(extractSafeRegexLiteral("abc{1,3}"), "abc");
   assert.equal(extractSafeRegexLiteral("\\.ts"), ".ts");
+  // Octal/digit escapes and incomplete multi-char escapes must disable prefiltering conservatively
+  assert.equal(extractSafeRegexLiteral("\\141bc"), null);
+  assert.equal(extractSafeRegexLiteral("\\x|abc"), null);
+  assert.equal(extractSafeRegexLiteral("\\u12|abc"), null);
+  assert.equal(extractSafeRegexLiteral("\\pfooabc"), null);
 
   const withDate = parseSearchQuery("active:30m foo", NOW);
   assert.equal(withDate.ok && withDate.hasDateFilter, true);

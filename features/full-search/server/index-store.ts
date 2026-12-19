@@ -7,6 +7,7 @@ import type { AgentStatus, ContentKind } from "../shared/contracts";
 import type { SearchableChunk } from "../shared/query-language";
 
 const INDEX_SCHEMA_VERSION = "2";
+const FTS_NORM_MARKER = "js-lower-cs1";
 
 export interface ConversationMetadataRow {
   agentId: string;
@@ -232,7 +233,7 @@ export class SearchIndexStore {
         text,
         content='',
         contentless_delete=1,
-        tokenize='trigram'
+        tokenize='trigram case_sensitive 1'
       );
 
       CREATE VIRTUAL TABLE chunks_bigram_fts USING fts5(
@@ -309,7 +310,7 @@ export class SearchIndexStore {
 
         insertMeta.run(id, agentId, seq, kind, label, timestamp);
         insertBody.run(id, text);
-        insertFts.run(id, label, text);
+        insertFts.run(id, label.toLowerCase(), text.toLowerCase());
         const bigrams = buildChunkBigrams(label, text);
         if (bigrams) insertBigram.run(id, bigrams);
       }
@@ -319,6 +320,9 @@ export class SearchIndexStore {
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_conversations_archived ON conversations(archived);");
       this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)").run(
         INDEX_SCHEMA_VERSION,
+      );
+      this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('fts_norm', ?)").run(
+        FTS_NORM_MARKER,
       );
       this.db.exec("COMMIT");
     } catch (error) {
@@ -377,6 +381,9 @@ export class SearchIndexStore {
       this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)").run(
         INDEX_SCHEMA_VERSION,
       );
+      this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('fts_norm', ?)").run(
+        FTS_NORM_MARKER,
+      );
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -406,6 +413,12 @@ export class SearchIndexStore {
       .get() as { value?: string } | undefined;
 
     if (currentVersion?.value === INDEX_SCHEMA_VERSION && this.hasValidV2Schema()) {
+      const ftsNorm = this.db
+        .prepare("SELECT value FROM schema_meta WHERE key = 'fts_norm'")
+        .get() as { value?: string } | undefined;
+      if (ftsNorm?.value !== FTS_NORM_MARKER) {
+        this.rebuildTrigramFtsInPlace();
+      }
       return;
     }
 
@@ -415,6 +428,36 @@ export class SearchIndexStore {
     }
 
     this.createFreshV2Schema();
+  }
+
+  private rebuildTrigramFtsInPlace(): void {
+    this.db.exec("BEGIN");
+    try {
+      this.db.exec(`
+        DROP TABLE IF EXISTS chunks_fts;
+        CREATE VIRTUAL TABLE chunks_fts USING fts5(
+          label,
+          text,
+          content='',
+          contentless_delete=1,
+          tokenize='trigram case_sensitive 1'
+        );
+      `);
+      const insertFts = this.prepareMutation("INSERT INTO chunks_fts (rowid, label, text) VALUES (?, ?, ?)");
+      const iter = this.db
+        .prepare("SELECT c.id, c.label, b.text FROM chunks c JOIN chunk_bodies b ON b.chunk_id = c.id ORDER BY c.id ASC")
+        .iterate() as Iterable<Record<string, unknown>>;
+      for (const row of iter) {
+        insertFts.run(Number(row.id), String(row.label ?? "").toLowerCase(), String(row.text ?? "").toLowerCase());
+      }
+      this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('fts_norm', ?)").run(
+        FTS_NORM_MARKER,
+      );
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   private deleteChunksForAgentInTx(agentId: string): void {
@@ -583,7 +626,7 @@ export class SearchIndexStore {
         const res = insertChunk.run(agentId, chunk.seq, chunk.kind, chunk.label, chunk.timestamp);
         const chunkId = Number(res.lastInsertRowid);
         insertBody.run(chunkId, chunk.text);
-        insertFts.run(chunkId, chunk.label, chunk.text);
+        insertFts.run(chunkId, chunk.label.toLowerCase(), chunk.text.toLowerCase());
         const bigrams = buildChunkBigrams(chunk.label, chunk.text);
         if (bigrams) insertBigram.run(chunkId, bigrams);
       }
@@ -658,7 +701,8 @@ export class SearchIndexStore {
   ): AgentChunkKindMap {
     this.assertOpen();
     const map: AgentChunkKindMap = new Map();
-    if (!kinds.length || [...term].length < 3) return map;
+    const lowered = term.toLowerCase();
+    if (!kinds.length || [...lowered].length < 3) return map;
 
     const rows =
       restrictAgentIds && restrictAgentIds.length > 0 && restrictAgentIds.length <= 64
@@ -671,7 +715,7 @@ export class SearchIndexStore {
                  AND c.agent_id IN (SELECT value FROM json_each(?))
                  AND c.kind IN (SELECT value FROM json_each(?))`,
             )
-            .all(escapeFtsTerm(term), JSON.stringify(restrictAgentIds), JSON.stringify(kinds)) as Array<{
+            .all(escapeFtsTerm(lowered), JSON.stringify(restrictAgentIds), JSON.stringify(kinds)) as Array<{
             id?: number;
             agent_id?: string;
             kind?: string;
@@ -684,7 +728,7 @@ export class SearchIndexStore {
                WHERE chunks_fts MATCH ?
                  AND c.kind IN (SELECT value FROM json_each(?))`,
             )
-            .all(escapeFtsTerm(term), JSON.stringify(kinds)) as Array<{
+            .all(escapeFtsTerm(lowered), JSON.stringify(kinds)) as Array<{
             id?: number;
             agent_id?: string;
             kind?: string;
@@ -756,20 +800,44 @@ export class SearchIndexStore {
     if (!needle || !kinds.length || !agentIds.length) return map;
 
     const kindsJson = JSON.stringify(kinds);
-    // U+212A (Kelvin sign 'K') is the sole non-ASCII Unicode code point mapped to ASCII ('k') by JS toLowerCase().
-    const sql = needle.includes("k")
-      ? `SELECT c.id, c.agent_id, c.kind
+    // Across all 1,114,112 Unicode code points, only U+212A ('K' -> 'k') and U+0130 ('İ' -> 'i\u0307')
+    // produce ASCII letters under JS toLowerCase() that SQLite's ASCII-only lower() leaves untouched.
+    const hasK = needle.includes("k");
+    const hasI = needle.includes("i");
+    let sql = `SELECT c.id, c.agent_id, c.kind
+       FROM chunks c
+       JOIN chunk_bodies b ON b.chunk_id = c.id
+       WHERE c.agent_id IN (SELECT value FROM json_each(?))
+         AND c.kind IN (SELECT value FROM json_each(?))
+         AND (INSTR(lower(b.text), ?) > 0 OR INSTR(lower(c.label), ?) > 0)`;
+    if (hasK && hasI) {
+      sql = `SELECT c.id, c.agent_id, c.kind
          FROM chunks c
          JOIN chunk_bodies b ON b.chunk_id = c.id
          WHERE c.agent_id IN (SELECT value FROM json_each(?))
            AND c.kind IN (SELECT value FROM json_each(?))
-           AND (INSTR(REPLACE(lower(b.text), 'K', 'k'), ?) > 0 OR INSTR(REPLACE(lower(c.label), 'K', 'k'), ?) > 0)`
-      : `SELECT c.id, c.agent_id, c.kind
+           AND (
+             INSTR(REPLACE(REPLACE(lower(b.text), 'K', 'k'), 'İ', 'i' || char(775)), ?) > 0
+             OR INSTR(REPLACE(REPLACE(lower(c.label), 'K', 'k'), 'İ', 'i' || char(775)), ?) > 0
+           )`;
+    } else if (hasK) {
+      sql = `SELECT c.id, c.agent_id, c.kind
          FROM chunks c
          JOIN chunk_bodies b ON b.chunk_id = c.id
          WHERE c.agent_id IN (SELECT value FROM json_each(?))
            AND c.kind IN (SELECT value FROM json_each(?))
-           AND (INSTR(lower(b.text), ?) > 0 OR INSTR(lower(c.label), ?) > 0)`;
+           AND (INSTR(REPLACE(lower(b.text), 'K', 'k'), ?) > 0 OR INSTR(REPLACE(lower(c.label), 'K', 'k'), ?) > 0)`;
+    } else if (hasI) {
+      sql = `SELECT c.id, c.agent_id, c.kind
+         FROM chunks c
+         JOIN chunk_bodies b ON b.chunk_id = c.id
+         WHERE c.agent_id IN (SELECT value FROM json_each(?))
+           AND c.kind IN (SELECT value FROM json_each(?))
+           AND (
+             INSTR(REPLACE(lower(b.text), 'İ', 'i' || char(775)), ?) > 0
+             OR INSTR(REPLACE(lower(c.label), 'İ', 'i' || char(775)), ?) > 0
+           )`;
+    }
     const stmt = this.db.prepare(sql);
     const batchSize = 500;
     for (let i = 0; i < agentIds.length; i += batchSize) {

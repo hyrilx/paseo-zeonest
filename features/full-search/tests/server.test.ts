@@ -534,7 +534,34 @@ test("RPC & subscription reject calls before enable and after cleanup, and late 
   assert.equal(searchRes.ok, true);
   assert.equal(searchRes.totalHits, 1);
 
-  // Stop server & rpc cleanly (idempotent)
+  // Stop server & rpc cleanly (idempotent) while a suspended timeline refetch is still in flight!
+  let releaseLateTimeline!: () => void;
+  const lateTimelineGate = new Promise<void>((resolve) => {
+    releaseLateTimeline = resolve;
+  });
+  const suspendedPaseo = {
+    ...paseo,
+    agents: {
+      ...paseo.agents,
+      ref(agentId: string) {
+        const inner = paseo.agents.ref(agentId);
+        return {
+          ...inner,
+          timeline: {
+            async refetch(opts: unknown) {
+              await lateTimelineGate;
+              return inner.timeline.refetch(opts as never);
+            },
+          },
+        };
+      },
+    },
+  } as unknown as PaseoApi;
+
+  // Trigger a full reindex that suspends on timeline.refetch, then immediately run cleanup BEFORE releasing!
+  handlers.get(triggerReindexRpc.name)!({ mode: "full" }, { paseo: suspendedPaseo });
+  await new Promise((r) => setTimeout(r, 15));
+
   stopServer();
   stopServer();
   stopRpc();
@@ -542,8 +569,46 @@ test("RPC & subscription reject calls before enable and after cleanup, and late 
   stopSettings();
   await subPromise;
 
-  // After cleanup: all RPCs must reject
+  // Release the late timeline callback AFTER cleanup — must not throw or reopen/write closed SQLite DB
+  releaseLateTimeline();
+  await new Promise((r) => setTimeout(r, 25));
+
+  // After cleanup: ALL business RPCs and subscription must reject
   assert.throws(() => handlers.get(getIndexStatusRpc.name)!({}, { paseo }), /未启用或已停止/);
+  assert.throws(
+    () =>
+      handlers.get(searchConversationsRpc.name)!(
+        {
+          query: "test",
+          scopes: [...ALL_SEARCH_SCOPES],
+          archiveScope: "all",
+          sort: "relevance",
+          sortDirection: "desc",
+          limit: 10,
+          offset: 0,
+          maxSnippets: 2,
+        },
+        { paseo },
+      ),
+    /未启用或已停止/,
+  );
+  assert.throws(
+    () =>
+      handlers.get(getConversationMatchesRpc.name)!(
+        { agentId: "ag-active-1", query: "x", scopes: ["meta"], limit: 10, offset: 0 },
+        { paseo },
+      ),
+    /未启用或已停止/,
+  );
+  assert.throws(() => handlers.get(triggerReindexRpc.name)!({ mode: "incremental" }, { paseo }), /未启用或已停止/);
+  assert.throws(
+    () =>
+      handlers.get(indexStatusSubscription.name)!(
+        {},
+        { paseo, signal: new AbortController().signal, push: async () => {} },
+      ),
+    /未启用或已停止/,
+  );
   assert.equal(hooks.size, 0);
 });
 
@@ -967,6 +1032,37 @@ test("differential parity against reference evaluateQueryAst across boolean iden
         { seq: 40, kind: "assistant", label: "Agent 输出", text: "finally foo7 matched here", timestamp: "2026-12-12T08:03:00.000Z" },
       ],
     },
+    {
+      // Isolated Turkish dotted-I conversation with NO other ASCII 'i' in text or label
+      meta: {
+        agentId: "d-istanbul",
+        shortId: "d-ist",
+        workspaceId: "ws-4",
+        workspaceName: "ist-ws",
+        projectKey: "p1",
+        projectName: "proj",
+        title: "土耳其大写I独立验证",
+        branch: "main",
+        cwd: "/tmp/ist",
+        provider: "pi",
+        model: "gemini",
+        status: "idle",
+        archived: false,
+        archivedAt: null,
+        background: false,
+        requiresAttention: false,
+        attentionReason: null,
+        labels: {},
+        createdAt: "2026-12-12T07:00:00.000Z",
+        updatedAt: "2026-12-12T07:00:00.000Z",
+        lastActivityAt: "2026-12-12T07:00:00.000Z",
+        lastUserMessageAt: "2026-12-12T07:00:00.000Z",
+      },
+      chunks: [
+        { seq: 1, kind: "user", label: "用户输入", text: "İstanbul", timestamp: "2026-12-12T07:01:00.000Z" },
+        { seq: 2, kind: "user", label: "用户输入", text: "APİ k<a ſome", timestamp: "2026-12-12T07:02:00.000Z" },
+      ],
+    },
   ];
 
   store.upsertConversationsMetadata(
@@ -990,10 +1086,19 @@ test("differential parity against reference evaluateQueryAst across boolean iden
     "tool:/\\d{100}/",
     "user:/\\u0061bc/",
     "user:/\\x61bc/",
+    "user:/\\141bc/",
+    "user:/\\x|abc/",
+    "user:/\\k<a|b>xyz/",
+    "user:/some/iu",
     "in:user title:alpha",
     "user:foo_item -tool:forbidden_err",
     "assistant:/foo\\d/",
     "user:k",
+    "user:i",
+    "user:tan",
+    "user:api",
+    "user:用户输入 user:alpha",
+    "user:alpha user:用户输入",
     "user:・・",
     "user:ア・",
     "user:・ア",
@@ -1081,6 +1186,54 @@ test("differential parity against reference evaluateQueryAst across boolean iden
   assert.equal(overlap.hits[0]!.totalMatches, 1);
   assert.equal(overlap.hits[0]!.hasMoreSnippets, false);
   assert.equal(overlap.hits[0]!.snippets[0]!.ranges.length, 2);
+
+  // Verify Turkish dotted-I coordinate mapping: "tan" in "İstanbul" highlights "tan" (NOT "anb"!)
+  const istTan = executeSearch(
+    store,
+    {
+      query: "user:tan",
+      scopes: [...ALL_SEARCH_SCOPES],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    },
+    status,
+    baseNow,
+    cache,
+  );
+  const istHit = istTan.hits.find((h) => h.agentId === "d-istanbul");
+  assert.ok(istHit);
+  const istSnip = istHit!.snippets[0]!;
+  assert.equal(istSnip.text.slice(istSnip.ranges[0]!.start, istSnip.ranges[0]!.start + istSnip.ranges[0]!.length), "tan");
+
+  // Verify same-chunk label + text merge highlights BOTH label and body accurately in both orders
+  for (const orderQuery of ["user:用户输入 user:alpha", "user:alpha user:用户输入"]) {
+    const mergedRes = executeSearch(
+      store,
+      {
+        query: orderQuery,
+        scopes: [...ALL_SEARCH_SCOPES],
+        archiveScope: "all",
+        sort: "relevance",
+        sortDirection: "desc",
+        limit: 10,
+        offset: 0,
+        maxSnippets: 2,
+        allowSingleCharFullText: true,
+      },
+      status,
+      baseNow,
+      cache,
+    );
+    const snip = mergedRes.hits[0]!.snippets[0]!;
+    const highlightedTexts = snip.ranges.map((r) => snip.text.slice(r.start, r.start + r.length));
+    assert.ok(highlightedTexts.includes("用户输入"), `missing label highlight for ${orderQuery}: ${JSON.stringify(highlightedTexts)}`);
+    assert.ok(highlightedTexts.includes("alpha"), `missing body highlight for ${orderQuery}: ${JSON.stringify(highlightedTexts)}`);
+  }
 
   // Verify OR totalMatches is independent of maxSnippets (2 vs 10 both yield 12!)
   const orMax2 = executeSearch(
@@ -1271,14 +1424,17 @@ test("v1 migration handles triggers, orphan rows, reopen, empty DB and repeated 
   for (let round = 0; round < 12; round++) {
     s2.replaceConversationChunks("ag-keep", `ep-${round}`, `2026-11-0${(round % 9) + 1}T00:00:00.000Z`, [
       { seq: 1, kind: "user", label: "用户输入", text: `轮次${round} TOKEN_ROUND_${round} 短词${round}`, timestamp: null },
-      { seq: 2, kind: "tool", label: "工具调用", text: "...", timestamp: null }, // zero eligible bigrams
+      // Truly zero eligible bigrams in BOTH label AND text (only punctuation), still indexed in trigram!
+      { seq: 2, kind: "tool", label: "---", text: "...", timestamp: null },
     ]);
   }
   assert.equal(s2.findChunkRefsByTrigram("TOKEN_ROUND_11", ["user"]).size, 1);
+  assert.equal(s2.findChunkRefsByTrigram("...", ["tool"]).size, 1);
   assert.equal(s2.findChunkRefsByTrigram("TOKEN_ROUND_0", ["user"]).size, 0);
   assert.equal(s2.findChunkRefsByBigram("迁移", ["user"]).size, 0);
 
   s2.clearAllContentIndex();
   assert.equal(s2.getStats().totalChunks, 0);
   assert.equal(s2.findChunkRefsByTrigram("TOKEN_ROUND_11", ["user"]).size, 0);
+  assert.equal(s2.findChunkRefsByTrigram("...", ["tool"]).size, 0);
 });

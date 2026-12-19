@@ -36,8 +36,13 @@ export interface SearchCriteria {
   filters: SearchFilters;
 }
 
+export interface CommittedResultCriteria extends SearchCriteria {
+  allowSingleChar: boolean;
+}
+
 export interface SearchViewSnapshot extends SearchCriteria {
   limit: number;
+  loadedCount: number;
   showFilters: boolean;
   collapsedGroups: Record<string, boolean>;
   scrollY: number;
@@ -45,6 +50,7 @@ export interface SearchViewSnapshot extends SearchCriteria {
   lastOpenedAgentId: string | null;
   forcedFullTextQuery: string | null;
   lastResult: SearchConversationsOutput | null;
+  lastResultCriteria: CommittedResultCriteria | null;
 }
 
 export interface RecentSearchEntry extends SearchCriteria {
@@ -93,6 +99,7 @@ export function createDefaultSnapshot(prefs: Preferences, pageSize: number, quer
     groupBy: prefs.defaultGroupBy,
     filters: { includeBackground: prefs.includeBackground },
     limit: pageSize,
+    loadedCount: pageSize,
     showFilters: false,
     collapsedGroups: {},
     scrollY: 0,
@@ -100,7 +107,29 @@ export function createDefaultSnapshot(prefs: Preferences, pageSize: number, quer
     lastOpenedAgentId: null,
     forcedFullTextQuery: null,
     lastResult: null,
+    lastResultCriteria: null,
   };
+}
+
+export function criteriaMatchesCommitted(
+  draft: SearchCriteria,
+  draftAllowSingleChar: boolean,
+  committed: CommittedResultCriteria | null | undefined,
+): boolean {
+  if (!committed) return false;
+  if (draft.query !== committed.query) return false;
+  if (draftAllowSingleChar !== committed.allowSingleChar) return false;
+  if (!sameStringSet(draft.scopes, committed.scopes)) return false;
+  if (draft.archiveScope !== committed.archiveScope) return false;
+  if (draft.sort !== committed.sort) return false;
+  if (draft.sortDirection !== committed.sortDirection) return false;
+  if (Boolean(draft.filters.includeBackground) !== Boolean(committed.filters.includeBackground)) return false;
+  if (!sameStringSet(draft.filters.statuses, committed.filters.statuses)) return false;
+  if (!sameStringSet(draft.filters.workspaces, committed.filters.workspaces)) return false;
+  if (!sameStringSet(draft.filters.branches, committed.filters.branches)) return false;
+  if (!sameStringSet(draft.filters.providers, committed.filters.providers)) return false;
+  if (!sameStringSet(draft.filters.matchedScopes, committed.filters.matchedScopes)) return false;
+  return true;
 }
 
 function hasPreservableViewState(snapshot: SearchViewSnapshot, prefs: Preferences): boolean {
@@ -171,12 +200,24 @@ function criteriaSignature(criteria: SearchCriteria): string {
   });
 }
 
+function cloneCommittedCriteria(
+  committed: CommittedResultCriteria | null | undefined,
+): CommittedResultCriteria | null {
+  if (!committed) return null;
+  return {
+    ...committed,
+    scopes: [...committed.scopes],
+    filters: cloneFilters(committed.filters),
+  };
+}
+
 function cloneSnapshot(snapshot: SearchViewSnapshot): SearchViewSnapshot {
   return {
     ...snapshot,
     scopes: [...snapshot.scopes],
     filters: cloneFilters(snapshot.filters),
     collapsedGroups: { ...snapshot.collapsedGroups },
+    lastResultCriteria: cloneCommittedCriteria(snapshot.lastResultCriteria),
   };
 }
 

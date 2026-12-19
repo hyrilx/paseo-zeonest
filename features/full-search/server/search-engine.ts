@@ -381,6 +381,11 @@ function scanBatchedChunksInJs(
   return map;
 }
 
+function isUnicodeIgnoreCaseRegex(matcher: TextMatcher): boolean {
+  const flags = matcher.flags ?? "";
+  return matcher.kind === "regex" && flags.includes("i") && flags.includes("u");
+}
+
 function queryContentChunkRefs(
   store: SearchIndexStore,
   matcher: TextMatcher,
@@ -409,7 +414,9 @@ function queryContentChunkRefs(
 
   // Regex path: use provably mandatory >=3-char literal for FTS5 trigram prefiltering when safe,
   // then verify every candidate chunk body with exact JS RegExp.
-  const literal = extractSafeRegexLiteral(matcher.value);
+  // Skip prefiltering for /iu regexes because Unicode Simple_Case_Folding (e.g. U+017F 'ſ' -> 's')
+  // differs from JS toLowerCase() used to build chunks_fts.
+  const literal = isUnicodeIgnoreCaseRegex(matcher) ? null : extractSafeRegexLiteral(matcher.value);
   if (literal && !needsJsCaseFold(literal)) {
     const candidateMap = filterChunkMapToPool(store.findChunkRefsByTrigram(literal, kinds, restrictIds), pool);
     const candidateIds: number[] = [];
@@ -443,7 +450,7 @@ function queryContentChunkRefs(
 
 function matcherCostPriority(matcher: TextMatcher): number {
   if (matcher.kind === "regex") {
-    const lit = extractSafeRegexLiteral(matcher.value);
+    const lit = isUnicodeIgnoreCaseRegex(matcher) ? null : extractSafeRegexLiteral(matcher.value);
     return lit && !needsJsCaseFold(lit) ? 2 : 5;
   }
   if (needsJsCaseFold(matcher.value)) return 5;

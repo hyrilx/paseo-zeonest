@@ -653,6 +653,9 @@ export function ConversationDetailInspector({
   const inspectorSeqRef = useRef(0);
   const activeKeyRef = useRef(contextKey);
   activeKeyRef.current = contextKey;
+  const onLoadMatchesRef = useRef(onLoadMatches);
+  onLoadMatchesRef.current = onLoadMatches;
+  const hasLoadMatches = Boolean(onLoadMatches);
 
   useEffect(() => {
     const seq = ++inspectorSeqRef.current;
@@ -663,14 +666,15 @@ export function ConversationDetailInspector({
     setLoadingMore(false);
     setLoadError(null);
 
-    if (!agentId || !hasQuery || shortQueryDeferred || !onLoadMatches) {
+    const loader = onLoadMatchesRef.current;
+    if (!agentId || !hasQuery || shortQueryDeferred || !loader) {
       setLoading(false);
       return;
     }
 
     let cancelled = false;
     setLoading(true);
-    void onLoadMatches(agentId, 0, 60)
+    void loader(agentId, 0, 60)
       .then((res) => {
         if (cancelled || seq !== inspectorSeqRef.current || activeKeyRef.current !== contextKey) return;
         setLoadedSnippets(res.snippets);
@@ -692,7 +696,7 @@ export function ConversationDetailInspector({
     return () => {
       cancelled = true;
     };
-  }, [agentId, query, hasQuery, shortQueryDeferred, committedGeneration, reloadNonce, contextKey, onLoadMatches]);
+  }, [agentId, query, hasQuery, shortQueryDeferred, committedGeneration, reloadNonce, contextKey, hasLoadMatches]);
 
   async function handleLoadMore() {
     if (!agentId || !onLoadMatches || loadingMore || loading) return;

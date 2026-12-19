@@ -53,7 +53,9 @@ import {
 } from "./result-card";
 import {
   createSearchSessionStore,
+  criteriaMatchesCommitted,
   hasCustomCriteria,
+  type CommittedResultCriteria,
   type RecentSearchEntry,
   type SearchSessionStore,
   type SearchViewSnapshot,
@@ -473,6 +475,8 @@ export function FullSearchScreen({
   const reindexRpc = useRpc(triggerReindexRpc);
   const runSearchRpcRef = useRef(runSearchRpc);
   runSearchRpcRef.current = runSearchRpc;
+  const loadMatchesRpcRef = useRef(loadMatchesRpc);
+  loadMatchesRpcRef.current = loadMatchesRpc;
   const fetchStatusRpcRef = useRef(fetchStatusRpc);
   fetchStatusRpcRef.current = fetchStatusRpc;
 
@@ -515,7 +519,17 @@ export function FullSearchScreen({
   const [indexStatus, setIndexStatus] = useState<IndexStatus | null>(
     entry.snapshot.lastResult?.indexStatus ?? null,
   );
-  const [result, setResult] = useState<SearchConversationsOutput | null>(entry.snapshot.lastResult);
+  const initialDraftAllowSingle =
+    entry.snapshot.forcedFullTextQuery !== null &&
+    entry.snapshot.forcedFullTextQuery === entry.snapshot.query.trim();
+  const restoredMatchesDraft = Boolean(
+    entry.mode === "restored" &&
+      entry.snapshot.lastResult &&
+      criteriaMatchesCommitted(entry.snapshot, initialDraftAllowSingle, entry.snapshot.lastResultCriteria),
+  );
+  const [result, setResult] = useState<SearchConversationsOutput | null>(
+    restoredMatchesDraft ? entry.snapshot.lastResult : null,
+  );
   const [committedSearch, setCommittedSearch] = useState<{
     query: string;
     scopes: SearchScope[];
@@ -526,25 +540,31 @@ export function FullSearchScreen({
     shortQueryDeferred: boolean;
     allowSingleChar: boolean;
     generation: number;
-  } | null>(() =>
-    entry.snapshot.lastResult
-      ? {
-          query: entry.snapshot.query,
-          scopes: [...entry.snapshot.scopes],
-          archiveScope: entry.snapshot.archiveScope,
-          filters: { ...entry.snapshot.filters },
-          sort: entry.snapshot.sort,
-          sortDirection: entry.snapshot.sortDirection,
-          shortQueryDeferred: Boolean(entry.snapshot.lastResult.shortQueryDeferred),
-          allowSingleChar:
-            entry.snapshot.forcedFullTextQuery !== null &&
-            entry.snapshot.forcedFullTextQuery === entry.snapshot.query.trim(),
-          generation: 0,
-        }
-      : null,
-  );
+  } | null>(() => {
+    if (!restoredMatchesDraft || !entry.snapshot.lastResult || !entry.snapshot.lastResultCriteria) {
+      return null;
+    }
+    const c = entry.snapshot.lastResultCriteria;
+    return {
+      query: c.query,
+      scopes: [...c.scopes],
+      archiveScope: c.archiveScope,
+      filters: { ...c.filters },
+      sort: c.sort,
+      sortDirection: c.sortDirection,
+      shortQueryDeferred: Boolean(entry.snapshot.lastResult.shortQueryDeferred),
+      allowSingleChar: c.allowSingleChar,
+      generation: 0,
+    };
+  });
   const committedSearchRef = useRef(committedSearch);
   committedSearchRef.current = committedSearch;
+
+  const loadedCountRef = useRef(
+    restoredMatchesDraft
+      ? Math.max(PAGE_SIZE, entry.snapshot.loadedCount, entry.snapshot.lastResult?.hits.length ?? 0)
+      : PAGE_SIZE,
+  );
 
   const [searching, setSearching] = useState(false);
   const [loadingMoreResults, setLoadingMoreResults] = useState(false);
@@ -552,7 +572,11 @@ export function FullSearchScreen({
 
   const requestSeq = useRef(0);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const skipNextDebounceRef = useRef(false);
+  const skipNextDebounceRef = useRef(restoredMatchesDraft);
+  const restoredIndexSnapshotRef = useRef<IndexStatus | null>(
+    restoredMatchesDraft ? (entry.snapshot.lastResult?.indexStatus ?? null) : null,
+  );
+  const prevRefreshNonceRef = useRef(0);
   const prevPhaseRef = useRef<IndexStatus["phase"] | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
 
@@ -561,23 +585,42 @@ export function FullSearchScreen({
       overrideResult?: SearchConversationsOutput | null,
       overrideOpened?: string | null,
       overrideSelected?: string | null,
-    ): SearchViewSnapshot => ({
-      query,
-      scopes,
-      archiveScope,
-      sort,
-      sortDirection,
-      groupBy,
-      filters,
-      limit,
-      showFilters,
-      collapsedGroups,
-      scrollY: scrollYRef.current,
-      selectedAgentId: overrideSelected === undefined ? selectedAgentId : overrideSelected,
-      lastOpenedAgentId: overrideOpened === undefined ? lastOpenedAgentId : overrideOpened,
-      forcedFullTextQuery,
-      lastResult: overrideResult === undefined ? result : overrideResult,
-    }),
+    ): SearchViewSnapshot => {
+      const effectiveResult = overrideResult === undefined ? result : overrideResult;
+      const effectiveCommitted = committedSearchRef.current;
+      const lastResultCriteria: CommittedResultCriteria | null =
+        effectiveResult && effectiveCommitted
+          ? {
+              query: effectiveCommitted.query,
+              scopes: [...effectiveCommitted.scopes],
+              archiveScope: effectiveCommitted.archiveScope,
+              sort: effectiveCommitted.sort,
+              sortDirection: effectiveCommitted.sortDirection,
+              groupBy: groupByRef.current,
+              filters: { ...effectiveCommitted.filters },
+              allowSingleChar: effectiveCommitted.allowSingleChar,
+            }
+          : null;
+      return {
+        query,
+        scopes,
+        archiveScope,
+        sort,
+        sortDirection,
+        groupBy,
+        filters,
+        limit,
+        loadedCount: Math.max(PAGE_SIZE, effectiveResult?.hits.length ?? 0, loadedCountRef.current),
+        showFilters,
+        collapsedGroups,
+        scrollY: scrollYRef.current,
+        selectedAgentId: overrideSelected === undefined ? selectedAgentId : overrideSelected,
+        lastOpenedAgentId: overrideOpened === undefined ? lastOpenedAgentId : overrideOpened,
+        forcedFullTextQuery,
+        lastResult: effectiveResult,
+        lastResultCriteria,
+      };
+    },
     [
       query,
       scopes,
@@ -648,13 +691,34 @@ export function FullSearchScreen({
     setFilters((prev) => ({ ...prev, includeBackground: vals.includeBackground }));
   }, [settingsState]);
 
+  const checkRestoredIndexDrift = useCallback((status: IndexStatus) => {
+    const restored = restoredIndexSnapshotRef.current;
+    if (!restored) return;
+    if (status.phase === "syncing-meta" || status.phase === "indexing-content") {
+      // Wait for the active sync to finish; normal phase transition -> idle will refresh.
+      return;
+    }
+    restoredIndexSnapshotRef.current = null;
+    const drifted =
+      status.lastSyncedAt !== restored.lastSyncedAt ||
+      status.indexedConversations !== restored.indexedConversations ||
+      status.totalConversations !== restored.totalConversations ||
+      status.totalChunks !== restored.totalChunks;
+    if (drifted) {
+      setRefreshNonce((n) => n + 1);
+    }
+  }, []);
+
   useSubscription(indexStatusSubscription, EMPTY_SUB_INPUT, (status) => {
     setIndexStatus(status);
     const prev = prevPhaseRef.current;
     prevPhaseRef.current = status.phase;
     if ((prev === "syncing-meta" || prev === "indexing-content") && status.phase === "idle") {
+      restoredIndexSnapshotRef.current = null;
       setRefreshNonce((n) => n + 1);
+      return;
     }
+    checkRestoredIndexDrift(status);
   });
 
   useEffect(() => {
@@ -662,13 +726,75 @@ export function FullSearchScreen({
     void fetchStatusRpcRef
       .current({})
       .then((status) => {
-        if (active) setIndexStatus((curr) => curr ?? status);
+        if (!active) return;
+        setIndexStatus((curr) => curr ?? status);
+        checkRestoredIndexDrift(status);
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, []);
+  }, [checkRestoredIndexDrift]);
+
+  const fetchConsistentPrefix = useCallback(
+    async (
+      paramsForQuery: {
+        query: string;
+        scopes: SearchScope[];
+        archiveScope: ArchiveScope;
+        filters: SearchFilters;
+        sort: SortKey;
+        sortDirection: SortDirection;
+        allowSingleCharFullText: boolean;
+      },
+      targetCount: number,
+      isStillCurrent: () => boolean,
+    ): Promise<SearchConversationsOutput | null> => {
+      const collected: SearchConversationsOutput["hits"] = [];
+      const seen = new Set<string>();
+      let lastRes: SearchConversationsOutput | null = null;
+      let offset = 0;
+
+      while (collected.length < targetCount) {
+        const pageSize = Math.min(PAGE_SIZE, Math.max(1, targetCount - collected.length));
+        const res = await runSearchRpcRef.current({
+          query: paramsForQuery.query,
+          scopes: paramsForQuery.scopes,
+          archiveScope: paramsForQuery.archiveScope,
+          filters: paramsForQuery.filters,
+          sort: paramsForQuery.sort,
+          sortDirection: paramsForQuery.sortDirection,
+          limit: pageSize,
+          offset,
+          maxSnippets: effectivePrefs.maxSnippetMatches,
+          allowSingleCharFullText: paramsForQuery.allowSingleCharFullText,
+        });
+        if (!isStillCurrent()) return null;
+        lastRes = res;
+        if (!res.ok) return res;
+
+        let addedInPage = 0;
+        for (const hit of res.hits) {
+          if (seen.has(hit.agentId)) continue;
+          seen.add(hit.agentId);
+          collected.push(hit);
+          addedInPage++;
+        }
+        offset += res.hits.length;
+        if (!res.truncated || res.hits.length === 0 || addedInPage === 0 || collected.length >= res.totalHits) {
+          break;
+        }
+      }
+
+      if (!lastRes) return null;
+      return {
+        ...lastRes,
+        hits: collected,
+        truncated: collected.length < lastRes.totalHits,
+      };
+    },
+    [effectivePrefs.maxSnippetMatches],
+  );
 
   // Notice: groupBy is intentionally read from groupByRef so switching pure client-side grouping
   // NEVER re-triggers a server search RPC!
@@ -683,25 +809,43 @@ export function FullSearchScreen({
       currentLimit: number,
       allowSingleCharFullText: boolean,
       presetSeq?: number,
+      targetCount?: number,
     ) => {
       const seq = presetSeq ?? ++requestSeq.current;
+      const effectiveTarget = Math.max(currentLimit, targetCount ?? currentLimit);
       setSearching(true);
       setLoadingMoreResults(false);
       setRpcError(null);
       try {
-        const res = await runSearchRpcRef.current({
-          query: currentQuery,
-          scopes: currentScopes,
-          archiveScope: currentArchive,
-          filters: currentFilters,
-          sort: currentSort,
-          sortDirection: currentDir,
-          limit: currentLimit,
-          offset: 0,
-          maxSnippets: effectivePrefs.maxSnippetMatches,
-          allowSingleCharFullText,
-        });
-        if (seq !== requestSeq.current) return;
+        const res =
+          effectiveTarget > PAGE_SIZE
+            ? await fetchConsistentPrefix(
+                {
+                  query: currentQuery,
+                  scopes: currentScopes,
+                  archiveScope: currentArchive,
+                  filters: currentFilters,
+                  sort: currentSort,
+                  sortDirection: currentDir,
+                  allowSingleCharFullText,
+                },
+                effectiveTarget,
+                () => seq === requestSeq.current,
+              )
+            : await runSearchRpcRef.current({
+                query: currentQuery,
+                scopes: currentScopes,
+                archiveScope: currentArchive,
+                filters: currentFilters,
+                sort: currentSort,
+                sortDirection: currentDir,
+                limit: effectiveTarget,
+                offset: 0,
+                maxSnippets: effectivePrefs.maxSnippetMatches,
+                allowSingleCharFullText,
+              });
+        if (!res || seq !== requestSeq.current) return;
+        loadedCountRef.current = Math.max(PAGE_SIZE, res.hits.length);
         setResult(res);
         setCommittedSearch({
           query: currentQuery,
@@ -738,19 +882,26 @@ export function FullSearchScreen({
         if (seq === requestSeq.current) setSearching(false);
       }
     },
-    [effectivePrefs.maxSnippetMatches, store],
+    [effectivePrefs.maxSnippetMatches, fetchConsistentPrefix, store],
   );
 
   const allowSingleChar = forcedFullTextQuery !== null && forcedFullTextQuery === query.trim();
 
   useEffect(() => {
-    if (skipNextDebounceRef.current) {
+    const isRefreshOnly = refreshNonce !== prevRefreshNonceRef.current;
+    prevRefreshNonceRef.current = refreshNonce;
+    if (skipNextDebounceRef.current && !isRefreshOnly) {
       skipNextDebounceRef.current = false;
       return;
     }
-    // Immediately invalidate any in-flight search from earlier input so stale responses cannot land during debounce.
+    skipNextDebounceRef.current = false;
+    // Immediately invalidate any in-flight search or load-more from earlier input so stale responses cannot land during debounce.
     const scheduledSeq = ++requestSeq.current;
+    setLoadingMoreResults(false);
     if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    const preserveLoadedDepth = isRefreshOnly ? loadedCountRef.current : PAGE_SIZE;
+    if (!isRefreshOnly) loadedCountRef.current = PAGE_SIZE;
+
     debounceTimerRef.current = setTimeout(() => {
       debounceTimerRef.current = null;
       if (scheduledSeq !== requestSeq.current) return;
@@ -764,6 +915,7 @@ export function FullSearchScreen({
         limit,
         allowSingleChar,
         scheduledSeq,
+        preserveLoadedDepth,
       );
     }, SEARCH_DEBOUNCE_MS);
     return () => {
@@ -799,21 +951,40 @@ export function FullSearchScreen({
 
   const handleForceFullText = useCallback(() => {
     const trimmed = query.trim();
+    const shouldForce = trimmed.length > 0;
     if (debounceTimerRef.current) {
       clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
-    if (trimmed.length > 0 && forcedFullTextQuery !== trimmed) {
+    if (shouldForce && forcedFullTextQuery !== trimmed) {
       skipNextDebounceRef.current = true;
       setForcedFullTextQuery(trimmed);
     }
-    void executeQuery(query, scopes, archiveScope, filters, sort, sortDirection, limit, true);
+    loadedCountRef.current = PAGE_SIZE;
+    void executeQuery(
+      query,
+      scopes,
+      archiveScope,
+      filters,
+      sort,
+      sortDirection,
+      limit,
+      shouldForce,
+    );
   }, [query, forcedFullTextQuery, scopes, archiveScope, filters, sort, sortDirection, limit, executeQuery]);
 
   const handleLoadMoreResults = useCallback(async () => {
     const active = committedSearchRef.current;
     if (!result?.ok || !result.truncated || !active || loadingMoreResults) return;
-    const expectedSeq = requestSeq.current;
+    // Bind pagination strictly to the active committed generation; refuse if a newer draft search is pending.
+    const expectedGen = active.generation;
+    if (expectedGen !== requestSeq.current) return;
+
+    const isStillCurrent = () =>
+      expectedGen === requestSeq.current && committedSearchRef.current?.generation === expectedGen;
+    const prevCount = result.hits.length;
+    const prevStatus = result.indexStatus;
+
     setLoadingMoreResults(true);
     try {
       const next = await runSearchRpcRef.current({
@@ -824,31 +995,72 @@ export function FullSearchScreen({
         sort: active.sort,
         sortDirection: active.sortDirection,
         limit: PAGE_SIZE,
-        offset: result.hits.length,
+        offset: prevCount,
         maxSnippets: effectivePrefs.maxSnippetMatches,
         allowSingleCharFullText: active.allowSingleChar,
       });
-      if (expectedSeq !== requestSeq.current) return;
-      if (next.ok) {
-        setResult((prev) => {
-          if (!prev) return next;
-          const seen = new Set(prev.hits.map((h) => h.agentId));
-          const mergedHits = [...prev.hits, ...next.hits.filter((h) => !seen.has(h.agentId))];
-          return {
-            ...next,
-            hits: mergedHits,
-            truncated: mergedHits.length < next.totalHits && next.hits.length > 0,
-          };
-        });
+      if (!isStillCurrent() || !next.ok) return;
+
+      // Handle zero-hit drift (e.g. relative-time window expired all prior results) cleanly without stalling.
+      if (next.totalHits === 0) {
+        loadedCountRef.current = PAGE_SIZE;
+        setResult({ ...next, hits: [], truncated: false });
+        setIndexStatus(next.indexStatus);
+        return;
       }
+
+      const seen = new Set(result.hits.map((h) => h.agentId));
+      const added = next.hits.filter((h) => !seen.has(h.agentId));
+      const indexDrifted =
+        next.indexStatus.lastSyncedAt !== prevStatus.lastSyncedAt ||
+        next.indexStatus.totalChunks !== prevStatus.totalChunks ||
+        next.indexStatus.totalConversations !== prevStatus.totalConversations;
+
+      // If index updates shifted sort order so the offset page made zero progress (or overlapped under drift),
+      // re-fetch a consistent prefix up to prevCount + PAGE_SIZE so newly moved items appear and pagination never stalls.
+      if (added.length === 0 || (indexDrifted && added.length < next.hits.length)) {
+        const target = Math.max(1, Math.min(next.totalHits, prevCount + PAGE_SIZE));
+        const consistent = await fetchConsistentPrefix(
+          {
+            query: active.query,
+            scopes: active.scopes,
+            archiveScope: active.archiveScope,
+            filters: active.filters,
+            sort: active.sort,
+            sortDirection: active.sortDirection,
+            allowSingleCharFullText: active.allowSingleChar,
+          },
+          target,
+          isStillCurrent,
+        );
+        if (!consistent || !isStillCurrent() || !consistent.ok) return;
+        loadedCountRef.current = Math.max(PAGE_SIZE, consistent.hits.length);
+        setResult(consistent);
+        setIndexStatus(consistent.indexStatus);
+        return;
+      }
+
+      const mergedHits = [...result.hits, ...added];
+      loadedCountRef.current = Math.max(PAGE_SIZE, mergedHits.length);
+      setResult((prev) => {
+        if (!prev || !isStillCurrent()) return prev;
+        const prevSeen = new Set(prev.hits.map((h) => h.agentId));
+        const safeMerged = [...prev.hits, ...next.hits.filter((h) => !prevSeen.has(h.agentId))];
+        return {
+          ...next,
+          hits: safeMerged,
+          truncated: safeMerged.length < next.totalHits && added.length > 0,
+        };
+      });
+      setIndexStatus(next.indexStatus);
     } catch (error) {
-      if (expectedSeq === requestSeq.current) {
+      if (isStillCurrent()) {
         setRpcError(error instanceof Error ? error.message : String(error));
       }
     } finally {
-      if (expectedSeq === requestSeq.current) setLoadingMoreResults(false);
+      if (isStillCurrent()) setLoadingMoreResults(false);
     }
-  }, [result, loadingMoreResults, effectivePrefs.maxSnippetMatches]);
+  }, [result, loadingMoreResults, effectivePrefs.maxSnippetMatches, fetchConsistentPrefix]);
 
   const handleToggleScope = (target: SearchScope) => {
     setLimit(PAGE_SIZE);
@@ -893,7 +1105,7 @@ export function FullSearchScreen({
       if (!active || active.shortQueryDeferred || !active.query.trim()) {
         return { agentId, totalMatches: 0, snippets: [], hasMore: false };
       }
-      return loadMatchesRpc({
+      return loadMatchesRpcRef.current({
         agentId,
         query: active.query,
         scopes: active.scopes,
@@ -901,7 +1113,7 @@ export function FullSearchScreen({
         offset,
       });
     },
-    [loadMatchesRpc],
+    [],
   );
 
   const activeFilterCount =
@@ -931,6 +1143,14 @@ export function FullSearchScreen({
   }, [result?.hits, selectedAgentId]);
 
   const applySnapshot = (next: SearchViewSnapshot) => {
+    const nextAllowSingle =
+      next.forcedFullTextQuery !== null && next.forcedFullTextQuery === next.query.trim();
+    const matchesCommitted = Boolean(
+      next.lastResult && criteriaMatchesCommitted(next, nextAllowSingle, next.lastResultCriteria),
+    );
+    loadedCountRef.current = matchesCommitted
+      ? Math.max(PAGE_SIZE, next.loadedCount, next.lastResult?.hits.length ?? 0)
+      : PAGE_SIZE;
     setQuery(next.query);
     setScopes([...next.scopes]);
     setArchiveScope(next.archiveScope);
@@ -944,19 +1164,18 @@ export function FullSearchScreen({
     setSelectedAgentId(next.selectedAgentId);
     setLastOpenedAgentId(next.lastOpenedAgentId);
     setForcedFullTextQuery(next.forcedFullTextQuery);
-    setResult(next.lastResult);
+    setResult(matchesCommitted ? next.lastResult : null);
     setCommittedSearch(
-      next.lastResult
+      matchesCommitted && next.lastResult && next.lastResultCriteria
         ? {
-            query: next.query,
-            scopes: [...next.scopes],
-            archiveScope: next.archiveScope,
-            filters: { ...next.filters },
-            sort: next.sort,
-            sortDirection: next.sortDirection,
+            query: next.lastResultCriteria.query,
+            scopes: [...next.lastResultCriteria.scopes],
+            archiveScope: next.lastResultCriteria.archiveScope,
+            filters: { ...next.lastResultCriteria.filters },
+            sort: next.lastResultCriteria.sort,
+            sortDirection: next.lastResultCriteria.sortDirection,
             shortQueryDeferred: Boolean(next.lastResult.shortQueryDeferred),
-            allowSingleChar:
-              next.forcedFullTextQuery !== null && next.forcedFullTextQuery === next.query.trim(),
+            allowSingleChar: next.lastResultCriteria.allowSingleChar,
             generation: requestSeq.current,
           }
         : null,
@@ -2063,7 +2282,12 @@ export function FullSearchScreen({
               testID="full-search-load-more"
               accessibilityRole="button"
               accessibilityLabel="加载更多搜索结果"
-              disabled={loadingMoreResults}
+              disabled={
+                loadingMoreResults ||
+                searching ||
+                !committedSearch ||
+                committedSearch.generation !== requestSeq.current
+              }
               onPress={() => {
                 void handleLoadMoreResults();
               }}
@@ -2158,7 +2382,12 @@ export function FullSearchScreen({
                   testID="full-search-load-more"
                   accessibilityRole="button"
                   accessibilityLabel="加载更多搜索结果"
-                  disabled={loadingMoreResults}
+                  disabled={
+                    loadingMoreResults ||
+                    searching ||
+                    !committedSearch ||
+                    committedSearch.generation !== requestSeq.current
+                  }
                   onPress={() => {
                     void handleLoadMoreResults();
                   }}

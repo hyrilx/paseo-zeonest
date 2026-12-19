@@ -912,15 +912,45 @@ export function findTextMatches(text: string, matcher: TextMatcher, maxMatches =
   const needle = matcher.value.toLowerCase();
   if (!needle) return [];
   const haystack = text.toLowerCase();
+  if (haystack.length === text.length) {
+    let from = 0;
+    while (from <= haystack.length - needle.length) {
+      const idx = haystack.indexOf(needle, from);
+      if (idx === -1) break;
+      ranges.push({ start: idx, length: needle.length });
+      if (ranges.length >= maxMatches) break;
+      from = idx + Math.max(1, needle.length);
+    }
+    return ranges;
+  }
+
+  // Rare Unicode case-expansion (e.g. 'İ' U+0130 -> 'i\u0307'): map lowered UTF-16 indices back to original text coordinates.
+  const lowerToOrigStart: number[] = [];
+  const lowerToOrigEnd: number[] = [];
+  for (let origIdx = 0; origIdx < text.length; ) {
+    const cp = text.codePointAt(origIdx) ?? 0;
+    const origLen = cp > 0xffff ? 2 : 1;
+    const lowered = text.slice(origIdx, origIdx + origLen).toLowerCase();
+    for (let k = 0; k < lowered.length; k++) {
+      lowerToOrigStart.push(origIdx);
+      lowerToOrigEnd.push(origIdx + origLen);
+    }
+    origIdx += origLen;
+  }
+
   let from = 0;
   while (from <= haystack.length - needle.length) {
     const idx = haystack.indexOf(needle, from);
     if (idx === -1) break;
-    ranges.push({ start: idx, length: needle.length });
-    if (ranges.length >= maxMatches) break;
+    const origStart = lowerToOrigStart[idx] ?? 0;
+    const origEnd = lowerToOrigEnd[idx + needle.length - 1] ?? origStart;
+    if (origEnd > origStart) {
+      ranges.push({ start: origStart, length: origEnd - origStart });
+      if (ranges.length >= maxMatches) break;
+    }
     from = idx + Math.max(1, needle.length);
   }
-  return ranges;
+  return mergeRanges(ranges);
 }
 
 export function checkDateBounds(iso: string | null, bounds: DateBounds): boolean {
@@ -1084,7 +1114,22 @@ export function mergeHits(lists: readonly EvaluatedHit[][]): EvaluatedHit[] {
       const existing = byId.get(hit.id);
       if (existing) {
         existing.weight += hit.weight * 0.7;
-        existing.ranges = mergeRanges([...existing.ranges, ...hit.ranges]);
+        const prefix = `${existing.label}: `;
+        if (existing.text === hit.text) {
+          existing.ranges = mergeRanges([...existing.ranges, ...hit.ranges]);
+        } else if (existing.text === `${prefix}${hit.text}`) {
+          const shifted = hit.ranges.map((r) => ({ start: r.start + prefix.length, length: r.length }));
+          existing.ranges = mergeRanges([...existing.ranges, ...shifted]);
+        } else if (hit.text === `${prefix}${existing.text}`) {
+          const shiftedExisting = existing.ranges.map((r) => ({
+            start: r.start + prefix.length,
+            length: r.length,
+          }));
+          existing.text = hit.text;
+          existing.ranges = mergeRanges([...shiftedExisting, ...hit.ranges]);
+        } else {
+          existing.ranges = mergeRanges([...existing.ranges, ...hit.ranges]);
+        }
       } else {
         byId.set(hit.id, { ...hit, ranges: [...hit.ranges] });
       }
@@ -1290,35 +1335,59 @@ const ESCAPABLE_LITERAL_PUNCTUATION = new Set([
   "-",
 ]);
 
-function consumeRegexEscape(pattern: string, backslashIndex: number): { literal: string | null; nextIndex: number } {
+function isHexSegment(pattern: string, start: number, len: number): boolean {
+  if (start + len > pattern.length) return false;
+  for (let i = start; i < start + len; i++) {
+    const ch = pattern[i]!;
+    const ok = (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F");
+    if (!ok) return false;
+  }
+  return true;
+}
+
+function consumeRegexEscape(
+  pattern: string,
+  backslashIndex: number,
+): { literal: string | null; nextIndex: number; unsafe?: boolean } {
   const next = pattern[backslashIndex + 1];
-  if (next === undefined) return { literal: null, nextIndex: pattern.length };
+  if (next === undefined) return { literal: null, nextIndex: pattern.length, unsafe: true };
   if (ESCAPABLE_LITERAL_PUNCTUATION.has(next)) {
     return { literal: next, nextIndex: backslashIndex + 2 };
   }
+  // Digit escapes (\0-\9) can be legacy octal escapes (\141) or backreferences (\1) — conservatively disable prefilter.
+  if (next >= "0" && next <= "9") {
+    return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
+  }
   if (next === "x") {
-    return { literal: null, nextIndex: Math.min(pattern.length, backslashIndex + 4) };
+    if (!isHexSegment(pattern, backslashIndex + 2, 2)) {
+      return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
+    }
+    return { literal: null, nextIndex: backslashIndex + 4 };
   }
   if (next === "u") {
     if (pattern[backslashIndex + 2] === "{") {
       const close = pattern.indexOf("}", backslashIndex + 3);
-      return { literal: null, nextIndex: close === -1 ? pattern.length : close + 1 };
+      if (close === -1 || close === backslashIndex + 3 || !isHexSegment(pattern, backslashIndex + 3, close - (backslashIndex + 3))) {
+        return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
+      }
+      return { literal: null, nextIndex: close + 1 };
     }
-    return { literal: null, nextIndex: Math.min(pattern.length, backslashIndex + 6) };
-  }
-  if (next === "p" || next === "P") {
-    if (pattern[backslashIndex + 2] === "{") {
-      const close = pattern.indexOf("}", backslashIndex + 3);
-      return { literal: null, nextIndex: close === -1 ? pattern.length : close + 1 };
+    if (!isHexSegment(pattern, backslashIndex + 2, 4)) {
+      return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
     }
-    return { literal: null, nextIndex: backslashIndex + 2 };
+    return { literal: null, nextIndex: backslashIndex + 6 };
   }
-  if (next === "k" && pattern[backslashIndex + 2] === "<") {
-    const close = pattern.indexOf(">", backslashIndex + 3);
-    return { literal: null, nextIndex: close === -1 ? pattern.length : close + 1 };
+  // \p / \P / \k can act as identity escapes in non-Unicode regex mode (e.g. /\k<a|b>xyz/),
+  // hiding a live top-level alternation '|'. Conservatively disable trigram prefiltering.
+  if (next === "p" || next === "P" || next === "k") {
+    return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
   }
   if (next === "c") {
-    return { literal: null, nextIndex: Math.min(pattern.length, backslashIndex + 3) };
+    const ctrl = pattern[backslashIndex + 2];
+    if (!ctrl || !((ctrl >= "a" && ctrl <= "z") || (ctrl >= "A" && ctrl <= "Z"))) {
+      return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
+    }
+    return { literal: null, nextIndex: backslashIndex + 3 };
   }
   return { literal: null, nextIndex: backslashIndex + 2 };
 }
@@ -1333,14 +1402,16 @@ function consumeBraceBlock(pattern: string, openBraceIndex: number): { optional:
   return { optional, nextIndex };
 }
 
-function hasTopLevelAlternation(pattern: string): boolean {
+function hasTopLevelAlternationOrUnsafeEscape(pattern: string): boolean {
   let parenDepth = 0;
   let inCharClass = false;
   let i = 0;
   while (i < pattern.length) {
     const ch = pattern[i]!;
     if (ch === "\\") {
-      i = consumeRegexEscape(pattern, i).nextIndex;
+      const esc = consumeRegexEscape(pattern, i);
+      if (esc.unsafe) return true;
+      i = esc.nextIndex;
       continue;
     }
     if (inCharClass) {
@@ -1365,10 +1436,10 @@ function hasTopLevelAlternation(pattern: string): boolean {
 /**
  * Conservatively extracts the longest provably mandatory plain literal substring (>= 3 code points)
  * from a regex pattern so FTS5 trigram can narrow candidates without false negatives.
- * Returns null if the pattern has top-level alternation or no safe mandatory literal run.
+ * Returns null if the pattern has top-level alternation, ambiguous escapes, or no safe mandatory literal run.
  */
 export function extractSafeRegexLiteral(pattern: string): string | null {
-  if (!pattern || hasTopLevelAlternation(pattern)) return null;
+  if (!pattern || hasTopLevelAlternationOrUnsafeEscape(pattern)) return null;
 
   let best = "";
   let current = "";
