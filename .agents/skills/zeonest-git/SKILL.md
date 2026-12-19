@@ -12,7 +12,7 @@ description: 在 Zeonest 仓库进行任何源码、测试、文档、技能或�
 - 分支前缀：`feature/<主题>`（新功能）、`bugfix/<主题>`（修复）、`doc/<主题>`（文档与技能）、`chore/<主题>`（工具/依赖/维护）。主题使用简短英文 kebab-case，不直接在 `main` 开发或提交。
 - 同一任务续做沿用原任务分支和 worktree；已 squash 合并的任务若需后续修改，从最新 `main` 新建分支。
 - 每轮有仓库改动时创建恰好一个独立提交；不用 `commit --amend` 覆盖前一轮提交，也不在开发分支提前压缩历史。纯讨论或只读检查不创建空提交。开发分支多轮迭代期间允许在 `features/<id>/docs/_plan.md`（或 `docs/adr/_plan.md`）维护临时实施切片并随开发分支提交，但合入 `main` 前必须消化删除。
-- 提交标题使用 `<type>(<scope>): <说明>`（`feat`/`fix`/`docs`/`chore`），正文记录验证结果与阻塞。
+- 提交标题使用 `<type>(<scope>): <说明>`（`feat`/`fix`/`docs`/`chore`），正文记录验证结果、阻塞与 `Review` 裁决账本。
 - 仅在用户明确授权「合入主干」后才执行 squash 合并与推送 `main`（默认同时同步开发分支最终 tip）；删除**开发分支**仍需另行授权。
 
 ## 开始前检查与 worktree 隔离
@@ -38,9 +38,10 @@ git branch -vv
 ## 每轮开发、验证与提交
 
 1. 在任务 worktree 实施修改并运行 `npm run check`、`npm pack --dry-run --ignore-scripts` 及必要专项检查。
-2. 用 `git diff --check` 与未跟踪列表审查变更，只使用显式路径 `git add -- <本轮文件...>`（禁用 `git add .` / `-A` / `commit -a`），核对 staged diff 后提交本轮唯一提交。
-3. 需要端到端或视觉验收时，先创建本地提交，再加载并遵循 [独立预览宿主验收技能](../zeonest-preview/SKILL.md) 通过 `npm run preview` 互斥队列部署 `HEAD` SHA 复验（同轮修复后可更新**本轮**未推送提交并原地 `npm run preview -- deploy`，严禁改写前一轮提交；验收结束立即 `release`）。
-4. 提交后用 `git show --stat --oneline HEAD` 和 `git status --short --branch` 核实结果；交付回复写明分支名、worktree 路径、提交 SHA、验证与预览验收结果以及合并/推送状态。
+2. **提交前独立子 Agent 审查闭环**：确定性检查全绿后、`git commit` 与获取预览宿主租约前，L1/L2 与非 L0 排障任务必须加载并遵循 [独立子 Agent 审查技能](../zeonest-review/SKILL.md) 调用 `/skill:paseo-advisor` 完成审查、主 Agent 有据裁量、修复复测与 `archive_agent` 归档（L0 微改免审并标注 `Review: skipped (L0)`）。
+3. 用 `git diff --check` 与未跟踪列表审查变更，只使用显式路径 `git add -- <本轮文件...>`（禁用 `git add .` / `-A` / `commit -a`），核对 staged diff 后提交本轮唯一提交（正文附精简 `Review` 裁决账本）。
+4. 需要端到端或视觉验收时，先创建本地提交，再加载并遵循 [独立预览宿主验收技能](../zeonest-preview/SKILL.md) 通过 `npm run preview` 互斥队列部署 `HEAD` SHA 复验（同轮修复后可更新**本轮**未推送提交并原地 `npm run preview -- deploy`，严禁改写前一轮提交；若验收触发非 L0 逻辑/契约返工，须先 `release` 预览租约，完成增量复审并更新本轮提交后再重部署；验收结束立即 `release`）。
+5. 提交后用 `git show --stat --oneline HEAD` 和 `git status --short --branch` 核实结果；交付回复写明分支名、worktree 路径、提交 SHA、验证结果、`Review` 裁决账本、预览验收结果以及合并/推送状态。
 
 ## 合入 main：契约消化门禁与单节点 Squash
 
@@ -56,7 +57,7 @@ git branch -vv
    git checkout -b chore/integrate-<主题>-<短标识> <main基线SHA>
    git merge --squash <任务tipSHA>
    ```
-   按语义解决冲突（如有），审查暂存内容并确认验证覆盖（文件树与基线未变时复用已有验证记录，有冲突或基线变动时补充运行 `npm run check`），然后执行一次 `git commit` 生成单节点 squash 提交（提交正文按 `Why`、`Decisions & Docs`、`Verification` 交代动机、关联的 `spec.md`/`ADR-NNNN` 路径与验收结果），确认 `git rev-list --count <main基线SHA>..HEAD` 为 `1`。
+   按语义解决冲突（如有），审查暂存内容并确认验证覆盖（文件树与基线均未变时直接复用已有验证与各轮 `zeonest-review` 结论，不重复总审；若 `main` 基线前进或发生合并冲突则补充运行 `npm run check`，且仅当解决语义冲突实际改动了运行逻辑或契约时才按 [独立子 Agent 审查技能](../zeonest-review/SKILL.md) 对冲突增量补审 1 轮），然后执行一次 `git commit` 生成单节点 squash 提交（提交正文按 `Why`、`Decisions & Docs`、`Verification` 交代动机、关联的 `spec.md`/`ADR-NNNN` 路径、验收与 `Review` 汇总结论），确认 `git rev-list --count <main基线SHA>..HEAD` 为 `1`。
 4. 确认主工作区处于 `main` 且工作区与索引完全干净，在其上执行快进合并：
    ```bash
    git -C "$main_worktree" merge --ff-only <squash提交SHA>

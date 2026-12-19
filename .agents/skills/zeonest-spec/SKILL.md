@@ -44,13 +44,16 @@ description: 在 Zeonest 仓库对齐需求、执行设计树拷问、设计深�
    - **界面与交互边界**（含 UI 时）：宽屏/compact 响应式策略、Popover 自管内边距与 `<ScrollView>`、加载/空态/冲突/错误反馈。
 4. 前沿清空且用户确认达成共识后，方可进入落盘与编码。
 
-### 3. 契约落盘与开发期临时计划
+### 3. 契约落盘、方案前审与开发期临时计划
 
-1. **新建或更新 `features/<id>/docs/spec.md`**（新功能可先用 `npm run feature:new` 生成骨架再填入敲定契约）。
-2. **多轮/跨会话任务可选建临时 `_plan.md`**：
+1. **新建或更新 `features/<id>/docs/spec.md`**（新功能可先用 `npm run feature:new` 生成骨架再填入敲定契约；跨切面决策新增或替代 `docs/adr/NNNN-<slug>.md`）。
+2. **重型方案写码前独立审查**：
+   - 对于 **L2 变更**（外壳 `shell/`、`kit/client/`、`tools/` 工具链与核心脚手架、SDK 升级、新增/替代 ADR）及**高复杂度 L1 任务**（跨进程/IPC/子进程桥接、复杂并发状态机、安全与凭据边界、全新重型工作台，或 `zeonest-diagnose` 分支 B 选定的深化重构），在契约/ADR 草案落盘后、大规模写业务代码前，加载并遵循 [独立子 Agent 审查技能](../zeonest-review/SKILL.md) 通过 `/skill:paseo-advisor` 执行 **1 轮方案前审**（常规 L1 由主 Agent 按复杂度自主裁量可省）；
+   - 主 Agent 自主裁决并修正契约盲区，仅在审查暴露了与用户已拍板需求冲突的真实产品/范围矛盾时才再次向用户确认。
+3. **多轮/跨会话任务可选建临时 `_plan.md`**：
    - 若任务需拆分为多个垂直切片跨多轮提交或跨会话推进，可在任务 worktree 内创建 `features/<id>/docs/_plan.md`（壳层任务用 `docs/adr/_plan.md`）记录切片清单、待测接缝与已排除路径，允许随开发分支逐轮提交；
    - **合入 `main` 前必须将最终有效契约与取舍消化入 `spec.md` 或 `docs/adr/` 并删除 `_plan.md`**（`npm run docs:check` 会在 `main` 与 `chore/integrate-*` 分支上阻断任何 `_*.md` 临时文件）。
-3. **历史过程稿归档**：`npm run docs:check` 强制要求所有子功能维护 `docs/spec.md`，并将 `features/<id>/docs/` 下所有非 `archive/`、非 `_*.md` 文档纳入活跃契约链接强校验；过期的早期原型或按轮次记账的旧过程稿须移入 `features/<id>/docs/archive/`，并在文件前 20 行内标注 `Status: Historical`（主干与集成分支同时阻断仍处于 `status: draft` 的未定稿 `spec.md`）。
+4. **历史过程稿归档**：`npm run docs:check` 强制要求所有子功能维护 `docs/spec.md`，并将 `features/<id>/docs/` 下所有非 `archive/`、非 `_*.md` 文档纳入活跃契约链接强校验；过期的早期原型或按轮次记账的旧过程稿须移入 `features/<id>/docs/archive/`，并在文件前 20 行内标注 `Status: Historical`（主干与集成分支同时阻断仍处于 `status: draft` 的未定稿 `spec.md`）。
 
 ## 参考规范
 

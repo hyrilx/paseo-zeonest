@@ -7,7 +7,7 @@
 1. 先读 [README](README.md)、[架构](docs/architecture.md) 和 [架构决策索引](docs/adr/README.md)；修改具体子功能前必读其 `features/<id>/docs/spec.md`。
 2. 新增或修改子功能时读 [子功能规范](docs/features.md) 和 `.agents/skills/zeonest-feature/SKILL.md`。
 3. 修改壳、`kit/client` 或构建/校验工具时读 `.agents/skills/zeonest-shell/SKILL.md`。
-4. **上游契约与疑难排障门禁**：所有子功能均须维护 `features/<id>/docs/spec.md`（编码前先读、契约变更先更，由 `npm run docs:check` 强制校验）。新增/重构子功能、变更配置/状态/RPC 契约（L1）或修改壳/工具链/升级 SDK（L2）时，编码前必须加载 `.agents/skills/zeonest-spec/SKILL.md` 完成设计树拷问并落盘/更新 `features/<id>/docs/spec.md` 或 `docs/adr/`；L0 微改免拷问但须先核对既有不变量。排查棘手 Bug、竞态、性能退化或做存量模块深化体检时加载 `.agents/skills/zeonest-diagnose/SKILL.md`。
+4. **上游契约与疑难排障门禁**：所有子功能均须维护 `features/<id>/docs/spec.md`（编码前先读、契约变更先更，由 `npm run docs:check` 强制校验）。新增/重构子功能、变更配置/状态/RPC 契约（L1）或修改壳/工具链/升级 SDK（L2）时，编码前必须加载 `.agents/skills/zeonest-spec/SKILL.md` 完成设计树拷问并落盘/更新 `features/<id>/docs/spec.md` 或 `docs/adr/`（其中 L2 与高复杂度 L1 在大规模写码前须按 `.agents/skills/zeonest-review/SKILL.md` 跑 1 轮方案前审）；L0 微改免拷问但须先核对既有不变量。排查棘手 Bug、竞态、性能退化或做存量模块深化体检时加载 `.agents/skills/zeonest-diagnose/SKILL.md`。
 5. Paseo API 以本仓库锁定的 `@getpaseo/plugin@0.20.0` 类型和对应宿主版本为准。在线文档可能比已发布 SDK 更新；使用新 API 必须同步更新依赖、manifest 最低版本和验证记录。
 6. **代码探索与依赖分析**：从阅读文档转入探索源码、定位符号/调用链、排查引用或评估改动影响面之前，若当前上下文提供 CodeGraph 相关技能或工具，**应先使用它们而不是直接大范围 `grep` 或逐文件通读**；若当前工作目录尚无本地索引（如非 Paseo 创建的 worktree 或初始化未完成），应主动自行初始化（保持受版本控制的 `.codegraph/.gitignore` 不变，不提交本地索引数据）。仅在当前上下文无相关设施、工具不可用，或已定位到待编辑文件需要核对完整实现时，再直接读取源码文件。
 
@@ -32,5 +32,6 @@
 - 源码/Git 安装依赖 manifest 的显式准备命令，不只依赖 npm 生命周期脚本；预构建包的准备入口必须只使用随包携带的文件，不安装开发依赖或调用缺失工具。
 - 不提交演示功能、真实凭据或个人运行数据。新增子功能默认关闭。
 - 运行 `npm run check`（分端类型/README 同步/ADR 与 `spec.md` 契约及文档链接校验/全量单测/打包集成测试/双端构建与边界）和 `npm pack --dry-run --ignore-scripts`；开发期临时计划 `_plan.md` 在合入 `main` 前必须消化进 `spec.md` 或 `docs/adr/` 并删除。若当前环境具备 LSP 工具须主动检查变更源码，否则以 `npm run typecheck` 为准并在交付说明中注明环境无独立 LSP 工具。
+- **独立子 Agent 审查闭环**：L1、L2 及非 L0 疑难修复在 `npm run check` 全绿后、`git commit` 与获取 `npm run preview` 预览锁前，必须加载 `.agents/skills/zeonest-review/SKILL.md` 自主调用宿主 `paseo-advisor`（`/skill:paseo-advisor`）执行只读独立审查与修复循环（L0 微改免审）。主 Agent 保留最终裁量权（可采纳修复、凭源码/契约依据驳回或延后存量无关项），以「无未决有效 `P0`/`P1`」同会话增量复审收敛（常规 ≤2 轮、硬上限 3 轮，不为 `P2` 或虚构/过度防御牛角尖问题纠缠，结束必 `archive_agent`），并在提交正文与交付说明输出精简 `Review` 裁决账本。
 - UI 与端到端验收已获长期授权在独立预览宿主（`~/.paseo-zeonest-preview`、`127.0.0.1:6799`、`srv_ac1vmF5PAK5F`）执行：必须加载 `.agents/skills/zeonest-preview/SKILL.md` 并统一通过 `npm run preview` 互斥队列（`acquire --deploy` → 验收 → `release`，遇退出码 `75` 原位重跑续排，禁止裸跑 `paseo plugin update`）完成宽屏、compact、明暗主题、出错状态及功能端到端验证（详见 [开发与验证](docs/development.md#真实-paseo-验收)）；预览宿主不可用、未执行或受阻须明确说明。
 - 日常宿主（`~/.paseo`）未获额外授权，不安装、更新、启用或重载插件；不修改任何 daemon 的 `pluginsEnabled`，不启动或重启 daemon 来加载源码。
