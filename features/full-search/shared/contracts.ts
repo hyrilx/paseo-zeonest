@@ -80,6 +80,9 @@ export const conversationSearchHitSchema = z.object({
   totalMatches: z.number().int().min(0),
   matchedScopes: z.array(searchScopeSchema),
   matchedFields: z.array(matchFieldSchema),
+  titleRanges: z.array(matchRangeSchema).default([]),
+  branchRanges: z.array(matchRangeSchema).default([]),
+  workspaceRanges: z.array(matchRangeSchema).default([]),
   snippets: z.array(searchSnippetSchema),
   hasMoreSnippets: z.boolean(),
   contentIndexed: z.boolean(),
@@ -146,7 +149,8 @@ export const searchConversationsInputSchema = z.object({
   sortDirection: sortDirectionSchema.default("desc"),
   limit: z.number().int().min(1).max(200).default(50),
   offset: z.number().int().min(0).default(0),
-  maxSnippets: z.number().int().min(1).max(20).default(5),
+  maxSnippets: z.number().int().min(1).max(20).default(2),
+  allowSingleCharFullText: z.boolean().optional(),
 });
 export type SearchConversationsInput = z.infer<typeof searchConversationsInputSchema>;
 
@@ -155,6 +159,8 @@ export const searchConversationsOutputSchema = z.object({
   parseError: queryParseErrorSchema.nullable(),
   elapsedMs: z.number().min(0),
   searchMode: z.enum(["metadata-fast", "full-text"]),
+  shortQueryDeferred: z.boolean().default(false),
+  cached: z.boolean().default(false),
   totalHits: z.number().int().min(0),
   totalConversations: z.number().int().min(0),
   truncated: z.boolean(),

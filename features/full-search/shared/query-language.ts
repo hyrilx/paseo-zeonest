@@ -56,6 +56,7 @@ export interface ParsedSearchQuery {
   inScopes: SearchScope[];
   referencesContent: boolean;
   referencesBackground: boolean;
+  hasDateFilter: boolean;
   highlightMatchers: TextMatcher[];
 }
 
@@ -232,7 +233,12 @@ function tryReadRegex(input: string, start: number): { matcher: TextMatcher; nex
     }
     index++;
   }
-  const closeIdx = foundClose !== -1 ? foundClose : inClass ? fallbackClose : -1;
+  let closeIdx = -1;
+  if (foundClose !== -1) {
+    closeIdx = foundClose;
+  } else if (inClass) {
+    closeIdx = fallbackClose;
+  }
   if (closeIdx === -1) return null;
   const rawPattern = input.slice(start + 1, closeIdx);
   let flagEnd = closeIdx + 1;
@@ -483,12 +489,12 @@ export function parseDateExpression(raw: string, now = Date.now()): DateBounds |
     let max: number | null = null;
     if (leftRaw && leftRaw !== "*") {
       const rel = parseRelativeDurationMs(leftRaw);
-      min = rel !== null ? now - rel : parseAbsolutePoint(leftRaw, "start");
+      min = rel === null ? parseAbsolutePoint(leftRaw, "start") : now - rel;
       if (min === null) return null;
     }
     if (rightRaw && rightRaw !== "*") {
       const rel = parseRelativeDurationMs(rightRaw);
-      max = rel !== null ? now - rel : parseAbsolutePoint(rightRaw, "end");
+      max = rel === null ? parseAbsolutePoint(rightRaw, "end") : now - rel;
       if (max === null) return null;
     }
     if (min !== null && max !== null && min > max) return null;
@@ -620,6 +626,7 @@ export function parseSearchQuery(raw: string, now = Date.now()): ParseSearchQuer
       inScopes: [],
       referencesContent: false,
       referencesBackground: false,
+      hasDateFilter: false,
       highlightMatchers: [],
     };
   }
@@ -635,6 +642,7 @@ export function parseSearchQuery(raw: string, now = Date.now()): ParseSearchQuer
       inScopes: [],
       referencesContent: false,
       referencesBackground: false,
+      hasDateFilter: false,
       highlightMatchers: [],
     };
   }
@@ -778,6 +786,7 @@ export function parseSearchQuery(raw: string, now = Date.now()): ParseSearchQuer
   const inScopeSet = new Set<SearchScope>();
   let referencesContent = false;
   let referencesBackground = false;
+  let hasDateFilter = false;
   const highlightMatchers: TextMatcher[] = [];
 
   function inspect(node: QueryNode, negated: boolean) {
@@ -804,6 +813,7 @@ export function parseSearchQuery(raw: string, now = Date.now()): ParseSearchQuer
         if (node.flag === "background") referencesBackground = true;
         return;
       case "date":
+        hasDateFilter = true;
         return;
     }
   }
@@ -817,6 +827,7 @@ export function parseSearchQuery(raw: string, now = Date.now()): ParseSearchQuer
     inScopes: ALL_SEARCH_SCOPES.filter((s) => inScopeSet.has(s)),
     referencesContent,
     referencesBackground,
+    hasDateFilter,
     highlightMatchers,
   };
 }
@@ -884,8 +895,8 @@ export function findTextMatches(text: string, matcher: TextMatcher, maxMatches =
     } catch {
       return [];
     }
-    let match: RegExpExecArray | null;
-    while ((match = regex.exec(text)) !== null) {
+    let match = regex.exec(text);
+    while (match !== null) {
       const length = match[0]?.length ?? 0;
       if (length > 0) {
         ranges.push({ start: match.index, length });
@@ -893,6 +904,7 @@ export function findTextMatches(text: string, matcher: TextMatcher, maxMatches =
       } else {
         regex.lastIndex++;
       }
+      match = regex.exec(text);
     }
     return ranges;
   }
@@ -900,18 +912,48 @@ export function findTextMatches(text: string, matcher: TextMatcher, maxMatches =
   const needle = matcher.value.toLowerCase();
   if (!needle) return [];
   const haystack = text.toLowerCase();
+  if (haystack.length === text.length) {
+    let from = 0;
+    while (from <= haystack.length - needle.length) {
+      const idx = haystack.indexOf(needle, from);
+      if (idx === -1) break;
+      ranges.push({ start: idx, length: needle.length });
+      if (ranges.length >= maxMatches) break;
+      from = idx + Math.max(1, needle.length);
+    }
+    return ranges;
+  }
+
+  // Rare Unicode case-expansion (e.g. 'İ' U+0130 -> 'i\u0307'): map lowered UTF-16 indices back to original text coordinates.
+  const lowerToOrigStart: number[] = [];
+  const lowerToOrigEnd: number[] = [];
+  for (let origIdx = 0; origIdx < text.length; ) {
+    const cp = text.codePointAt(origIdx) ?? 0;
+    const origLen = cp > 0xffff ? 2 : 1;
+    const lowered = text.slice(origIdx, origIdx + origLen).toLowerCase();
+    for (let k = 0; k < lowered.length; k++) {
+      lowerToOrigStart.push(origIdx);
+      lowerToOrigEnd.push(origIdx + origLen);
+    }
+    origIdx += origLen;
+  }
+
   let from = 0;
   while (from <= haystack.length - needle.length) {
     const idx = haystack.indexOf(needle, from);
     if (idx === -1) break;
-    ranges.push({ start: idx, length: needle.length });
-    if (ranges.length >= maxMatches) break;
+    const origStart = lowerToOrigStart[idx] ?? 0;
+    const origEnd = lowerToOrigEnd[idx + needle.length - 1] ?? origStart;
+    if (origEnd > origStart) {
+      ranges.push({ start: origStart, length: origEnd - origStart });
+      if (ranges.length >= maxMatches) break;
+    }
     from = idx + Math.max(1, needle.length);
   }
-  return ranges;
+  return mergeRanges(ranges);
 }
 
-function checkDateBounds(iso: string | null, bounds: DateBounds): boolean {
+export function checkDateBounds(iso: string | null, bounds: DateBounds): boolean {
   if (!iso) return false;
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return false;
@@ -937,7 +979,7 @@ const META_FIELD_WEIGHTS: Record<Exclude<TextFieldKey, ContentKind>, number> = {
   label: 6,
 };
 
-const CONTENT_KIND_WEIGHTS: Record<ContentKind, number> = {
+export const CONTENT_KIND_WEIGHTS: Record<ContentKind, number> = {
   user: 7,
   assistant: 5,
   thinking: 3.5,
@@ -984,7 +1026,7 @@ function getMetaFieldText(doc: SearchableConversation, field: Exclude<TextFieldK
   }
 }
 
-function matchMetaField(
+export function matchMetaField(
   doc: SearchableConversation,
   field: Exclude<TextFieldKey, ContentKind>,
   matcher: TextMatcher,
@@ -1009,7 +1051,7 @@ function matchMetaField(
   ];
 }
 
-function matchMetaTimes(doc: SearchableConversation, matcher: TextMatcher): EvaluatedHit[] {
+export function matchMetaTimes(doc: SearchableConversation, matcher: TextMatcher): EvaluatedHit[] {
   const timeText = `创建 ${doc.createdAt} · 活跃 ${doc.lastActivityAt}`;
   const ranges = findTextMatches(timeText, matcher, 4);
   if (!ranges.length) return [];
@@ -1052,7 +1094,7 @@ function matchContentKind(doc: SearchableConversation, kind: ContentKind, matche
   return hits;
 }
 
-const ALL_META_FIELDS: readonly Exclude<TextFieldKey, ContentKind>[] = [
+export const ALL_META_FIELDS: readonly Exclude<TextFieldKey, ContentKind>[] = [
   "title",
   "workspace",
   "project",
@@ -1065,16 +1107,31 @@ const ALL_META_FIELDS: readonly Exclude<TextFieldKey, ContentKind>[] = [
   "label",
 ];
 
-function mergeHits(lists: readonly EvaluatedHit[][]): EvaluatedHit[] {
+export function mergeHits(lists: readonly EvaluatedHit[][]): EvaluatedHit[] {
   const byId = new Map<string, EvaluatedHit>();
   for (const list of lists) {
     for (const hit of list) {
       const existing = byId.get(hit.id);
-      if (!existing) {
-        byId.set(hit.id, { ...hit, ranges: [...hit.ranges] });
-      } else {
+      if (existing) {
         existing.weight += hit.weight * 0.7;
-        existing.ranges = mergeRanges([...existing.ranges, ...hit.ranges]);
+        const prefix = `${existing.label}: `;
+        if (existing.text === hit.text) {
+          existing.ranges = mergeRanges([...existing.ranges, ...hit.ranges]);
+        } else if (existing.text === `${prefix}${hit.text}`) {
+          const shifted = hit.ranges.map((r) => ({ start: r.start + prefix.length, length: r.length }));
+          existing.ranges = mergeRanges([...existing.ranges, ...shifted]);
+        } else if (hit.text === `${prefix}${existing.text}`) {
+          const shiftedExisting = existing.ranges.map((r) => ({
+            start: r.start + prefix.length,
+            length: r.length,
+          }));
+          existing.text = hit.text;
+          existing.ranges = mergeRanges([...shiftedExisting, ...hit.ranges]);
+        } else {
+          existing.ranges = mergeRanges([...existing.ranges, ...hit.ranges]);
+        }
+      } else {
+        byId.set(hit.id, { ...hit, ranges: [...hit.ranges] });
       }
     }
   }
@@ -1244,4 +1301,245 @@ export function extractFtsPrefilterClauses(
 
   collect(ast);
   return clauses;
+}
+
+/**
+ * Returns true only when the parsed query is a bare single-character free literal
+ * (typical mid-typing input such as "s" or "搜") with no explicit content/field qualifiers.
+ */
+export function isBareSingleCharQuery(parsed: ParsedSearchQuery): boolean {
+  if (!parsed.ast) return false;
+  if (parsed.referencesContent || parsed.inScopes.length > 0) return false;
+  if (parsed.ast.type !== "free") return false;
+  if (parsed.ast.matcher.kind !== "literal") return false;
+  return [...parsed.ast.matcher.value].length === 1;
+}
+
+const REGEX_META_CHARS = new Set([".", "^", "$", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|", "\\"]);
+const ESCAPABLE_LITERAL_PUNCTUATION = new Set([
+  ".",
+  "^",
+  "$",
+  "*",
+  "+",
+  "?",
+  "(",
+  ")",
+  "[",
+  "]",
+  "{",
+  "}",
+  "|",
+  "\\",
+  "/",
+  "-",
+]);
+
+function isHexSegment(pattern: string, start: number, len: number): boolean {
+  if (start + len > pattern.length) return false;
+  for (let i = start; i < start + len; i++) {
+    const ch = pattern[i]!;
+    const ok = (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F");
+    if (!ok) return false;
+  }
+  return true;
+}
+
+function consumeRegexEscape(
+  pattern: string,
+  backslashIndex: number,
+): { literal: string | null; nextIndex: number; unsafe?: boolean } {
+  const next = pattern[backslashIndex + 1];
+  if (next === undefined) return { literal: null, nextIndex: pattern.length, unsafe: true };
+  if (ESCAPABLE_LITERAL_PUNCTUATION.has(next)) {
+    return { literal: next, nextIndex: backslashIndex + 2 };
+  }
+  // Digit escapes (\0-\9) can be legacy octal escapes (\141) or backreferences (\1) — conservatively disable prefilter.
+  if (next >= "0" && next <= "9") {
+    return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
+  }
+  if (next === "x") {
+    if (!isHexSegment(pattern, backslashIndex + 2, 2)) {
+      return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
+    }
+    return { literal: null, nextIndex: backslashIndex + 4 };
+  }
+  if (next === "u") {
+    if (pattern[backslashIndex + 2] === "{") {
+      const close = pattern.indexOf("}", backslashIndex + 3);
+      if (close === -1 || close === backslashIndex + 3 || !isHexSegment(pattern, backslashIndex + 3, close - (backslashIndex + 3))) {
+        return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
+      }
+      return { literal: null, nextIndex: close + 1 };
+    }
+    if (!isHexSegment(pattern, backslashIndex + 2, 4)) {
+      return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
+    }
+    return { literal: null, nextIndex: backslashIndex + 6 };
+  }
+  // \p / \P / \k can act as identity escapes in non-Unicode regex mode (e.g. /\k<a|b>xyz/),
+  // hiding a live top-level alternation '|'. Conservatively disable trigram prefiltering.
+  if (next === "p" || next === "P" || next === "k") {
+    return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
+  }
+  if (next === "c") {
+    const ctrl = pattern[backslashIndex + 2];
+    if (!ctrl || !((ctrl >= "a" && ctrl <= "z") || (ctrl >= "A" && ctrl <= "Z"))) {
+      return { literal: null, nextIndex: backslashIndex + 2, unsafe: true };
+    }
+    return { literal: null, nextIndex: backslashIndex + 3 };
+  }
+  return { literal: null, nextIndex: backslashIndex + 2 };
+}
+
+function consumeBraceBlock(pattern: string, openBraceIndex: number): { optional: boolean; nextIndex: number } {
+  const close = pattern.indexOf("}", openBraceIndex + 1);
+  if (close === -1) return { optional: true, nextIndex: pattern.length };
+  const inner = pattern.slice(openBraceIndex + 1, close);
+  const optional = inner.startsWith("0");
+  let nextIndex = close + 1;
+  if (pattern[nextIndex] === "?") nextIndex++;
+  return { optional, nextIndex };
+}
+
+function hasTopLevelAlternationOrUnsafeEscape(pattern: string): boolean {
+  let parenDepth = 0;
+  let inCharClass = false;
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    if (ch === "\\") {
+      const esc = consumeRegexEscape(pattern, i);
+      if (esc.unsafe) return true;
+      i = esc.nextIndex;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === "]") inCharClass = false;
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      inCharClass = true;
+    } else if (ch === "(") {
+      parenDepth++;
+    } else if (ch === ")" && parenDepth > 0) {
+      parenDepth--;
+    } else if (ch === "|" && parenDepth === 0) {
+      return true;
+    }
+    i++;
+  }
+  return false;
+}
+
+/**
+ * Conservatively extracts the longest provably mandatory plain literal substring (>= 3 code points)
+ * from a regex pattern so FTS5 trigram can narrow candidates without false negatives.
+ * Returns null if the pattern has top-level alternation, ambiguous escapes, or no safe mandatory literal run.
+ */
+export function extractSafeRegexLiteral(pattern: string): string | null {
+  if (!pattern || hasTopLevelAlternationOrUnsafeEscape(pattern)) return null;
+
+  let best = "";
+  let current = "";
+  let parenDepth = 0;
+  let inCharClass = false;
+
+  const flush = () => {
+    if ([...current].length > [...best].length) best = current;
+    current = "";
+  };
+
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    if (inCharClass) {
+      if (ch === "\\") {
+        i = consumeRegexEscape(pattern, i).nextIndex;
+      } else {
+        if (ch === "]") inCharClass = false;
+        i++;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      flush();
+      inCharClass = true;
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      flush();
+      parenDepth++;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      flush();
+      if (parenDepth > 0) parenDepth--;
+      i++;
+      continue;
+    }
+    if (parenDepth > 0) {
+      if (ch === "\\") i = consumeRegexEscape(pattern, i).nextIndex;
+      else i++;
+      continue;
+    }
+    if (ch === "{") {
+      flush();
+      i = consumeBraceBlock(pattern, i).nextIndex;
+      continue;
+    }
+
+    let literalToken: string | null = null;
+    let nextIdx = i + 1;
+    if (ch === "\\") {
+      const esc = consumeRegexEscape(pattern, i);
+      literalToken = esc.literal;
+      nextIdx = esc.nextIndex;
+      if (literalToken === null) {
+        flush();
+        i = nextIdx;
+        continue;
+      }
+    } else if (REGEX_META_CHARS.has(ch)) {
+      flush();
+      i++;
+      continue;
+    } else {
+      const cp = pattern.codePointAt(i) ?? 0;
+      const charLen = cp > 0xffff ? 2 : 1;
+      literalToken = pattern.slice(i, i + charLen);
+      nextIdx = i + charLen;
+    }
+
+    const follower = pattern[nextIdx];
+    if (follower === "?" || follower === "*") {
+      flush();
+      i = nextIdx + 1;
+      if (pattern[i] === "?") i++;
+      continue;
+    }
+    if (follower === "{") {
+      const brace = consumeBraceBlock(pattern, nextIdx);
+      if (brace.optional) {
+        flush();
+        i = brace.nextIndex;
+        continue;
+      }
+      // Quantifier requires >= 1 occurrence, so literalToken itself is mandatory,
+      // but anything after it is not contiguous unless it was {1}.
+      current += literalToken;
+      flush();
+      i = brace.nextIndex;
+      continue;
+    }
+
+    current += literalToken;
+    i = nextIdx;
+  }
+  flush();
+
+  return [...best].length >= 3 ? best : null;
 }

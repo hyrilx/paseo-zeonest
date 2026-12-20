@@ -87,6 +87,7 @@ const compiled = await build({
                 import React from "react";
                 const comp = (name) => (props) => React.createElement(name, props, props.children);
                 export const Icon = comp("Icon");
+                export const ProviderIcon = comp("ProviderIcon");
                 export const ScrollView = comp("ScrollView");
                 export const TextInput = comp("TextInput");
                 export const SidebarRow = comp("SidebarRow");
@@ -231,6 +232,9 @@ function makeHit(overrides: Partial<ConversationSearchHit> = {}): ConversationSe
     totalMatches: 4,
     matchedScopes: ["meta", "tool"],
     matchedFields: ["title", "tool"],
+    titleRanges: [{ start: 0, length: 4 }],
+    branchRanges: [],
+    workspaceRanges: [],
     snippets: [
       {
         id: "chunk:1:tool",
@@ -249,12 +253,17 @@ function makeHit(overrides: Partial<ConversationSearchHit> = {}): ConversationSe
   };
 }
 
-function makeSearchOutput(hits: ConversationSearchHit[] = [makeHit()]): SearchConversationsOutput {
+function makeSearchOutput(
+  hits: ConversationSearchHit[] = [makeHit()],
+  overrides: Partial<SearchConversationsOutput> = {},
+): SearchConversationsOutput {
   return {
     ok: true,
     parseError: null,
     elapsedMs: 3,
     searchMode: "full-text",
+    shortQueryDeferred: false,
+    cached: false,
     totalHits: hits.length,
     totalConversations: 2,
     truncated: false,
@@ -268,6 +277,7 @@ function makeSearchOutput(hits: ConversationSearchHit[] = [makeHit()]): SearchCo
       archivedCounts: { all: 2, active: 1, archived: 1 },
     },
     indexStatus: baseIndexStatus,
+    ...overrides,
   };
 }
 
@@ -284,18 +294,54 @@ function setupHost(overrides: Partial<HostMock> = {}) {
         const typed = input as SearchConversationsInput;
         searchCalls.push(typed);
         if (typed.query === "bad(") {
-          return {
-            ...makeSearchOutput([]),
+          return makeSearchOutput([], {
             ok: false,
             parseError: { message: '存在未闭合的左括号 "("。', start: 3, end: 4 },
-          };
+          });
         }
-        return makeSearchOutput();
+        const wantsContent = typed.scopes.some((s) => s !== "meta");
+        if (typed.query === "搜" && wantsContent && typed.allowSingleCharFullText === false) {
+          return makeSearchOutput([makeHit()], {
+            searchMode: "metadata-fast",
+            shortQueryDeferred: true,
+          });
+        }
+        return makeSearchOutput([
+          makeHit(),
+          makeHit({
+            agentId: "ag-2",
+            shortId: "ag-2",
+            title: "另一场归档优化会话",
+            archived: true,
+            status: "closed",
+            totalMatches: 2,
+          }),
+        ]);
       },
       [getConversationMatchesRpc.name]: async (input) => {
-        matchCalls.push(input);
+        const typed = input as { agentId: string; offset: number; limit: number };
+        matchCalls.push(typed);
+        if (typed.agentId === "ag-2") {
+          return {
+            agentId: "ag-2",
+            totalMatches: 2,
+            snippets: [
+              {
+                id: "chunk:1:user:ag2",
+                seq: 1,
+                scope: "user",
+                field: "user",
+                label: "用户输入",
+                text: "属于 ag-2 的专属命中片段",
+                timestamp: null,
+                ranges: [{ start: 0, length: 4 }],
+              },
+            ],
+            hasMore: false,
+          };
+        }
         return {
-          agentId: "ag-1",
+          agentId: typed.agentId,
           totalMatches: 4,
           snippets: [
             makeHit().snippets[0]!,
@@ -448,7 +494,7 @@ test("contribute registers screen, sidebar item, action, keybinding, commands an
   ]);
 });
 
-test("FullSearchScreen searches, switches scopes, expands snippets, handles syntax error, and navigates to agent/workspace", async (t) => {
+test("FullSearchScreen wide master-detail, client-side grouping, single-char force full-text, compact expand and navigation", async (t) => {
   const { searchCalls, matchCalls } = setupHost();
   const openedAgents: unknown[] = [];
   const openedWorkspaces: unknown[] = [];
@@ -468,9 +514,24 @@ test("FullSearchScreen searches, switches scopes, expands snippets, handles synt
   const root = await mount(t, React.createElement(FullSearchScreen, screenProps));
   // Wait for initial debounced search
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 230));
+    await new Promise((r) => setTimeout(r, 220));
   });
   assert.ok(searchCalls.length >= 1);
+
+  // Wide layout renders master-detail split view with inspector
+  assert.ok(root.root.findByProps({ testID: "full-search-split-layout" }));
+  assert.ok(root.root.findByProps({ testID: "full-search-inspector" }));
+
+  // Switching pure client-side groupBy MUST NOT trigger a server search RPC!
+  const callsBeforeGroup = searchCalls.length;
+  const groupWsBtn = root.root.findByProps({ testID: "full-search-group-workspace" });
+  await act(async () => {
+    groupWsBtn.props.onPress();
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+  assert.equal(searchCalls.length, callsBeforeGroup);
 
   // Switch to metadata-fast preset
   const metaBtn = root.root.findByProps({ testID: "full-search-scope-meta-fast" });
@@ -478,54 +539,95 @@ test("FullSearchScreen searches, switches scopes, expands snippets, handles synt
     metaBtn.props.onPress();
   });
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 230));
+    await new Promise((r) => setTimeout(r, 220));
   });
   assert.deepEqual(searchCalls.at(-1)?.scopes, ["meta"]);
 
-  // Click result card -> navigates via navigation.openAgent({ agentId, serverId })
-  const card = root.root.findByProps({ testID: "full-search-result-ag-1" });
+  // Select second row on left pane -> updates inspector selection; quick-open arrow opens directly
+  const row2 = root.root.findByProps({ testID: "full-search-result-ag-2" });
   await act(async () => {
-    card.props.onPress();
+    row2.props.onPress();
+  });
+  const openRow1 = root.root.findByProps({ testID: "full-search-open-ag-1" });
+  await act(async () => {
+    openRow1.props.onPress();
   });
   assert.deepEqual(openedAgents, [{ agentId: "ag-1", serverId: "srv-preview" }]);
 
-  // Click workspace quick jump
-  const wsBtn = root.root.find(
-    (node) => node.type === ("Pressable" as never) && node.props.accessibilityLabel === "打开工作区：paltry-jellyfish",
-  );
-  wsBtn.props.onPress();
+  // Inspector primary CTA & workspace CTA work cleanly
+  const openInspectorBtn = root.root.findByProps({ testID: "full-search-inspector-open-agent" });
+  await act(async () => {
+    openInspectorBtn.props.onPress();
+  });
+  assert.equal(openedAgents.length, 2);
+
+  const wsInspectorBtn = root.root.findByProps({ testID: "full-search-inspector-open-workspace" });
+  wsInspectorBtn.props.onPress();
   assert.deepEqual(openedWorkspaces, [{ workspaceId: "ws-1", serverId: "srv-preview" }]);
 
-  // Expand additional matches inline (must have non-empty query for expand handler)
+  // Non-empty query auto-loads full matches in wide inspector and supports scope tab filtering
   const input = root.root.findByProps({ testID: "full-search-input" });
   await act(async () => {
     input.props.onChangeText("check");
   });
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 230));
+    await new Promise((r) => setTimeout(r, 220));
   });
-  const expandBtn = root.root.findByProps({ testID: "full-search-expand-ag-1" });
+  assert.ok(matchCalls.length >= 1);
+  const wideJson = JSON.stringify(root.toJSON());
+  assert.match(wideJson, /展开后的/);
+  const thinkingTab = root.root.findByProps({ testID: "full-search-inspector-tab-thinking" });
   await act(async () => {
-    await expandBtn.props.onPress();
+    thinkingTab.props.onPress();
   });
-  assert.equal(matchCalls.length, 1);
-  const treeJson = JSON.stringify(root.toJSON());
-  assert.match(treeJson, /展开后的/);
-  assert.match(treeJson, /额外命中/);
-  assert.match(treeJson, /片段内容/);
+  assert.match(JSON.stringify(root.toJSON()), /额外命中/);
+
+  // Switch back to all scopes and clear query so single-char typing starts from empty query
+  await act(async () => {
+    root.root.findByProps({ testID: "full-search-scope-all" }).props.onPress();
+    input.props.onChangeText("");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 240));
+  });
+
+  // Single-character live input shows metadata-fast notice and NEVER fires detail RPC before explicit force!
+  const matchesBeforeSingle = matchCalls.length;
+  await act(async () => {
+    input.props.onChangeText("搜");
+  });
+  assert.equal(matchCalls.length, matchesBeforeSingle);
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 240));
+  });
+  assert.equal(searchCalls.at(-1)?.allowSingleCharFullText, false);
+  assert.equal(matchCalls.length, matchesBeforeSingle);
+  assert.ok(root.root.findByProps({ testID: "full-search-single-char-notice" }));
+
+  const searchCountBeforeForce = searchCalls.length;
+  const forceBtn = root.root.findByProps({ testID: "full-search-force-fulltext" });
+  await act(async () => {
+    forceBtn.props.onPress();
+  });
+  // Wait PAST the 160ms debounce window to prove NO duplicate second RPC is scheduled!
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 240));
+  });
+  assert.equal(searchCalls.length, searchCountBeforeForce + 1);
+  assert.equal(searchCalls.at(-1)?.allowSingleCharFullText, true);
 
   // Malformed query displays inline syntax error without crashing
   await act(async () => {
     input.props.onChangeText("bad(");
   });
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 230));
+    await new Promise((r) => setTimeout(r, 220));
   });
   const errBanner = root.root.findByProps({ testID: "full-search-syntax-error" });
   assert.ok(errBanner);
   assert.match(JSON.stringify(root.toJSON()), /未闭合的左括号/);
 
-  // Compact layout renders cleanly
+  // Compact layout renders single-column cards, direct card press opens agent, inline expand loads matches
   await act(async () => {
     root.update(
       React.createElement(FullSearchScreen, {
@@ -534,7 +636,22 @@ test("FullSearchScreen searches, switches scopes, expands snippets, handles synt
       }),
     );
   });
-  assert.ok(root.root.findByProps({ testID: "full-search-screen" }));
+  await act(async () => {
+    root.root.findByProps({ testID: "full-search-input" }).props.onChangeText("check");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+  const compactCard = root.root.findByProps({ testID: "full-search-result-ag-1" });
+  await act(async () => {
+    compactCard.props.onPress();
+  });
+  assert.equal(openedAgents.length, 3);
+  const expandBtn = root.root.findByProps({ testID: "full-search-expand-ag-1" });
+  await act(async () => {
+    await expandBtn.props.onPress();
+  });
+  assert.match(JSON.stringify(root.toJSON()), /额外命中/);
 });
 
 test("FullSearchSettings follows kit/client save & non-destructive restore defaults and triggers reindex", async (t) => {
@@ -682,7 +799,7 @@ test("FullSearchScreen preserves state across remount within TTL, highlights las
     await new Promise((r) => setTimeout(r, 220));
   });
   await act(async () => {
-    root1.root.findByProps({ testID: "full-search-result-ag-1" }).props.onPress();
+    root1.root.findByProps({ testID: "full-search-open-ag-1" }).props.onPress();
   });
   assert.equal(openedAgents.length, 1);
 
@@ -711,4 +828,484 @@ test("FullSearchScreen preserves state across remount within TTL, highlights las
     restoreBtn.props.onPress();
   });
   assert.equal(root2.root.findByProps({ testID: "full-search-input" }).props.value, "完整搜索");
+});
+
+test("async race guards reject stale inspector pagination, stale debounced search, and preserve scroll on unmount", async (t) => {
+  type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void };
+  const defer = <T,>(): Deferred<T> => {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  let delayedLoadMoreA: Deferred<{ agentId: string; totalMatches: number; snippets: ConversationSearchHit["snippets"]; hasMore: boolean }> | null = null;
+  let delayedSearchA: Deferred<SearchConversationsOutput> | null = null;
+  const searchInputs: SearchConversationsInput[] = [];
+
+  setupHost({
+    rpc: {
+      [searchConversationsRpc.name]: (input) => {
+        const typed = input as SearchConversationsInput;
+        searchInputs.push(typed);
+        if (typed.query === "slowA") {
+          delayedSearchA = defer();
+          return delayedSearchA.promise;
+        }
+        if (typed.offset > 0) {
+          return Promise.resolve(
+            makeSearchOutput([makeHit({ agentId: "ag-page-2", title: "第二页对话" })], {
+              totalHits: 3,
+              truncated: false,
+            }),
+          );
+        }
+        return Promise.resolve(
+          makeSearchOutput(
+            [
+              makeHit({ agentId: "ag-1", title: "对话A" }),
+              makeHit({ agentId: "ag-2", title: "对话B" }),
+            ],
+            { totalHits: 3, truncated: true },
+          ),
+        );
+      },
+      [getConversationMatchesRpc.name]: (input) => {
+        const typed = input as { agentId: string; offset: number };
+        if (typed.agentId === "ag-1" && typed.offset === 0) {
+          return Promise.resolve({
+            agentId: "ag-1",
+            totalMatches: 80,
+            snippets: [
+              {
+                id: "a-1",
+                seq: 1,
+                scope: "user",
+                field: "user",
+                label: "用户输入",
+                text: "对话A第一页内容",
+                timestamp: null,
+                ranges: [],
+              },
+            ],
+            hasMore: true,
+          });
+        }
+        if (typed.agentId === "ag-1" && typed.offset > 0) {
+          delayedLoadMoreA = defer();
+          return delayedLoadMoreA.promise;
+        }
+        return Promise.resolve({
+          agentId: "ag-2",
+          totalMatches: 1,
+          snippets: [
+            {
+              id: "b-1",
+              seq: 1,
+              scope: "assistant",
+              field: "assistant",
+              label: "Agent 输出",
+              text: "对话B正确内容",
+              timestamp: null,
+              ranges: [],
+            },
+          ],
+          hasMore: false,
+        });
+      },
+      [getIndexStatusRpc.name]: async () => baseIndexStatus,
+      [triggerReindexRpc.name]: async () => baseIndexStatus,
+    },
+  });
+
+  const sessionStore = createSearchSessionStore(() => 5_000_000);
+  const screenProps: PluginScreenProps & { sessionStore: typeof sessionStore } = {
+    theme,
+    host: { id: "srv-preview", label: "Preview" },
+    layout: { compact: false, platform: "web" },
+    params: {},
+    openScreen() {},
+    sessionStore,
+    navigation: { openAgent() {}, openWorkspace() {} },
+  };
+
+  const root = await mount(t, React.createElement(FullSearchScreen, screenProps));
+  const input = root.root.findByProps({ testID: "full-search-input" });
+
+  // 1. Trigger search for "hello" so inspector loads ag-1 with hasMore=true
+  await act(async () => {
+    input.props.onChangeText("hello");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+
+  // Start delayed load-more on ag-1, then immediately switch selection to ag-2
+  const loadMoreInspector = root.root.findByProps({ testID: "full-search-inspector-load-more" });
+  await act(async () => {
+    loadMoreInspector.props.onPress();
+  });
+  assert.ok(delayedLoadMoreA);
+  const row2 = root.root.findByProps({ testID: "full-search-result-ag-2" });
+  await act(async () => {
+    row2.props.onPress();
+  });
+  await act(async () => {
+    await Promise.resolve();
+  });
+
+  // Now resolve delayed A pagination -> MUST NOT overwrite B's inspector!
+  await act(async () => {
+    delayedLoadMoreA!.resolve({
+      agentId: "ag-1",
+      totalMatches: 80,
+      snippets: [
+        {
+          id: "a-stale",
+          seq: 99,
+          scope: "user",
+          field: "user",
+          label: "用户输入",
+          text: "迟到的对话A污染内容",
+          timestamp: null,
+          ranges: [],
+        },
+      ],
+      hasMore: false,
+    });
+    await Promise.resolve();
+  });
+  const treeAfterRace = JSON.stringify(root.toJSON());
+  assert.match(treeAfterRace, /对话B正确内容/);
+  assert.doesNotMatch(treeAfterRace, /迟到的对话A污染内容/);
+
+  // 2. Main list offset pagination appends page 2 cleanly
+  const loadMoreList = root.root.findByProps({ testID: "full-search-load-more" });
+  await act(async () => {
+    await loadMoreList.props.onPress();
+  });
+  assert.equal(searchInputs.at(-1)?.offset, 2);
+  assert.ok(root.root.findByProps({ testID: "full-search-result-ag-page-2" }));
+
+  // 3. Stale search A arriving during 160ms debounce after typing B is rejected immediately!
+  await act(async () => {
+    input.props.onChangeText("slowA");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 200));
+  });
+  assert.ok(delayedSearchA);
+  await act(async () => {
+    input.props.onChangeText("fastB");
+  });
+  // Resolve slowA BEFORE fastB's 160ms debounce even fires!
+  await act(async () => {
+    delayedSearchA!.resolve(
+      makeSearchOutput([makeHit({ agentId: "ag-stale-A", title: "迟到查询A结果" })]),
+    );
+    await Promise.resolve();
+  });
+  assert.doesNotMatch(JSON.stringify(root.toJSON()), /迟到查询A结果/);
+
+  // 4. Scroll right before unmount without triggering re-render still persists scrollY!
+  const listScroll = root.root.findAllByType("ScrollView" as never).find((n) => typeof n.props.onScroll === "function");
+  assert.ok(listScroll);
+  listScroll!.props.onScroll({ nativeEvent: { contentOffset: { y: 412 } } });
+  await act(async () => {
+    root.unmount();
+  });
+  const reentered = sessionStore.enter(defaultPreferences, 50);
+  assert.equal(reentered.mode, "restored");
+  assert.equal(reentered.snapshot.scrollY, 412);
+});
+
+test("pagination generation guard, draft-on-leave single-char protection, page-2 remount preservation, and drift recovery", async (t) => {
+  type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void };
+  const defer = <T,>(): Deferred<T> => {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  // --- Scenario A: P1-3 (load-more from A resolving after query B MUST NOT pollute B) ---
+  let delayedPage2A: Deferred<SearchConversationsOutput> | null = null;
+  setupHost({
+    rpc: {
+      [searchConversationsRpc.name]: (input) => {
+        const typed = input as SearchConversationsInput;
+        if (typed.query === "queryA" && typed.offset === 0) {
+          return Promise.resolve(makeSearchOutput([makeHit({ agentId: "a1", title: "结果A1" })], { totalHits: 2, truncated: true }));
+        }
+        if (typed.query === "queryA" && typed.offset > 0) {
+          delayedPage2A = defer();
+          return delayedPage2A.promise;
+        }
+        if (typed.query === "queryB") {
+          return Promise.resolve(makeSearchOutput([makeHit({ agentId: "b1", title: "结果B1" })], { totalHits: 1, truncated: false }));
+        }
+        return Promise.resolve(makeSearchOutput([makeHit({ agentId: "init1", title: "初始" })]));
+      },
+      [getConversationMatchesRpc.name]: async () => ({ agentId: "b1", totalMatches: 0, snippets: [], hasMore: false }),
+      [getIndexStatusRpc.name]: async () => baseIndexStatus,
+      [triggerReindexRpc.name]: async () => baseIndexStatus,
+    },
+  });
+
+  const propsA: PluginScreenProps = {
+    theme,
+    host: { id: "srv-preview", label: "Preview" },
+    layout: { compact: false, platform: "web" },
+    params: {},
+    openScreen() {},
+    navigation: { openAgent() {}, openWorkspace() {} },
+  };
+  const rootA = await mount(t, React.createElement(FullSearchScreen, propsA));
+  const inputA = rootA.root.findByProps({ testID: "full-search-input" });
+  await act(async () => {
+    inputA.props.onChangeText("queryA");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  // Start page-2 load for queryA, then switch to queryB before page-2A resolves
+  await act(async () => {
+    rootA.root.findByProps({ testID: "full-search-load-more" }).props.onPress();
+  });
+  assert.ok(delayedPage2A);
+  await act(async () => {
+    inputA.props.onChangeText("queryB");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  // Now resolve stale page-2A -> MUST NOT pollute queryB!
+  await act(async () => {
+    delayedPage2A!.resolve(makeSearchOutput([makeHit({ agentId: "a2", title: "迟到污染A2" })], { totalHits: 2, truncated: false }));
+    await Promise.resolve();
+  });
+  const jsonB = JSON.stringify(rootA.toJSON());
+  assert.match(jsonB, /结果B1/);
+  assert.doesNotMatch(jsonB, /迟到污染A2/);
+
+  // --- Scenario B: P1-4 (draft '搜' before debounce -> unmount -> remount MUST NOT fire detail RPC for '搜') ---
+  const detailCallsB: unknown[] = [];
+  setupHost({
+    rpc: {
+      [searchConversationsRpc.name]: async (input) => {
+        const typed = input as SearchConversationsInput;
+        if (typed.query === "搜" && typed.allowSingleCharFullText === false) {
+          return makeSearchOutput([makeHit({ agentId: "ag-meta", title: "元数据搜" })], {
+            searchMode: "metadata-fast",
+            shortQueryDeferred: true,
+          });
+        }
+        return makeSearchOutput([makeHit({ agentId: "ag-full", title: "全文结果A" })], {
+          searchMode: "full-text",
+          shortQueryDeferred: false,
+        });
+      },
+      [getConversationMatchesRpc.name]: async (input) => {
+        detailCallsB.push(input);
+        return { agentId: "ag-full", totalMatches: 0, snippets: [], hasMore: false };
+      },
+      [getIndexStatusRpc.name]: async () => baseIndexStatus,
+      [triggerReindexRpc.name]: async () => baseIndexStatus,
+    },
+  });
+
+  const storeB = createSearchSessionStore(() => 6_000_000);
+  const propsB: PluginScreenProps & { sessionStore: typeof storeB } = {
+    ...propsA,
+    sessionStore: storeB,
+  };
+  let rB1!: ReactTestRenderer;
+  await act(async () => {
+    rB1 = create(React.createElement(FullSearchScreen, propsB));
+  });
+  await act(async () => {
+    rB1.root.findByProps({ testID: "full-search-input" }).props.onChangeText("fullA");
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  const detailBeforeDraft = detailCallsB.length;
+  // Type bare single-char '搜' and immediately unmount BEFORE 160ms debounce finishes
+  await act(async () => {
+    rB1.root.findByProps({ testID: "full-search-input" }).props.onChangeText("搜");
+  });
+  await act(async () => {
+    rB1.unmount();
+  });
+  // Remount immediately within TTL: inspector MUST NOT fire detail RPC for draft '搜'!
+  const rB2 = await mount(t, React.createElement(FullSearchScreen, propsB));
+  assert.equal(detailCallsB.length, detailBeforeDraft);
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  assert.equal(detailCallsB.length, detailBeforeDraft);
+  assert.ok(rB2.root.findByProps({ testID: "full-search-single-char-notice" }));
+
+  // --- Scenario C: P1-5 & P1-6 (page-2 remount preservation + drift recovery without infinite loop) ---
+  let driftTriggered = false;
+  setupHost({
+    rpc: {
+      [searchConversationsRpc.name]: async (input) => {
+        const typed = input as SearchConversationsInput;
+        if (!driftTriggered) {
+          if (typed.offset === 0) {
+            return makeSearchOutput(
+              [makeHit({ agentId: "p1-1", title: "页1首条" }), makeHit({ agentId: "p1-2", title: "页1二条" })],
+              { totalHits: 3, truncated: true },
+            );
+          }
+          // Simulate index drift where offset page returns only an already-seen item (zero new progress!)
+          driftTriggered = true;
+          return makeSearchOutput([makeHit({ agentId: "p1-2", title: "页1二条" })], {
+            totalHits: 3,
+            truncated: true,
+            indexStatus: { ...baseIndexStatus, lastSyncedAt: "2026-12-12T10:05:00.000Z" },
+          });
+        }
+        // Consistent prefix recovery returns all 3 items cleanly including shifted p2-new!
+        const allThree = [
+          makeHit({ agentId: "p2-new", title: "漂移置顶新条目" }),
+          makeHit({ agentId: "p1-1", title: "页1首条" }),
+          makeHit({ agentId: "p1-2", title: "页1二条" }),
+        ];
+        const slice = allThree.slice(typed.offset, typed.offset + typed.limit);
+        return makeSearchOutput(slice, {
+          totalHits: 3,
+          truncated: typed.offset + slice.length < 3,
+          indexStatus: { ...baseIndexStatus, lastSyncedAt: "2026-12-12T10:05:00.000Z" },
+        });
+      },
+      [getConversationMatchesRpc.name]: async () => ({ agentId: "p2-new", totalMatches: 0, snippets: [], hasMore: false }),
+      [getIndexStatusRpc.name]: async () => baseIndexStatus,
+      [triggerReindexRpc.name]: async () => baseIndexStatus,
+    },
+  });
+
+  const storeC = createSearchSessionStore(() => 7_000_000);
+  const propsC: PluginScreenProps & { sessionStore: typeof storeC } = { ...propsA, sessionStore: storeC };
+  let rC1!: ReactTestRenderer;
+  await act(async () => {
+    rC1 = create(React.createElement(FullSearchScreen, propsC));
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  // Click load more -> hits drift overlap -> automatically recovers consistent prefix including p2-new!
+  await act(async () => {
+    await rC1.root.findByProps({ testID: "full-search-load-more" }).props.onPress();
+  });
+  assert.ok(rC1.root.findByProps({ testID: "full-search-result-p2-new" }));
+  // Select the newly loaded item, unmount, and remount within TTL -> must keep all 3 items and selection!
+  await act(async () => {
+    rC1.root.findByProps({ testID: "full-search-result-p2-new" }).props.onPress();
+  });
+  await act(async () => {
+    rC1.unmount();
+  });
+  const rC2 = await mount(t, React.createElement(FullSearchScreen, propsC));
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  assert.ok(rC2.root.findByProps({ testID: "full-search-result-p2-new" }));
+  assert.equal(rC2.root.findByProps({ testID: "full-search-result-p2-new" }).props.accessibilityState.selected, true);
+
+  // --- Scenario D: P1-3b (empty Enter preserves remount depth), P1-4b (away index drift refreshes), P1-5b (zero-hit drift clears cleanly) ---
+  let awaySyncDone = false;
+  let zeroHitExpired = false;
+  setupHost({
+    rpc: {
+      [searchConversationsRpc.name]: async (input) => {
+        const typed = input as SearchConversationsInput;
+        if (zeroHitExpired) {
+          return makeSearchOutput([], { totalHits: 0, truncated: false });
+        }
+        const statusNow: IndexStatus = awaySyncDone
+          ? { ...baseIndexStatus, indexedConversations: 3, totalConversations: 3, totalChunks: 20, lastSyncedAt: "2026-12-12T10:15:00.000Z" }
+          : { ...baseIndexStatus, indexedConversations: 1, totalConversations: 3, totalChunks: 10, lastSyncedAt: "2026-12-12T10:00:00.000Z" };
+        const pool = awaySyncDone
+          ? [
+              makeHit({ agentId: "d-new", title: "离场期间新入库对话" }),
+              makeHit({ agentId: "d-1", title: "旧首条" }),
+              makeHit({ agentId: "d-2", title: "旧二条" }),
+            ]
+          : [makeHit({ agentId: "d-1", title: "旧首条" }), makeHit({ agentId: "d-2", title: "旧二条" })];
+        const slice = typed.offset === 0 ? pool.slice(0, 1) : pool.slice(typed.offset, typed.offset + 2);
+        return makeSearchOutput(slice, {
+          totalHits: pool.length,
+          truncated: typed.offset + slice.length < pool.length,
+          indexStatus: statusNow,
+        });
+      },
+      [getConversationMatchesRpc.name]: async () => ({ agentId: "d-1", totalMatches: 0, snippets: [], hasMore: false }),
+      [getIndexStatusRpc.name]: async () =>
+        awaySyncDone
+          ? { ...baseIndexStatus, indexedConversations: 3, totalConversations: 3, totalChunks: 20, lastSyncedAt: "2026-12-12T10:15:00.000Z" }
+          : { ...baseIndexStatus, indexedConversations: 1, totalConversations: 3, totalChunks: 10, lastSyncedAt: "2026-12-12T10:00:00.000Z" },
+      [triggerReindexRpc.name]: async () => baseIndexStatus,
+    },
+    subscribe: (_name, _input, observer) => {
+      observer.event(
+        awaySyncDone
+          ? { ...baseIndexStatus, indexedConversations: 3, totalConversations: 3, totalChunks: 20, lastSyncedAt: "2026-12-12T10:15:00.000Z" }
+          : { ...baseIndexStatus, indexedConversations: 1, totalConversations: 3, totalChunks: 10, lastSyncedAt: "2026-12-12T10:00:00.000Z" },
+      );
+      return () => {};
+    },
+  });
+
+  const storeD = createSearchSessionStore(() => 8_000_000);
+  const propsD: PluginScreenProps & { sessionStore: typeof storeD } = { ...propsA, sessionStore: storeD };
+  let rD1!: ReactTestRenderer;
+  await act(async () => {
+    rD1 = create(React.createElement(FullSearchScreen, propsD));
+  });
+  // Press Enter on empty query, load page 2 (d-2), select d-2, then unmount
+  await act(async () => {
+    rD1.root.findByProps({ testID: "full-search-input" }).props.onSubmitEditing();
+  });
+  await act(async () => {
+    await rD1.root.findByProps({ testID: "full-search-load-more" }).props.onPress();
+  });
+  await act(async () => {
+    rD1.root.findByProps({ testID: "full-search-result-d-2" }).props.onPress();
+  });
+  await act(async () => {
+    rD1.unmount();
+  });
+
+  // Remount with unchanged index: empty-Enter cache MUST still match and preserve page-2 d-2 & selection!
+  let rD2!: ReactTestRenderer;
+  await act(async () => {
+    rD2 = create(React.createElement(FullSearchScreen, propsD));
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 210));
+  });
+  assert.ok(rD2.root.findByProps({ testID: "full-search-result-d-2" }));
+  assert.equal(rD2.root.findByProps({ testID: "full-search-result-d-2" }).props.accessibilityState.selected, true);
+  await act(async () => {
+    rD2.unmount();
+  });
+
+  // Now index finishes syncing while away; remounting MUST detect drift and refresh to reveal d-new!
+  awaySyncDone = true;
+  const rD3 = await mount(t, React.createElement(FullSearchScreen, propsD));
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 240));
+  });
+  assert.ok(rD3.root.findByProps({ testID: "full-search-result-d-new" }));
+
+  // Zero-hit drift during load-more: clears stale hits & shows empty state instead of stalling!
+  zeroHitExpired = true;
+  await act(async () => {
+    await rD3.root.findByProps({ testID: "full-search-load-more" }).props.onPress();
+  });
+  assert.ok(rD3.root.findByProps({ testID: "full-search-empty" }));
 });
