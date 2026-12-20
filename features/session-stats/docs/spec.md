@@ -2,90 +2,80 @@
 feature: session-stats
 status: active
 sdkBaseline: 0.20.0
-updated: 2026-12-10
+updated: 2026-12-20
 ---
 
-# 会话统计 规格契约
+# 会话洞察 规格契约
 
 ## 领域术语与边界
 
 ### 核心术语
 
-- **七项会话统计指标（全历史计数 vs 在线性能观测）**：
-
-| 指标（字段） | 聚合维度 | 精确计算口径与去重/计时边界 |
-| --- | --- | --- |
-| 轮数（`rounds`） | 全历史累计 | `user_message` 总数，按 `messageId` 与 `clientMessageId` 跨标识联合去重（有界 `4,096` 标识集） |
-| 步数（`steps`） | 全历史累计 | 按 `turnId` 与新用户消息重置相位的事件推导步数（非供应商 API 请求数）：工具批次前后的连续非空 `assistant_message` / `reasoning` 段计一步，无前置文本的工具批次亦计一步；已见 `callId` 的后续终态更新不切分模型段 |
-| 工具调用次数（`tools`） | 全历史累计 | `tool_call` 按 `callId` 去重总数（有界 `4,096` 标识集），含 `running`、`completed`、`failed` 与 `canceled` |
-| 模型用时（`modelMs`） | 在线观测累计 | 仅统计本客户端在线观察到 `turn_started` 起点的轮次单调时钟（`Math.floor(performance.now())`）墙钟耗时，扣除并行工具执行区间的**并集**与 `permission_requested` → `permission_resolved` 权限等待时间 |
-| 工具调用用时（`toolMs`） | 在线观测累计 | 仅对观察到 `status === "running"` 起点的调用逐个独立累加至非 `running` 终态（并行工具分别计时，合计可超会话墙钟时间）；轮次结束（`turn_completed` / `turn_failed` / `turn_canceled` 或新 `turn_started`）时兜底结算在途调用 |
-| 首 token 平均（`ttftMs`） | 在线样本算术平均 | 各可观测模型段从段起点（`turn_started`，或全部在途工具与权限等待清空后的 `resume`）到首个非空文本或推理块耗时的**算术平均**（单块输出段亦计入 TTFT） |
-| 输出平均速度（`averageTps`） | 在线时间加权平均 | 全部可测多块输出段（`last > first`，含段首块估算 token）的「总估算输出 token ÷ 各段首末块总解码时长」；单块或同毫秒段无解码时长整段不计入速度样本，绝不对各段 TPS 取算术平均 |
-
-- **字符类启发式 Token 估算（`estimateTokens`）**：按 Unicode 码点遍历非空 `assistant_message` 与 `reasoning` 文本（不含工具参数与用户消息）：中日韩脚本（`Han` / `Hiragana` / `Katakana` / `Hangul`）按 `1 token/字符`、其余码点按 `0.25`（`1/4`）`token/字符` 保留小数累加；耗时与速度展示均保留 `≈` 前缀（`< 100 tok/s` 保留 1 位小数，`>= 100` 取整；秒保留 1 位小数）。
-- **首块基线滚动即时速度（`instantTps`）**：仅在活跃模型段且 `last > first`、`elapsed >= 100ms` 时计算；以段首块为时间基线（首块 token 不计入增量样本，同毫秒突发合批，最多保留 `5,000ms` 窗口样本），按 `start = Math.max(segment.first, now - windowMs)`（`1 / 3 / 5s` 可选，默认 `3s`）与客户端单一 `250ms` 定时器动态刷新，停顿时平滑衰减至 `0`（`≈ 0.0 tok/s`），工具执行、权限等待或轮次空闲时置 `null`（胶囊回退显示「会话统计」）。
-- **结构化计数信号（`CountInput`）与部分计数标记（`partial`）**：历史分页与加载期实时缓冲（上限 `4,096` 条）仅保留消息/工具标识与结构类型，零聊天正文与工具参数；当历史尚有更早页但游标无法前进（缺失/跨 `epoch`/`seq` 停滞）、实时事件缺去重序号 `seq` 或超出 `4,096` 缓冲上限时置 `partial: true`，在轮步数与工具次数后标注 `（部分）`。
+- **功能标识与展示名**：目录、功能 ID（`session-stats`）、设置文档 ID（`session-stats-preferences`）与设置页 ID（`session-stats-settings`）保持不变以延续既有开关与配置；对外展示名称统一为「会话洞察」。
+- **轮次稳定身份（`turnKey`）与合并口径**：
+  - 身份优先级：① 非空 `turnId`（`turn:<turnId>`）→ ② canonical 用户消息标识（`user:<messageId|clientMessageId>`）→ ③ 同 `epoch` 内轮次首条记录锚点（`epoch:<epoch>:seq:<turnStartSeq>`，绝不用 footer 末行序号作键）。临时在途键在对账时归并入规范键。
+  - `observed` / `native` / `fused` 字段级合并：实时观测保留 `modelMs`、`toolWallMs`、`permissionMs`、`ttftSumMs`/`ttftCount`、`decodeTokens`/`decodeMs` 与工具明细；原生 `turnMetrics` 补充缺失项并独立存储 `nativeSpeedTps`、`nativeModelMs`、`nativeToolMs`、`nativeOutputTokens`、`nativeCachePercent`、`nativeCostUsd`、`nativeSteps`，绝不覆写已观测值；跨 `epoch` 无法可靠映射时保留原实测记录、不重复累加并置 `partial: true`。
+- **双源融合与三级精度（`exact` / `calibrated` / `estimated`）**：
+  - **分级 Token 估算与同口径在线校准**：CJK（`Han`/`Hiragana`/`Katakana`/`Hangul`）`0.68`、ASCII 字母 `0.25`、数字 `0.38`、代码标点与运算符 `0.42`、空白 `0.18`、其余 Unicode `0.55`。仅在**完整观测、无工具调用（`toolCount === 0`）**且具备精确整轮 `exactOutputTokens`（≥ 20）与整轮估算 `fullEstimatedTokens`（≥ 20）的轮次上，以同口径比值 `exactOutputTokens / fullEstimatedTokens` 驱动有界 EWMA（`clamp([0.5, 1.8])`，`0.75 / 0.25`）更新每会话 `calibrationFactor`；不完整轮次绝不参与校准。
+  - **无栅栏误差平均速度（`averageTps`）**：三级优先级且严禁混用口径——① `exact`：仅采用提供方直接上报的 `turnMetrics.speedTps`，或精确 `exactOutputTokens / nativeModelMs`（两者同属整轮口径）；② `calibrated` / ③ `estimated`：流式有效解码速率 `(decodeTokens * calibrationFactor) / decodeMs`，严格剔除首块 token 并仅累加相邻块间隔 `0 < dt <= 2500ms`（超时死区或推理/正文切换另起子段，单块段仅计 `ttftMs` 不计速度）。**严禁将整轮精确产出除以去首块/去死区的流式 `decodeMs`**。
+  - **跨 Provider 原生 `usage` 作用域分类**：累计型（`pi`、`omp`）仅在同一 `(agentId, provider, usageScopeKey)` 基线连续且单调不降时差分，首帧/切作用域/回退/下降重设基线；单轮型（`claude`、`codex`、`acp`、`antigravity`）按 `turnKey` 去重防 `turn_completed.usage` 与 `lastUsage` 双算；未知 Provider 仅只读展示原生上下文/指标，不推算轮次差分、校准或缓存率。
+  - **平滑实时速度（`liveTps`）与阶段感知**：daemon 本地回环时钟合并 `< 5ms` 同步突发块，按可配置窗口（`1 / 3 / 5s`）有效解码间隔经 EWMA（`α = 0.35`）平滑；`<= 1500ms` 无新块保持读数防锯齿，超 `1500ms` 切换实时阶段（思考/等待/工具/等授权）而**绝不伪造 `0.0 tok/s`**。中途接入（含 `activeTurn`）允许测速但**绝不从接入时刻伪造 TTFT**。
+  - **互斥墙钟时间占比（权限 > 工具 > 模型）与悬挂工具截断**：观测轮次内每一时刻按互斥优先级归因——有未决权限计入 `permissionMs`，否则有在途工具计入 `toolWallMs`，否则计入 `modelMs`，恒满足 `modelMs >= 0 && toolWallMs >= 0 && permissionMs >= 0 && modelMs + toolWallMs + permissionMs === observedWallMs`；各工具独立耗时另行累计至 `toolBreakdown`。若在途工具尚未发终态时收到新文本/推理块，在 `now` 截断悬挂工具并标 `truncated`（迟到终态不再重复结算），立即恢复模型段与测速。
 
 ### 职责范围（Scope）
 
-- 纯客户端跨所有 Provider 订阅最近更新的活跃会话目录与时间线，在聊天输入框上方注册单会话单胶囊（`addComposerPill`），实时外显即时输出速度并在紧凑 Popover / compact 底部面板展示轮步数与五项可选指标。
-- 提供宿主级显示与采样窗口配置 `session-stats-preferences`，支持功能关闭态预先配置及同一宿主所有已连接客户端约 `2s` 内免重载同步生效。
+- 服务端在 daemon 进程内经原生生命周期 hooks 与本地回环时间线持续采集并持久化至 `$PASEO_HOME/zeonest/session-stats/stats.sqlite`（`node:sqlite` WAL），通过 `defineSubscription` / `defineRpc` 向所有客户端推送融合快照。
+- 客户端以声明式极简胶囊（`addComposerPillItem`）为默认入口，展开紧凑结构化洞察 Popover（compact 为底部面板），并支持一键打开常驻侧栏深度面板（`addAgentPanel`）及命令中心直达；配置页复用 `kit/client` 且关闭态仍可用。
 
 ### 非目标（Non-Goals）
 
-- 不设服务端业务运行时、不注册业务 RPC 或 `defineSubscription`、不注入 Pi 扩展或会话预加载脚本、不读取供应商本地会话文件或凭据、不持久化任何统计结果或对话内容。
-- 绝不从历史消息时间戳反推或臆测模型/工具耗时、TTFT 与 TPS；中途接入正在执行的轮次时不捏造半程计时，等待下一轮 `turn_started` 开始采集。
-- 不向输入框胶囊拼接轮次、耗时等多项长文本（避免挤压宿主单行不可换行的胶囊栏），亦不在 Popover 内堆叠统计口径说明、嵌套卡片边框或 `—` 占位符。
+- 不注册 `agent.open.before`（避免插件重载重启活跃 Agent），不注入 Pi 扩展/包装器，不读取供应商会话文件、`paseo.db` 或凭据，不访问外网；SQLite 与缓冲零聊天正文、零工具参数。
+- 不注册工作区顶栏（`addHeaderButton`）或输入框底部控件（`addComposerItem`）；不伪造未观测历史轮次的本地耗时。
 
 ## 运行端与宿主契约
 
 ### 分端入口与生命周期
 
-- **`client/index.ts` → `client/runtime.tsx`（受壳开关控制）**：
-  - 订阅 `client.paseo.agents.list({ scope: "active", sort: [{ key: "updated_at", direction: "desc" }], page: { limit: 32 }, subscribe: {}, signal })`，以 `Map` 按活跃更新维护最多 `32` 个未归档且含 `workspaceId` 会话的 LRU 观察池（工作区迁移时销毁旧胶囊并在新工作区重绑，归档/删除或滑出 `32` 上限时调用 `forget` 释放订阅并移除胶囊；目录快照重放时对存量会话重挂刷新）。
-  - 对每个观察会话先建立 `agent.timeline.subscribe`，待 `subscription.ready` 后经 `pump()`（全局最多 `4` 路并发，每页 `100` 条，`projection: "canonical"`，在途重入置 `again = true` 串行续拉）从 `tail` 向 `before` 完整回溯可用历史，按最旧页优先重放后按 `seq > highSeq` 合并加载期 `buffer`。
-  - 实时流对带 `seq` 的 `timeline` 事件按 `seq <= lastSeq` 拦截重放块；遇 `replacement`、`subscription_restored` 或流/分页 `epoch` 变化时调用 `invalidate` 清空计数与性能样本并递增 `generation` 重拉；遇流 `error`、分页缺口（`gap` / `staleCursor`）、响应异常或目录断线时调用 `fail`（保留既有计数、置 `status: "error"` 与 `partial: true`、胶囊显示「统计不可用」、清空性能样本，`2,000ms` 后自动重试）。
-  - `stop()` 幂等置 `stopped = true`，清理 `250ms` 统计刷新定时器、`2s` 配置轮询、目录与各会话重试定时器，移除全部胶囊并 `await Promise.all([...releases])` 等待所有订阅释放落定。
-- **`client/settings.tsx` + `server/settings.ts`（关闭态仍始终可用）**：
-  - 遵循 [ADR-0002](../../../docs/adr/0002-sync-rpc-catalog-and-startup-snapshot-isolation.md) 与 [ADR-0003](../../../docs/adr/0003-minimal-shell-and-autonomous-feature-settings.md)，服务端仅 `server/settings.ts` 同步调用 `server.registerSettings(preferences)`，无 `server/rpc.ts` 与 `server/index.ts`。
-  - 配置页 `session-stats-settings` 复用 `kit/client`（`useDraftSettings` + `SettingsStateGate` + `SettingsActionBar`），不重复渲染顶层同名 `SettingsSection`，承载全部统计口径与数据范围说明。
+- **`server/settings.ts`（关闭态常驻）**：同步调用 `server.registerSettings(preferences)`。
+- **`server/rpc.ts`（同步预注册，遵循 [ADR-0002](../../../docs/adr/0002-sync-rpc-catalog-and-startup-snapshot-isolation.md)）**：同步声明 `zeonest.session-stats.watch`（`defineSubscription`，输入 `{ agentId, nonce? }`）、`zeonest.session-stats.refresh` 与 `zeonest.session-stats.reset`。所有处理器经启停守卫校验，关闭/失败/cleanup 后立即拒绝并主动闭合全部活跃订阅；每个新订阅注册后**立即推送首帧当前快照**，同 `agentId` 共享单条 daemon 观察并按订阅者计数管理生命周期；客户端重试递增 `nonce` 触发 `useSubscription` 重建失效连接。
+- **`server/index.ts` → `server/service.ts` + `server/stats-store.ts`（受壳开关控制）**：
+  - 打开 `$PASEO_HOME/zeonest/session-stats/stats.sqlite`（`0o700` 目录、拒绝软链、`schema_meta` 版本化）；注册非阻塞 hooks：`agent.create.after`、`agent.turn.before`、`agent.turn.after`、`agent.permission.before`、`agent.permission.after`、`agent.archive.after`、`agent.close.after`。
+  - 每次 hook / RPC / 订阅传入有效 `context.paseo` 均刷新可用句柄（修复失效 API）；对被观察 `agentId` 严格执行「先 `timeline.subscribe` → 等 `subscription.ready`（期间缓冲实时信号）→ 按 `epoch`/`seq` 反向分页回填 canonical 历史（限 `4` 路并发）→ 去重合并」，无 `32` 会话上限；客户端退订且空闲 `60s` 后释放时间线订阅。
+  - **抗重载、精确 `rewind` 与 `reset` 代际隔离**：每个 `agentId` 维护单调 `resetGeneration` 与串行提交队列 `commitChain`。`replacement` / 插件重启保留 SQLite 全量 `turn_records` 仅重对账结构计数与原生 `turnMetrics`；`rewind` 严格按同 `epoch` 半开区间 **`[retireFromSeq, seq)`**（历史页 `retirements` 先于 `entries` 幂等应用，跨 `epoch` 不沿用旧序号）移除撤回轮次并按存活轮次顺序重算汇总与校准；`reset` 原子递增代际、清空实测与在途态并拦截一切旧异步回填与迟到 `turn.after`。
+  - `stop()` 幂等停机：清定时器、释放全部时间线订阅、主动闭合活跃客户端订阅并关闭 SQLite。
+- **`client/index.ts` → `pill.tsx` / `popover.tsx` / `panel.tsx` / `settings.tsx`**：注册 `addComposerPillItem`、`addAgentPanel`（`locations: ["workspace", "explorer"]`, `minWidth: 340`）与会话级命令中心项；组件直接使用原生 `useSubscription`、`useSettings` 与 `useAgent`，零 `2s` 设置轮询。
 
-### 状态与配置同步契约
+### 状态、持久化与界面契约
 
-| 状态载体 | 作用域与 Schema | 同步机制与容错边界 |
-| --- | --- | --- |
-| `session-stats-preferences`（`defineSettings`） | 宿主级（`scope: "host"`, `v1`）；`{}` 解析为：`showCounts: true`、`visibleMetrics` 五项全开（无重复，`<= 5`）、`missingValues: "hide"`、`instantWindowSeconds: 3`（`1 \| 3 \| 5`） | `observePreferences` 以**每客户端单通道 `2,000ms` 串行轮询** `settingsRpc("session-stats-preferences").read`（在途不重叠，所有胶囊与已开弹窗共享同一 `PreferencesStore`）；切换 `1/3/5s` 窗口即时重算 `instantTps` 且不重置累计值或加权平均 TPS；读取/校验失败保留上次有效值（首次失败保默认值）并置错误供弹窗一键重试 |
-| 会话统计内存态（`StatsStore`） | 每观察会话独立内存快照（`Counts + Measurements + status/partial/warning`） | 仅驻留客户端内存（`JSON.stringify` 相等时跳过通知防无效重绘）；去重标识集与加载缓冲均严控 `4,096` 上限，绝不落盘或保留聊天文本 |
-
-### 界面与交互约束
-
-- **Popover 原始有界画布紧凑排版（`0.20.0`）**：根容器在宽屏固定 `width: 320`（compact 自适应底部面板）、`flex: 1, minHeight: 0`，**不设内层卡片背景、圆角或外框**；采用固定发丝线底边顶栏（左侧 `Gauge` 图标 +「会话统计」，右侧可选 `X 轮 Y 步` 等宽数字）+ 自管边距（`padX = compact ? 16 : 14`）内部 `<ScrollView>` 指标行结构。
-- **缺失样本、已知零值与错误恢复**：`loading` 期间 `tools` 视同未就绪而不误显 `0 次`；无样本指标在 `"hide"` 下隐藏、在 `"label"` 下显示灰字「未采集」（严禁附加伪单位 `秒` 或 `tok/s`），而已知零值（`0 次`、`≈ 0.0 秒`、`≈ 0.0 tok/s`）正常展示；指标全关显示「未选择统计指标」，已开指标均无样本显示「等待采集」；统计或配置失败渲染 `minHeight: 44` 短重试按钮，不透出底层传输栈细节。
+- **RPC 与订阅契约（`shared/contracts.ts`）**：
+  - `zeonest.session-stats.watch`（`defineSubscription`）：输入 `{ agentId, nonce? }`，注册后立即推送首帧 `AgentStatsSnapshot`（含 `status`、`partial`、`warning`、`agentMeta`、`livePhase`、`counts`、`context`、`cache`、`speed`、`latency`、`timeSplit`、`tools`、`recentTurns`、`nativeMetrics`、`calibration`、`updatedAt`），含 `liveTpsByWindow: { 1, 3, 5 }` 供客户端切换采样窗口零延迟即时重算；流式期间约 `200ms` 节流推送、阶段/轮次变更立即推送。
+  - `zeonest.session-stats.refresh`（`defineRpc`）：输入 `{ agentId }`，立即执行 canonical 历史与快照对账并返回最新 `AgentStatsSnapshot`。
+  - `zeonest.session-stats.reset`（`defineRpc`）：输入 `{ agentId }`，原子递增代际、清空该会话 SQLite 实测记录与在途态并重新回填结构计数与原生 `turnMetrics`。
+- **设置文档 `session-stats-preferences`（`scope: "host"`, `v1`）**：`{}` 解析为 `idleDisplay: "icon"`（`"icon" | "lastTps" | "contextPct"`）、`showPhaseInPill: true`、`instantWindowSeconds: 3`（`1 | 3 | 5`）、`showCounts: true`、`visibleSections: ["context", "speed", "time", "tools", "native"]`、`missingValues: "hide"`。解析前对旧版 `v0.2.x` 含 `visibleMetrics` 且无 `visibleSections` 的文档执行**显式无损映射**（`[] → []`、仅速度/时间/工具子集严格映射对应分区、全 5 项默认映射全 5 分区）。
+- **SQLite 全轮次轻量化账本**：`agent_records` 存会话元数据、结构计数、校准结果、基线与原生 `lastUsage`/`sessionMetrics`；`turn_records` 按 `(agent_id, turn_key)` **全量保留每轮最小结构化贡献**（含 `epoch`、`seq_start`、`seq_end`、`turn_index`、计时、有效解码分子分母、工具聚合与原生字段），确保任意深度 `rewind` 可顺序精确重算汇总与 EWMA 校准；快照推送与 UI 展示层限最近 `128` 轮明细。
+- **界面与交互**：极简胶囊空闲默认纯图标（`label=""`，无冗余箭头），运行态外显 `68 t/s` / `首字 1.4s` / `工具 3.2s` / `等授权`；Popover 遵循 `0.20.0` 有界画布（宽屏 `width: 340`、固定顶栏 + 自管边距 `<ScrollView>`、无多余内层边框），含「在侧栏打开」与 `minHeight: 44` 重建订阅重试按钮；侧栏面板动态更新 `tab.setTitle`，展示工具耗时/失败榜、逐轮明细与带确认的清空实测按钮。
 
 ### 公开测试接缝（Test Seams）
 
-- **纯统计算法与采样窗口接缝**：通过 `createCounter`、`estimateTokens`、`createMeasurements` 与 `createStatsStore` 验证跨标识去重、步数相位推导、Unicode 码点分数 token、时间加权平均 TPS、并行工具区间并集扣除与独立累加、权限等待扣除、单块与中途接入防伪造及 `1/3/5s` 窗口动态切换与停顿衰减。
-- **客户端运行时与共享偏好状态机接缝**：通过 esbuild 内存编译客户端模块配合 `fakeHost` 受控 Promise 与虚拟定时器，驱动目录订阅、`32` 会话上限、`4` 并发全量历史反向回填、序号去重、`replacement` / `subscription_restored`、自动/手动重试、单通道设置共享读取与停机迟到回调隔离。
-- **UI 矩阵与配置草稿接缝**：通过 `react-test-renderer` 遍历宽屏/compact × 明/暗主题四象限 Popover 结构及 `kit/client` 表单修订冲突恢复（真实有界 Popover 像素边距与底部面板定位在独立预览宿主 `~/.paseo-zeonest-preview` 验收）。
+- **纯算法、原生指标解析与格式化接缝**：验证分级估算、无工具同口径校准、去首块与死区 `averageTps`（禁止整轮产出除流式去首块时长）、抗锯齿无假归零 `liveTps`、互斥墙钟时间占比与悬挂工具截断、累计/单轮/未知三类 Provider `usage` 去重及原生 `turnMetrics` 解析。
+- **持久化账本与服务端采集/RPC 接缝**：验证真实 SQLite（含 >128 轮重启跨界 `rewind`）、`[retireFromSeq, seq)` 半开区间与新分支保护、`replacement` 零丢失、`reset` 并发代际隔离、冷启动/断连/恢复时序、多入口共享观察首帧推送与未启用拒绝。
+- **客户端 UI 与设置迁移接缝**：覆盖宽屏/compact × 明/暗主题的 `pill`、`popover`、`panel` 及旧版 `visibleMetrics` 映射、保存再读与 `kit/client` 冲突保护（真机像素与真实重载留存将在独立预览宿主验收）。
 
 ## 核心不变量
 
-- **零业务 RPC、零会话正文驻留与配置关闭态自治**：服务端仅同步注册 `session-stats-preferences`，不开启业务 RPC、订阅或文件读取；客户端历史回填与实时缓冲仅提取结构化标识信号（`CountInput`），严禁保留聊天文本或工具参数；配置页通过 `kit/client` 锁定原始 `revision`、阻止重复提交并在远端变更或保存冲突时保留草稿（验证：[settings.test.tsx](../tests/settings.test.tsx)、[runtime.test.ts](../tests/runtime.test.ts)）。
-- **事件推导步数相位稳定与跨标识幂等去重**：轮数按 `messageId` / `clientMessageId` 联合去重，工具次数按 `callId` 去重（含失败与取消）；步数严格按「工具批次前后的连续非空文本/推理段 + 无前置文本的工具批次」计数，流式分块或已见 `callId` 的后续终态更新严禁虚增步数或工具次数（验证：[statistics.test.ts](../tests/statistics.test.ts)）。
-- **在线起点单调计时、模型用时并集扣除与并行工具独立结算**：所有耗时与速度仅采集本客户端在线观察到 `turn_started` 起点的轮次（中途接入轮次、非当前 `turnId` 事件及未观察到 `running` 起点的工具终态严禁捏造耗时）；`modelMs` 必须扣除并行工具执行区间并集与权限等待区间，`toolMs` 按各并行调用独立累加并在轮次完成/失败/取消时一次性结算在途调用（验证：[statistics.test.ts](../tests/statistics.test.ts)）。
-- **时间加权平均 TPS 与单块无时长样本剔除**：`averageTps` 必须按全部可测多块输出段（`last > first`，包含段首块估算 token）的「总估算输出 token ÷ 首末块总解码时长」计算，严禁对各段速率取算术平均；单块输出段仅计入 `ttftMs` 算术平均，整段不计入速度样本（验证：[statistics.test.ts](../tests/statistics.test.ts)）。
-- **首块基线即时速度多窗口无损切换与停顿衰减归零**：`instantTps` 以段首块为时间基线（预热 `>= 100ms`），动态切换 `1 / 3 / 5s` 采样窗口必须复用近期样本且绝不重置累计值或 `averageTps`；输出停顿时随 `250ms` 刷新平滑衰减至 `0`，进入工具执行、权限等待或轮次结束时清空为 `null` 并回退胶囊文案为「会话统计」（验证：[statistics.test.ts](../tests/statistics.test.ts)、[preferences.test.ts](../tests/preferences.test.ts)、[runtime.test.ts](../tests/runtime.test.ts)）。
-- **订阅先行全量反向回填、序号去重与不完整计数显式标注**：必须先建立时间线订阅暂存实时信号（有界 `4,096` 条），待 `subscription.ready` 后按 `100` 条/页完整反向拉取 `canonical` 历史（不截断 `2,000` 条）并按最旧页优先重放；按 `seq` 过滤与历史重叠的缓冲信号及重放流分块，遇游标停滞、事件缺失 `seq` 或缓冲溢出时必须标记 `partial: true`（「（部分）」），绝不伪装完整总数（验证：[runtime.test.ts](../tests/runtime.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
-- **断线/替换零臆测清空与自动/手动恢复闭环**：遇 `replacement`、`subscription_restored` 或 `epoch` 变化时立即清空计数与性能样本重新回填；遇历史读取失败、`gap` / `staleCursor`、时间线 `error` 或目录断线时保留既有计数、置 `status: "error"` 与 `partial: true`（胶囊显示「统计不可用」）、立即清空性能样本并在 `2,000ms` 后自动重试（弹窗同时提供手动重试）（验证：[runtime.test.ts](../tests/runtime.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
-- **有界会话池、客户端单通道配置共享与停机迟到隔离**：观察池严控最近活跃 `32` 个未归档会话（LRU 淘汰，工作区迁移仅重绑该胶囊，归档/删除立即释放）与 `4` 路历史读取并发；显示偏好按每客户端 `2,000ms` 单通道串行读取并跨全部胶囊共享；旧订阅/旧请求与 `stop()` 后的迟到异步结果必须被双世代守卫拦截并等待 `release()` 全部完成（验证：[runtime.test.ts](../tests/runtime.test.ts)、[preferences.test.ts](../tests/preferences.test.ts)）。
-- **无内层卡片有界 Popover、零值保真与无伪单位缺失态**：Popover 适配 `0.20.0` 有界画布（宽屏 `width: 320`、固定顶栏 + 自管边距 `<ScrollView>`），严禁渲染内嵌卡片边框/底色、口径说明或底层错误详情；未知指标默认隐藏、`"label"` 模式仅显示无单位「未采集」，而已知零值（`0 次`、`≈ 0.0 秒`、`≈ 0.0 tok/s`）必须正常展示，偏好更新须原位刷新已开弹窗（验证：[ui.test.tsx](../tests/ui.test.tsx)）。
+- **未启用拒绝、零 `agent.open.before`、共享观察首帧必推与零正文落盘**：`server/rpc.ts` 同步预注册并在未启用/停机后拒绝调用且闭合订阅；新订阅必推首帧、同 `agentId` 共享观察并按引用计数释放；严禁注册 `agent.open.before`；SQLite 与缓冲零正文与工具参数（验证：[runtime.test.ts](../tests/runtime.test.ts)）。
+- **全轮次持久化抗重载、半开区间精确 `rewind` 与 `reset` 代际隔离**：`replacement` 与插件重启保留全部已落盘实测与校准；`rewind` 严格按同 `epoch` 半开区间 `[retireFromSeq, seq)` 剔除（不误删新分支，支持 >128 轮任意深度回退顺序重算）；`reset` 递增代际拦截迟到回填与 `turn.after`（验证：[runtime.test.ts](../tests/runtime.test.ts)）。
+- **稳定 `turnKey` 幂等融合与跨 Provider `usage` 防双算**：按 `turnId` → 用户消息标识 → 同 `epoch` 首行锚点合并 `observed`/`native`/`fused`，不重复入库；按累计型/单轮型/未知型严格区分 `usage` 口径与基线重设（验证：[statistics.test.ts](../tests/statistics.test.ts)、[runtime.test.ts](../tests/runtime.test.ts)）。
+- **无栅栏误差 `averageTps`、同口径在线校准与死区隔离**：流式 `averageTps` 剔除首块且仅累加 `0 < dt <= 2500ms` 有效间隔；严禁整轮 `exactOutputTokens` 除以去首块流式 `decodeMs`；校准仅在完整无工具轮次以整轮比值更新有界 EWMA（验证：[statistics.test.ts](../tests/statistics.test.ts)）。
+- **互斥墙钟占比非负守恒、平滑 `liveTps` 无假归零与悬挂工具截断**：`permissionMs` / `toolWallMs` / `modelMs` 按互斥优先级归因且非负求和等于观测墙钟；`liveTps` 在 `1500ms` 内抗锯齿保持、超期切阶段绝不伪造 `0.0 tok/s`；中途接入不伪造 TTFT，悬挂工具遇新输出立即截断且迟到终态不双算（验证：[statistics.test.ts](../tests/statistics.test.ts)）。
+- **旧版 `visibleMetrics` 显式迁移与 `kit/client` 冲突保护**：`{}` 与含 `visibleMetrics`（含 `[]` 与子集）的旧设置文档均按语义映射并支持完整保存再读；配置页锁定 `revision` 保护未保存草稿（验证：[settings.test.tsx](../tests/settings.test.tsx)）。
+- **极简纯图标胶囊、有界 Popover 规范、失效重订阅与侧栏深度面板**：空闲默认纯图标（`label=""`），运行态全端外显紧凑 TPS/阶段；Popover 适配 `0.20.0` 有界画布（宽屏 `340px`、固定顶栏 + 自管边距 `<ScrollView>`），重试递增 `nonce` 真正重建订阅并可一键展开 `addAgentPanel`（验证：[ui.test.tsx](../tests/ui.test.tsx)）。
 
 ## 决策与否决记录
 
 | 日期 | 决策结论 | 否决的备选方案与原因 | 重评条件 |
 | --- | --- | --- | --- |
-| 2026-11-16 | 采用跨 Provider 通用客户端时间线事件观测、Unicode 字符类启发式 token 估算（标注 `≈`）与时间加权平均 TPS，性能指标仅采集当前连接可观测轮次 | 经交互问答否决「仅限 Pi 注入会话内观察器」（重且既有进程需重开，丧失多 Provider 通用性）与「仅展示原生精确字段」（`@getpaseo/protocol` `0.15.4` → `0.20.0` 流式 `timeline` 事件始终无逐块 token 数与底层解码计时，会导致 TPS/TTFT 常年缺失）；否决从历史消息时间戳反推耗时或对各段 TPS 取算术平均（含空闲/传输噪声且短段极值严重扭曲均值） | 待 Paseo 协议在流式输出事件公开逐块精确 token 计数与服务端模型解码计时后重评精确数据源 |
-| 2026-11-16 | 每会话固定单枚短胶囊（仅即时速度或「会话统计」），Popover 去除内层卡片与口径说明、未知项默认隐藏（可选无单位「未采集」），口径外置至宿主级配置页并按每客户端 `2s` 单通道共享轮询同步 | 否决向胶囊追加多项指标（宿主胶囊栏单行不换行不横滑，多文本会挤压相邻胶囊）；否决首版弹窗内嵌卡片、大留白、口径说明小字与 `—` 横杠占位（用户实测反馈臃肿丑陋）；否决按会话各自轮询设置 RPC（32 会话会放大 32 倍无效请求） | 无 |
-| 2026-12-04 | 配置页迁移至 `kit/client`（`useDraftSettings` + `SettingsStateGate` + `SettingsActionBar`）并移除与壳重复的顶层标题 | 否决继续维护手写设置草稿状态机：统一常态非破坏性恢复默认（仅改草稿）、放弃修改、远端 revision 冲突保护及 `save(): Promise<boolean>` 返回值校验 | 无 |
-| 2026-12-08 | Popover 适配 Paseo `0.20.0` 原始有界画布（固定顶栏 + 自管边距 + 内部 `<ScrollView>`，宽屏 `320px`），暂保留命令式 `addComposerPill` 后台目录观测架构 | 否决继续依赖 `0.19.0` 宿主 Popover 默认外层 padding 与滚动（`0.20.0` PR #12088 移除后会导致贴边与 `440px` 高度溢出裁切）；暂缓在 SDK 升级中重写为仅挂载当前可见标签页的声明式 `addComposerPillItem`（切走标签页即卸载断开时间线会丢失后台在途轮次起点与近期流式块时间戳，切回时本轮计时与即时速度失真） | 后续若配合外部 store 切走宽限期保活策略迁移至 `addComposerPillItem`，可消除 `32` 会话目录上限与 `2s` 设置轮询（改为组件内 `useSettings`） |
+| 2026-12-20 | 升级为服务端 daemon 采集 + `node:sqlite` WAL 全轮次轻量化持久化（展示限 128 轮）并融合原生 `turnMetrics`/`lastUsage`/`sessionMetrics` | 否决纯客户端易失内存（Agent 重载、插件重载、刷新、多端切换与后台运行均丢失数据）；否决 128 轮归并底账（破坏任意深度 `rewind` 与顺序 EWMA 重算）；否决 `agent.open.before`（触发活跃 Agent 重启） | 待 Paseo 原生持久化全量细粒度性能账本与工具榜后重评 |
+| 2026-12-20 | 声明式极简胶囊（`addComposerPillItem`，空闲默认纯图标）为主入口，叠加侧栏深度面板（`addAgentPanel`） | 否决命令式 `addComposerPill`（强制显示「会话统计」与上箭头占空 ~105px 且限 32 会话）；否决 `addComposerItem`（无 `openPopover`、无 `agentId`、窄屏隐藏）；否决 `addHeaderButton` 主入口（跨会话单槽、窄屏收进 `···` 菜单） | 待 Paseo SDK 新增单会话 Tab 顶栏或原生状态栏槽位后重评 |
+| 2026-12-20 | 互斥墙钟时间归因、去首块与死区 `averageTps`、同口径无工具轮次校准、跨 Provider `usage` 口径分类与保持期平滑 `liveTps` | 否决含首块 `averageTps` 或整轮产出除流式去首块时长（栅栏误差 2x–10x）；否决工具与权限重叠双扣致负 `modelMs`；否决工具准备期衰减为 `0.0 tok/s` | 待 Paseo 流式事件公开服务端逐块精确 token 后重评流式估算层 |
+| 2026-12-20 | 更名为「会话洞察」，保留功能 ID `session-stats` 与设置 ID 并对旧版 `visibleMetrics` 做显式迁移映射 | 否决变更目录/功能 ID（破坏既有壳开关与设置）；否决直接剥离 `visibleMetrics`（会重新打开用户显式关闭的指标） | 无 |
