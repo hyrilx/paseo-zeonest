@@ -1,0 +1,509 @@
+import { chmodSync, lstatSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import process from "node:process";
+import { DatabaseSync } from "node:sqlite";
+import type { AgentMetric, AgentUsage } from "@getpaseo/protocol/agent-types";
+import type { AgentMeta, SessionCounts } from "../shared/contracts";
+import {
+  emptyUsageBaseline,
+  mergeTurnRecords,
+  type PersistedTurnRecord,
+  type TimelineRetirement,
+  type UsageBaseline,
+} from "./metrics-engine";
+
+const SCHEMA_VERSION = "1";
+
+export function resolveStatsDbPath(env: NodeJS.ProcessEnv = process.env): string {
+  let home = env.PASEO_HOME?.trim() || "~/.paseo";
+  if (home === "~") home = homedir();
+  else if (home.startsWith("~/")) home = join(homedir(), home.slice(2));
+  return join(resolve(home), "zeonest", "session-stats", "stats.sqlite");
+}
+
+/**
+ * Direct lstat check that catches BOTH live and dangling symlinks (unlike existsSync, which follows links).
+ */
+function assertNotSymlink(targetPath: string): void {
+  try {
+    const info = lstatSync(targetPath);
+    if (info.isSymbolicLink()) {
+      throw new Error(`Refusing to access symbolic link path: ${targetPath}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw error;
+  }
+}
+
+function parseJsonOr<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || !raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export interface PersistedAgentRecord {
+  agentId: string;
+  agentMeta: AgentMeta;
+  lastEpoch: string | null;
+  counts: SessionCounts;
+  latestUsage: AgentUsage | null;
+  usageBaseline: UsageBaseline;
+  sessionMetrics: AgentMetric[];
+  canonicalToolsByName: Record<string, { count: number; completed: number; failed: number; canceled: number }>;
+  partial: boolean;
+  updatedAt: number;
+}
+
+export interface LoadedAgentState {
+  record: PersistedAgentRecord;
+  turns: PersistedTurnRecord[];
+}
+
+export interface ReconcileResult {
+  turns: PersistedTurnRecord[];
+  unmatchedCrossEpoch: boolean;
+}
+
+const DEFAULT_COUNTS: SessionCounts = {
+  rounds: 0,
+  steps: 0,
+  tools: 0,
+  toolsCompleted: 0,
+  toolsFailed: 0,
+  toolsCanceled: 0,
+  compactions: 0,
+};
+
+export class StatsStore {
+  private readonly db: DatabaseSync;
+  private closed = false;
+
+  constructor(readonly dbPath: string = resolveStatsDbPath()) {
+    if (dbPath !== ":memory:") {
+      const dir = dirname(dbPath);
+      const parent = dirname(dir);
+      assertNotSymlink(parent);
+      assertNotSymlink(dir);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      assertNotSymlink(dir);
+      if (process.platform !== "win32") {
+        // Tighten pre-existing wider permissions (e.g. 0755) on the feature directory
+        chmodSync(dir, 0o700);
+      }
+      assertNotSymlink(dbPath);
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.initSchema();
+  }
+
+  private assertOpen(): void {
+    if (this.closed) throw new Error("会话洞察持久化账本已关闭。");
+  }
+
+  private initSchema(): void {
+    if (this.dbPath !== ":memory:") {
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.db.exec("PRAGMA synchronous = NORMAL;");
+    }
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+    const versionRow = this.db.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get() as
+      | { value?: unknown }
+      | undefined;
+    if (versionRow && String(versionRow.value) !== SCHEMA_VERSION) {
+      this.db.exec(`
+        DROP TABLE IF EXISTS turn_records;
+        DROP TABLE IF EXISTS agent_records;
+      `);
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS agent_records (
+        agent_id TEXT PRIMARY KEY,
+        provider TEXT,
+        model TEXT,
+        thinking_option_id TEXT,
+        status TEXT,
+        last_epoch TEXT,
+        counts_json TEXT NOT NULL,
+        latest_usage_json TEXT,
+        usage_baseline_json TEXT NOT NULL,
+        session_metrics_json TEXT NOT NULL,
+        canonical_tools_json TEXT NOT NULL,
+        partial INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS turn_records (
+        agent_id TEXT NOT NULL,
+        turn_key TEXT NOT NULL,
+        turn_index INTEGER NOT NULL,
+        epoch TEXT,
+        seq_start INTEGER,
+        seq_end INTEGER,
+        turn_id TEXT,
+        user_message_key TEXT,
+        payload_json TEXT NOT NULL,
+        PRIMARY KEY (agent_id, turn_key)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_turn_records_order
+        ON turn_records (agent_id, turn_index);
+
+      CREATE INDEX IF NOT EXISTS idx_turn_records_epoch_seq
+        ON turn_records (agent_id, epoch, seq_start);
+    `);
+    this.db
+      .prepare("INSERT INTO schema_meta (key, value) VALUES ('version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(SCHEMA_VERSION);
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.db.close();
+    } catch {
+      // Ignore close errors during teardown
+    }
+  }
+
+  private runInTransaction<T>(fn: () => T): T {
+    this.assertOpen();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const value = fn();
+      this.db.exec("COMMIT");
+      return value;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure
+      }
+      throw error;
+    }
+  }
+
+  loadAgent(agentId: string): LoadedAgentState | null {
+    this.assertOpen();
+    const row = this.db.prepare("SELECT * FROM agent_records WHERE agent_id = ?").get(agentId) as
+      | Record<string, unknown>
+      | undefined;
+    const turns = this.listTurns(agentId);
+    if (!row && turns.length === 0) return null;
+    const record: PersistedAgentRecord = row
+      ? {
+          agentId: String(row.agent_id),
+          agentMeta: {
+            provider: typeof row.provider === "string" ? row.provider : null,
+            model: typeof row.model === "string" ? row.model : null,
+            thinkingOptionId: typeof row.thinking_option_id === "string" ? row.thinking_option_id : null,
+            status: typeof row.status === "string" ? row.status : null,
+          },
+          lastEpoch: typeof row.last_epoch === "string" ? row.last_epoch : null,
+          counts: parseJsonOr<SessionCounts>(row.counts_json, { ...DEFAULT_COUNTS }),
+          latestUsage: parseJsonOr<AgentUsage | null>(row.latest_usage_json, null),
+          usageBaseline: parseJsonOr<UsageBaseline>(row.usage_baseline_json, emptyUsageBaseline()),
+          sessionMetrics: parseJsonOr<AgentMetric[]>(row.session_metrics_json, []),
+          canonicalToolsByName: parseJsonOr<Record<string, { count: number; completed: number; failed: number; canceled: number }>>(
+            row.canonical_tools_json,
+            {},
+          ),
+          partial: Number(row.partial) === 1,
+          updatedAt: Number(row.updated_at) || 0,
+        }
+      : {
+          agentId,
+          agentMeta: { provider: null, model: null, thinkingOptionId: null, status: null },
+          lastEpoch: null,
+          counts: { ...DEFAULT_COUNTS },
+          latestUsage: null,
+          usageBaseline: emptyUsageBaseline(),
+          sessionMetrics: [],
+          canonicalToolsByName: {},
+          partial: false,
+          updatedAt: 0,
+        };
+    return { record, turns };
+  }
+
+  listTurns(agentId: string): PersistedTurnRecord[] {
+    this.assertOpen();
+    const rows = this.db
+      .prepare("SELECT payload_json FROM turn_records WHERE agent_id = ? ORDER BY turn_index ASC, rowid ASC")
+      .all(agentId) as Array<{ payload_json?: unknown }>;
+    const turns: PersistedTurnRecord[] = [];
+    for (const row of rows) {
+      const parsed = parseJsonOr<PersistedTurnRecord | null>(row.payload_json, null);
+      if (parsed && typeof parsed.turnKey === "string") turns.push(parsed);
+    }
+    return turns;
+  }
+
+  saveAgentRecord(record: PersistedAgentRecord): void {
+    this.assertOpen();
+    this.db
+      .prepare(
+        `INSERT INTO agent_records (
+          agent_id, provider, model, thinking_option_id, status, last_epoch,
+          counts_json, latest_usage_json, usage_baseline_json, session_metrics_json,
+          canonical_tools_json, partial, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id) DO UPDATE SET
+          provider = excluded.provider,
+          model = excluded.model,
+          thinking_option_id = excluded.thinking_option_id,
+          status = excluded.status,
+          last_epoch = excluded.last_epoch,
+          counts_json = excluded.counts_json,
+          latest_usage_json = excluded.latest_usage_json,
+          usage_baseline_json = excluded.usage_baseline_json,
+          session_metrics_json = excluded.session_metrics_json,
+          canonical_tools_json = excluded.canonical_tools_json,
+          partial = excluded.partial,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.agentId,
+        record.agentMeta.provider,
+        record.agentMeta.model,
+        record.agentMeta.thinkingOptionId,
+        record.agentMeta.status,
+        record.lastEpoch,
+        JSON.stringify(record.counts),
+        record.latestUsage ? JSON.stringify(record.latestUsage) : null,
+        JSON.stringify(record.usageBaseline),
+        JSON.stringify(record.sessionMetrics),
+        JSON.stringify(record.canonicalToolsByName),
+        record.partial ? 1 : 0,
+        record.updatedAt,
+      );
+  }
+
+  private writeTurnRow(agentId: string, turn: PersistedTurnRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO turn_records (
+          agent_id, turn_key, turn_index, epoch, seq_start, seq_end, turn_id, user_message_key, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id, turn_key) DO UPDATE SET
+          turn_index = excluded.turn_index,
+          epoch = excluded.epoch,
+          seq_start = excluded.seq_start,
+          seq_end = excluded.seq_end,
+          turn_id = excluded.turn_id,
+          user_message_key = excluded.user_message_key,
+          payload_json = excluded.payload_json`,
+      )
+      .run(
+        agentId,
+        turn.turnKey,
+        turn.turnIndex,
+        turn.epoch,
+        turn.seqStart,
+        turn.seqEnd,
+        turn.turnId,
+        turn.userMessageKey,
+        JSON.stringify(turn),
+      );
+  }
+
+  private findMatchingTurnIndex(existing: readonly PersistedTurnRecord[], incoming: PersistedTurnRecord, matched: ReadonlySet<number>): number {
+    for (let i = 0; i < existing.length; i += 1) {
+      if (!matched.has(i) && existing[i]?.turnKey === incoming.turnKey) return i;
+    }
+    if (incoming.turnId) {
+      for (let i = 0; i < existing.length; i += 1) {
+        if (!matched.has(i) && existing[i]?.turnId === incoming.turnId) return i;
+      }
+    }
+    if (incoming.userMessageKey) {
+      for (let i = 0; i < existing.length; i += 1) {
+        if (!matched.has(i) && existing[i]?.userMessageKey === incoming.userMessageKey) return i;
+      }
+    }
+    if (incoming.tools.length > 0) {
+      const incomingIds = new Set(incoming.tools.map((t) => t.callId));
+      for (let i = 0; i < existing.length; i += 1) {
+        if (!matched.has(i) && existing[i]?.tools.some((t) => incomingIds.has(t.callId))) return i;
+      }
+    }
+    if (incoming.epoch && incoming.seqStart !== null && incoming.seqEnd !== null) {
+      for (let i = 0; i < existing.length; i += 1) {
+        const candidate = existing[i];
+        if (
+          candidate &&
+          !matched.has(i) &&
+          candidate.epoch === incoming.epoch &&
+          candidate.seqStart !== null &&
+          candidate.seqEnd !== null &&
+          candidate.seqStart <= incoming.seqEnd &&
+          candidate.seqEnd >= incoming.seqStart
+        ) {
+          return i;
+        }
+      }
+    }
+    return -1;
+  }
+
+  upsertTurn(agentId: string, incoming: PersistedTurnRecord): PersistedTurnRecord[] {
+    return this.runInTransaction(() => {
+      const existing = this.listTurns(agentId);
+      const matchIdx = this.findMatchingTurnIndex(existing, incoming, new Set());
+      const prev = matchIdx >= 0 ? existing[matchIdx] : undefined;
+      if (prev) {
+        const merged = mergeTurnRecords(prev, {
+          ...incoming,
+          turnIndex: incoming.turnIndex > 0 ? incoming.turnIndex : prev.turnIndex,
+        });
+        if (merged.turnKey !== prev.turnKey) {
+          this.db.prepare("DELETE FROM turn_records WHERE agent_id = ? AND turn_key = ?").run(agentId, prev.turnKey);
+        }
+        this.writeTurnRow(agentId, merged);
+      } else {
+        const maxIndex = existing.reduce((max, item) => Math.max(max, item.turnIndex), 0);
+        const withIndex: PersistedTurnRecord = {
+          ...incoming,
+          turnIndex: incoming.turnIndex > 0 ? incoming.turnIndex : maxIndex + 1,
+        };
+        this.writeTurnRow(agentId, withIndex);
+      }
+      return this.listTurns(agentId);
+    });
+  }
+
+  /**
+   * Applies same-epoch half-open [retireFromSeq, seq) retirements idempotently.
+   * Rows from other epochs or newer branches (seqStart >= seq) are never touched.
+   */
+  applyRetirements(agentId: string, epoch: string, retirements: readonly TimelineRetirement[]): PersistedTurnRecord[] {
+    return this.runInTransaction(() => {
+      for (const r of retirements) {
+        if (!Number.isFinite(r.retireFromSeq) || !Number.isFinite(r.seq) || r.seq <= r.retireFromSeq) continue;
+        this.db
+          .prepare(
+            `DELETE FROM turn_records
+             WHERE agent_id = ? AND epoch = ? AND seq_start IS NOT NULL AND seq_start >= ? AND seq_start < ?`,
+          )
+          .run(agentId, epoch, r.retireFromSeq, r.seq);
+      }
+      return this.listTurns(agentId);
+    });
+  }
+
+  /**
+   * Reconciles a canonical history page projection with persisted turns:
+   * 1. Applies same-epoch [retireFromSeq, seq) retirements BEFORE entry merge.
+   * 2. Matches & fuses turns using 5-tier stable identity without ever dropping prior observed timings.
+   * 3. Replaces unmatched prior-epoch pure-native rows (preventing duplication across repeated replacements).
+   * 4. Preserves unmatched prior-epoch observed/fused rows untouched, avoids double-counting, and marks partial.
+   */
+  reconcileCanonicalTurns(
+    agentId: string,
+    epoch: string,
+    canonicalTurns: readonly PersistedTurnRecord[],
+    retirements: readonly TimelineRetirement[],
+  ): ReconcileResult {
+    return this.runInTransaction(() => {
+      for (const r of retirements) {
+        if (!Number.isFinite(r.retireFromSeq) || !Number.isFinite(r.seq) || r.seq <= r.retireFromSeq) continue;
+        this.db
+          .prepare(
+            `DELETE FROM turn_records
+             WHERE agent_id = ? AND epoch = ? AND seq_start IS NOT NULL AND seq_start >= ? AND seq_start < ?`,
+          )
+          .run(agentId, epoch, r.retireFromSeq, r.seq);
+      }
+
+      const existing = this.listTurns(agentId);
+      const matchedExisting = new Set<number>();
+      let unmatchedCrossEpoch = false;
+
+      const priorObservedIndices = new Set<number>();
+      const priorPureNativeIndices = new Set<number>();
+      for (let i = 0; i < existing.length; i += 1) {
+        const row = existing[i];
+        if (!row || row.epoch === null || row.epoch === epoch) continue;
+        if (row.source === "observed" || row.source === "fused") {
+          priorObservedIndices.add(i);
+        } else if (row.source === "native") {
+          priorPureNativeIndices.add(i);
+        }
+      }
+
+      const unmatchedCanonical: PersistedTurnRecord[] = [];
+      for (const incoming of canonicalTurns) {
+        const idx = this.findMatchingTurnIndex(existing, incoming, matchedExisting);
+        const prev = idx >= 0 ? existing[idx] : undefined;
+        if (prev) {
+          matchedExisting.add(idx);
+          const merged = mergeTurnRecords(prev, incoming);
+          if (merged.turnKey !== prev.turnKey) {
+            this.db.prepare("DELETE FROM turn_records WHERE agent_id = ? AND turn_key = ?").run(agentId, prev.turnKey);
+          }
+          this.writeTurnRow(agentId, merged);
+        } else {
+          unmatchedCanonical.push(incoming);
+        }
+      }
+
+      const remainingPriorObserved: PersistedTurnRecord[] = [];
+      for (const idx of priorObservedIndices) {
+        const row = existing[idx];
+        if (row && !matchedExisting.has(idx)) remainingPriorObserved.push(row);
+      }
+
+      if (remainingPriorObserved.length > 0) {
+        unmatchedCrossEpoch = true;
+      }
+
+      const occupiedObservedIndices = new Set(remainingPriorObserved.map((row) => row.turnIndex));
+      const canonicalToWrite = unmatchedCanonical.filter(
+        (incoming) => !occupiedObservedIndices.has(incoming.turnIndex),
+      );
+      const writtenIndices = new Set(canonicalToWrite.map((row) => row.turnIndex));
+
+      // Remove prior-epoch pure-native rows only when rebuilt/replaced by the new epoch (or no conflicting observed shadow)
+      for (const idx of priorPureNativeIndices) {
+        const row = existing[idx];
+        if (!row || matchedExisting.has(idx)) continue;
+        if (writtenIndices.has(row.turnIndex) || remainingPriorObserved.length === 0 || !occupiedObservedIndices.has(row.turnIndex)) {
+          this.db.prepare("DELETE FROM turn_records WHERE agent_id = ? AND turn_key = ?").run(agentId, row.turnKey);
+        }
+      }
+
+      for (const incoming of canonicalToWrite) {
+        this.writeTurnRow(agentId, incoming);
+      }
+
+      return {
+        turns: this.listTurns(agentId),
+        unmatchedCrossEpoch,
+      };
+    });
+  }
+
+  resetAgent(agentId: string, now: number): void {
+    this.runInTransaction(() => {
+      this.db.prepare("DELETE FROM turn_records WHERE agent_id = ?").run(agentId);
+      this.db
+        .prepare(
+          `UPDATE agent_records
+           SET counts_json = ?, usage_baseline_json = ?, canonical_tools_json = ?, partial = 0, updated_at = ?
+           WHERE agent_id = ?`,
+        )
+        .run(JSON.stringify(DEFAULT_COUNTS), JSON.stringify(emptyUsageBaseline()), "{}", now, agentId);
+    });
+  }
+}
