@@ -15,7 +15,7 @@ export function readLockedSdkVersion(root = projectRoot) {
   } catch {
     // Fall back to the repository's current baseline in minimal temp fixtures without package.json.
   }
-  return "0.20.0";
+  return "0.22.1";
 }
 
 function renderFeatureSpec(metadata, runtime, settings, rpc, includeTests, sdkBaseline, updatedDate) {

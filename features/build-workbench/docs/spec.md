@@ -1,8 +1,8 @@
 ---
 feature: build-workbench
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-16
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # 工作台：构建 规格契约
@@ -74,7 +74,7 @@ updated: 2026-12-16
 
 - **静态发现有界只读与零软链越界**：打开面板、刷新目标与命令预览不得启动任何项目子进程或创建 `.zeonest-build` 目录；目录扫描限制深度 `< 6`、`<= 512` 目录、`<= 8192` 条目，且 `resolveWithin` 与 `readBounded` 逐层 `lstat` / `O_NOFOLLOW` 拒绝符号链接越界与超限文件（验证：[workbench.test.ts](../tests/workbench.test.ts)、[directory-screen.test.ts](../tests/directory-screen.test.ts)）。
 - **纯 `argv` 白名单与禁 Shell 执行**：所有子进程强制 `shell: false`；`parseArguments` 仅执行引号与反斜杠分词而不做 shell 变量/通配展开，`options.ts` 按技术栈与 `probe`/`build` 阶段白名单拦截越权或重定向参数（验证：[options.test.ts](../tests/options.test.ts)、[workbench.test.ts](../tests/workbench.test.ts)）。
-- **规范化 `realpath` 统一主键、懒迁移保真与通知来源保真**：工作区面板与侧边栏指向同一物理目录时解析出相同 `realpath` 主键并共享状态/历史/产物/缓存/订阅流，不同 Git worktree 天然隔离；懒迁移旧哈希状态与产物目录保留预设去重、固定产物、重写 `storedPath` 且不覆写坏文件；终态通知只读取运行来源容器（`workspaceId` vs `directory`），绝不将 `realpath` 主键误作 `workspaceId`（验证：[directory-screen.test.ts](../tests/directory-screen.test.ts)、[workbench.test.ts](../tests/workbench.test.ts)）。
+- **规范化 `realpath` 统一主键、懒迁移保真、无项目工作区兼容与通知来源保真**：工作区面板与侧边栏指向同一物理目录时解析出相同 `realpath` 主键并共享状态/历史/产物/缓存/订阅流，不同 Git worktree 天然隔离；目录枚举兼容 `0.22.1` 无项目工作区（`projectKind: null` 归一化为 `undefined`、过滤空目录）并严格通过 RPC 输出 schema；懒迁移旧哈希状态与产物目录保留预设去重、固定产物、重写 `storedPath` 且不覆写坏文件；终态通知只读取运行来源容器（`workspaceId` vs `directory`），绝不将 `realpath` 主键误作 `workspaceId`（验证：[directory-screen.test.ts](../tests/directory-screen.test.ts)、[workbench.test.ts](../tests/workbench.test.ts)）。
 - **JS / Cargo / Tauri 归属边界、合法配置放行与单命令绑定**：所选 JS 包或 Cargo crate 归属工作区外父 workspace 时必须拒绝并提示打开父目录；npm/pnpm 四重校验拦截目标改写与外部 `lockfileDir` 越界（放行合法全局配置，报错不回显敏感值）；Tauri 强制绑定唯一应用与前端目录并按 CLI 主版本适配 `--bundles none` / `--no-bundle`；辅助工具通过 `0o700` 单命令软链绑定，绝不调用 `shims` / `corepack` / `rustup`（验证：[execution-context.test.ts](../tests/execution-context.test.ts)、[adapters-generality.test.ts](../tests/adapters-generality.test.ts)）。
 - **确定性依赖准备、失效工具禁静默降级与原快照重试**：有依赖声明的 npm/pnpm 与 JS Tauri 非 `clean` 构建必须同记录前置原生 `install`；用户已选工具失效、版本不匹配或无法解析显式 `mise` 约束时必须阻断并按工具签名持久化 `checkError`；`retry` 严格采用原运行记录配置快照，遇计划指纹漂移返回 `changed` 二次确认（验证：[preparation.test.ts](../tests/preparation.test.ts)、[execution-context.test.ts](../tests/execution-context.test.ts)、[workbench.test.ts](../tests/workbench.test.ts)、[client-realtime.test.tsx](../tests/client-realtime.test.tsx)）。
 - **CMake / Xcode 隔离与 Xcode Scheme 独立持久缓存**：CMake 禁强选 Ninja 或默认 `Debug` 并锁定 File API 传递写路径；Xcode 按 `project.pbxproj` 区分 `macos` / `ios` / `multiplatform` 且继续拦截 `iphoneos` 真机签名，Scheme 探测结果写入独立持久缓存不随 40 条运行历史淘汰（`volatile` 工程仅当前会话有效），已彻底移除 `consumed` 遗留字段（验证：[cmake.test.ts](../tests/cmake.test.ts)、[native-projects.test.ts](../tests/native-projects.test.ts)、[adapters-generality.test.ts](../tests/adapters-generality.test.ts)）。

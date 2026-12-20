@@ -212,7 +212,7 @@ export async function listProjectDirectories(paseo: PluginHandlerContext["paseo"
               path: rootRes.path,
               name: projectName || directoryDisplayName(rootRes.path),
               kind: "project",
-              projectKind: ws.projectKind,
+              projectKind: ws.projectKind ?? undefined,
               exists: rootRes.exists,
             });
           }
@@ -226,7 +226,7 @@ export async function listProjectDirectories(paseo: PluginHandlerContext["paseo"
                 : ws.title?.trim() || ws.name || directoryDisplayName(wsRes.path),
               projectName: isSameAsProject ? undefined : projectName || undefined,
               kind: isSameAsProject ? "project" : "workspace",
-              projectKind: ws.projectKind,
+              projectKind: ws.projectKind ?? undefined,
               workspaceId: ws.id,
               exists: wsRes.exists,
             });

@@ -1,8 +1,8 @@
 ---
 feature: billion-context
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-12
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # Billion Context 规格契约

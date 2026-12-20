@@ -123,6 +123,68 @@ test("build-workbench DirectoryStore persists lastDirectory across restarts, lis
   assert.equal(missingState.lastDirectoryValid, false);
 });
 
+test("build-workbench DirectoryStore handles Paseo 0.22.1 projectless workspaces and empty directories within RPC output schema", async (t) => {
+  const root = makeTempDir("bw-projectless-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const standaloneDir = join(root, "standalone-ws");
+  mkdirSync(standaloneDir, { recursive: true });
+
+  const fakePaseo = {
+    projects: {
+      async list() {
+        return { projects: [] };
+      },
+    },
+    workspaces: {
+      async list() {
+        return {
+          entries: [
+            {
+              id: "ws-standalone",
+              projectId: null,
+              projectDisplayName: null,
+              projectRootPath: null,
+              workspaceDirectory: standaloneDir,
+              projectKind: null,
+              workspaceKind: "directory",
+              name: "standalone",
+              title: "Standalone Workspace",
+            },
+            {
+              id: "ws-empty",
+              projectId: null,
+              projectDisplayName: null,
+              projectRootPath: null,
+              workspaceDirectory: "",
+              projectKind: null,
+              workspaceKind: "directory",
+              name: "empty-ws",
+              title: null,
+            },
+          ],
+          pageInfo: { hasMore: false },
+        };
+      },
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+
+  const listed = await listProjectDirectories(fakePaseo);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]?.path, standaloneDir);
+  assert.equal(listed[0]?.workspaceId, "ws-standalone");
+  assert.equal(listed[0]?.kind, "workspace");
+  assert.equal(listed[0]?.projectKind, undefined);
+  assert.equal(listed[0]?.projectName, undefined);
+
+  const store = new DirectoryStore(join(root, "data"));
+  const state = await store.getState(fakePaseo);
+  const parsed = rpc.directoryState.output.parse(state);
+  assert.equal(parsed.projects.length, 1);
+  assert.equal(parsed.projects[0]?.workspaceId, "ws-standalone");
+  assert.equal(parsed.projects[0]?.projectKind, undefined);
+});
+
 test("build-workbench server RPCs support directory scope and directory notifications target sidebar screen", async (t) => {
   const root = makeTempDir("bw-rpc-");
   t.after(() => rmSync(root, { recursive: true, force: true }));

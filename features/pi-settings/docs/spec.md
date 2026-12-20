@@ -1,8 +1,8 @@
 ---
 feature: pi-settings
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-10
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # Pi 设置 规格契约
@@ -78,7 +78,7 @@ updated: 2026-12-10
 - **外部 CLI 探测沙箱与网络禁重定向护栏**：模型连通测试必须先核验目标存在于 `--list-models` 并附带 8 项 `--no-*` 隔离标志；MCP 探测必须使用仅含单台已保存服务器的空临时 `agentDir`；托管包暂存双重强制 `--ignore-scripts` 与 `GIT_TERMINAL_PROMPT=0`；上游 `/models`、`skills.sh` 与包元数据请求一律 `redirect: "error"` 且限流 `2 MiB`（验证：[service.test.ts](../tests/service.test.ts)、[management.test.ts](../tests/management.test.ts)、[inspect-cli.test.ts](../tests/inspect-cli.test.ts)、[package-cli.test.ts](../tests/package-cli.test.ts)）。
 - **第三方 MCP 粘贴默认安全转义与明文告警**：多来源 MCP 粘贴导入（URL、CLI `mcp add`、Claude/Cursor/VS Code/Zed/Pi JSON）默认必须转义非 Pi 字面量中的 `$` 与 `!command` 动态执行片段、将 `sse` 转为 `streamable-http` 并提示，同时标记疑似明文密钥引导改为 `${ENV_VAR}`（验证：[mcp-import.test.ts](../tests/mcp-import.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
 - **供应商图标原型安全映射与配置警告默认折叠限高**：供应商图标解析必须归一化大小写并用 `Object.hasOwn` 拦截原型键，对未知/本地/网关端点提供固定尺寸语义图标回退；顶部配置警告必须默认单行折叠、展开限高滚动且切换范围自动收起（验证：[provider-icon.test.ts](../tests/provider-icon.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
-- **宿主偏好自治、同步注册与卸载后拒绝调用**：宿主配置页复用 `kit/client` 严格检查 `save()` 布尔返回值、支持 `{}` 默认值且与主面板零混杂；`server/settings.ts` 同步完成设置与 RPC 注册，teardown 后立即拒绝一切后续 RPC 并过滤已归档工作区（验证：[ui.test.tsx](../tests/ui.test.tsx)、[registration.test.ts](../tests/registration.test.ts)）。
+- **宿主偏好自治、同步注册、无项目/空目录工作区守卫与卸载后拒绝调用**：宿主配置页复用 `kit/client` 严格检查 `save()` 布尔返回值、支持 `{}` 默认值且与主面板零混杂；`server/settings.ts` 同步完成设置与 RPC 注册，teardown 后立即拒绝一切后续 RPC，过滤已归档及无有效目录（`workspaceDirectory: ""` 且 `projectRootPath: null`）工作区，同时兼容 `0.22.1` 无项目有效目录工作区（验证：[ui.test.tsx](../tests/ui.test.tsx)、[registration.test.ts](../tests/registration.test.ts)）。
 
 ## 决策与否决记录
 

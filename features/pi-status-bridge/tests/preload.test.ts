@@ -51,6 +51,7 @@ test("native session hook result launches a Node observer that connects and forw
   const request: PluginSessionOpenRequest = {
     agentId: "hook-agent", workspaceId: "w", provider: "pi", cwd: home,
     reason: "create", purpose: "interactive", title: null, background: false, labels: {}, metadata: {},
+    capabilities: { tools: false, disabledTools: [], appendSystemPrompt: true, mcpServers: true },
     tools: [], mcpServers: {}, env: { NODE_OPTIONS: "--trace-warnings", KEEP: "yes" },
   };
   // Match the host boundary: only the returned request survives the cloned hook input.

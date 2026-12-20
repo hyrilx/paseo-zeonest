@@ -1,8 +1,8 @@
 ---
 feature: conversation-notes
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-10
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # 会话笔记 规格契约

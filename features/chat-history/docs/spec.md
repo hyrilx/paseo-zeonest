@@ -1,8 +1,8 @@
 ---
 feature: chat-history
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-10
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # 历史对话展开 规格契约
@@ -18,7 +18,7 @@ updated: 2026-12-10
   - **`user`** 与 **`assistant`**：对应 `[User]` 与 `[Assistant]` 对话消息；
   - **`action`**：除上述角色及源省略提示外的一切 `[工具或操作名称]`；
   - **源省略与截断提示**：独立成行的 `[Earlier chat history omitted]` 与 `[Message truncated]` 置位 `omitted` / `truncated` 告警，不归入 `action`。
-- **实时附件投影盲区与 Canonical 快照重投影**：新建分叉会话发送首条消息时，宿主将历史置于独立 `chat_history` 文本附件；在 `@getpaseo/protocol@0.20.0` 中，前端 `AgentTimelineItem` 的 `user_message` 投影仍仅含 `text` / `messageId` / `clientMessageId` / `images`（不含 `attachments`），且宿主按源消息引用与转换器身份缓存投影结果。客户端通过「先 `timeline.subscribe` + `timeline.refetch({ projection: "canonical" })` + 按消息 ID 冻结不可变快照并移除重注册 `addTimelineTransformer`」触发宿主原位重投影。
+- **实时附件投影盲区与 Canonical 快照重投影**：新建分叉会话发送首条消息时，宿主将历史置于独立 `chat_history` 文本附件；在 `@getpaseo/protocol@0.22.1` 中，前端 `AgentTimelineItem` 的 `user_message` 投影仍仅含 `text` / `messageId` / `clientMessageId` / `images`（不含 `attachments`），且宿主按源消息引用与转换器身份缓存投影结果。客户端通过「先 `timeline.subscribe` + `timeline.refetch({ projection: "canonical" })` + 按消息 ID 冻结不可变快照并移除重注册 `addTimelineTransformer`」触发宿主原位重投影。
 
 ### 职责范围（Scope）
 
@@ -31,7 +31,7 @@ updated: 2026-12-10
 - 不设服务端业务运行时、不注册业务 RPC 或 `defineSubscription`、不读写宿主机历史磁盘文件、不把摘要写回服务端或重发给 Agent。
 - 不调用 `agent.reload()` 重载会话（避免重开底层 provider session 或打断正在流式输出的回复），亦不自建替代原生 Fork 的分叉入口。
 - 不猜测或补造源摘要已省略的工具入参、执行结果与成功/失败状态；不按正文文本模糊匹配历史，亦绝不截断超长完整消息充当残缺摘要。
-- 不复刻被替换 `user_message` 原生气泡上的附件胶囊、图片预览（`images`）与回退菜单（受限于 `0.20.0` 时间线转换器整项替换机制）。
+- 不复刻被替换 `user_message` 原生气泡上的附件胶囊、图片预览（`images`）与回退菜单（受限于 `0.22.1` 时间线转换器整项替换机制）。
 
 ## 运行端与宿主契约
 
@@ -85,6 +85,6 @@ updated: 2026-12-10
 | 日期 | 决策结论 | 否决的备选方案与原因 | 重评条件 |
 | --- | --- | --- | --- |
 | 2026-11-16 | 纯插件侧通过 `addTimelineTransformer` + `addTimelineRenderer` 解析 `<chat-history-summary>`，渲染「默认折叠历史 + 无角色标题右侧当前用户气泡」，且 `assistant` 预览与全文均走原生 `<Markdown>` | 否决修改 Paseo 宿主源码扩展接口（用户拍板仅限 Zeonest 插件）；否决手动粘贴导入历史文本的独立侧栏（脱离对话流头部语境）；否决首版保留「User · 当前消息」标题及仅全文才渲染 Markdown（气泡留白臃肿且长回复预览丢失排版） | 待 Paseo SDK 支持保留原生用户消息附件/图片/回退菜单的前置插槽扩展点后重评 |
-| 2026-11-16 | 采用「先 `timeline.subscribe` + `timeline.refetch({ projection: "canonical" })` + 按消息 ID 冻结不可变快照并移除重注册转换器」自愈新建分叉会话首条 `chat_history` 附件 | 否决自动调用 `agent.reload()`（重开 provider session 会打断流式回复）；否决原地修改单一转换器背后的可变缓存（宿主缓存源消息投影，不重注册不刷新）；否决按正文模糊匹配或截断超 `1 Mi` 字符消息（串借历史与残缺摘要风险） | 经 `0.19.0` 与 `0.20.0` 复核，`AgentTimelineItem` 的 `user_message` 仍不含 `attachments` 且转换器仍为无 `agentId` 同步函数；待 SDK 向转换器直接开放文本附件后移除 `backfill.ts` |
+| 2026-11-16 | 采用「先 `timeline.subscribe` + `timeline.refetch({ projection: "canonical" })` + 按消息 ID 冻结不可变快照并移除重注册转换器」自愈新建分叉会话首条 `chat_history` 附件 | 否决自动调用 `agent.reload()`（重开 provider session 会打断流式回复）；否决原地修改单一转换器背后的可变缓存（宿主缓存源消息投影，不重注册不刷新）；否决按正文模糊匹配或截断超 `1 Mi` 字符消息（串借历史与残缺摘要风险） | 经 `0.19.0`、`0.20.0` 与 `0.22.1` 复核，`AgentTimelineItem` 的 `user_message` 仍不含 `attachments` 且转换器仍为无 `agentId` 同步函数；待 SDK 向转换器直接开放文本附件后移除 `backfill.ts` |
 | 2026-12-04 | 配置页 `chat-history-settings` 迁移至 `kit/client`（`useDraftSettings` + `SettingsStateGate` + `SettingsActionBar`），移除重复顶层大标题，常态「恢复默认」统一为非破坏性填充草稿 | 否决继续维护功能内手写草稿/冲突状态机及在常态下点击「恢复默认」直接覆写宿主配置（与壳标题重复、易漏判并发 revision 边界且误点即丢失已保存偏好） | 无 |
 | 2026-12-08 | 统一三维度受控标签为 `["对话展示", "通用", "时间线"]` 并完成 Paseo `0.20.0` 基线核验（兼容 `#11974` 宿主轮次折叠） | 否决沿用早期拆词孤儿标签与无需重注册的可变查找假定（`0.20.0` 仍不向客户端转换器透传 `chat_history` 文本附件） | 无 |

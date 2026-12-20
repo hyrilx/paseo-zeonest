@@ -1,8 +1,8 @@
 ---
 feature: git-workbench
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-10
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # 工作台：Git 规格契约
@@ -68,7 +68,7 @@ updated: 2026-12-10
 - **合并提交首父差异、Stash `^3` 回退提取与提交图引用隔离**：合并提交详情与单文件 Diff 必须携带 `-m --first-parent` 防止返回空文件列表；Stash 检视在常规 `stash show -p` 无输出时自动回退提取 `<ref>^3` 未跟踪父提交差异；`log --all` 全分支查询必须前置 `--exclude=refs/stash` 避免内部暂存节点污染拓扑图（验证：[git-service.test.ts](../tests/git-service.test.ts)）。
 - **提交并推送两阶段错误解耦**：`commit({ push: true })` 在本地提交已成功但后续推送失败时，必须正常返回已生成的 `hash`、`pushed: false` 与 `pushMessage`，严禁抛异常掩盖已提交事实导致重复提交（验证：[git-service.test.ts](../tests/git-service.test.ts)）。
 - **单子目录链折叠与窗口外泳道即时释放**：`buildNestedTree` 默认折叠无直接叶子的单子目录链并保留真实分叉点；`computeCommitGraph` 在父提交不在当前窗口后续行时必须立即释放该泳道，严禁筛选或分页时僵尸轨道无限右移覆盖提交说明（验证：[parsers-and-graph.test.ts](../tests/parsers-and-graph.test.ts)）。
-- **独立页无工作区布局依赖、目录记忆原子持久化与非 Git 态选择器保活**：`GitScreen` 不依赖 `PluginWorkspaceLayoutProvider` 即可独立运行；`screen-state.json` 通过 `O_NOFOLLOW` 读与同目录 `.tmp` 原子写维护最近 `12` 条目录；上次目录失效或选定非 Git 目录时平稳降级，且非 Git 态顶栏必须保留目录选择器切换入口（验证：[directory-screen.test.ts](../tests/directory-screen.test.ts)、[client-panel.test.tsx](../tests/client-panel.test.tsx)）。
+- **独立页无工作区布局依赖、无项目工作区兼容、目录记忆原子持久化与非 Git 态选择器保活**：`GitScreen` 不依赖 `PluginWorkspaceLayoutProvider` 即可独立运行；目录枚举兼容 `0.22.1` 无项目工作区（`projectKind: null` 归一化为 `undefined`、过滤空目录）并严格通过 RPC 输出 schema；`screen-state.json` 通过 `O_NOFOLLOW` 读与同目录 `.tmp` 原子写维护最近 `12` 条目录；上次目录失效或选定非 Git 目录时平稳降级，且非 Git 态顶栏必须保留目录选择器切换入口（验证：[directory-screen.test.ts](../tests/directory-screen.test.ts)、[client-panel.test.tsx](../tests/client-panel.test.tsx)）。
 - **跨作用域整树重挂隔离与逆序幂等卸载**：切换 `host.id`、`workspaceId` 或 `activeDirectory` 时必须通过组件 `key` 整树卸载重挂，彻底隔离旧仓库表单草稿与在途慢请求响应，且客户端原生贡献 cleanup 逆序幂等释放（验证：[client-panel.test.tsx](../tests/client-panel.test.tsx)）。
 - **分域精准刷新防查询风暴**：首次打开 `status` 返回即优先呈现工作区；提交图筛选输入仅防抖重查 `log`，工作区局部暂存/块操作仅按 `RefreshScope` 刷新 `status`、当前 Diff 与 Console，严禁触发分支、Stash 与提交图全量重查（验证：[client-panel.test.tsx](../tests/client-panel.test.tsx)）。
 

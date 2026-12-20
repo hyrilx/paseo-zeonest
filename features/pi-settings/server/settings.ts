@@ -3,6 +3,16 @@ import { commitChanges, discardChanges, discoverProviderModels, inventoryModels,
 import { piHostPreferences } from "../shared/settings";
 import { PiSettingsService } from "./service";
 
+function resolveWorkspaceDirectory(workspace: { workspaceDirectory?: string; projectRootPath?: string | null }): string {
+  if (typeof workspace.workspaceDirectory === "string" && workspace.workspaceDirectory.trim().length > 0) {
+    return workspace.workspaceDirectory;
+  }
+  if (typeof workspace.projectRootPath === "string" && workspace.projectRootPath.trim().length > 0) {
+    return workspace.projectRootPath;
+  }
+  return "";
+}
+
 export default function contributeSettings(server: PluginServerContext) {
   // One subprocess belongs to one host installation. Lazily create configuration-only resources.
   let instance: PiSettingsService | undefined;
@@ -21,7 +31,9 @@ export default function contributeSettings(server: PluginServerContext) {
         workspaceDirectory: async (id) => {
           const workspace = await paseo.workspaces.ref(id).refresh();
           if (!workspace || workspace.archivingAt) throw new Error("工作区不存在或已归档，请重新选择。");
-          return workspace.workspaceDirectory ?? workspace.projectRootPath;
+          const directory = resolveWorkspaceDirectory(workspace);
+          if (!directory) throw new Error("工作区未提供有效目录，请重新选择。");
+          return directory;
         },
       });
     }
@@ -34,7 +46,12 @@ export default function contributeSettings(server: PluginServerContext) {
     const visited = new Set<string>();
     do {
       const result = await paseo.workspaces.list({ page: { limit: 200, cursor } });
-      for (const entry of result.entries) if (!entry.archivingAt) entries.set(entry.id, { id: entry.id, name: entry.title ?? entry.name, directory: entry.workspaceDirectory ?? entry.projectRootPath });
+      for (const entry of result.entries) {
+        const directory = resolveWorkspaceDirectory(entry);
+        if (!entry.archivingAt && directory) {
+          entries.set(entry.id, { id: entry.id, name: entry.title ?? entry.name, directory });
+        }
+      }
       cursor = result.pageInfo.hasMore ? result.pageInfo.nextCursor ?? undefined : undefined;
       if (cursor && (visited.has(cursor) || entries.size > 10_000)) throw new Error("工作区分页无效或数量超过 10000，请缩小宿主工作区范围。");
       if (cursor) visited.add(cursor);

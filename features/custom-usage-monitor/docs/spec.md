@@ -1,8 +1,8 @@
 ---
 feature: custom-usage-monitor
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-10
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # 自定义用量监控 规格契约
@@ -12,7 +12,7 @@ updated: 2026-12-10
 ### 核心术语
 
 - **监控策略（`UsageStrategy`）与原生用量源映射**：单条自定义 HTTP 网关采集与指标映射配置（上限 `32` 条，ID 匹配 `^[a-z0-9][a-z0-9._-]{0,47}$`）。服务端启动期按 `1:1` 同步注册为 Paseo 原生 `UsageSource`（源 ID `custom-usage.<id>`，账户 `key` 为 `hashAccountKey("zeonest-custom-usage:<id>")`，`UsageAccount.input` 严格仅含 `{ strategyId }`）。
-- **启动冻结快照（`RegisteredSourceSnapshot`）与热生效边界**：Paseo `0.20.0` 在服务端同步入口返回时冻结 `UsageSource` 目录且 `registerUsageSource` 返回 `void` 无卸载句柄：
+- **启动冻结快照（`RegisteredSourceSnapshot`）与热生效边界**：Paseo `0.22.1` 仍在服务端同步入口返回时冻结 `UsageSource` 目录且 `registerUsageSource` 返回 `void` 无卸载句柄：
   - **需重载插件生效项**：新增或删除策略（含改写策略 `id`）、修改 `name`、`icon` 或 `refresh`（`automatic` / `manual`），由 `computePendingReloadReasons` 比对启动快照输出待同步原因（策略排序调整即时落盘，原生源注册顺序于下次重载同步，不单独触发 `pendingReload`）。
   - **保存即热生效项**：单条策略 `enabled` 启停、`request`（URL、方法、鉴权方式、API Key、自定义请求头、Body、超时、附加请求 `res2`）、`planLabel`、`accountLabel`、指标公式与重置规则，于下次用量刷新时动态重读生效。
 - **联合求值上下文（`FormulaEvalContext`）与三类原生指标**：将主响应 `res`（对象顶层字段支持免 `res.` 前缀直读）、可选第二响应 `res2`、小写响应头 `headers`、主状态码 `status` 与基准毫秒时间戳 `nowMs` 注入无 `eval` 公式引擎，映射为 `UsageWindow`（`<= 8`，四类百分比模式 + 驱动宿主原生耗尽速度 Pace 预测的 `durationSeconds`）、`UsageBalance`（`<= 8`，单位 `usd | credits | requests | tokens`）与 `UsageDetail`（`<= 12`），辅以支持 `=` 前缀公式求值的 `planLabel` 与卡片页脚 `accountLabel`。
@@ -93,7 +93,7 @@ updated: 2026-12-10
 
 | 日期 | 决策结论 | 否决的备选方案与原因 | 重评条件 |
 | --- | --- | --- | --- |
-| 2026-12-09 | 在 `server/rpc.ts` 按策略 `1:1` 同步独立注册 `UsageSource`（`custom-usage.<id>`），未启用时 `discover()` 返回 `[]`，`fetch()` 每次重读 `StrategyStore` | 否决单 `UsageSource` 聚合多网关（Paseo 卡片标题、图标与刷新模式绑定在源级，聚合会导致多网关无法独立命名与配图标）；否决在 `server/index.ts` 异步开关读取后再注册（Paseo `0.20.0` 仅在同步入口收集用量源且 `registerUsageSource` 无卸载句柄） | 待 Paseo SDK 支持异步动态增删改 `UsageSource` 元数据后重评免重载同步 |
+| 2026-12-09 | 在 `server/rpc.ts` 按策略 `1:1` 同步独立注册 `UsageSource`（`custom-usage.<id>`），未启用时 `discover()` 返回 `[]`，`fetch()` 每次重读 `StrategyStore` | 否决单 `UsageSource` 聚合多网关（Paseo 卡片标题、图标与刷新模式绑定在源级，聚合会导致多网关无法独立命名与配图标）；否决在 `server/index.ts` 异步开关读取后再注册（Paseo `0.20.0`～`0.22.1` 仅在同步入口收集用量源且 `registerUsageSource` 无卸载句柄） | 待 Paseo SDK 支持异步动态增删改 `UsageSource` 元数据后重评免重载同步 |
 | 2026-12-09 | 将 7 个策略管理与连接测试 RPC 置于 `server/settings.ts` 同步注册且不受子功能业务开关阻断 | 否决放入 `server/rpc.ts` 加 `assertFeatureActive()` 拦截：本功能配置与调试全在 `client/settings.tsx` 完成，按 [ADR-0003](../../../docs/adr/0003-minimal-shell-and-autonomous-feature-settings.md) 须支持用户在首次启用并重载插件前配好模板、密钥并通过连通性测试 | 无（符合子功能配置自治契约） |
 | 2026-12-09 | 自管 `$PASEO_HOME/zeonest/custom-usage-monitor/strategies.json`（`0o700`/`0o600` 原子替换 + 进程内串行写队列），不使用 `defineSettings` / `kit/client` 亦不加跨进程锁 | 否决原生 `defineSettings`：普通 JSON 设置不宜存明文 API Key，且仅提供异步 `read()` 无法支撑 `server/rpc.ts` 启动期同步读取注册 `UsageSource`；策略属单宿主个人低频配置，进程内按路径串行队列已消除并发 RPC 写覆盖 | 待 Paseo SDK 提供支持同步启动读取或异步注册用量源的原生凭据存储后重评 |
 | 2026-12-09 | 内置 20 个单色 `currentColor` SVG（根 `assets/usage-icons/*.svg` + `shared/icons.ts` 双源同步），不支持上传自定义 SVG 或远程图标 URL | 否决运行时动态写 SVG 或跨目录导入：Paseo `bundle-evaluator` 以内存字符串执行服务端 bundle（无物理 `import.meta.url`），宿主强制校验插件目录内静态 `.svg` 且 `npm pack` 受严格文件白名单约束，子功能亦不可越界导入根目录资源 | 待 `UsageSourceRegistration.icon` 支持直接传入内联单色 SVG 字符串后可移除磁盘 `.svg` 副本 |

@@ -1,8 +1,8 @@
 ---
 feature: tab-auto-naming
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-12
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # Tab 自动命名 规格契约
@@ -19,7 +19,7 @@ updated: 2026-12-12
   - `on_first_message`：首条用户消息发出（`agent.turn.before`）即命名一次，追求最快出标题。
   - `periodic`：首轮完成后命名，之后每间隔 `periodicIntervalTurns` 轮复评一次（上限 `maxAutoRenames` 次）；若模型返回保留标记 `KEEP`，保持原标题不变。
 - **已有标题处理与手动改名锁定（`OverwritePolicy` & `AgentNamingMetadata`）**：在 `agent.metadata["zeonest.tabAutoNaming"]` 持久化 `{ lastAutoTitle, namingCount, lastNamedTurnCount, initialTitleAtCreate, locked, updatedAt }`。`smart` 模式下首次自动命名允许覆盖 Paseo 内置默认生成标题（但跳过创建时显式传入的标题）；一旦自动命名后检测到当前 `agent.title` 与 `lastAutoTitle` 不一致，即判定用户手动改名并自动置 `locked: true` 停止后续自动覆写。另提供 `empty_only`（仅空标题命名）与 `always`（始终按策略更新）。
-- **CLI 标题写回器（`CliAgentRenamer`）**：因 `@getpaseo/plugin@0.20.0` 的 `PaseoAgentHandle` 未暴露重命名方法，服务端参照壳重载模式先以 `paseo daemon status --home <home> --json` 核验 `workerPid === process.ppid`，再执行 `paseo agent update <agentId> --name <title> --home <home> --json` 写回 Tab 标题。
+- **CLI 标题写回器（`CliAgentRenamer`）**：因 `@getpaseo/plugin@0.22.1` 的 `PaseoAgentHandle` 仍未暴露重命名方法，服务端参照壳重载模式先以 `paseo daemon status --home <home> --json` 核验 `workerPid === process.ppid`，再执行 `paseo agent update <agentId> --name <title> --home <home> --json` 写回 Tab 标题。
 
 ### 职责范围（Scope）
 
@@ -77,7 +77,7 @@ updated: 2026-12-12
 
 | 日期 | 决策结论 | 否决的备选方案与原因 | 重评条件 |
 | --- | --- | --- | --- |
-| 2026-12-12 | 通过带 `workerPid` 预检的本机 `paseo agent update <id> --name <title> --home <home>` 写回 Tab 标题 | 否决直接调用 `paseo.agents.ref(id).setTitle`（`@getpaseo/plugin@0.20.0` `PaseoAgentHandle` 未暴露改名方法）及直写宿主私有 `paseo.db`（耦合内部库表、绕过 daemon 实时广播） | 待 `@getpaseo/plugin` 在 `PaseoAgentHandle` 公开原生 `setTitle`/`rename` 方法后替换 CLI 调用 |
+| 2026-12-12 | 通过带 `workerPid` 预检的本机 `paseo agent update <id> --name <title> --home <home>` 写回 Tab 标题 | 否决直接调用 `paseo.agents.ref(id).setTitle`（`@getpaseo/plugin@0.20.0`～`0.22.1` `PaseoAgentHandle` 未暴露改名方法）及直写宿主私有 `paseo.db`（耦合内部库表、绕过 daemon 实时广播） | 待 `@getpaseo/plugin` 在 `PaseoAgentHandle` 公开原生 `setTitle`/`rename` 方法后替换 CLI 调用 |
 | 2026-12-12 | 采用 Paseo 宿主模型（后台 Agent）+ 自定义 HTTP 接口（OpenAI 兼容 / Anthropic）双引擎并存，默认 `paseo` 跟随当前会话模型 | 否决单引擎方案：纯 HTTP 要求用户先自备 API Key 提高冷启动门槛，纯 Paseo 后台 Agent 冷启动延迟较高且无法使用极速廉价网关或本地 Ollama | 若 Paseo SDK 新增轻量级直调模型补全 API，可升级 `paseo` 引擎实现 |
 | 2026-12-12 | 非密钥配置存于原生 `defineSettings`（复用 `kit/client`），HTTP API Key 独立存于 `$PASEO_HOME/zeonest/tab-auto-naming/secrets.json`（`0o600`） | 否决把 API Key 存入 `defineSettings`（普通 JSON 非凭据保险箱，且会被客户端全量回读）；否决全盘自建存储放弃 `kit/client`（失去原生 revision 冲突保护与统一设置页交互） | 待 Paseo SDK 提供原生加密凭据存储 API 后重评 |
 | 2026-12-12 | 每会话命名状态存入 `agent.metadata["zeonest.tabAutoNaming"]`，`smart` 模式允许首轮覆盖 Paseo 默认标题并自动锁定手动改名 | 否决仅存进程内存（插件重载后丢失已命名/锁定状态导致重复覆写用户标题）；否决默认 `empty_only`（若 Paseo 内置标题抢先生成则插件永远不生效） | 无 |

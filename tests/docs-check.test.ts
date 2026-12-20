@@ -189,7 +189,7 @@ test("docs-check validates mandatory spec.md presence, sections, line budget, te
   await assert.rejects(checkDocs(root), /exceeds 220-line budget/);
 
   // Older sdkBaseline emits warning by default and rejects under strictSdkBaseline.
-  await writeFile(specPath, validSpec.replace("sdkBaseline: 0.20.0", "sdkBaseline: 0.19.0"));
+  await writeFile(specPath, validSpec.replace(/^sdkBaseline: .+$/m, "sdkBaseline: 0.19.0"));
   const drifted = await checkDocs(root);
   assert.equal(drifted.warnings.length, 1);
   assert.match(drifted.warnings[0]!, /sdkBaseline \(0\.19\.0\) lags behind/);

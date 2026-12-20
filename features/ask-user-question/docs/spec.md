@@ -1,8 +1,8 @@
 ---
 feature: ask-user-question
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-12
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # 问答选项回顾 规格契约
@@ -64,7 +64,7 @@ updated: 2026-12-12
 - **边框内展开区与独立原文预览**：
   - 展开区置于统一 `8px` 圆角外框内部，顶部使用 `1px` `colors.border` 分隔线（`paddingHorizontal: compact ? 10 : 12`、`paddingVertical: 10`），底色保持透明以与内部 `colors.surface1` 预览块形成层级对比；题间使用顶部分隔线，不为选项套独立卡片；颜色全取自 `theme.colors`（透明态仅允许 `"transparent"`），长文案 `minWidth: 0` 自然换行不设 `numberOfLines`。
   - `option.preview !== undefined` 时按 `questionIndex-optionIndex` 提供独立展开开关（Web 紧凑内边距、移动端 `minHeight: 44`），可复制原文完整保留 Markdown、代码与换行。
-- **宿主折叠边界（已核实 `@getpaseo/plugin@0.20.0` 与 Paseo `0.21.1` 客户端源码）**：
+- **宿主折叠边界（已核实 `@getpaseo/plugin@0.22.1` 与 Paseo 客户端源码）**：
   - 宿主先运行 Timeline Transformer 将 `tool_call` 替换为 `type: "plugin"`（保留 `source` 与 `turnId`），随后在「折叠工具调用（`collapseToolCalls`）」、当前进行中轮次及展开轮次后的连续工具分组（`isGroupableToolCall`）中硬编码仅接纳原生 `tool_call` 与 `thought`，故任何 `plugin` 时间线项仍会打断前后连续工具组，且上下间距由宿主按非工具项施加 `16px`。
   - 在 Paseo `0.21.1+` 新增的「按轮次折叠（`collapseTurns`）」模式下，已结束且含最终 `assistant_message` 的历史轮次会将本轮内的 `plugin` 项一并折入 `turn_summary` 并通过 `source` 计入工具统计；本功能作为纯时间线展示项维持原入口，不修改宿主或伪造工具调用。
 
@@ -90,7 +90,7 @@ updated: 2026-12-12
 | 日期 | 决策结论 | 否决的备选方案与原因 | 重评条件 |
 | --- | --- | --- | --- |
 | 2026-11-19 | 对被宿主压缩为 `plain_text / Questions` 的 `ask_user_question` 采用「转换器投影轻量 `Lookup` + 首次展开时经只读 RPC 从当前 Pi JSONL 活跃分支恢复」 | 否决仅匹配 `detail.type === "unknown"`（实机验证发现 Paseo 内置适配器已剥离选项参数导致不生效）；否决转换器同步读盘或渲染时全量预取（阻塞时间线且放大 `32 MiB` 文件 IO）；否决客户端传路径或无视 `parentId` 全文扫描（存在越权读盘与误借 `rewind` 废弃分支数据风险） | 若 Paseo 内置 Pi 适配器未来直接在时间线保留 `ask_user_question` 完整参数，将自动命中 `unknown` 纯客户端直解路径 |
-| 2026-11-19 | 改用无外框紧凑工具行与细分隔线样式，并经用户拍板保留宿主对纯问答轮次不纳入自动工具折叠的边界 | 否决首版大外框卡片与逐选项独立卡片样式（与 Paseo 原生时间线割裂唐突）；在会话 `dc0b279e` 经 `ask_user_question` 交互确认选定「先只改插件样式」，否决直接修改本机 Paseo 宿主源码或伪造虚拟工具调用凑轮次折叠（经核查 `@getpaseo/plugin@0.20.0` 的 `PluginTimelineItem` 仍无计入宿主原生工具折叠的公开接口） | 待 Paseo SDK 为 `PluginTimelineItem` 提供参与每轮工具折叠分组的公开字段后重评 |
+| 2026-11-19 | 改用无外框紧凑工具行与细分隔线样式，并经用户拍板保留宿主对纯问答轮次不纳入自动工具折叠的边界 | 否决首版大外框卡片与逐选项独立卡片样式（与 Paseo 原生时间线割裂唐突）；在会话 `dc0b279e` 经 `ask_user_question` 交互确认选定「先只改插件样式」，否决直接修改本机 Paseo 宿主源码或伪造虚拟工具调用凑轮次折叠（经核查 `@getpaseo/plugin@0.20.0`～`0.22.1` 的 `PluginTimelineItem` 仍无计入宿主原生工具折叠的公开接口） | 待 Paseo SDK 为 `PluginTimelineItem` 提供参与每轮工具折叠分组的公开字段后重评 |
 | 2026-11-21 | 纯客户端解析 `pi-goal-x`（`goal_question` / `goal_questionnaire`），以完整回显前缀 + `lastIndexOf` 边界唯一性校验切分，并将无法区分手输/点选的同名答案标为 `unspecified` | 否决为 `pi-goal-x` 读取会话 JSONL（宿主 `unknown` 记录已保留完整参数与文本输出，且底层结果本身无结构化已选下标）；否决按裸 `**Q:**` / `**A:**` 切分或将所有同名答案标为「已选」（上下文和自由回答均可含标记，允许自由输入时同名文本无法确认是否点选） | 若上游 `pi-goal-x` 在 `details` 中正式输出结构化选中下标与答案类型，可优先读取结构化字段 |
-| 2026-11-26 | 维持客户端按工具名 + 严格 Schema 匹配、服务端 `recover` 显式校验 `persistence.provider === "pi"`，不由壳层代理 Context 自动拦截 Provider | 否决由 Zeonest 壳包装 `PluginClientContext` / `PluginServerContext` 按会话 Provider 自动禁用（`0.20.0` 下 `PluginTimelineTransformerContribution` 的 `transform` 仍无 `agentId` / `provider` 入参，且包装 Context 违反薄壳边界） | 待 Paseo SDK 为 `addTimelineTransformer` 提供会话 Provider 过滤声明或上下文参数后按需评估 |
+| 2026-11-26 | 维持客户端按工具名 + 严格 Schema 匹配、服务端 `recover` 显式校验 `persistence.provider === "pi"`，不由壳层代理 Context 自动拦截 Provider | 否决由 Zeonest 壳包装 `PluginClientContext` / `PluginServerContext` 按会话 Provider 自动禁用（`0.20.0`～`0.22.1` 下 `PluginTimelineTransformerContribution` 的 `transform` 仍无 `agentId` / `provider` 入参，且包装 Context 违反薄壳边界） | 待 Paseo SDK 为 `addTimelineTransformer` 提供会话 Provider 过滤声明或上下文参数后按需评估 |
 | 2026-12-12 | 将 `QuestionnaireCard` 外部与展开盒模型对齐 Paseo 原生 `tool-call-badge` 与 `agy-steps`（`marginHorizontal: -13`、`8px` 圆角统一外框、`12px` 图标、Web `30px` 行高、展开区置于边框内顶部 `1px` 分隔且保持透明底色），维持纯时间线入口 | 否决效仿 `agy-steps` 新增输入框胶囊 + 默认 `raw` 设置开关（用户确认问答回顾维持纯时间线内联形态）；否决仅对齐折叠行保留展开区左侧竖线（视觉割裂）；否决整卡铺满 `surface1`（与内部 `option.preview` 的 `surface1` 底色撞色） | 若 Paseo SDK 未来开放让 `PluginTimelineItem` 参与 `isGroupableToolCall` 连续工具折叠组与紧凑行距的声明字段，第一时间接入 |

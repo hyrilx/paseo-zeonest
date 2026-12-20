@@ -36,7 +36,7 @@ description: 在 Zeonest 仓库对齐需求、执行设计树拷问、设计深�
 2. **术语挑战与场景压力测试**：
    - 用户用词含糊或与既有 `spec.md` / 源码命名冲突时，当场点明并提议唯一标准术语；
    - 用具体边界场景（如插件未启用时调用 RPC、远端设置 revision 冲突、异步返回晚于 cleanup、compact 窄屏溢出）逼出精确行为边界。
-3. **按需核查 Paseo `0.20.0` 五维决策点**（已明确项直接跳过，不凑问题）：
+3. **按需核查 Paseo `0.22.1` 五维决策点**（已明确项直接跳过，不凑问题）：
    - **入口与元信息**：运行端（`client` / `server` / `both`）、主要宿主承载入口，以及 `feature.json` 简介与三维度受控标签 `[领域, 生态, 入口?]`（现有词表确实无法准确表达时，须主动提议扩充词表供用户确认，严禁硬凑旧标签）。
    - **配置与状态归属**：采用原生 `defineSettings` + `kit/client`（`useDraftSettings` / `SettingsActionBar`），还是服务端自有存储？空对象 `{}` 默认值与版本迁移如何处理？
    - **同步 RPC 预注册与生命周期守卫**：是否涉及业务 RPC 或 `defineSubscription`（须置于 `server/rpc.ts` 同步声明并在未启用/失败/cleanup 后拒绝业务 IO）？异步副作用如何做世代校验与幂等清理？
@@ -80,7 +80,7 @@ description: 在 Zeonest 仓库对齐需求、执行设计树拷问、设计深�
 ---
 feature: <feature-id>
 status: active
-sdkBaseline: 0.20.0
+sdkBaseline: 0.22.1
 updated: YYYY-MM-DD
 ---
 
@@ -107,5 +107,5 @@ updated: YYYY-MM-DD
 
 | 日期 | 决策结论 | 否决的备选方案与原因 | 重评条件 |
 | --- | --- | --- | --- |
-| YYYY-MM-DD | 采用 X 方案 | 否决 Y：因 Paseo 0.20.0 限制 / 竞态风险导致 Z | 待 SDK 支持 W 后重评 |
+| YYYY-MM-DD | 采用 X 方案 | 否决 Y：因 Paseo 0.22.1 限制 / 竞态风险导致 Z | 待 SDK 支持 W 后重评 |
 ```
