@@ -9,7 +9,7 @@ import type {
 } from "../shared/contracts";
 import { DEFAULT_MAX_TOOL_OUTPUT_CHARS, type SearchScope } from "../shared/settings";
 import { SearchIndexStore, type ConversationMetadataRow } from "./index-store";
-import { executeConversationMatches, executeSearch } from "./search-engine";
+import { executeConversationMatches, executeSearch, SearchQueryCache } from "./search-engine";
 import { extractTimelineChunks, type TimelineEntryInput } from "./timeline-extract";
 
 const AGENT_PAGE_LIMIT = 200;
@@ -85,6 +85,7 @@ function toMetadataRow(
 
 export class FullSearchService {
   readonly store: SearchIndexStore;
+  private readonly queryCache = new SearchQueryCache();
   private paseo: PaseoApi | null;
   private readonly listeners = new Set<StatusListener>();
   private readonly agentRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -187,7 +188,7 @@ export class FullSearchService {
 
   search(input: SearchConversationsInput, now = Date.now()): SearchConversationsOutput {
     if (this.disposed) throw new Error("完整搜索 未启用或已停止。");
-    return executeSearch(this.store, input, this.getStatus(), now);
+    return executeSearch(this.store, input, this.getStatus(), now, this.queryCache);
   }
 
   getConversationMatches(
@@ -489,6 +490,7 @@ export class FullSearchService {
     }
     this.agentRefreshTimers.clear();
     this.listeners.clear();
+    this.queryCache.clear();
     this.store.close();
   }
 }

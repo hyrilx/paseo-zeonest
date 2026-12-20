@@ -3,6 +3,8 @@ import test from "node:test";
 import {
   evaluateQueryAst,
   extractFtsPrefilterClauses,
+  extractSafeRegexLiteral,
+  isBareSingleCharQuery,
   parseDateExpression,
   parseSearchQuery,
   type SearchableConversation,
@@ -76,7 +78,7 @@ test("preferences schema parses empty object with full defaults", () => {
   assert.equal(parsed.defaultSort, "relevance");
   assert.equal(parsed.defaultGroupBy, "none");
   assert.equal(parsed.maxToolOutputChars, 65_536);
-  assert.equal(parsed.maxSnippetMatches, 5);
+  assert.equal(parsed.maxSnippetMatches, 2);
 });
 
 test("query language parses implicit AND, exact phrases, OR, parentheses and negation", () => {
@@ -228,4 +230,55 @@ test("FTS5 prefilter extraction stays sound across AND, OR, negation and short t
   assert.equal(p2.ok, true);
   if (!p2.ok) return;
   assert.deepEqual(extractFtsPrefilterClauses(p2.ast, all), []);
+});
+
+test("isBareSingleCharQuery identifies only live-typing single-char free terms", () => {
+  const check = (raw: string) => {
+    const parsed = parseSearchQuery(raw, NOW);
+    assert.equal(parsed.ok, true);
+    return parsed.ok ? isBareSingleCharQuery(parsed) : false;
+  };
+  assert.equal(check("s"), true);
+  assert.equal(check("搜"), true);
+  assert.equal(check("  搜  "), true);
+  assert.equal(check(""), false);
+  assert.equal(check("搜索"), false);
+  assert.equal(check("ui"), false);
+  assert.equal(check('"s"'), false);
+  assert.equal(check("/s/"), false);
+  assert.equal(check("tool:s"), false);
+  assert.equal(check("title:s"), false);
+  assert.equal(check("-s"), false);
+});
+
+test("extractSafeRegexLiteral conservatively extracts mandatory literal runs for index prefiltering", () => {
+  assert.equal(extractSafeRegexLiteral("ECONN\\w+"), "ECONN");
+  assert.equal(extractSafeRegexLiteral("完整搜索.*优化"), "完整搜索");
+  assert.equal(extractSafeRegexLiteral("foo_bar\\d{2,4}"), "foo_bar");
+  assert.equal(extractSafeRegexLiteral("foo|bar"), null);
+  assert.equal(extractSafeRegexLiteral("(foo)?bar"), "bar");
+  assert.equal(extractSafeRegexLiteral("ab?cd"), null);
+  assert.equal(extractSafeRegexLiteral("\\d+"), null);
+  // Quantifier contents and multi-char escape sequences must NEVER leak as mandatory literals
+  assert.equal(extractSafeRegexLiteral("\\d{1,3}"), null);
+  assert.equal(extractSafeRegexLiteral("\\d{100}"), null);
+  assert.equal(extractSafeRegexLiteral("\\u0061bc"), null);
+  assert.equal(extractSafeRegexLiteral("\\x61bc"), null);
+  assert.equal(extractSafeRegexLiteral("\\u{1F600}abc"), "abc");
+  assert.equal(extractSafeRegexLiteral("\\p{Script=Han}abc"), null);
+  assert.equal(extractSafeRegexLiteral("\\P{N}abc"), null);
+  assert.equal(extractSafeRegexLiteral("\\k<a|b>xyz"), null);
+  assert.equal(extractSafeRegexLiteral("abc{0,2}"), null);
+  assert.equal(extractSafeRegexLiteral("abc{1,3}"), "abc");
+  assert.equal(extractSafeRegexLiteral("\\.ts"), ".ts");
+  // Octal/digit escapes and incomplete multi-char escapes must disable prefiltering conservatively
+  assert.equal(extractSafeRegexLiteral("\\141bc"), null);
+  assert.equal(extractSafeRegexLiteral("\\x|abc"), null);
+  assert.equal(extractSafeRegexLiteral("\\u12|abc"), null);
+  assert.equal(extractSafeRegexLiteral("\\pfooabc"), null);
+
+  const withDate = parseSearchQuery("active:30m foo", NOW);
+  assert.equal(withDate.ok && withDate.hasDateFilter, true);
+  const withoutDate = parseSearchQuery("title:foo", NOW);
+  assert.equal(withoutDate.ok && withoutDate.hasDateFilter, false);
 });
