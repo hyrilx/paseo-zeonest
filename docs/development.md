@@ -134,14 +134,15 @@ npm run preview -- run --deploy -- <自动化验证命令及参数...>
 #### 自发队列轮转规则
 
 - **遇到占用时自动排队**：若其他 Agent 正持有租约，`acquire` 会自动进入 FIFO 队列阻塞等待（默认 180s）并向 stderr 打印当前队位与持锁者剩余租期。
-- **退出码 `75` 原位续排**：若单次命令达到 `--wait-timeout` 或因工具超时收到 `SIGTERM`，CLI 会将你的队位转入宽限态（默认保留 120s）并返回退出码 `75`（`status: "queued"`）。此时**不要强抢、不要改用 `--force`**，直接重新执行同一条 `npm run preview -- acquire --deploy` 命令即可原位继续等待，直到前序 Agent 释放或租期到期自动接棒。
+- **退出码 `75` 原位续排**：若单次命令达到 `--wait-timeout` 或因工具超时收到 `SIGTERM`，CLI 会将你的队位转入宽限态（默认保留 120s）并返回退出码 `75`（`status: "queued"`）。此时**不要强抢、不要改用 `--force`**，原样重新执行上一次的 `npm run preview -- acquire ...` 命令及原参数即可原位继续等待，直到前序 Agent 释放或租期到期自动接棒（离线自愈场景须继续执行 `acquire --no-daemon-check`，严禁附加 `--deploy` 或 `--ref`）。
 - **防死锁与交接窗口**：若前序 Agent 异常中断未释放，租约到期（默认 600s）自动回收；若锁已空闲而队首仍处于宽限态未回来认领，超过交接窗口（默认 30s）后自动跳过并轮转给下一位。排队中途放弃请运行 `npm run preview -- cancel`；`release --force` 仅限维护者确认持锁者已失联时的破窗恢复。
 
-### 安全边界
+### 安全边界与自治放权
 
-- 预览宿主未运行、`serverId` 或监听地址不匹配、或 `zeonest` 未按本地 Git 源安装时，`npm run preview` 会立即报错终止，**必须停止并报告阻塞**，不得回退到日常宿主；若已持有租约须及时执行 `npm run preview -- release`。
-- 预览宿主只隔离 Paseo 会话与插件设置，不隔离同一操作系统用户的文件系统；验收涉及文件、Pi 配置或外部状态读写时，必须使用独立临时目录和样例数据，不得改动用户日常数据。
-- 日常宿主（`~/.paseo`）不在上述许可范围内，未经额外授权不得安装、更新、启用或重载插件；不修改任何 daemon 的 `pluginsEnabled`，不启动或重启 daemon。
+- **可控故障自愈（仅限独立预览宿主）**：在持有预览互斥租约的前提下，遇到预料之内的预览宿主可控运行态故障（如预览 daemon 版本落后于本机 CLI / 更新后未重启、预览 daemon 意外离线未启动、或确认非代码缺陷引起的插件 worker 瞬态卡滞），允许按 [.agents/skills/zeonest-preview/SKILL.md](../.agents/skills/zeonest-preview/SKILL.md) 执行标准恢复：**变更前先核验身份与本地 Git 插件来源**（在线复核 `status --check-daemon` + `ls --json`；凡执行 `daemon restart` / `start` 或离线拉起前均须核对磁盘 `server-id` 内容、`config.json` 的 `daemon.listen` 与 `plugins.zeonest.path`、`plugins/sources.json` 的 Git 源），**每次恢复命令（含 `stop` 与 `start` 各自）前确认 `npm run preview -- renew` 成功**（失锁立即停止；完整停启须确认 `stop` 成功后再在原租约内重复磁盘预检、`renew` 与 `start`），显式剥离 `PASEO_HOME`/`PASEO_HOST`/`PASEO_SERVER_ID` 并固定 `--home ~/.paseo-zeonest-preview`，且为 `daemon restart`/`start` 传入短于剩余租期的 `--timeout`（如 `120`）或以 `preview run` 心跳包裹；恢复后核验 `serverId`、`listen`、`daemonVersion` 与插件来源再部署。有限次（1～2 次）恢复仍失败时立即释放租约并上报阻塞。
+- **硬性阻断条件**：`serverId` 或监听地址不匹配、`zeonest` 未按本地 Git 源安装、目录未初始化、端口冲突或需要变更系统级 Paseo 安装时，**必须立即停止、释放租约并报告阻塞**，绝不强改配置、删库重置或回退到日常宿主。
+- **真实操作验收授权与本机隔离**：预览宿主内部状态（测试对话与 Agent 会话、预览宿主内工作区创建/切换/变更/归档、Zeonest 功能开关/配置修改与自重载、预览宿主主题与 UI 偏好）已获授权按待验证内容真实执行，**不得以“避免变更预览环境”为由略过实际验收**。优先直接在预览 Web UI 执行；若用 CLI 辅助操作，必须剥离宿主与会话环境变量并显式锚定目标（`env -u PASEO_HOME -u PASEO_HOST -u PASEO_SERVER_ID -u PASEO_WORKSPACE_ID -u PASEO_AGENT_ID paseo --home ~/.paseo-zeonest-preview ...`），运行会话前须先创建预览隔离工作区并显式传 `--workspace <ID>`（不依赖默认 `cwd` 或继承工作区），严禁误用默认指向日常宿主的 MCP `self`。同时预览宿主不隔离本机操作系统文件系统，涉及磁盘文件、Git 仓库、Pi 配置或外部状态读写的测试工作区必须限定在独立临时目录或预览宿主 `managed` 隔离目录与样例数据内，不得改动用户日常数据；验收后清理本轮临时测试会话/工作区/临时目录并按需还原开关基线（新增功能保持默认关闭）。
+- **日常宿主红线**：日常宿主（`~/.paseo`）始终不在许可范围内，未经额外授权绝不对其安装、更新、启用、禁用或重载插件，不修改其配置或 `pluginsEnabled`，亦不启动、重启或停止其 daemon；且不得修改任何 daemon 的 `pluginsEnabled`，或借重启 daemon 绕过构建/部署直接加载未提交源码。
 
 ### UI 与浏览器验收规范
 
@@ -153,8 +154,9 @@ npm run preview -- run --deploy -- <自动化验证命令及参数...>
    - 开关保存与待生效提示、撤销变更、自重载按钮仅影响预览宿主；
    - 子功能配置页切换（含状态徽标）、返回滚动与筛选恢复；
    - 侧边栏折叠卷轴区悬停/点击展开、浮层定位不遮挡/不推挤、`Escape` 关闭与选中态提示；
+   - 待验证功能涉及的真实端到端操作（真实对话/会话交互、隔离工作区变更、设置保存/冲突/重载等），不得因顾虑变更预览环境而跳过；
    - 加载、空结果、冲突或启动错误提示。
-4. 交付时记录预览宿主版本、已更新的提交 SHA、视口与主题组合、已验证状态与操作、截图路径及未解决问题；若受阻须如实说明，不得声称视觉或端到端验收通过。
+4. 验收收尾时清理本轮临时测试会话/工作区/临时目录并还原必要基线后再执行 `npm run preview -- release`；交付时如实记录预览宿主版本、已更新的提交 SHA、视口与主题组合、实际执行的真实操作与已验证状态、执行过的可控故障自愈记录（如有）、截图路径、清场状态及未解决问题；若受阻须如实说明，不得声称视觉或端到端验收通过。
 
 ## 发布与维护
 
