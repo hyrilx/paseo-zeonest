@@ -26,7 +26,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 | [Pi 设置](features/pi-settings/README.md)<br><code>pi-settings</code> | 在侧边栏图形化管理全局与项目级 Pi 配置，覆盖模型、认证、技能、插件与 MCP 服务器，支持保存前 diff 审阅。 | 0.2.2 | <code>配置与服务</code> <code>Pi</code> <code>侧边栏</code> | hyrilx |
 | [Pi 状态桥接](features/pi-status-bridge/README.md)<br><code>pi-status-bridge</code> | 将 Pi 插件在会话中发布的状态汇总到输入框上方胶囊，支持查看全文、单条常驻固定及调用映射的展开命令。 | 0.3.0 | <code>对话展示</code> <code>Pi</code> <code>输入框胶囊</code> | hyrilx |
 | [Prompt 管理器](features/prompt-manager/README.md)<br><code>prompt-manager</code> | 在侧边栏管理带动态占位符的 Prompt 模板，通过命令中心弹窗交互式填充变量，一键插入当前对话框或复制到剪贴板。 | 0.3.0 | <code>效率工具</code> <code>通用</code> <code>侧边栏</code> | hyrilx |
-| [会话统计](features/session-stats/README.md)<br><code>session-stats</code> | 在聊天输入框上方实时显示估算输出速度胶囊，点击浮层查看会话轮次、步数、模型与工具用时、首字延迟及平均速度。 | 0.2.1 | <code>观测分析</code> <code>通用</code> <code>输入框胶囊</code> | hyrilx |
+| [会话洞察](features/session-stats/README.md)<br><code>session-stats</code> | 在输入框上方以极简图标实时外显输出速度与阶段，展开浮层或侧栏查看上下文、缓存、耗时与轮次洞察，跨重载持久保留。 | 0.3.0 | <code>观测分析</code> <code>通用</code> <code>输入框胶囊</code> | hyrilx |
 | [Tab 自动命名](features/tab-auto-naming/README.md)<br><code>tab-auto-naming</code> | 根据对话内容自动为会话 Tab 命名，支持宿主模型与自定义 API 双引擎，可配置时机、字数与附加提示词。 | 0.1.0 | <code>效率工具</code> <code>通用</code> | hyrilx |
 
 <!-- zeonest:features:end -->
