@@ -718,12 +718,12 @@ export function createPreviewCoordinator(options = {}) {
     const connectedDaemon = typeof parsed?.connectedDaemon === "string" ? parsed.connectedDaemon : "unknown";
     if (localDaemon !== "running" && connectedDaemon !== "reachable") {
       throw new Error(
-        `Preview daemon at ${previewHome} is not running (localDaemon=${localDaemon}, connectedDaemon=${connectedDaemon}). Stop and report blocker; never fall back to ~/.paseo.`,
+        `Preview daemon at ${previewHome} is not running (localDaemon=${localDaemon}, connectedDaemon=${connectedDaemon}). Never fall back to ~/.paseo; for an existing preview instance, verify server-id/config/sources and recover under lease via zeonest-preview, otherwise stop and report blocker.`,
       );
     }
     if (localDaemon === "stopped" || connectedDaemon === "unreachable") {
       throw new Error(
-        `Preview daemon at ${previewHome} is unreachable (localDaemon=${localDaemon}, connectedDaemon=${connectedDaemon}). Stop and report blocker; never fall back to ~/.paseo.`,
+        `Preview daemon at ${previewHome} is unreachable (localDaemon=${localDaemon}, connectedDaemon=${connectedDaemon}). Never fall back to ~/.paseo; for an existing preview instance, verify server-id/config/sources and recover under lease via zeonest-preview, otherwise stop and report blocker.`,
       );
     }
     if (expectedServerId && parsed?.serverId !== expectedServerId) {
@@ -1461,7 +1461,7 @@ function printHelp() {
     `  --listen <host:port>    预期监听地址（默认 ${DEFAULT_LISTEN}）`,
     "  --owner <id>            显式指定调用方身份（默认自动取 PASEO_AGENT_ID / PI_SESSION_ID / worktree）",
     "  --label <text>          便于状态页辨识的标签（默认取分支与 worktree 目录名）",
-    "  --no-daemon-check       跳过 daemon 状态检查（仅用于离线锁测试）",
+    "  --no-daemon-check       跳过 daemon 状态检查（仅用于离线锁测试，或既有预览宿主经离线身份预检后的持锁自愈）",
     "  --json                  输出结构化 JSON（等待进度日志仍输出到 stderr）",
   ].join("\n"));
 }
