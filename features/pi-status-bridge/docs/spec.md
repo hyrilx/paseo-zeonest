@@ -1,8 +1,8 @@
 ---
 feature: pi-status-bridge
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-10
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # Pi 状态桥接 规格契约
@@ -19,7 +19,7 @@ updated: 2026-12-10
 
 ### 职责范围（Scope）
 
-- 在 `agent.open.before` 为交互式 Node Pi RPC 会话无侵入注入预加载观察器，经本机回环 HTTP、`zeonest.pi-status-bridge.watch` 原生实时订阅与 `addComposerPill` 在输入框上方展示会话级状态胶囊及 `0.20.0` 有界滚动详情浮层（支持全文选择、复制与桥接异常提示）。
+- 在 `agent.open.before` 为交互式 Node Pi RPC 会话无侵入注入预加载观察器，经本机回环 HTTP、`zeonest.pi-status-bridge.watch` 原生实时订阅与 `addComposerPill` 在输入框上方展示会话级状态胶囊及 `0.20.0+` 有界滚动详情浮层（支持全文选择、复制与桥接异常提示）。
 - 通过原生宿主设置 `pi-status-bridge-preferences`（`scope: "host"`, `version: 3`）管理隐藏列表 `hiddenKeys`、单独常驻列表 `pinnedKeys` 及 `key -> 单行 /命令` 展开映射 `actions`，保存后经 `settings.subscribe` 实时推送免重载生效，并在发送展开命令前执行双重会话空闲与命令加载校验。
 
 ### 非目标（Non-Goals）
@@ -57,7 +57,7 @@ updated: 2026-12-10
 | 观察器 HTTP 发送 | `200ms` 脏合批、`5,000ms`（25 tick）心跳、请求超时 `2,000ms` | 定时器与 socket 均 `unref()`；快照含 `{ version: 1, sequence: 0.., statuses, warning }`；遇 `403`/`410` 立即 `stopTransport()`，其他故障 `200ms..2,000ms` 指数退避持续满 `16,000ms` 停发，`stderr` 每进程仅打印首条诊断 |
 | 服务端 HTTP 接收与租约（`bridge.ts`） | `POST http://127.0.0.1:<port>/snapshot`；`256-bit`（`32 B` hex）token；body `<= 524,288 B`（`512 KiB`）；`warning <= 1,024`；租约 `16,000ms` | 拒任意 `Origin` 头、非 `POST /snapshot`、未知或读包期间并发失效的 token（`403`）；body 超 `512 KiB` 返 `413` 毁连接；畸形/越界包返 `400`；仅 `packet.sequence > session.sequence` 采纳并经 `plainStatus` 剥离 OSC/CSI ANSI 与非 `\t\n` 控制字符；跳过无变化心跳通知 |
 | `pi-status-bridge-preferences` | `defineSettings`（`scope: "host"`, `version: 3`）；`hiddenKeys` / `pinnedKeys` / `actions` 各 `<= 128` | `{}` 解析为三空数组；`v1`/`v2` 自动迁移保留 `hiddenKeys` 与 `actions`、`pinnedKeys` 置 `[]`、丢弃 `v1` `labelLength`；过滤纯空白状态且 **`hiddenKeys` 优先于 `pinnedKeys`**；`action.key` 唯一，`command` 限 `<= 2,048` 字符且匹配单行 `/^\/[a-zA-Z0-9_.:-]+(?: [^\r\n\u0000]*)?$/` |
-| `/命令` 展开守卫（`actions.ts`） | `zeonest.pi-status-bridge.expand` + 服务端 `busy: Set<agentId>` + 浮层共享 `lock` | 校验新鲜快照存在且 `command` 未变 → `agent.refresh()` 核验同工作区未归档 `pi` 会话处于 `idle`、无 `activeTurn` 与 `pendingPermissions` → `agent.commands()` 确认已加载且 `kind !== "skill"`（`0.20.0` 仍不区分扩展命令与提示词模板）→ 二次 `refresh()` 防 TOCTOU → `agent.send` |
+| `/命令` 展开守卫（`actions.ts`） | `zeonest.pi-status-bridge.expand` + 服务端 `busy: Set<agentId>` + 浮层共享 `lock` | 校验新鲜快照存在且 `command` 未变 → `agent.refresh()` 核验同工作区未归档 `pi` 会话处于 `idle`、无 `activeTurn` 与 `pendingPermissions` → `agent.commands()` 确认已加载且 `kind !== "skill"`（`0.22.1` 仍不区分扩展命令与提示词模板）→ 二次 `refresh()` 防 TOCTOU → `agent.send` |
 
 ### 界面与交互约束
 
@@ -90,7 +90,7 @@ updated: 2026-12-10
 
 | 日期 | 决策结论 | 否决的备选方案与原因 | 重评条件 |
 | --- | --- | --- | --- |
-| 2026-11-15 | 采用 `key -> 单行 /命令` 显式映射 + 执行前双重 `refresh()` 空闲与命令加载校验来桥接 Pi 侧展开能力 | 否决自动捕获点击回调或通用桥接 `ctx.ui.custom()`（Pi `setStatus` 仅含 key/文本无回调协议，TUI 组件无跨端协议）；否决状态正文插值、shell 执行、任意命令 RPC 或打断运行中轮次 | 待 Paseo SDK 区分 Pi 扩展命令与提示词模板（`0.20.0` 仍同为 `kind: "command"`）并提供不触发模型轮次的原子扩展回调 API 后收紧校验 |
+| 2026-11-15 | 采用 `key -> 单行 /命令` 显式映射 + 执行前双重 `refresh()` 空闲与命令加载校验来桥接 Pi 侧展开能力 | 否决自动捕获点击回调或通用桥接 `ctx.ui.custom()`（Pi `setStatus` 仅含 key/文本无回调协议，TUI 组件无跨端协议）；否决状态正文插值、shell 执行、任意命令 RPC 或打断运行中轮次 | 待 Paseo SDK 区分 Pi 扩展命令与提示词模板（`0.20.0`～`0.22.1` 仍同为 `kind: "command"`）并提供不触发模型轮次的原子扩展回调 API 后收紧校验 |
 | 2026-11-16 | 弃用首版启动包装器与 `labelLength`（12–120 字符截断），改为 `agent.open.before` 返回新请求注入 `NODE_OPTIONS --import` 内容寻址观察器 + `get_state` 握手门禁，胶囊省略统一交 Paseo 布局 | 否决手动生成包装器并改 `agents.providers.pi.command`（侵入宿主配置、升级易失配且多一层子进程信号代理）；否决在 Pi 扩展内 patch `ctx.ui.setStatus`（晚于早加载扩展首帧且受 `/reload` UI 上下文替换影响）；否决原地改 `request.env` 不返回（跨 IPC 副本被丢弃）及插件侧双重字符截断 | 若 Paseo 内置 Pi provider 原生消费并向插件 SDK 暴露 `setStatus` 状态流，可整体退役预加载观察器与回环 HTTP |
 | 2026-11-16 | 拆出 `server/rpc.ts` 在读取壳开关前同步预注册业务 RPC（后含 `watch` 订阅），未启用时由 `activeBridge()` 同步拒绝 | 否决在 `server/index.ts` 等待异步开关读取后再调 `server.handle`：宿主在同步入口返回瞬间即冻结方法目录，迟到注册会导致客户端报方法不存在 | 待 Paseo SDK 支持异步初始化阶段动态注册 RPC/订阅后随 [ADR-0002](../../../docs/adr/0002-sync-rpc-catalog-and-startup-snapshot-isolation.md) 统一重评 |
 | 2026-11-16 | 观察器设 `1,048,576` 行缓冲上限，超长行仅拷贝解析前 `4,096` 字符内完整顶层路由字段，并对状态超限按 `key` 绑定自愈告警 | 否决无上限缓冲整行（大图片/工具结果易撑爆内存）或把所有超长 RPC 行一律记为不可恢复的粘滞桥接告警 | 无（内存有界与零误报底线） |

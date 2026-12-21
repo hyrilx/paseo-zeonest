@@ -10,7 +10,7 @@ import type {
   PluginSubscriptionHandle,
   PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import type { PluginSubscribe } from "@getpaseo/plugin/client/host";
+import type { PluginClientStateSource, PluginSubscribe } from "@getpaseo/plugin/client/host";
 import * as rpc from "../shared/contracts";
 
 const require = createRequire(import.meta.url);
@@ -20,7 +20,7 @@ const compiled = await build({
       export { default as contribute } from "./index";
       export { GitPanel } from "./panel.tsx";
       export { GitScreen } from "./screen.tsx";
-      export { PluginRpcProvider, PluginWorkspaceLayoutProvider } from "@getpaseo/plugin/client/host";
+      export { PluginRpcProvider, PluginWorkspaceLayoutProvider, PluginClientStateProvider } from "@getpaseo/plugin/client/host";
     `,
     resolveDir: new URL("../client", import.meta.url).pathname,
     loader: "tsx",
@@ -105,10 +105,14 @@ const loaded = {
       children?: React.ReactNode;
       source: { layout(id: string): unknown };
     }>;
+    PluginClientStateProvider: React.ComponentType<{
+      children?: React.ReactNode;
+      source: PluginClientStateSource;
+    }>;
   },
 };
 new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, loaded, loaded.exports);
-const { contribute, GitPanel, GitScreen, PluginRpcProvider, PluginWorkspaceLayoutProvider } = loaded.exports;
+const { contribute, GitPanel, GitScreen, PluginRpcProvider, PluginWorkspaceLayoutProvider, PluginClientStateProvider } = loaded.exports;
 
 const fakeLayoutSource = {
   layout(workspaceId: string) {
@@ -126,17 +130,32 @@ const fakeLayoutSource = {
   },
 };
 
+const defaultClientStateSource = {
+  subscribe: () => () => {},
+  getWorkspace: () => null,
+  getAgent: () => null,
+  getProject: () => null,
+  getTerminal: () => null,
+  getSnapshot: () => ({ workspaces: [], agents: [], projects: [], terminals: [] }),
+} as unknown as PluginClientStateSource;
+
 function renderWithProviders(
   invoke: (method: string, input: unknown) => Promise<unknown>,
   props: PluginWorkspacePanelProps,
+  stateSource: PluginClientStateSource = defaultClientStateSource,
+  subscribe: PluginSubscribe = noopSubscribe,
 ) {
   return React.createElement(
-    PluginWorkspaceLayoutProvider,
-    { source: fakeLayoutSource },
+    PluginClientStateProvider,
+    { source: stateSource },
     React.createElement(
-      PluginRpcProvider,
-      { subscribe: noopSubscribe, invoke },
-      React.createElement(GitPanel, props),
+      PluginWorkspaceLayoutProvider,
+      { source: fakeLayoutSource },
+      React.createElement(
+        PluginRpcProvider,
+        { subscribe, invoke },
+        React.createElement(GitPanel, props),
+      ),
     ),
   );
 }
@@ -734,5 +753,261 @@ test("GitScreen selects project/system directories without WorkspaceLayoutProvid
   });
   assert.match(collectText(renderer), /demo-repo/);
   assert.match(collectText(renderer), /main/);
+  act(() => renderer.unmount());
+});
+
+test("GitPanel passes directory fallback only for active projectless workspaces, preserves workspace non-git wording, and recovers on hydration", async () => {
+  const workspaces = new Map<string, Record<string, unknown>>([
+    ["ws-proj", { id: "ws-proj", project: { id: "p1", hostId: "h1" }, projectId: "p1", directory: "/repo/proj", archivingAt: null }],
+    ["ws-arch", { id: "ws-arch", project: null, projectId: null, directory: "/tmp/arch", archivingAt: "2026-12-21T00:00:00.000Z" }],
+  ]);
+  const listeners = new Set<() => void>();
+  const stateSource = {
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getWorkspace: (id: string) => workspaces.get(id) ?? null,
+    getAgent: () => null,
+    getProject: () => null,
+    getTerminal: () => null,
+    getSnapshot: () => ({ workspaces: [], agents: [], projects: [], terminals: [] }),
+  } as unknown as PluginClientStateSource;
+
+  const statusScopes: Array<{ workspaceId?: string; directory?: string }> = [];
+  const watchScopes: Array<{ workspaceId?: string; directory?: string }> = [];
+  let latestWatchObserver: { event: (ev: rpc.RepoWatchEvent) => void } | undefined;
+  const subscribe: PluginSubscribe = (_method, input, observer) => {
+    watchScopes.push(input as { workspaceId?: string; directory?: string });
+    latestWatchObserver = observer as { event: (ev: rpc.RepoWatchEvent) => void };
+    return Object.assign(() => {}, { ready: Promise.resolve(), release: async () => {} }) as unknown as PluginSubscriptionHandle;
+  };
+  const invoke = async (method: string, input: unknown) => {
+    if (method === rpc.statusRpc.name) {
+      const scope = input as { workspaceId?: string; directory?: string };
+      statusScopes.push(scope);
+      if (scope.workspaceId === "ws-managed" && !scope.directory) {
+        throw new Error("当前宿主找不到可用的工作区");
+      }
+      return {
+        isGitRepo: false,
+        detached: false,
+        unborn: false,
+        ahead: 0,
+        behind: 0,
+        operationState: "none",
+        staged: [],
+        unstaged: [],
+        untracked: [],
+        conflicted: [],
+        remotes: [],
+      } satisfies rpc.RepoStatus;
+    }
+    return {};
+  };
+
+  let renderer!: ReactTestRenderer;
+  // Project-owned and archiving workspaces must NOT pass directory
+  await act(async () => {
+    renderer = create(renderWithProviders(invoke, { ...makeProps(), workspaceId: "ws-proj" }, stateSource, subscribe));
+    await flush();
+  });
+  assert.deepEqual(statusScopes[0], { workspaceId: "ws-proj" });
+  act(() => renderer.unmount());
+
+  await act(async () => {
+    renderer = create(renderWithProviders(invoke, { ...makeProps(), workspaceId: "ws-arch" }, stateSource, subscribe));
+    await flush();
+  });
+  assert.deepEqual(statusScopes[1], { workspaceId: "ws-arch" });
+  act(() => renderer.unmount());
+
+  // Projectless workspace hydrates after mount, recovers cleanly, and keeps workspace non-git copy
+  await act(async () => {
+    renderer = create(renderWithProviders(invoke, { ...makeProps(), workspaceId: "ws-managed" }, stateSource, subscribe));
+    await flush();
+  });
+  assert.match(collectText(renderer), /当前宿主找不到可用的工作区/);
+
+  await act(async () => {
+    workspaces.set("ws-managed", {
+      id: "ws-managed",
+      project: null,
+      projectId: null,
+      directory: "/tmp/managed-git ",
+      archivingAt: null,
+    });
+    for (const listener of listeners) listener();
+    await flush();
+  });
+
+  assert.ok(
+    statusScopes.some((s) => s.workspaceId === "ws-managed" && s.directory === "/tmp/managed-git "),
+    "GitPanel must re-fetch status with projectless fallback directory",
+  );
+  assert.ok(
+    watchScopes.some((s) => s.workspaceId === "ws-managed" && s.directory === "/tmp/managed-git "),
+    "RepoWatcher must re-subscribe with projectless fallback directory",
+  );
+  assert.match(collectText(renderer), /当前工作区尚未初始化 Git 仓库/);
+  assert.doesNotMatch(collectText(renderer), /当前宿主找不到可用的工作区/);
+
+  // Queue a 220ms debounced watch refresh, then archive the workspace before the timer fires:
+  // stale debounced closure must be cancelled and must NOT query with the old fallback directory.
+  const callsBeforeArchive = statusScopes.length;
+  await act(async () => {
+    latestWatchObserver?.event({ kind: "changed", seq: 1, reason: "fs-worktree" });
+    workspaces.set("ws-managed", {
+      id: "ws-managed",
+      project: null,
+      projectId: null,
+      directory: "/tmp/managed-git ",
+      archivingAt: "2026-12-21T00:00:00.000Z",
+    });
+    for (const listener of listeners) listener();
+    await new Promise((r) => setTimeout(r, 320));
+  });
+  const postArchiveScopes = statusScopes.slice(callsBeforeArchive);
+  assert.ok(postArchiveScopes.length >= 1, "archiving transition must trigger a fresh status query without directory");
+  assert.ok(
+    postArchiveScopes.every((s) => s.workspaceId === "ws-managed" && s.directory === undefined),
+    "no post-archive status query may carry the stale fallback directory",
+  );
+  assert.match(collectText(renderer), /当前宿主找不到可用的工作区/);
+  assert.doesNotMatch(collectText(renderer), /当前工作区尚未初始化 Git 仓库/);
+  act(() => renderer.unmount());
+
+  // In-flight initial status request must NOT trigger log/branches/stashes/console with stale directory after archiving remount
+  workspaces.set("ws-inflight", {
+    id: "ws-inflight",
+    project: null,
+    projectId: null,
+    directory: "/tmp/inflight-managed",
+    archivingAt: null,
+  });
+  let resolveInflightStatus!: (st: rpc.RepoStatus) => void;
+  const followUpCalls: Array<{ method: string; input: unknown }> = [];
+  const inflightInvoke = async (method: string, input: unknown) => {
+    const scope = input as { workspaceId?: string; directory?: string };
+    if (method === rpc.statusRpc.name) {
+      if (scope.directory === "/tmp/inflight-managed") {
+        return new Promise<rpc.RepoStatus>((resolve) => {
+          resolveInflightStatus = resolve;
+        });
+      }
+      throw new Error("当前宿主找不到可用的工作区");
+    }
+    followUpCalls.push({ method, input });
+    return {};
+  };
+
+  await act(async () => {
+    renderer = create(renderWithProviders(inflightInvoke, { ...makeProps(), workspaceId: "ws-inflight" }, stateSource, subscribe));
+    await flush();
+  });
+  assert.ok(resolveInflightStatus, "initial statusRpc with fallback directory must be in flight");
+
+  // Archive workspace while initial statusRpc is still pending, then resolve stale status with isGitRepo: true
+  await act(async () => {
+    workspaces.set("ws-inflight", {
+      id: "ws-inflight",
+      project: null,
+      projectId: null,
+      directory: "/tmp/inflight-managed",
+      archivingAt: "2026-12-21T00:00:00.000Z",
+    });
+    for (const listener of listeners) listener();
+    await flush();
+    resolveInflightStatus({
+      isGitRepo: true,
+      repoRoot: "/tmp/inflight-managed",
+      branch: "main",
+      detached: false,
+      unborn: false,
+      ahead: 0,
+      behind: 0,
+      operationState: "none",
+      staged: [],
+      unstaged: [],
+      untracked: [],
+      conflicted: [],
+      remotes: [],
+    });
+    await flush();
+  });
+
+  const staleFollowUps = followUpCalls.filter(
+    (c) => (c.input as { directory?: string }).directory === "/tmp/inflight-managed",
+  );
+  assert.deepEqual(
+    staleFollowUps,
+    [],
+    "stale in-flight status resolution after archive remount must NOT fire log/branches/stashes/console with old fallback directory",
+  );
+  act(() => renderer.unmount());
+
+  // Same-scope fs-worktree event preempting a pending initial status request must still initialize
+  // log, branches, stashes, and console once status resolves as a Git repo.
+  workspaces.set("ws-preempt", {
+    id: "ws-preempt",
+    project: null,
+    projectId: null,
+    directory: "/tmp/preempt-managed",
+    archivingAt: null,
+  });
+  let resolveFirstStatus!: (st: rpc.RepoStatus) => void;
+  let statusCallCount = 0;
+  const preemptMethods = new Set<string>();
+  const readyRepoStatus: rpc.RepoStatus = {
+    isGitRepo: true,
+    repoRoot: "/tmp/preempt-managed",
+    branch: "main",
+    detached: false,
+    unborn: false,
+    ahead: 0,
+    behind: 0,
+    operationState: "none",
+    staged: [],
+    unstaged: [],
+    untracked: [],
+    conflicted: [],
+    remotes: [],
+  };
+  const preemptInvoke = async (method: string) => {
+    if (method === rpc.statusRpc.name) {
+      statusCallCount++;
+      if (statusCallCount === 1) {
+        return new Promise<rpc.RepoStatus>((resolve) => {
+          resolveFirstStatus = resolve;
+        });
+      }
+      return readyRepoStatus;
+    }
+    preemptMethods.add(method);
+    if (method === rpc.branchesRpc.name) return { current: "main", local: [], remote: [], tags: [] };
+    if (method === rpc.logRpc.name) return { commits: [], hasMore: false };
+    if (method === rpc.stashesRpc.name) return { stashes: [] };
+    if (method === rpc.consoleLogRpc.name) return { entries: [] };
+    return {};
+  };
+
+  await act(async () => {
+    renderer = create(renderWithProviders(preemptInvoke, { ...makeProps(), workspaceId: "ws-preempt" }, stateSource, subscribe));
+    await flush();
+  });
+  assert.ok(resolveFirstStatus, "first statusRpc call must be pending");
+
+  await act(async () => {
+    latestWatchObserver?.event({ kind: "changed", seq: 1, reason: "fs-worktree" });
+    await new Promise((r) => setTimeout(r, 300));
+    resolveFirstStatus(readyRepoStatus);
+    await flush();
+  });
+
+  assert.equal(statusCallCount, 2, "debounced watch event should preempt initial status");
+  assert.ok(preemptMethods.has(rpc.logRpc.name), "logRpc must initialize after watch preemption");
+  assert.ok(preemptMethods.has(rpc.branchesRpc.name), "branchesRpc must initialize after watch preemption");
+  assert.ok(preemptMethods.has(rpc.stashesRpc.name), "stashesRpc must initialize after watch preemption");
+  assert.ok(preemptMethods.has(rpc.consoleLogRpc.name), "consoleLogRpc must initialize after watch preemption");
   act(() => renderer.unmount());
 });

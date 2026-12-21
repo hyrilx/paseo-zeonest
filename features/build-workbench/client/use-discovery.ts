@@ -93,7 +93,7 @@ export function useDiscovery(scope: WorkbenchScope, scopeKey: string) {
     // When hydrated from session cache, revalidate silently in the background without flashing loading state.
     invoke.current({ probes: [], silent: Boolean(initial) });
     return () => { cancelled = true; invoke.current = () => {}; };
-  }, [get, scopeKey]);
+  }, [get, scopeKey, scope.workspaceId, scope.directory]);
   const refresh = useCallback((probes: Run[] = []) => invoke.current({ probes }), []);
   return { result: snapshot?.result, revision: snapshot?.revision, saved, replaceSaved, busy, failure, feedback, refresh };
 }

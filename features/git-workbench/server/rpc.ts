@@ -7,20 +7,30 @@ import { workspaceRoot } from "./git-exec";
 
 const toError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
 
-export async function resolveWorkspaceDir(paseo: PluginHandlerContext["paseo"], workspaceId: string) {
+export async function resolveWorkspaceDir(
+  paseo: PluginHandlerContext["paseo"],
+  workspaceId: string,
+  fallbackDirectory?: string,
+) {
   const snapshot = await paseo.workspaces.ref(workspaceId).refresh();
-  if (!snapshot || snapshot.id !== workspaceId || snapshot.archivingAt || !snapshot.workspaceDirectory) {
-    throw new Error("当前宿主找不到可用的工作区");
+  if (snapshot) {
+    if (snapshot.id !== workspaceId || snapshot.archivingAt || !snapshot.workspaceDirectory) {
+      throw new Error("当前宿主找不到可用的工作区");
+    }
+    return workspaceRoot(snapshot.workspaceDirectory);
   }
-  return workspaceRoot(snapshot.workspaceDirectory);
+  if (fallbackDirectory) {
+    return workspaceRoot(fallbackDirectory);
+  }
+  throw new Error("当前宿主找不到可用的工作区");
 }
 
 export async function resolveTargetDir(paseo: PluginHandlerContext["paseo"], scope: GitTargetScope): Promise<string> {
+  if (scope.workspaceId) {
+    return resolveWorkspaceDir(paseo, scope.workspaceId, scope.directory);
+  }
   if (scope.directory) {
     return resolveDirectoryPath(scope.directory);
-  }
-  if (scope.workspaceId) {
-    return resolveWorkspaceDir(paseo, scope.workspaceId);
   }
   throw new Error("未指定目标工作区或目录");
 }

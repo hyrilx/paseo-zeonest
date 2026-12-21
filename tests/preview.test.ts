@@ -45,7 +45,7 @@ function createFakePaseo(options: {
           listen: options.listen ?? "127.0.0.1:6799",
           localDaemon: options.localDaemon ?? "running",
           connectedDaemon: options.localDaemon === "stopped" ? "unreachable" : "reachable",
-          daemonVersion: "0.20.0",
+          daemonVersion: "0.22.1",
           pid: 1001,
           workerPid: 1002,
         }),

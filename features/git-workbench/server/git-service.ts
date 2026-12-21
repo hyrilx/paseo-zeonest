@@ -314,7 +314,7 @@ export class GitService {
       { readonly: true, allowNonZero: true },
     );
     if (res.code !== 0) return null;
-    const lines = res.stdout.trim().split("\n").map((l) => l.trim()).filter(Boolean);
+    const lines = res.stdout.replace(/\r?\n$/u, "").split(/\r?\n/u).filter((l) => l.length > 0);
     if (lines.length < 2) return null;
     const repoRoot = lines[0]!;
     const rawGitDir = lines[1]!;

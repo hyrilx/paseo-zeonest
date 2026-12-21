@@ -5,6 +5,7 @@ import {
   useActionScope,
   useRpc,
   useSubscription,
+  useWorkspace,
   useWorkspaceLayout,
   type PluginSubscriptionState,
   type PluginTab,
@@ -128,8 +129,22 @@ export interface GitWorkbenchProps {
 export function GitPanel(props: PluginWorkspacePanelProps<GitPanelParams>) {
   const toast = useToast();
   const workspaceLayout = useWorkspaceLayout(props.workspaceId);
-  const targetScope = useMemo<GitTargetScope>(() => ({ workspaceId: props.workspaceId }), [props.workspaceId]);
+  // Paseo 0.22.1 plugin workers do not opt into `projectless_workspaces`, so daemon `workspaces.ref`
+  // returns null for managed no-project workspaces; forward the client-known directory only for active
+  // projectless workspaces so the server can fall back safely without bypassing archived workspaces.
+  const fallbackDirectory =
+    useWorkspace(
+      props.workspaceId,
+      (ws) => ((ws.project === null || ws.projectId === null) && !ws.archivingAt && ws.directory.trim().length > 0 ? ws.directory : undefined),
+    ) ?? undefined;
+  const targetScope = useMemo<GitTargetScope>(
+    () => (fallbackDirectory ? { workspaceId: props.workspaceId, directory: fallbackDirectory } : { workspaceId: props.workspaceId }),
+    [props.workspaceId, fallbackDirectory],
+  );
   const scopeKey = JSON.stringify([props.host.id, "ws", props.workspaceId]);
+  // Include fallbackDirectory in the remount key so archiving/hydration transitions cleanly reset
+  // debounced watch timers, subscriptions, and stale repo snapshots.
+  const mountKey = JSON.stringify([props.host.id, "ws", props.workspaceId, fallbackDirectory ?? ""]);
   const openFileInPaseo = useCallback(
     (path: string) => {
       try {
@@ -142,7 +157,7 @@ export function GitPanel(props: PluginWorkspacePanelProps<GitPanelParams>) {
   );
   return (
     <GitWorkbench
-      key={scopeKey}
+      key={mountKey}
       targetScope={targetScope}
       scopeKey={scopeKey}
       params={props.params}
@@ -356,9 +371,14 @@ export function GitWorkbench({
 
   useEffect(() => {
     return () => {
-      if (watchDebounceRef.current) clearTimeout(watchDebounceRef.current);
+      if (watchDebounceRef.current) {
+        clearTimeout(watchDebounceRef.current);
+        watchDebounceRef.current = undefined;
+      }
+      statusReqSeqRef.current++;
+      logReqSeqRef.current++;
     };
-  }, []);
+  }, [targetScope]);
 
   // Core data loaders
   const loadConsole = useCallback(async () => {
@@ -434,7 +454,7 @@ export function GitWorkbench({
       setStatusError("");
       try {
         const st = await getStatus(targetScope);
-        if (seq !== statusReqSeqRef.current) return st;
+        if (seq !== statusReqSeqRef.current) return undefined;
         setStatus(st);
         if (!st.isGitRepo) {
           setBranches(undefined);
@@ -634,7 +654,7 @@ export function GitWorkbench({
       const workingOnly = WORKING_TREE_WATCH_REASONS.has(event.reason);
       watchDebounceRef.current = setTimeout(() => {
         watchDebounceRef.current = undefined;
-        if (workingOnly) {
+        if (workingOnly && isGitRepoRef.current) {
           void refreshStatus(true);
           if (mainModeRef.current.kind === "working") {
             bumpDetailTick((n) => n + 1);
@@ -898,7 +918,7 @@ export function GitWorkbench({
           <View style={[local.nonGitCard, { borderColor: colors.border, backgroundColor: colors.surface1 }]}>
             <Icon name="GitBranch" size={32} color={colors.accent} />
             <Text style={[uiStyles.label, { fontSize: 16, fontWeight: "700", color: colors.foreground }]}>
-              {targetScope.directory ? "当前目录尚未初始化 Git 仓库" : "当前工作区尚未初始化 Git 仓库"}
+              {targetScope.workspaceId ? "当前工作区尚未初始化 Git 仓库" : "当前目录尚未初始化 Git 仓库"}
             </Text>
             {directoryLabel ? (
               <Text selectable numberOfLines={2} style={[uiStyles.mono, { fontSize: 12, color: colors.foregroundMuted, textAlign: "center" }]}>

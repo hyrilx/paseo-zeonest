@@ -1,8 +1,8 @@
 ---
 feature: full-search
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-13
+sdkBaseline: 0.22.1
+updated: 2026-12-21
 ---
 
 # 完整搜索 规格契约
@@ -38,7 +38,7 @@ updated: 2026-12-13
 ### 非目标（Non-Goals）
 
 - 不直接读取或耦合 Paseo 宿主内部 `paseo.db` 表结构或磁盘会话私有 JSON 文件，所有数据均来自官方 SDK。
-- 不实现对话内指定消息 `seq` 滚动定位跳转（受限于 `@getpaseo/plugin@0.20.0` `navigation.openAgent` 仅接受 `{ agentId, serverId?, focusHost? }`）。
+- 不实现对话内指定消息 `seq` 滚动定位跳转（受限于 `@getpaseo/plugin@0.22.1` `navigation.openAgent` 仅接受 `{ agentId, serverId?, focusHost? }`）。
 - 不跨多台远程宿主联合聚合检索（单插件实例作用域为当前宿主），不修改、编辑或删除对话内容与归档状态。
 
 ## 运行端与宿主契约
@@ -85,6 +85,7 @@ updated: 2026-12-13
 | 2026-12-13 | `v2` 拆分 `chunks`/`chunk_bodies` + 无正文副本 `trigram` 与 `detail=none` `bigram` 双 FTS5 + 布尔下推 + 按页懒加载正文 + 服务端查询缓存 | 否决单表 `trigram` 回退 JS 全表扫描（千场对话下 2 字中文/`OR`/高频词需传输数百 MB 至 JS 致数十秒延迟）与丢弃旧库重建（会重拉全部归档时间线） | SQLite 内置高效多语言 CJK + 任意子串分词器时重评 |
 | 2026-12-13 | 实时输入裸单字符先返回 `metadata-fast` 极速结果并支持回车/点击强制全文 | 否决单字即时全表全文扫描（打字/IME 中途连续触发并阻塞单线程 RPC 队列）与完全禁止单字全文检索 | 引入独立后台 worker 线程可零阻塞抢占取消查询时重评 |
 | 2026-12-13 | 宽屏采用双栏主从预览视图（左精简列表 + 右命中详情）、窄屏单列精简卡，顶部保留常用控制常驻但去框降噪 | 否决单列每卡直出 5 条 260 字带框摘录（单卡占满整屏、层次扁平难以扫视）与将排序/分组收进二级菜单（增加高频切换步数） | 宿主提供原生多栏分屏搜索模板时重评 |
-| 2026-12-12 | 点击结果调用 `navigation.openAgent({ agentId, serverId })` 跳转到对话本身 | 否决伪造锚点或私有路由参数（`@getpaseo/plugin@0.20.0` 未暴露消息级 `seq` 跳转参数） | Paseo SDK `openAgent` 新增 `seq` / `messageId` 定位参数时重评 |
+| 2026-12-12 | 点击结果调用 `navigation.openAgent({ agentId, serverId })` 跳转到对话本身 | 否决伪造锚点或私有路由参数（`@getpaseo/plugin@0.20.0`～`0.22.1` 未暴露消息级 `seq` 跳转参数） | Paseo SDK `openAgent` 新增 `seq` / `messageId` 定位参数时重评 |
 | 2026-12-12 | 采用「短时保活（默认 10m）+ 超时自动焕新 + 一键新建搜索 + 最近搜索快照 + 上次查看标记」 | 否决永久不重置（新搜索需逐项清筛选）与多搜索标签页（compact 窄屏垂直开销大） | 宿主支持独立多页签插件容器时重评 |
 | 2026-12-13 | **[待演进 · 存量继承]** 暂保留既有 `FullSearchService` 增量同步与启动顺序（单会话 hook 刷新与全量同步并发写排序、时间线分页中途报错仍写 `content_indexed=1`、`startFullSearchServer` 挂钩中途抛错局部回滚、零宽正则 + `/u` 在代理对上的推进保护） | 本轮聚焦 `v2` 检索加速与结果页 UI 迭代，刻意避免扩大后台同步器与生命周期重构面 | 下次迭代后台同步可靠性或正则引擎时集中收敛 |
+| 2026-12-21 | **[0.22.1 宿主能力边界]** 保持通过官方插件 `paseo.agents.list()` / `paseo.workspaces.list()` 同步；受限于 Paseo `0.22.1` 插件服务端默认未开启 `CLIENT_CAPS.projectlessWorkspaces`，无项目（`managed`）工作区内的对话暂不可被插件服务端枚举与索引 | 否决直读宿主私有 `paseo.db` 或私建带自定义 capability 的 daemon WebSocket 连接（违背 Non-Goals 与官方插件边界） | 待上游 Paseo 插件服务端开启 `projectless_workspaces` 后自动覆盖并复测 |

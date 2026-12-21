@@ -1,8 +1,8 @@
 ---
 feature: agy-steps
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-10
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # Agy 步骤任务列表 规格契约
@@ -18,7 +18,7 @@ updated: 2026-12-10
 
 ### 职责范围（Scope）
 
-- 纯客户端观察匹配会话的 `canonical` 时间线，在输入框上方以原生 `addComposerPill` 呈现任务进度胶囊，点击打开 Paseo `0.20.0` 有界 Popover（compact 呈现为底部面板）展示五态分段进度条、状态统计、可滚动步骤清单与一键导出 Markdown 清单，并在浮层打开期间原位刷新。
+- 纯客户端观察匹配会话的 `canonical` 时间线，在输入框上方以原生 `addComposerPill` 呈现任务进度胶囊，点击打开 Paseo 有界 Popover（compact 呈现为底部面板）展示五态分段进度条、状态统计、可滚动步骤清单与一键导出 Markdown 清单，并在浮层打开期间原位刷新。
 - 提供关闭态仍可访问的宿主级原生配置页 `agy-steps-settings`（设置文档 `agy-steps-preferences`，`v1`），保存后约 `2s` 内同步至当前宿主所有已连接客户端，无需重载插件。
 
 ### 非目标（Non-Goals）
@@ -84,7 +84,7 @@ updated: 2026-12-10
 | 日期 | 决策结论 | 否决的备选方案与原因 | 重评条件 |
 | --- | --- | --- | --- |
 | 2026-12-07 | 采用纯客户端订阅活跃会话目录与 `canonical` 时间线（尾部命中即停 + 实时缓冲合并），服务端仅同步注册原生设置（零业务 RPC、零磁盘 IO） | 否决服务端拦截缓存或读取宿主机本地会话日志：`update_steps` 已随 `canonical` 时间线完整实时下发，纯客户端零侵入、无双端状态漂移且天然支持多客户端连接 | 若上游不再经 `canonical` 时间线暴露 `update_steps` 参数或需跨归档会话持久化索引时重评 |
-| 2026-12-07 | 默认 `timelineMode: "raw"` **不注册时间线转换器**，仅在用户切至 `compact`（对齐原生 `marginHorizontal: -13`、`8px` 圆角与 `22×22` 槽位 `12px` 图标）或 `hide` 时动态注册 | 否决默认开启 `compact` 折叠摘要行：预览宿主两轮视觉实测证实，即使卡片水平盒模型已对齐原生 `tool-call-badge`，Paseo `0.19.0`/`0.20.0` 仍对所有 `type: "plugin"` 外层容器及紧邻前一条 `Thinking` 容器强加 `padding-bottom: 16px` 且不纳入原生轮次连续工具折叠组，破坏连续工具行紧凑间距 | 待 Paseo SDK 允许 `PluginTimelineItem` 声明紧凑工具行间距或参与原生连续工具分组后重评 |
+| 2026-12-07 | 默认 `timelineMode: "raw"` **不注册时间线转换器**，仅在用户切至 `compact`（对齐原生 `marginHorizontal: -13`、`8px` 圆角与 `22×22` 槽位 `12px` 图标）或 `hide` 时动态注册 | 否决默认开启 `compact` 折叠摘要行：预览宿主两轮视觉实测证实，即使卡片水平盒模型已对齐原生 `tool-call-badge`，Paseo `0.19.0`/`0.20.0`（`0.22.1` 复核仍未开放）仍对所有 `type: "plugin"` 外层容器及紧邻前一条 `Thinking` 容器强加 `padding-bottom: 16px` 且不纳入原生轮次连续工具折叠组，破坏连续工具行紧凑间距 | 待 Paseo SDK 允许 `PluginTimelineItem` 声明紧凑工具行间距或参与原生连续工具分组后重评 |
 | 2026-12-07 | 默认胶囊设为 `pillStyle: "compact"`（`任务 2/5`）与 `hideWhenAllDone: false`；仅 `completed` 态 `steps: []` 清空清单；单客户端共享 `2s` 轮询同步设置 | 否决默认在胶囊拼接步骤标题（390px 窄屏多胶囊易挤压截断）、否决完成后默认自动隐藏（不利于事后回顾与导出 Markdown）、否决 `running` 空数组清空（防流式半包误清）；命令式客户端无原生 `settings.subscribe` | 迁至声明式 `addComposerPillItem`（组件内直调 `useSettings`）或 SDK 公开命令式 `settings.subscribe` 后移除 `2s` 轮询 |
 | 2026-12-07 | `feature.json` 采用三维度受控标签 `["对话展示", "Antigravity", "输入框胶囊"]` 与单行用户视角句号结尾简介 | 否决早期自由拆词孤儿标签与裸露内部协议名的简介：碎片化标签结合旧版全文子串筛选易误命中，三维度受控词表支持壳层按生态/领域/入口精确筛选 | 默认 `providerScope` 未来若扩为全生态通用时，同步评估将生态标签调整为 `通用` |
 | 2026-12-08 | 适配 Paseo `0.20.0` 原始有界 Popover 画布（固定进度顶栏 + 内部 `<ScrollView>` + 固定复制底栏 + 自管 `14px`/`16px` 水平内边距），暂保留命令式 `addComposerPill` | 否决沿用 `0.19.0` 无 `<ScrollView>` 布局（`0.20.0` PR #12088 移除宿主外层 `12px` padding 与默认滚动后，11 步长清单会在桌面 `440px` 边界截断底栏）；否决在 SDK 升级 PR 中捆绑重写为 `addComposerPillItem`（`addComposerPill` 未弃用，独立分批迁移更稳妥） | 启动声明式胶囊减负批次（建议按 `conversation-notes` → `agy-steps` → `session-stats` 顺序）时迁至 `addComposerPillItem` + 短时切页缓存，消除后台 `32` 会话目录订阅与上限 |

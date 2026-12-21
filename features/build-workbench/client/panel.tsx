@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { TextInput } from "react-native";
-import { useRpc, useSubscription } from "@getpaseo/plugin/client";
+import { useRpc, useSubscription, useWorkspace } from "@getpaseo/plugin/client";
 import type { PluginSubscriptionState, PluginTab, PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { z } from "zod";
@@ -143,7 +143,18 @@ export interface BuildWorkbenchProps {
 }
 
 export function BuildPanel(props: PluginWorkspacePanelProps<BuildPanelParams>) {
-  const scope = useMemo<WorkbenchScope>(() => ({ workspaceId: props.workspaceId }), [props.workspaceId]);
+  // Paseo 0.22.1 plugin workers do not opt into `projectless_workspaces`, so daemon `workspaces.ref`
+  // returns null for managed no-project workspaces; forward the client-known directory only for active
+  // projectless workspaces so the server can fall back safely without bypassing archived workspaces.
+  const fallbackDirectory =
+    useWorkspace(
+      props.workspaceId,
+      (ws) => ((ws.project === null || ws.projectId === null) && !ws.archivingAt && ws.directory.trim().length > 0 ? ws.directory : undefined),
+    ) ?? undefined;
+  const scope = useMemo<WorkbenchScope>(
+    () => (fallbackDirectory ? { workspaceId: props.workspaceId, directory: fallbackDirectory } : { workspaceId: props.workspaceId }),
+    [props.workspaceId, fallbackDirectory],
+  );
   const scopeKey = JSON.stringify([props.host.id, "ws", props.workspaceId]);
   return (
     <BuildWorkbench

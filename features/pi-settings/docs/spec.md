@@ -1,8 +1,8 @@
 ---
 feature: pi-settings
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-10
+sdkBaseline: 0.22.1
+updated: 2026-12-21
 ---
 
 # Pi 设置 规格契约
@@ -78,7 +78,7 @@ updated: 2026-12-10
 - **外部 CLI 探测沙箱与网络禁重定向护栏**：模型连通测试必须先核验目标存在于 `--list-models` 并附带 8 项 `--no-*` 隔离标志；MCP 探测必须使用仅含单台已保存服务器的空临时 `agentDir`；托管包暂存双重强制 `--ignore-scripts` 与 `GIT_TERMINAL_PROMPT=0`；上游 `/models`、`skills.sh` 与包元数据请求一律 `redirect: "error"` 且限流 `2 MiB`（验证：[service.test.ts](../tests/service.test.ts)、[management.test.ts](../tests/management.test.ts)、[inspect-cli.test.ts](../tests/inspect-cli.test.ts)、[package-cli.test.ts](../tests/package-cli.test.ts)）。
 - **第三方 MCP 粘贴默认安全转义与明文告警**：多来源 MCP 粘贴导入（URL、CLI `mcp add`、Claude/Cursor/VS Code/Zed/Pi JSON）默认必须转义非 Pi 字面量中的 `$` 与 `!command` 动态执行片段、将 `sse` 转为 `streamable-http` 并提示，同时标记疑似明文密钥引导改为 `${ENV_VAR}`（验证：[mcp-import.test.ts](../tests/mcp-import.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
 - **供应商图标原型安全映射与配置警告默认折叠限高**：供应商图标解析必须归一化大小写并用 `Object.hasOwn` 拦截原型键，对未知/本地/网关端点提供固定尺寸语义图标回退；顶部配置警告必须默认单行折叠、展开限高滚动且切换范围自动收起（验证：[provider-icon.test.ts](../tests/provider-icon.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
-- **宿主偏好自治、同步注册与卸载后拒绝调用**：宿主配置页复用 `kit/client` 严格检查 `save()` 布尔返回值、支持 `{}` 默认值且与主面板零混杂；`server/settings.ts` 同步完成设置与 RPC 注册，teardown 后立即拒绝一切后续 RPC 并过滤已归档工作区（验证：[ui.test.tsx](../tests/ui.test.tsx)、[registration.test.ts](../tests/registration.test.ts)）。
+- **宿主偏好自治、同步注册、无项目/空目录工作区守卫与卸载后拒绝调用**：宿主配置页复用 `kit/client` 严格检查 `save()` 布尔返回值、支持 `{}` 默认值且与主面板零混杂；`server/settings.ts` 同步完成设置与 RPC 注册，teardown 后立即拒绝一切后续 RPC，过滤已归档及无有效目录（`workspaceDirectory: ""` 且 `projectRootPath: null`）工作区，同时兼容 `0.22.1` 无项目有效目录工作区（验证：[ui.test.tsx](../tests/ui.test.tsx)、[registration.test.ts](../tests/registration.test.ts)）。
 
 ## 决策与否决记录
 
@@ -90,3 +90,4 @@ updated: 2026-12-10
 | 2026-12-04 | 对拍 `pi-web` 五分区列表/详情架构、插件三分法与 MCP 默认字面量转义；同时将宿主偏好迁入 `defineSettings("zeonest-pi-settings")` + `kit/client` 并与主面板彻底分离 | 否决搬入 `pi-web` 的 `Agents` 子代理运行时、`mcp-auth.json` 登录与独立 `skills` CLI（越过原生配置边界）；否决平铺包内扩展（十余个 `index.js` 刷屏）；否决不转义粘贴外部 MCP（`!command` 有命令执行风险）；否决把宿主偏好混入主面板或写入 `~/.pi/agent/`（多宿主互污且违背子功能设置页一致性红线） | Pi 原生内置通用 `Agents` 配置文件标准后再评估是否支持只读/表单编辑 |
 | 2026-12-04 | 现行 22 个 RPC 均留在 `server/settings.ts` 同步注册并惰性实例化 `PiSettingsService` | 首版曾将整张 `PiSettingsPage` 直接挂作 `client/settings.tsx` 配置页以支持关闭态访问，职责剥离后沿袭了单文件同步注册，导致未启用态下 20 个业务 RPC 仍可调用且残留零引用的 `subscriptions` RPC | 已于 2026-12-10 拍板排期 L1 收敛：按上文 5 条防雷约束保留 `readPreferences`（零 `PiSettingsService` 实例），将 20 个业务 RPC 拆入 `server/rpc.ts` + `server/index.ts` 加启用守卫并移除 `subscriptions` RPC |
 | 2026-12-05 | 用 `resolveProviderIcon` 别名/前缀映射 + `Object.hasOwn` 防护 + 固定尺寸 `ProviderBadgeIcon` 桥接 Paseo 原生 `ProviderIcon` | 否决拉取远程 favicon 或裸传 Pi 供应商 ID 给 `ProviderIcon`：远程图标有隐私与离线空白问题，Pi 与 Paseo 供应商 ID 命名大量不一致且缺少固定尺寸回退会导致宽窄屏列表塌陷 | Paseo SDK 扩充内置 `ProviderIcon` 目录时同步增补映射 |
+| 2026-12-21 | **[0.22.1 宿主能力边界]** 维持项目范围严禁客户端直传路径的安全底线；服务端虽已兼容 `projectId: null` 与空目录守卫，但受限于 Paseo `0.22.1` 插件服务端默认未开启 `CLIENT_CAPS.projectlessWorkspaces`，`listWorkspaces` 与 `workspaces.ref` 当前仅返回有项目工作区 | 否决为绕过宿主限制允许客户端直传磁盘路径写 `.pi/` 配置（破坏项目范围授权与防任意目录写盘红线） | 待上游 Paseo 插件服务端开启 `projectless_workspaces` 后自动支持无项目工作区 |

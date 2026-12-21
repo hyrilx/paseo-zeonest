@@ -187,10 +187,10 @@ test("loading, invalid and failed reads offer recovery, with data and scroll lim
   assert.match(strings(root), /损坏/);
   await update(root, { ...ready(), status: "error", error: "offline" });
   assert.match(strings(root), /offline/);
-  assert.ok(!strings(root).includes("SDK 0.19.0"));
+  assert.ok(!strings(root).includes("当前 Paseo SDK"));
   await act(async () => control(root, "SettingsAction", "打开方式与记录范围").props.onPress());
   for (const text of [
-    "SDK 0.19.0",
+    "当前 Paseo SDK",
     "未提供随对话滚动联动",
     "不读取磁盘",
     "工作区侧边栏",

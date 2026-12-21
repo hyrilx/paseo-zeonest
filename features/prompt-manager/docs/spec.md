@@ -1,8 +1,8 @@
 ---
 feature: prompt-manager
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-10
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # Prompt 管理器 规格契约

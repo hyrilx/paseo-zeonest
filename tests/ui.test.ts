@@ -37,7 +37,7 @@ async function uiFixture(t: { after(fn: () => Promise<void>): void }, populated 
       }, "both", id === "alpha" || allSettings);
       await writeFile(
         path.join(root, "features", id, "client/index.ts"),
-        `import type { PluginClientContext } from "@getpaseo/plugin/client"; export default (client: PluginClientContext) => { const removeCommand = client.addCommandCenterItem({ id: "${id}-command", title: "${id}", icon: "Blocks", context: "global", onSelect({ openSettings }) { openSettings("${id}-settings"); } }); const removeAction = client.addAction({ id: "${id}.open", title: "${id}", icon: "Blocks", context: "global", run({ openSettings }) { openSettings("${id}-settings"); } }); const removeActionCmd = client.addCommandCenterItem({ id: "${id}-action-command", action: "${id}.open" }); const removeNotification = client.onNotificationOpen(({ event, openSettings }) => { openSettings(typeof event.data?.settingsId === "string" ? event.data.settingsId : "${id}-settings"); }); return () => { removeNotification?.(); removeActionCmd?.(); removeAction?.(); removeCommand?.(); }; };`,
+        `import type { PluginClientContext } from "@getpaseo/plugin/client"; export default (client: PluginClientContext) => { const removeCommand = client.addCommandCenterItem({ id: "${id}-command", title: "${id}", icon: "Blocks", context: "global", onSelect({ openSettings }) { openSettings("${id}-settings"); } }); const removeAction = client.addAction({ id: "${id}.open", title: "${id}", icon: "Blocks", context: "global", run({ openSettings }) { openSettings("${id}-settings"); } }); const removeActionCmd = client.addCommandCenterItem({ id: "${id}-action-command", action: "${id}.open" }); const removeNotification = client.onNotificationOpen(({ event, openSettings }) => { openSettings(typeof event.data?.settingsId === "string" ? event.data.settingsId : "${id}-settings"); }); const removeFooter = client.addChatFooterItem?.({ id: "${id}-footer", Component: () => null }); const removeSidebarViewSub = client.sidebarView?.subscribe(() => {}); return () => { removeSidebarViewSub?.(); removeFooter?.(); removeNotification?.(); removeActionCmd?.(); removeAction?.(); removeCommand?.(); }; };`,
       );
     }
   }
@@ -474,6 +474,8 @@ function fakeClient(onReload: () => Promise<{ error: string | null }> = async ()
   const actions: { id: string; run?: (ctx: any) => void | Promise<void> }[] = [];
   const commands: { id: string; action?: string; onSelect?: (ctx: any) => void }[] = [];
   const notificationHandlers: ((ctx: any) => void | Promise<void>)[] = [];
+  const chatFooterItems: { id: string; receiver: unknown }[] = [];
+  const sidebarViewListeners: (() => void)[] = [];
   const removed: string[] = [];
   const opened: string[] = [];
   let resolve!: (value: { enabledIds: string[]; error: string | null; featureErrors?: Record<string, string> }) => void;
@@ -484,7 +486,18 @@ function fakeClient(onReload: () => Promise<{ error: string | null }> = async ()
     rpcFactory = () => promise;
   };
   resetReady();
+  const sidebarView = {
+    isActive: () => false,
+    select: async () => {},
+    selectDefault: async () => {},
+    toggle: async () => {},
+    subscribe: (listener: () => void) => {
+      sidebarViewListeners.push(listener);
+      return () => { removed.push("sidebar-view-sub"); };
+    },
+  };
   const client = {
+    sidebarView,
     addSettingsScreen: (screen: { id: string; Component: React.ComponentType<PluginSurfaceProps> }) => {
       screens.push(screen.id);
       components.set(screen.id, screen.Component);
@@ -501,6 +514,10 @@ function fakeClient(onReload: () => Promise<{ error: string | null }> = async ()
     addSlashCommand: (command: { name: string }) => {
       return () => { removed.push(command.name); };
     },
+    addChatFooterItem(item: { id: string }) {
+      chatFooterItems.push({ id: item.id, receiver: this });
+      return () => { removed.push(item.id); };
+    },
     onNotificationOpen: (handler: (ctx: any) => void | Promise<void>) => {
       notificationHandlers.push(handler);
       return () => { removed.push("notification-open"); };
@@ -509,7 +526,7 @@ function fakeClient(onReload: () => Promise<{ error: string | null }> = async ()
     rpc: (contract: { name: string }) => contract.name === "zeonest.shell.reload" ? onReload() : rpcFactory!(),
   };
   return {
-    client, screens, actions, commands, notificationHandlers, removed, opened, components,
+    client, screens, actions, commands, notificationHandlers, chatFooterItems, sidebarViewListeners, removed, opened, components,
     resolve: (v: { enabledIds: string[]; error: string | null; featureErrors?: Record<string, string> }) => resolve(v),
     reject: (e: Error) => reject(e),
     resetReady,
@@ -534,6 +551,10 @@ test("all child settings stay inside one menu entry, show feature status badge, 
     try {
       assert.deepEqual(fake.screens, ["zeonest-features"]);
       assert.deepEqual(fake.commands.map((c) => c.id), ["zeonest-settings", "alpha-command", "alpha-action-command"]);
+      assert.equal(fake.chatFooterItems.length, 1);
+      assert.equal(fake.chatFooterItems[0]?.id, "alpha-footer");
+      assert.equal(fake.chatFooterItems[0]?.receiver, fake.client);
+      assert.equal(fake.sidebarViewListeners.length, 1);
       const actionCmd = fake.commands.find((c) => c.id === "alpha-action-command")!;
       assert.equal(actionCmd.action, "alpha.open");
       assert.equal(actionCmd.onSelect, undefined);
@@ -594,6 +615,8 @@ test("all child settings stay inside one menu entry, show feature status badge, 
       await act(async () => root.unmount());
       await cleanup();
     }
+    assert.ok(fake.removed.includes("alpha-footer"));
+    assert.ok(fake.removed.includes("sidebar-view-sub"));
   }
 });
 
@@ -713,7 +736,7 @@ test("client starts only the server snapshot and registers a single settings scr
   await new Promise((done) => setImmediate(done));
   assert.deepEqual(fake.commands.map((c) => c.id), ["zeonest-settings", "alpha-command", "alpha-action-command"]);
   await cleanup(); await cleanup();
-  assert.deepEqual(fake.removed, ["notification-open", "alpha-action-command", "alpha.open", "alpha-command", "zeonest-settings", "zeonest-features"]);
+  assert.deepEqual(fake.removed, ["sidebar-view-sub", "alpha-footer", "notification-open", "alpha-action-command", "alpha.open", "alpha-command", "zeonest-settings", "zeonest-features"]);
 });
 
 test("a late client snapshot after teardown cannot resurrect native contributions", async (t) => {

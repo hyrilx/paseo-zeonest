@@ -68,6 +68,68 @@ test("git-workbench DirectoryStore persists lastDirectory, detects Git markers, 
   assert.equal(state.recentDirectories[0]?.isGitRepo, true);
 });
 
+test("git-workbench DirectoryStore handles Paseo 0.22.1 projectless workspaces and empty directories within RPC output schema", async (t) => {
+  const root = makeTempDir("gw-projectless-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const standaloneDir = join(root, "standalone-ws");
+  mkdirSync(standaloneDir, { recursive: true });
+
+  const fakePaseo = {
+    projects: {
+      async list() {
+        return { projects: [] };
+      },
+    },
+    workspaces: {
+      async list() {
+        return {
+          entries: [
+            {
+              id: "ws-standalone",
+              projectId: null,
+              projectDisplayName: null,
+              projectRootPath: null,
+              workspaceDirectory: standaloneDir,
+              projectKind: null,
+              workspaceKind: "directory",
+              name: "standalone",
+              title: "Standalone Workspace",
+            },
+            {
+              id: "ws-empty",
+              projectId: null,
+              projectDisplayName: null,
+              projectRootPath: null,
+              workspaceDirectory: "",
+              projectKind: null,
+              workspaceKind: "directory",
+              name: "empty-ws",
+              title: null,
+            },
+          ],
+          pageInfo: { hasMore: false },
+        };
+      },
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+
+  const listed = await listProjectDirectories(fakePaseo);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]?.path, standaloneDir);
+  assert.equal(listed[0]?.workspaceId, "ws-standalone");
+  assert.equal(listed[0]?.kind, "workspace");
+  assert.equal(listed[0]?.projectKind, undefined);
+  assert.equal(listed[0]?.projectName, undefined);
+
+  const store = new DirectoryStore(join(root, "data"));
+  const state = await store.getState(fakePaseo);
+  const parsed = rpc.directoryStateRpc.output.parse(state);
+  assert.equal(parsed.projects.length, 1);
+  assert.equal(parsed.projects[0]?.workspaceId, "ws-standalone");
+  assert.equal(parsed.projects[0]?.projectKind, undefined);
+});
+
 test("git-workbench server RPCs support directory scope for git queries and refuse calls after stop", async (t) => {
   const root = makeTempDir("gw-rpc-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -123,4 +185,80 @@ test("git-workbench server RPCs support directory scope for git queries and refu
   const dirState = (await handlers.get(rpc.directoryStateRpc.name)!({}, fakeCtx)) as rpc.DirectoryStateResult;
   assert.equal(dirState.lastDirectory, repoDir);
   assert.equal(dirState.lastDirectoryValid, true);
+});
+
+test("resolveTargetDir prefers authoritative workspaceId snapshot, rejects archived workspaces, and falls back to directory only when daemon returns null", async (t) => {
+  const root = makeTempDir("gw-projectless-fallback-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const authoritativeDir = join(root, "authoritative");
+  const clientDir = join(root, "client-dir");
+  const managedTrailingDir = join(root, "managed-ws ");
+  mkdirSync(authoritativeDir, { recursive: true });
+  mkdirSync(clientDir, { recursive: true });
+  mkdirSync(managedTrailingDir, { recursive: true });
+
+  const fakePaseo = {
+    workspaces: {
+      ref: (id: string) => ({
+        refresh: async () => {
+          if (id === "ws-known") return { id, workspaceDirectory: authoritativeDir, archivingAt: null };
+          if (id === "ws-archived") return { id, workspaceDirectory: authoritativeDir, archivingAt: "2026-12-21T00:00:00.000Z" };
+          if (id === "ws-empty-dir") return { id, workspaceDirectory: "", archivingAt: null };
+          return null;
+        },
+      }),
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+
+  assert.equal(await resolveTargetDir(fakePaseo, { workspaceId: "ws-known", directory: clientDir }), authoritativeDir);
+  await assert.rejects(
+    () => resolveTargetDir(fakePaseo, { workspaceId: "ws-archived", directory: clientDir }),
+    /当前宿主找不到可用的工作区/u,
+  );
+  await assert.rejects(
+    () => resolveTargetDir(fakePaseo, { workspaceId: "ws-empty-dir", directory: clientDir }),
+    /当前宿主找不到可用的工作区/u,
+  );
+  assert.equal(await resolveTargetDir(fakePaseo, { workspaceId: "ws-managed", directory: managedTrailingDir }), managedTrailingDir);
+  await assert.rejects(() => resolveTargetDir(fakePaseo, { workspaceId: "ws-managed" }), /当前宿主找不到可用的工作区/u);
+  await assert.rejects(() => resolveTargetDir(fakePaseo, { workspaceId: "ws-managed", directory: "relative/path" }), /目录无效/u);
+
+  // Real Git repo in trailing-space managed workspace directory must resolve repoRoot & status cleanly via statusRpc
+  execFileSync("git", ["init", "-b", "main"], { cwd: managedTrailingDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: managedTrailingDir, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Tester"], { cwd: managedTrailingDir, stdio: "ignore" });
+  writeFileSync(join(managedTrailingDir, "space.txt"), "hello\n");
+  execFileSync("git", ["add", "space.txt"], { cwd: managedTrailingDir, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "trailing-init"], { cwd: managedTrailingDir, stdio: "ignore" });
+
+  const prevHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = join(root, "paseo-home");
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = prevHome;
+  });
+
+  const handlers = new Map<string, (input: unknown, ctx: PluginHandlerContext) => unknown>();
+  const fakeServer = {
+    handle(contract: { name: string }, handler: (input: unknown, ctx: PluginHandlerContext) => unknown) {
+      handlers.set(contract.name, handler);
+      return () => handlers.delete(contract.name);
+    },
+  } as unknown as PluginServerContext;
+  const stopRpc = contributeRpc(fakeServer);
+  const stopIndex = contributeIndex(fakeServer);
+  t.after(() => {
+    stopIndex();
+    stopRpc();
+  });
+
+  const trailingStatus = (await handlers.get(rpc.statusRpc.name)!(
+    { workspaceId: "ws-managed", directory: managedTrailingDir },
+    { paseo: fakePaseo } as PluginHandlerContext,
+  )) as rpc.RepoStatus;
+  assert.equal(trailingStatus.isGitRepo, true);
+  assert.equal(trailingStatus.repoRoot, managedTrailingDir);
+  assert.equal(trailingStatus.branch, "main");
+  assert.equal(trailingStatus.lastCommitSubject, "trailing-init");
 });

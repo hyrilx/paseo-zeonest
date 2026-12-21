@@ -9,20 +9,33 @@ import type { Workspace } from "./workbench";
 
 const toError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
 
-export async function resolveWorkspace(paseo: PluginHandlerContext["paseo"], id: string): Promise<Workspace> {
+export async function resolveWorkspace(
+  paseo: PluginHandlerContext["paseo"],
+  id: string,
+  fallbackDirectory?: string,
+): Promise<Workspace> {
   const snapshot = await paseo.workspaces.ref(id).refresh();
-  if (!snapshot || snapshot.id !== id || snapshot.archivingAt || !snapshot.workspaceDirectory) throw new Error("当前宿主找不到可用的工作区");
-  const root = workspaceRoot(snapshot.workspaceDirectory);
-  return { id: root, root, workspaceId: id, legacyIds: [id, `dir:${digest(root)}`] };
+  if (snapshot) {
+    if (snapshot.id !== id || snapshot.archivingAt || !snapshot.workspaceDirectory) throw new Error("当前宿主找不到可用的工作区");
+    const root = workspaceRoot(snapshot.workspaceDirectory);
+    return { id: root, root, workspaceId: id, legacyIds: [id, `dir:${digest(root)}`] };
+  }
+  if (fallbackDirectory) {
+    const root = workspaceRoot(fallbackDirectory);
+    // Keep workspaceId for notification origin and row-badge aliasing, but never feed an
+    // unverified workspaceId into legacy state/artifact migration keys.
+    return { id: root, root, workspaceId: id, legacyIds: [`dir:${digest(root)}`] };
+  }
+  throw new Error("当前宿主找不到可用的工作区");
 }
 
 export async function resolveTarget(paseo: PluginHandlerContext["paseo"], target: WorkbenchScope): Promise<Workspace> {
+  if (target.workspaceId) {
+    return resolveWorkspace(paseo, target.workspaceId, target.directory);
+  }
   if (target.directory) {
     const root = resolveDirectoryPath(target.directory);
     return { id: root, root, directory: root, legacyIds: [`dir:${digest(root)}`] };
-  }
-  if (target.workspaceId) {
-    return resolveWorkspace(paseo, target.workspaceId);
   }
   throw new Error("未指定目标工作区或目录");
 }

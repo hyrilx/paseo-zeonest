@@ -1,8 +1,8 @@
 ---
 feature: android-workbench
 status: active
-sdkBaseline: 0.20.0
-updated: 2026-12-12
+sdkBaseline: 0.22.1
+updated: 2026-12-20
 ---
 
 # 工作台：Android 规格契约
@@ -79,5 +79,5 @@ updated: 2026-12-12
 | --- | --- | --- | --- |
 | 2026-12-12 | 仅注册侧边栏独立页（标题统一为 `工作台：Android`）与全局命令入口，不占工作区面板位 | 否决双入口注册工作区面板及独立英文侧边栏标题 `Android Development`：Android 设备属宿主全局资源，同时侧边栏标题需与插件名及工作台系列（`工作台：构建`、`工作台：Git`）保持一致 | 若后续需要把 Logcat 并排固定在代码工作区 Tab 旁再评估增开面板 |
 | 2026-12-12 | 内嵌投屏采用 Paseo 顶层 `Uint8Array` 二进制订阅流 + `<HtmlFrame>` WebCodecs 解码，优先对接宿主 `scrcpy-server` 并自动回退 `adb screencap` | 否决在服务端开 localhost WebSocket 端口直连客户端：Paseo `<HtmlFrame>` 默认 CSP 封杀本机 HTTP/WS，且远程 daemon 无法直连宿主回环端口 | 待 Paseo 原生提供流式媒体组件或受控插件隧道后再评估 |
-| 2026-12-12 | 浏览器文件上传/下载与截图使用 JSON base64 RPC，投屏视频流使用顶层 `Uint8Array` 二进制订阅 | 否决在 JSON RPC 对象内嵌套 `Uint8Array`：Paseo `0.20.0` 仅对顶层 `Uint8Array` 走二进制帧，对象内嵌会被 JSON 序列化破坏 | 待 Paseo SDK 支持结构化 multipart/二进制字段后重评 |
+| 2026-12-12 | 浏览器文件上传/下载与截图使用 JSON base64 RPC，投屏视频流使用顶层 `Uint8Array` 二进制订阅 | 否决在 JSON RPC 对象内嵌套 `Uint8Array`：Paseo `0.20.0`～`0.22.1` 仅对顶层 `Uint8Array` 走二进制帧，对象内嵌会被 JSON 序列化破坏 | 待 Paseo SDK 支持结构化 multipart/二进制字段后重评 |
 | 2026-12-12 | 配置页复用 `kit/client` 管工具路径与投屏默认参数，工作台运行时偏好（Logcat 样式/预设/书签/侧边投屏停靠）存宿主 `state.json` | 否决把高频调整的 Logcat 配色/字号塞进原生 Settings 表单（每次微调需走 revision 保存流，破坏工具栏即时调色体验） | 无 |
