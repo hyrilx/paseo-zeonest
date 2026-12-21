@@ -18,6 +18,7 @@ export function SessionStatsPill({ workspaceId, agentId, theme, openPopover }: P
   if (presentation.tone === "danger") customColor = theme.colors.statusDanger;
   else if (presentation.tone === "warning") customColor = theme.colors.statusWarning;
   else if (presentation.tone === "ok") customColor = theme.colors.statusSuccess;
+  else if (presentation.tone === "active") customColor = theme.colors.accent;
 
   const iconName = presentation.icon;
   const PillIcon = useMemo<ComponentType<PluginIconProps> | string>(() => {

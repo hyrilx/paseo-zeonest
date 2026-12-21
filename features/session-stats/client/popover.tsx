@@ -12,9 +12,10 @@ import {
   ToolHealthSection,
   toneColor,
 } from "./insights-view";
+import { openSessionStatsPanel, SESSION_STATS_PANEL_ID } from "./panel";
 import { useAgentStats, useSessionStatsPreferences } from "./use-agent-stats";
 
-export const SESSION_STATS_PANEL_ID = "session-stats-panel";
+export { SESSION_STATS_PANEL_ID };
 
 export function SessionStatsPopover({
   workspaceId,
@@ -28,15 +29,7 @@ export function SessionStatsPopover({
   const workspaceLayout = useWorkspaceLayout(workspaceId);
 
   const openSidePanel = useCallback(() => {
-    try {
-      workspaceLayout.open({ panelId: SESSION_STATS_PANEL_ID, params: { agentId } }, { placement: { type: "beside" } });
-    } catch {
-      try {
-        workspaceLayout.open({ panelId: SESSION_STATS_PANEL_ID, params: { agentId } }, { placement: { type: "explorer" } });
-      } catch {
-        // Ignore if workspace layout is unavailable on this host
-      }
-    }
+    openSessionStatsPanel(workspaceLayout, agentId);
     close();
   }, [agentId, close, workspaceLayout]);
 

@@ -46,10 +46,10 @@ async function update(root: ReactTestRenderer, state: State) {
   });
 }
 
-test("native preferences register independently, parse {} defaults and losslessly migrate legacy v0.2 visibleMetrics", () => {
+test("native preferences register as v2, parse {} defaults and losslessly migrate v1 (v0.2 visibleMetrics & v0.3 pill options)", () => {
+  assert.equal(preferences.version, 2);
   assert.deepEqual(defaults(), {
-    idleDisplay: "icon",
-    showPhaseInPill: true,
+    showLiveFooter: true,
     instantWindowSeconds: 3,
     showCounts: true,
     visibleSections: ["context", "speed", "time", "tools", "native"],
@@ -59,10 +59,9 @@ test("native preferences register independently, parse {} defaults and losslessl
   // Explicit legacy v0.2 migration: empty selection and subsets MUST NOT re-enable hidden sections!
   assert.deepEqual(mapLegacyVisibleMetrics([]), []);
   assert.deepEqual(
-    preferencesSchema.parse({ showCounts: false, visibleMetrics: [], missingValues: "label", instantWindowSeconds: 5 }),
+    preferences.migrate!({ showCounts: false, visibleMetrics: [], missingValues: "label", instantWindowSeconds: 5 }, 1),
     {
-      idleDisplay: "icon",
-      showPhaseInPill: true,
+      showLiveFooter: true,
       instantWindowSeconds: 5,
       showCounts: false,
       visibleSections: [],
@@ -82,12 +81,42 @@ test("native preferences register independently, parse {} defaults and losslessl
     ["context", "speed", "time", "tools", "native"],
   );
 
+  // Explicit v1 (v0.3) -> v2 migration drops legacy pill width knobs while preserving all other preferences
+  assert.deepEqual(
+    preferences.migrate!(
+      {
+        idleDisplay: "lastTps",
+        showPhaseInPill: false,
+        instantWindowSeconds: 5,
+        showCounts: false,
+        visibleSections: ["context", "speed"],
+        missingValues: "label",
+      },
+      1,
+    ),
+    {
+      showLiveFooter: true,
+      instantWindowSeconds: 5,
+      showCounts: false,
+      visibleSections: ["context", "speed"],
+      missingValues: "label",
+    },
+  );
+
   // Saved migrated output round-trips identically
   const migrated = preferencesSchema.parse({ visibleMetrics: ["averageTps"], instantWindowSeconds: 1 });
   assert.deepEqual(preferencesSchema.parse(migrated), migrated);
 
-  // Invalid legacy or current values are rejected explicitly
+  // Invalid legacy v1 values or unsupported migration versions fail explicitly
+  assert.throws(() => preferences.migrate!({}, 99));
+  assert.throws(() => preferences.migrate!(null, 1));
+  assert.throws(() => preferences.migrate!({ idleDisplay: "banner" }, 1));
+  assert.throws(() => preferences.migrate!({ showPhaseInPill: "yes" }, 1));
+  assert.throws(() => preferences.migrate!({ visibleMetrics: ["bad"] }, 1));
+
+  // Invalid current schema values are rejected explicitly
   for (const invalid of [
+    { showLiveFooter: "yes" },
     { instantWindowSeconds: 0 },
     { instantWindowSeconds: "3" },
     { instantWindowSeconds: 7 },
@@ -95,7 +124,6 @@ test("native preferences register independently, parse {} defaults and losslessl
     { visibleMetrics: ["modelMs", "modelMs"] },
     { visibleSections: ["bad"] },
     { visibleSections: ["speed", "speed"] },
-    { idleDisplay: "banner" },
     { missingValues: "zero" },
   ]) {
     assert.equal(preferencesSchema.safeParse(invalid).success, false, JSON.stringify(invalid));
@@ -112,17 +140,18 @@ test("native preferences register independently, parse {} defaults and losslessl
   cleanup();
 });
 
-test("settings omit duplicate top section, expose minimalist pill & insight section controls and persistence notes", async (t) => {
+test("settings omit duplicate top section, expose constant-pill & live footer controls and persistence notes", async (t) => {
   const root = await render(ready());
   t.after(async () => {
     await act(async () => root.unmount());
   });
   assert.equal(root.root.findAll((node) => String(node.type) === "SettingsSection" && node.props.title === "会话洞察").length, 0);
-  assert.equal(control(root, "SettingsSelect", "空闲时显示").props.value, "icon");
-  assert.equal(control(root, "SettingsSwitch", "运行态显示阶段").props.value, true);
+  assert.equal(root.root.findAll((node) => node.props?.label === "空闲时显示").length, 0);
+  assert.equal(root.root.findAll((node) => node.props?.label === "运行态显示阶段").length, 0);
+  assert.equal(control(root, "SettingsSwitch", "聊天底部实时状态条").props.value, true);
   assert.equal(control(root, "SettingsSelect", "实时速度采样窗口").props.value, "3");
   assert.equal(control(root, "SettingsSelect", "没有样本的指标").props.value, "hide");
-  for (const text of ["统计口径", "数据持久化与边界", "stats.sqlite", "零正文落盘", "agent.open.before"]) {
+  for (const text of ["纯图标", "统计口径", "数据持久化与边界", "stats.sqlite", "零正文落盘", "agent.open.before"]) {
     assert.ok(strings(root).includes(text), text);
   }
 });
@@ -142,8 +171,7 @@ test("saves the entire draft against original revision and blocks double-submit"
   });
 
   await act(async () => {
-    control(root, "SettingsSelect", "空闲时显示").props.onValueChange("lastTps");
-    control(root, "SettingsSwitch", "运行态显示阶段").props.onValueChange(false);
+    control(root, "SettingsSwitch", "聊天底部实时状态条").props.onValueChange(false);
     control(root, "SettingsSelect", "实时速度采样窗口").props.onValueChange("5");
     control(root, "SettingsSwitch", "轮数与步数").props.onValueChange(false);
     control(root, "SettingsSwitch", "提供方原生指标").props.onValueChange(false);
@@ -159,8 +187,7 @@ test("saves the entire draft against original revision and blocks double-submit"
   assert.equal(calls.length, 1);
   assert.equal(calls[0]!.revision, "r1");
   assert.deepEqual(calls[0]!.values, {
-    idleDisplay: "lastTps",
-    showPhaseInPill: false,
+    showLiveFooter: false,
     instantWindowSeconds: 5,
     showCounts: false,
     visibleSections: ["context", "speed", "time", "tools"],
@@ -186,7 +213,7 @@ test("remote changes and save conflicts preserve local draft without rebasing re
     await act(async () => root.unmount());
   });
 
-  await act(async () => control(root, "SettingsSelect", "空闲时显示").props.onValueChange("contextPct"));
+  await act(async () => control(root, "SettingsSwitch", "聊天底部实时状态条").props.onValueChange(false));
   await act(async () => kit(root, "zeonest-kit-save").props.onPress());
   assert.equal(revision, "r1");
   assert.match(strings(root), /草稿已保留/);
@@ -198,7 +225,7 @@ test("remote changes and save conflicts preserve local draft without rebasing re
     saveError: "revision conflict",
   });
   await update(root, remote);
-  assert.equal(control(root, "SettingsSelect", "空闲时显示").props.value, "contextPct");
+  assert.equal(control(root, "SettingsSwitch", "聊天底部实时状态条").props.value, false);
   assert.equal(control(root, "SettingsSelect", "实时速度采样窗口").props.value, "3");
   assert.equal(kit(root, "zeonest-kit-save").props.disabled, true);
   assert.match(strings(root), /revision conflict/);

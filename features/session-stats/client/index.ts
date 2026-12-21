@@ -1,7 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { SessionStatsPanel } from "./panel";
+import { SessionStatsChatFooter } from "./footer";
+import { openSessionStatsPanel, SESSION_STATS_PANEL_ID, SessionStatsPanel } from "./panel";
 import { SessionStatsPill } from "./pill";
-import { SESSION_STATS_PANEL_ID } from "./popover";
 
 export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
@@ -13,6 +13,15 @@ export default function contribute(client: PluginClientContext) {
       Component: SessionStatsPill,
     }),
   );
+
+  if (client.addChatFooterItem) {
+    cleanups.push(
+      client.addChatFooterItem({
+        id: "session-stats-live-footer",
+        Component: SessionStatsChatFooter,
+      }),
+    );
+  }
 
   if (client.addAgentPanel) {
     cleanups.push(
@@ -35,17 +44,7 @@ export default function contribute(client: PluginClientContext) {
       context: "agent",
       keywords: ["stats", "insight", "tps", "ttft", "统计", "洞察", "速度"],
       onSelect({ agent, workspaceLayout }) {
-        try {
-          workspaceLayout.open(
-            { panelId: SESSION_STATS_PANEL_ID, params: { agentId: agent.id } },
-            { placement: { type: "beside" } },
-          );
-        } catch {
-          workspaceLayout.open(
-            { panelId: SESSION_STATS_PANEL_ID, params: { agentId: agent.id } },
-            { placement: { type: "explorer" } },
-          );
-        }
+        openSessionStatsPanel(workspaceLayout, agent.id);
       },
     }),
   );

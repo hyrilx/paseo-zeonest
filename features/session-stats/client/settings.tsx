@@ -3,7 +3,6 @@ import type { PluginSettingsScreenContribution, PluginSurfaceProps } from "@getp
 import { SettingsCard, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { SettingsActionBar, SettingsStateGate, useDraftSettings } from "../../../kit/client";
 import {
-  idleDisplayOptions,
   instantWindowOptions,
   instantWindowSchema,
   missingValueOptions,
@@ -20,7 +19,7 @@ export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
   return (
     <View style={{ gap: layout.compact ? 14 : 18, backgroundColor: theme.colors.surface0 }}>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-        显示偏好保存后立即同步到当前宿主的胶囊、浮层与侧栏面板，无需重载插件；功能启停开关仍需整体重载 Zeonest。
+        显示偏好保存后立即同步到当前宿主的胶囊、聊天底部状态条、浮层与侧栏面板，无需重载插件；功能启停开关仍需整体重载 Zeonest。
       </Text>
 
       <SettingsStateGate
@@ -31,22 +30,18 @@ export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
       >
         {(draft) => (
           <>
-            <SettingsSection title="胶囊外显">
+            <SettingsSection title="胶囊与实时状态">
               <SettingsCard>
-                <SettingsSelect
-                  label="空闲时显示"
-                  hint="默认仅显示极简图标（悬停可看速览），释放输入框上方空间。"
-                  value={draft.idleDisplay}
-                  options={idleDisplayOptions}
-                  disabled={disabled}
-                  onValueChange={(idleDisplay) => controller.patchDraft({ idleDisplay })}
+                <SettingsRow
+                  label="输入框胶囊固定为纯图标"
+                  hint="胶囊全阶段保持恒定宽度不推挤后续胶囊，仅以图标与语义色区分运行阶段与健康预警；悬停可看实时速览，点击展开洞察浮层。"
                 />
                 <SettingsSwitch
-                  label="运行态显示阶段"
-                  hint="在等待首字、执行工具或等待授权时外显紧凑状态（流式输出时始终显示实时速度）。"
-                  value={draft.showPhaseInPill}
+                  label="聊天底部实时状态条"
+                  hint="对话运行期间在聊天底部展示单行实时速度与阶段（如输出速度、首字等待、工具执行、等待授权），空闲自动隐藏，点击直达侧栏详情。"
+                  value={draft.showLiveFooter}
                   disabled={disabled}
-                  onValueChange={(showPhaseInPill) => controller.patchDraft({ showPhaseInPill })}
+                  onValueChange={(showLiveFooter) => controller.patchDraft({ showLiveFooter })}
                 />
                 <SettingsSelect
                   label="实时速度采样窗口"

@@ -88,6 +88,10 @@ export function useAgentStats(agentId: string): UseAgentStatsResult {
       subscribeResubscribe(agentId, () => {
         if (!mountedRef.current) return;
         setActionError(null);
+        setSnapshot(createEmptySnapshot(agentId, "loading"));
+        const now = Date.now();
+        setReceivedAtMs(now);
+        setNowMs(now);
         setNonce((prev) => prev + 1);
       }),
     [agentId],
@@ -105,20 +109,6 @@ export function useAgentStats(agentId: string): UseAgentStatsResult {
   const invokeRefresh = useRpc(refreshAgentStatsRpc);
   const invokeReset = useRpc(resetAgentStatsRpc);
 
-  const isPhaseRunning =
-    snapshot.livePhase.kind !== "idle" &&
-    snapshot.livePhase.kind !== "error" &&
-    snapshot.livePhase.startedAt !== null;
-
-  useEffect(() => {
-    if (!isPhaseRunning) return;
-    setNowMs(Date.now());
-    const timer = setInterval(() => {
-      if (mountedRef.current) setNowMs(Date.now());
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [isPhaseRunning]);
-
   const effectiveSnapshot = useMemo<AgentStatsSnapshot>(() => {
     if (sub.status === "error") {
       return {
@@ -134,8 +124,31 @@ export function useAgentStats(agentId: string): UseAgentStatsResult {
         warning: "统计订阅已结束，请点击重试。",
       };
     }
+    if (sub.status === "connecting" && snapshot.status === "ready") {
+      return {
+        ...snapshot,
+        status: "loading",
+        livePhase: { kind: "idle", label: "空闲", detail: null, startedAt: null, elapsedMs: 0 },
+      };
+    }
     return snapshot;
   }, [snapshot, sub]);
+
+  const isPhaseRunning =
+    sub.status === "live" &&
+    effectiveSnapshot.status === "ready" &&
+    effectiveSnapshot.livePhase.kind !== "idle" &&
+    effectiveSnapshot.livePhase.kind !== "error" &&
+    effectiveSnapshot.livePhase.startedAt !== null;
+
+  useEffect(() => {
+    if (!isPhaseRunning) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => {
+      if (mountedRef.current) setNowMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isPhaseRunning]);
 
   const resubscribe = useCallback(() => {
     broadcastResubscribe(agentId);
@@ -202,6 +215,8 @@ export function useAgentStats(agentId: string): UseAgentStatsResult {
 
 export interface UseSessionStatsPreferencesResult {
   values: Preferences;
+  /** True once host settings have resolved to `ready` at least once. */
+  resolved: boolean;
   error: string | null;
   reload(): Promise<void>;
 }
@@ -209,9 +224,11 @@ export interface UseSessionStatsPreferencesResult {
 export function useSessionStatsPreferences(): UseSessionStatsPreferencesResult {
   const state = useSettings(preferences);
   const lastValidRef = useRef<Preferences>(DEFAULT_PREFERENCES);
+  const resolvedRef = useRef(false);
 
   if (state.status === "ready") {
     lastValidRef.current = state.values;
+    resolvedRef.current = true;
   }
 
   let error: string | null = null;
@@ -221,6 +238,7 @@ export function useSessionStatsPreferences(): UseSessionStatsPreferencesResult {
 
   return {
     values: state.status === "ready" ? state.values : lastValidRef.current,
+    resolved: state.status === "ready" || resolvedRef.current,
     error,
     reload: state.reload,
   };

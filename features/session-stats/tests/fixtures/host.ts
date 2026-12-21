@@ -1,8 +1,10 @@
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import type {
   PluginAgentPanelProps,
+  PluginChatFooterItemProps,
   PluginComposerPillItemProps,
   PluginComposerPillPopoverProps,
   PluginSubscriptionState,
@@ -19,6 +21,7 @@ const compiled = await build({
     contents: `
       export { default as contributeClient } from './index';
       export { SessionStatsPill } from './pill';
+      export { SessionStatsChatFooter } from './footer';
       export { SessionStatsPopover } from './popover';
       export { SessionStatsPanel } from './panel';
       export { SessionStatsSettings } from './settings';
@@ -27,6 +30,7 @@ const compiled = await build({
         setSubscriptionControl,
         setRpcHandlers,
         setWorkspaceLayoutOpen,
+        setAgentSnapshot,
         getSubscriptionCalls,
         resetHostStubs,
       } from '@getpaseo/plugin/client';
@@ -75,6 +79,7 @@ const compiled = await build({
             };
             let rpcHandlers = {};
             let workspaceLayoutOpen = () => ({ tabId: 'tab-1', paneId: 'pane-1' });
+            let agentSnapshot = null;
 
             export const setSettingsState = (value) => { settingsState = value; };
             export const useSettings = () => settingsState;
@@ -127,12 +132,17 @@ const compiled = await build({
               subscribe: () => () => {},
             });
 
-            export const useAgent = () => null;
+            export const setAgentSnapshot = (agent) => { agentSnapshot = agent; };
+            export const useAgent = (_ref, selector) => {
+              if (!agentSnapshot) return null;
+              return selector ? selector(agentSnapshot) : agentSnapshot;
+            };
 
             export const resetHostStubs = () => {
               subControl = { status: { status: 'live' }, initialEvent: null, listeners: new Set(), calls: [] };
               rpcHandlers = {};
               workspaceLayoutOpen = () => ({ tabId: 'tab-1', paneId: 'pane-1' });
+              agentSnapshot = null;
             };
           `,
         }));
@@ -144,6 +154,7 @@ const compiled = await build({
 interface CompiledExports {
   contributeClient: typeof import("../../client/index").default;
   SessionStatsPill: typeof import("../../client/pill").SessionStatsPill;
+  SessionStatsChatFooter: typeof import("../../client/footer").SessionStatsChatFooter;
   SessionStatsPopover: typeof import("../../client/popover").SessionStatsPopover;
   SessionStatsPanel: typeof import("../../client/panel").SessionStatsPanel;
   SessionStatsSettings: typeof import("../../client/settings").SessionStatsSettings;
@@ -156,6 +167,7 @@ interface CompiledExports {
   }): void;
   setRpcHandlers(handlers: Record<string, (input: unknown) => Promise<unknown>>): void;
   setWorkspaceLayoutOpen(fn: (target: unknown, options: unknown) => unknown): void;
+  setAgentSnapshot(agent: Partial<PluginAgentSnapshot> | null): void;
   getSubscriptionCalls(): Array<{ name: string; input: unknown }>;
   resetHostStubs(): void;
 }
@@ -166,6 +178,7 @@ new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(requ
 export const {
   contributeClient,
   SessionStatsPill,
+  SessionStatsChatFooter,
   SessionStatsPopover,
   SessionStatsPanel,
   SessionStatsSettings,
@@ -173,6 +186,7 @@ export const {
   setSubscriptionControl,
   setRpcHandlers,
   setWorkspaceLayoutOpen,
+  setAgentSnapshot,
   getSubscriptionCalls,
   resetHostStubs,
 } = mod.exports;
@@ -205,6 +219,12 @@ export const pillProps: PluginComposerPillItemProps = {
   agentId: "a1",
   openScreen() {},
   openPopover() {},
+};
+
+export const footerProps: PluginChatFooterItemProps = {
+  ...surfaceProps,
+  agentId: "a1",
+  openScreen() {},
 };
 
 export const popoverProps: PluginComposerPillPopoverProps = {

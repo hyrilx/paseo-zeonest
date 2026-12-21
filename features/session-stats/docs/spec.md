@@ -2,7 +2,7 @@
 feature: session-stats
 status: active
 sdkBaseline: 0.22.1
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 
 # 会话洞察 规格契约
@@ -25,7 +25,7 @@ updated: 2026-12-20
 ### 职责范围（Scope）
 
 - 服务端在 daemon 进程内经原生生命周期 hooks 与本地回环时间线持续采集并持久化至 `$PASEO_HOME/zeonest/session-stats/stats.sqlite`（`node:sqlite` WAL），通过 `defineSubscription` / `defineRpc` 向所有客户端推送融合快照。
-- 客户端以声明式极简胶囊（`addComposerPillItem`）为默认入口，展开紧凑结构化洞察 Popover（compact 为底部面板），并支持一键打开常驻侧栏深度面板（`addAgentPanel`）及命令中心直达；配置页复用 `kit/client` 且关闭态仍可用。
+- 客户端以声明式恒定纯图标胶囊（`addComposerPillItem`，全程 `label === ""` 零宽度抖动）为常驻入口，运行期在对话底部以原生 `addChatFooterItem` 渲染紧凑单行实时速度与阶段条（空闲隐藏、可配置关闭），点击胶囊展开紧凑结构化洞察 Popover（compact 为底部面板），并支持一键打开常驻侧栏深度面板（`addAgentPanel`）及命令中心直达；配置页复用 `kit/client` 且关闭态仍可用。
 
 ### 非目标（Non-Goals）
 
@@ -43,7 +43,7 @@ updated: 2026-12-20
   - 每次 hook / RPC / 订阅传入有效 `context.paseo` 均刷新可用句柄（修复失效 API）；对被观察 `agentId` 严格执行「先 `timeline.subscribe` → 等 `subscription.ready`（期间缓冲实时信号）→ 按 `epoch`/`seq` 反向分页回填 canonical 历史（限 `4` 路并发）→ 去重合并」，无 `32` 会话上限；客户端退订且空闲 `60s` 后释放时间线订阅。
   - **抗重载、精确 `rewind` 与 `reset` 代际隔离**：每个 `agentId` 维护单调 `resetGeneration` 与串行提交队列 `commitChain`。`replacement` / 插件重启保留 SQLite 全量 `turn_records` 仅重对账结构计数与原生 `turnMetrics`；`rewind` 严格按同 `epoch` 半开区间 **`[retireFromSeq, seq)`**（历史页 `retirements` 先于 `entries` 幂等应用，跨 `epoch` 不沿用旧序号）移除撤回轮次并按存活轮次顺序重算汇总与校准；`reset` 原子递增代际、清空实测与在途态并拦截一切旧异步回填与迟到 `turn.after`。
   - `stop()` 幂等停机：清定时器、释放全部时间线订阅、主动闭合活跃客户端订阅并关闭 SQLite。
-- **`client/index.ts` → `pill.tsx` / `popover.tsx` / `panel.tsx` / `settings.tsx`**：注册 `addComposerPillItem`、`addAgentPanel`（`locations: ["workspace", "explorer"]`, `minWidth: 340`）与会话级命令中心项；组件直接使用原生 `useSubscription`、`useSettings` 与 `useAgent`，零 `2s` 设置轮询。
+- **`client/index.ts` → `pill.tsx` / `footer.tsx` / `popover.tsx` / `panel.tsx` / `settings.tsx`**：注册 `addComposerPillItem`、`addChatFooterItem`（`session-stats-live-footer`）、`addAgentPanel`（`locations: ["workspace", "explorer"]`, `minWidth: 340`）与会话级命令中心项（倒序幂等 cleanup）；组件直接使用原生 `useSubscription`、`useSettings` 与 `useAgent`，零 `2s` 设置轮询。
 
 ### 状态、持久化与界面契约
 
@@ -51,15 +51,18 @@ updated: 2026-12-20
   - `zeonest.session-stats.watch`（`defineSubscription`）：输入 `{ agentId, nonce? }`，注册后立即推送首帧 `AgentStatsSnapshot`（含 `status`、`partial`、`warning`、`agentMeta`、`livePhase`、`counts`、`context`、`cache`、`speed`、`latency`、`timeSplit`、`tools`、`recentTurns`、`nativeMetrics`、`calibration`、`updatedAt`），含 `liveTpsByWindow: { 1, 3, 5 }` 供客户端切换采样窗口零延迟即时重算；流式期间约 `200ms` 节流推送、阶段/轮次变更立即推送。
   - `zeonest.session-stats.refresh`（`defineRpc`）：输入 `{ agentId }`，立即执行 canonical 历史与快照对账并返回最新 `AgentStatsSnapshot`。
   - `zeonest.session-stats.reset`（`defineRpc`）：输入 `{ agentId }`，原子递增代际、清空该会话 SQLite 实测记录与在途态并重新回填结构计数与原生 `turnMetrics`。
-- **设置文档 `session-stats-preferences`（`scope: "host"`, `v1`）**：`{}` 解析为 `idleDisplay: "icon"`（`"icon" | "lastTps" | "contextPct"`）、`showPhaseInPill: true`、`instantWindowSeconds: 3`（`1 | 3 | 5`）、`showCounts: true`、`visibleSections: ["context", "speed", "time", "tools", "native"]`、`missingValues: "hide"`。解析前对旧版 `v0.2.x` 含 `visibleMetrics` 且无 `visibleSections` 的文档执行**显式无损映射**（`[] → []`、仅速度/时间/工具子集严格映射对应分区、全 5 项默认映射全 5 分区）。
+- **设置文档 `session-stats-preferences`（`scope: "host"`, `v2`）**：`{}` 解析为 `showLiveFooter: true`、`instantWindowSeconds: 3`（`1 | 3 | 5`）、`showCounts: true`、`visibleSections: ["context", "speed", "time", "tools", "native"]`、`missingValues: "hide"`。`v1 → v2` 迁移（`migrate`）与 schema 预处理对旧版 `v0.2.x` `visibleMetrics`（缺少 `visibleSections` 时）执行**显式无损映射**（`[] → []`、子集映射对应分区、全 5 项映射全 5 分区），校验并移除导致胶囊变宽的旧版 `idleDisplay` / `showPhaseInPill`，保留其余偏好并默认开启 `showLiveFooter`。
 - **SQLite 全轮次轻量化账本**：`agent_records` 存会话元数据、结构计数、校准结果、基线与原生 `lastUsage`/`sessionMetrics`；`turn_records` 按 `(agent_id, turn_key)` **全量保留每轮最小结构化贡献**（含 `epoch`、`seq_start`、`seq_end`、`turn_index`、计时、有效解码分子分母、工具聚合与原生字段），确保任意深度 `rewind` 可顺序精确重算汇总与 EWMA 校准；快照推送与 UI 展示层限最近 `128` 轮明细。
-- **界面与交互**：极简胶囊空闲默认纯图标（`label=""`，无冗余箭头），运行态外显 `68 t/s` / `首字 1.4s` / `工具 3.2s` / `等授权`；Popover 遵循 `0.20.0+` 有界画布（宽屏 `width: 340`、固定顶栏 + 自管边距 `<ScrollView>`、无多余内层边框），含「在侧栏打开」与 `minHeight: 44` 重建订阅重试按钮；侧栏面板动态更新 `tab.setTitle`，展示工具耗时/失败榜、逐轮明细与带确认的清空实测按钮。
+- **界面与交互**：
+  - **恒定纯图标胶囊**：原生 `<ComposerPill>` 全生命周期严格保持 `label === ""`（宽窄锁死、绝不推挤右侧胶囊），仅通过图标形状（`Gauge` / `Zap` / `Brain` / `Wrench` / `ShieldAlert` / `AlertTriangle`）与主题语义色（默认 / `accent` 运行态 / `statusSuccess` 实时测速 / `statusWarning` 等授权或预警 / `statusDanger` 异常或危险）指示状态，悬停 `title` 显示完整实时摘要与速度。
+  - **聊天底部实时状态条（`addChatFooterItem`）**：仅在 `showLiveFooter: true` 且轮次处于活跃阶段（`prefill` / `thinking` / `reasoning` / `streaming` / `tool` / `permission`）时渲染紧凑单行条（左：语义图标 + 阶段与工具明细；右：`tabular-nums` 实时 `t/s` 或阶段耗时 + 侧栏入口图标），空闲、加载或异常态返回 `null` 零占位；关闭 `showLiveFooter` 时不建立额外订阅；若 `useAgent` 可解析 `workspaceId`，点击条体直接打开侧栏深度面板（`beside` 回退 `explorer`）。
+  - **Popover 与侧栏面板**：Popover 遵循 `0.20.0+` 有界画布（宽屏 `width: 340`、固定顶栏 + 自管边距 `<ScrollView>`、无多余内层边框），含「在侧栏打开」与 `minHeight: 44` 重建订阅重试按钮；侧栏面板动态更新 `tab.setTitle`，展示工具耗时/失败榜、逐轮明细与带确认的清空实测按钮。
 
 ### 公开测试接缝（Test Seams）
 
 - **纯算法、原生指标解析与格式化接缝**：验证分级估算、无工具同口径校准、去首块与死区 `averageTps`（禁止整轮产出除流式去首块时长）、抗锯齿无假归零 `liveTps`、互斥墙钟时间占比与悬挂工具截断、累计/单轮/未知三类 Provider `usage` 去重及原生 `turnMetrics` 解析。
 - **持久化账本与服务端采集/RPC 接缝**：验证真实 SQLite（含 >128 轮重启跨界 `rewind`）、`[retireFromSeq, seq)` 半开区间与新分支保护、`replacement` 零丢失、`reset` 并发代际隔离、冷启动/断连/恢复时序、多入口共享观察首帧推送与未启用拒绝。
-- **客户端 UI 与设置迁移接缝**：覆盖宽屏/compact × 明/暗主题的 `pill`、`popover`、`panel` 及旧版 `visibleMetrics` 映射、保存再读与 `kit/client` 冲突保护（真机像素与真实重载留存将在独立预览宿主验收）。
+- **客户端 UI 与设置迁移接缝**：覆盖宽屏/compact × 明/暗主题的 `pill`、`footer`、`popover`、`panel` 及 `v1 → v2`（旧版 `visibleMetrics` / `idleDisplay` / `showPhaseInPill`）无损迁移、保存再读与 `kit/client` 冲突保护（真机像素与真实重载留存将在独立预览宿主验收）。
 
 ## 核心不变量
 
@@ -68,8 +71,8 @@ updated: 2026-12-20
 - **稳定 `turnKey` 幂等融合与跨 Provider `usage` 防双算**：按 `turnId` → 用户消息标识 → 同 `epoch` 首行锚点合并 `observed`/`native`/`fused`，不重复入库；按累计型/单轮型/未知型严格区分 `usage` 口径与基线重设（验证：[statistics.test.ts](../tests/statistics.test.ts)、[runtime.test.ts](../tests/runtime.test.ts)）。
 - **无栅栏误差 `averageTps`、同口径在线校准与死区隔离**：流式 `averageTps` 剔除首块且仅累加 `0 < dt <= 2500ms` 有效间隔；严禁整轮 `exactOutputTokens` 除以去首块流式 `decodeMs`；校准仅在完整无工具轮次以整轮比值更新有界 EWMA（验证：[statistics.test.ts](../tests/statistics.test.ts)）。
 - **互斥墙钟占比非负守恒、平滑 `liveTps` 无假归零与悬挂工具截断**：`permissionMs` / `toolWallMs` / `modelMs` 按互斥优先级归因且非负求和等于观测墙钟；`liveTps` 在 `1500ms` 内抗锯齿保持、超期切阶段绝不伪造 `0.0 tok/s`；中途接入不伪造 TTFT，悬挂工具遇新输出立即截断且迟到终态不双算（验证：[statistics.test.ts](../tests/statistics.test.ts)）。
-- **旧版 `visibleMetrics` 显式迁移与 `kit/client` 冲突保护**：`{}` 与含 `visibleMetrics`（含 `[]` 与子集）的旧设置文档均按语义映射并支持完整保存再读；配置页锁定 `revision` 保护未保存草稿（验证：[settings.test.tsx](../tests/settings.test.tsx)）。
-- **极简纯图标胶囊、有界 Popover 规范、失效重订阅与侧栏深度面板**：空闲默认纯图标（`label=""`），运行态全端外显紧凑 TPS/阶段；Popover 适配 `0.20.0+` 有界画布（宽屏 `340px`、固定顶栏 + 自管边距 `<ScrollView>`），重试递增 `nonce` 真正重建订阅并可一键展开 `addAgentPanel`（验证：[ui.test.tsx](../tests/ui.test.tsx)）。
+- **设置 `v1 → v2` 无损迁移与 `kit/client` 冲突保护**：`{}`、含旧版 `visibleMetrics`（含 `[]` 与子集）及含旧版 `idleDisplay` / `showPhaseInPill` 的 `v1` 文档均按语义无损迁移至 `v2`（移除胶囊变宽字段并校验非法旧值）且支持完整保存再读；配置页锁定 `revision` 保护未保存草稿（验证：[settings.test.tsx](../tests/settings.test.tsx)）。
+- **恒定纯图标胶囊、按需聊天底部实时状态条、有界 Popover 与侧栏深度面板**：原生胶囊全状态严格保持 `label === ""`（绝不因阶段/速度变更推挤右侧胶囊），仅通过图标、语义色与悬停 `title` 表达状态；`addChatFooterItem` 仅在开启 `showLiveFooter` 且处于活跃运行阶段时渲染紧凑单行状态条（关闭时不建立额外订阅，空闲/异常返回 `null`，有 `workspaceId` 时点击打开侧栏）；Popover 适配 `0.20.0+` 有界画布（宽屏 `340px`、固定顶栏 + 自管边距 `<ScrollView>`），重试递增 `nonce` 真正重建订阅并可一键展开 `addAgentPanel`（验证：[ui.test.tsx](../tests/ui.test.tsx)、[statistics.test.ts](../tests/statistics.test.ts)）。
 
 ## 决策与否决记录
 
@@ -79,3 +82,4 @@ updated: 2026-12-20
 | 2026-12-20 | 声明式极简胶囊（`addComposerPillItem`，空闲默认纯图标）为主入口，叠加侧栏深度面板（`addAgentPanel`） | 否决命令式 `addComposerPill`（强制显示「会话统计」与上箭头占空 ~105px 且限 32 会话）；否决 `addComposerItem`（无 `openPopover`、无 `agentId`、窄屏隐藏）；否决 `addHeaderButton` 主入口（跨会话单槽、窄屏收进 `···` 菜单） | 待 Paseo SDK 新增单会话 Tab 顶栏或原生状态栏槽位后重评 |
 | 2026-12-20 | 互斥墙钟时间归因、去首块与死区 `averageTps`、同口径无工具轮次校准、跨 Provider `usage` 口径分类与保持期平滑 `liveTps` | 否决含首块 `averageTps` 或整轮产出除流式去首块时长（栅栏误差 2x–10x）；否决工具与权限重叠双扣致负 `modelMs`；否决工具准备期衰减为 `0.0 tok/s` | 待 Paseo 流式事件公开服务端逐块精确 token 后重评流式估算层 |
 | 2026-12-20 | 更名为「会话洞察」，保留功能 ID `session-stats` 与设置 ID 并对旧版 `visibleMetrics` 做显式迁移映射 | 否决变更目录/功能 ID（破坏既有壳开关与设置）；否决直接剥离 `visibleMetrics`（会重新打开用户显式关闭的指标） | 无 |
+| 2026-12-21 | 胶囊锁死恒定纯图标（全阶段 `label === ""`）+ Paseo `0.22.1` 原生聊天底部实时状态条（`addChatFooterItem`），配置升级至 `v2` 移除胶囊变宽选项 | 否决在原生 `<ComposerPill>` 输出动态阶段/速度文本（`0.22.1` 无 `width`/`style`，单轮频繁变宽推挤右侧胶囊影响视觉与点击）；否决自绘定宽 `<Pressable>` 替代 `<ComposerPill>`（空闲常驻占宽且偏离原生胶囊契约）；否决彻底移除实时外显（配置页可关闭底部条以回退纯图标极简态） | 待 Paseo SDK 原生为胶囊提供定宽槽位或独立会话状态栏时重评 |
