@@ -870,6 +870,21 @@ function selectCardSnippets(
   return inlineMeta.slice(0, maxSnippets);
 }
 
+function astHasFreeText(node: QueryNode | null): boolean {
+  if (!node) return false;
+  switch (node.type) {
+    case "free":
+      return true;
+    case "not":
+      return astHasFreeText(node.child);
+    case "and":
+    case "or":
+      return node.children.some((child) => astHasFreeText(child));
+    default:
+      return false;
+  }
+}
+
 function computePoolForQuery(
   store: SearchIndexStore,
   parsed: ParsedSearchQuery,
@@ -883,11 +898,12 @@ function computePoolForQuery(
     for (const s of parsed.inScopes) effectiveScopeSet.add(s);
   }
 
+  const migrationPending = store.hasPendingMigration();
   const wantsContent = parsed.referencesContent || CONTENT_KINDS.some((k) => effectiveScopeSet.has(k));
   const allowSingleChar = input.allowSingleCharFullText ?? true;
-  const shortQueryDeferred = Boolean(!allowSingleChar && wantsContent && isBareSingleCharQuery(parsed));
+  const shortQueryDeferred = Boolean(!migrationPending && !allowSingleChar && wantsContent && isBareSingleCharQuery(parsed));
 
-  const isMetadataFast = shortQueryDeferred || !wantsContent;
+  const isMetadataFast = migrationPending || shortQueryDeferred || !wantsContent;
   const searchMode = isMetadataFast ? "metadata-fast" : "full-text";
 
   const evalScopes = new Set<SearchScope>(effectiveScopeSet);
@@ -898,6 +914,24 @@ function computePoolForQuery(
   const visibleConversations = includeBackground
     ? allConversations
     : allConversations.filter((c) => !c.background);
+
+  // While background migration/rebuild is incomplete, defer explicit content-field queries
+  // (e.g. `tool:...` or `-tool:...`) AND free-text queries whose effective scopes exclude `meta`
+  // (e.g. `scopes: ["tool"]` with `-FORBIDDEN`) rather than evaluating them against partial FTS indexes.
+  const defersContentDuringMigration =
+    migrationPending && (parsed.referencesContent || (!effectiveScopeSet.has("meta") && astHasFreeText(parsed.ast)));
+  if (defersContentDuringMigration) {
+    return {
+      revision: store.getRevision(),
+      searchMode: "metadata-fast",
+      shortQueryDeferred: false,
+      totalConversations: visibleConversations.length,
+      parsed,
+      matchedPool: [],
+      facets: emptyFacets(),
+      hydratedHits: new Map(),
+    };
+  }
 
   const matchedPool: IndexedScoredRecord[] = [];
   if (parsed.ast) {
@@ -996,6 +1030,7 @@ export function executeSearch(
     [...input.scopes].sort(),
     includeBackground,
     allowSingleChar,
+    store.hasPendingMigration(),
   ]);
 
   let poolEntry = canUsePoolCache ? (cache?.get(cacheKey, revision) ?? null) : null;
@@ -1118,9 +1153,16 @@ export function executeConversationMatches(
     for (const s of parsed.inScopes) effectiveScopes.add(s);
   }
 
+  const migrationPending = store.hasPendingMigration();
+  const defersContentDuringMigration =
+    migrationPending && (parsed.referencesContent || (!effectiveScopes.has("meta") && astHasFreeText(parsed.ast)));
+  if (defersContentDuringMigration) {
+    return { agentId: input.agentId, totalMatches: 0, snippets: [], hasMore: false };
+  }
+
   const wantsContent = parsed.referencesContent || CONTENT_KINDS.some((k) => effectiveScopes.has(k));
   const singlePool = new Map<string, StoredConversationRow>([[row.agentId, row]]);
-  const resolved = resolveAstOverStore(store, parsed.ast, singlePool, effectiveScopes, !wantsContent);
+  const resolved = resolveAstOverStore(store, parsed.ast, singlePool, effectiveScopes, migrationPending || !wantsContent);
   const match = resolved.get(row.agentId);
   if (!match) {
     return { agentId: input.agentId, totalMatches: 0, snippets: [], hasMore: false };

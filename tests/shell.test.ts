@@ -238,3 +238,121 @@ test("teardown during a pending read prevents delayed startup", async () => {
   await cleanup;
   assert.deepEqual(await server.snapshot(), { enabledIds: [], error: null, featureErrors: {} });
 });
+
+test("server yields between enabled feature startups and cancels remaining features on mid-startup teardown", async () => {
+  const events: string[] = [];
+  const handlers = new Map<string, Function>();
+  let releaseRead!: (value: unknown) => void;
+  const server = {
+    registerSettings: () => ({ read: () => new Promise((resolve) => { releaseRead = resolve; }) }),
+    handle: (contract: { name: string }, callback: Function) => handlers.set(contract.name, callback),
+  } as unknown as PluginServerContext;
+
+  const cleanup = contributeShell(
+    server,
+    catalog,
+    {
+      one: () => {
+        events.push("start:one");
+        // Schedule a macrotask observer that must be able to run before feature `two` starts
+        setImmediate(() => events.push("interleaved-between-features"));
+        return () => { events.push("stop:one"); };
+      },
+      two: () => {
+        events.push("start:two");
+        return () => { events.push("stop:two"); };
+      },
+    },
+    {},
+    {},
+  );
+
+  // Simulate host async work pending before feature startup (e.g. UsageSource icon reads -> ready)
+  releaseRead({ status: "ready", revision: "1", values: { enabled: { one: true, two: true } } });
+  // Synchronously after resolving settings.read() microtask, feature `one` must not yet have started
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(events.length, 0);
+
+  const snapshot = await handlers.get("zeonest.shell.runtime")!();
+  assert.deepEqual(snapshot, { enabledIds: ["one", "two"], error: null, featureErrors: {} });
+  assert.equal(events.indexOf("start:one") < events.indexOf("interleaved-between-features"), true);
+  assert.equal(events.indexOf("interleaved-between-features") < events.indexOf("start:two"), true);
+  await cleanup();
+  assert.deepEqual(events.slice(-2), ["stop:two", "stop:one"]);
+
+  // Now verify teardown during the inter-feature yield cancels remaining features cleanly
+  const events2: string[] = [];
+  let releaseRead2!: (value: unknown) => void;
+  let cleanup2!: () => Promise<void>;
+  const server2 = {
+    registerSettings: () => ({ read: () => new Promise((resolve) => { releaseRead2 = resolve; }) }),
+    handle: () => {},
+  } as unknown as PluginServerContext;
+  cleanup2 = contributeShell(
+    server2,
+    catalog,
+    {
+      one: () => {
+        events2.push("start:one");
+        // Schedule teardown during the inter-feature yield after `one` has returned its cleanup
+        setImmediate(() => { void cleanup2(); });
+        return () => { events2.push("stop:one"); };
+      },
+      two: () => {
+        events2.push("start:two");
+        return () => { events2.push("stop:two"); };
+      },
+    },
+    {},
+    {},
+  );
+  releaseRead2({ status: "ready", revision: "1", values: { enabled: { one: true, two: true } } });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  await cleanup2();
+  assert.deepEqual(events2, ["start:one", "stop:one"]);
+
+  // Verify synchronous reentrant teardown preserves reverse cleanup order and aggregates async rejection
+  const events3: string[] = [];
+  let releaseRead3!: (value: unknown) => void;
+  let cleanup3!: () => Promise<void>;
+  let resolveReentrant!: (box: { disposal: Promise<unknown> }) => void;
+  const reentrantStarted = new Promise<{ disposal: Promise<unknown> }>((resolve) => { resolveReentrant = resolve; });
+  const server3 = {
+    registerSettings: () => ({ read: () => new Promise((resolve) => { releaseRead3 = resolve; }) }),
+    handle: () => {},
+  } as unknown as PluginServerContext;
+  cleanup3 = contributeShell(
+    server3,
+    catalog,
+    {
+      one: () => {
+        events3.push("start:one");
+        return () => { events3.push("stop:one"); };
+      },
+      two: () => {
+        events3.push("start:two");
+        // Initiate teardown synchronously BEFORE returning two's delayed rejecting cleanup
+        const disposal = cleanup3();
+        disposal.catch(() => {});
+        resolveReentrant({ disposal });
+        return async () => {
+          events3.push("stop:two:begin");
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          events3.push("stop:two:end");
+          throw new Error("reentrant cleanup boom");
+        };
+      },
+    },
+    {},
+    {},
+  );
+  releaseRead3({ status: "ready", revision: "1", values: { enabled: { one: true, two: true } } });
+  const { disposal: reentrantDisposal } = await reentrantStarted;
+  await assert.rejects(reentrantDisposal, (err: unknown) => {
+    assert.ok(err instanceof AggregateError);
+    assert.match(String(err.errors[0]), /reentrant cleanup boom/);
+    return true;
+  });
+  assert.deepEqual(events3, ["start:one", "start:two", "stop:two:begin", "stop:two:end", "stop:one"]);
+});

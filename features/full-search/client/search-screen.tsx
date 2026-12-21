@@ -578,6 +578,9 @@ export function FullSearchScreen({
   );
   const prevRefreshNonceRef = useRef(0);
   const prevPhaseRef = useRef<IndexStatus["phase"] | null>(null);
+  const prevMigratingRef = useRef<boolean>(
+    entry.snapshot.lastResult?.indexStatus?.migrationProgress !== undefined,
+  );
   const [refreshNonce, setRefreshNonce] = useState(0);
 
   const buildCurrentSnapshot = useCallback(
@@ -694,12 +697,20 @@ export function FullSearchScreen({
   const checkRestoredIndexDrift = useCallback((status: IndexStatus) => {
     const restored = restoredIndexSnapshotRef.current;
     if (!restored) return;
+    const restoredWasMigrating = restored.migrationProgress !== undefined;
+    const nowMigrating = status.migrationProgress !== undefined;
+    if (restoredWasMigrating && !nowMigrating && status.phase !== "error") {
+      restoredIndexSnapshotRef.current = null;
+      setRefreshNonce((n) => n + 1);
+      return;
+    }
     if (status.phase === "syncing-meta" || status.phase === "indexing-content") {
       // Wait for the active sync to finish; normal phase transition -> idle will refresh.
       return;
     }
     restoredIndexSnapshotRef.current = null;
     const drifted =
+      restoredWasMigrating !== nowMigrating ||
       status.lastSyncedAt !== restored.lastSyncedAt ||
       status.indexedConversations !== restored.indexedConversations ||
       status.totalConversations !== restored.totalConversations ||
@@ -713,7 +724,11 @@ export function FullSearchScreen({
     setIndexStatus(status);
     const prev = prevPhaseRef.current;
     prevPhaseRef.current = status.phase;
-    if ((prev === "syncing-meta" || prev === "indexing-content") && status.phase === "idle") {
+    const prevMigrating = prevMigratingRef.current;
+    const nowMigrating = status.migrationProgress !== undefined;
+    prevMigratingRef.current = nowMigrating;
+    const migrationJustCompleted = prevMigrating && !nowMigrating && status.phase !== "error";
+    if (migrationJustCompleted || ((prev === "syncing-meta" || prev === "indexing-content") && status.phase === "idle")) {
       restoredIndexSnapshotRef.current = null;
       setRefreshNonce((n) => n + 1);
       return;
@@ -728,6 +743,9 @@ export function FullSearchScreen({
       .then((status) => {
         if (!active) return;
         setIndexStatus((curr) => curr ?? status);
+        if (status.migrationProgress !== undefined) {
+          prevMigratingRef.current = true;
+        }
         checkRestoredIndexDrift(status);
       })
       .catch(() => {});
@@ -859,6 +877,9 @@ export function FullSearchScreen({
           generation: seq,
         });
         setIndexStatus(res.indexStatus);
+        if (res.indexStatus.migrationProgress !== undefined) {
+          prevMigratingRef.current = true;
+        }
         if (res.ok && currentQuery.trim().length > 0) {
           const updatedRecent = store.recordRecent(
             {
@@ -1240,9 +1261,11 @@ export function FullSearchScreen({
   const isIndexing =
     effectiveStatus?.phase === "syncing-meta" || effectiveStatus?.phase === "indexing-content";
   const progressRatio =
-    effectiveStatus && effectiveStatus.totalConversations > 0
-      ? Math.min(1, effectiveStatus.indexedConversations / effectiveStatus.totalConversations)
-      : 0;
+    effectiveStatus?.migrationProgress !== undefined
+      ? Math.max(0, Math.min(1, effectiveStatus.migrationProgress))
+      : effectiveStatus && effectiveStatus.totalConversations > 0
+        ? Math.min(1, effectiveStatus.indexedConversations / effectiveStatus.totalConversations)
+        : 0;
 
   let searchBarBorderColor = palette.subtleDivider;
   if (result?.parseError) {
@@ -1934,9 +1957,11 @@ export function FullSearchScreen({
               />
             </View>
             <Text style={[styles.summaryText, { color: colors.foregroundMuted }]}>
-              {effectiveStatus.phase === "syncing-meta"
-                ? "正在同步会话目录…"
-                : `正在建立正文索引 ${effectiveStatus.indexedConversations}/${effectiveStatus.totalConversations}`}
+              {effectiveStatus.migrationProgress !== undefined
+                ? `正在升级本地索引 ${Math.round(effectiveStatus.migrationProgress * 100)}%（暂仅检索元数据）`
+                : effectiveStatus.phase === "syncing-meta"
+                  ? "正在同步会话目录…"
+                  : `正在建立正文索引 ${effectiveStatus.indexedConversations}/${effectiveStatus.totalConversations}`}
             </Text>
           </View>
         ) : null}

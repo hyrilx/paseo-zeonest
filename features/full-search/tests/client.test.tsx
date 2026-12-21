@@ -1309,3 +1309,150 @@ test("pagination generation guard, draft-on-leave single-char protection, page-2
   });
   assert.ok(rD3.root.findByProps({ testID: "full-search-empty" }));
 });
+
+test("FullSearchScreen refreshes deferred queries on migration completion even when syncing-meta later errors, and FullSearchSettings tracks live status transitions", async (t) => {
+  const migratingStatus: IndexStatus = {
+    ...baseIndexStatus,
+    phase: "indexing-content",
+    totalConversations: 120,
+    indexedConversations: 120,
+    pendingConversations: 0,
+    totalChunks: 4200,
+    migrationProgress: 0.45,
+  };
+  let migrationFinished = false;
+  let searchCalls = 0;
+  const subObservers: Array<{ event(payload: unknown): void; closed(): void }> = [];
+
+  setupHost({
+    rpc: {
+      [getIndexStatusRpc.name]: async () => migratingStatus,
+      [searchConversationsRpc.name]: async () => {
+        searchCalls++;
+        if (!migrationFinished) {
+          return makeSearchOutput([], {
+            searchMode: "metadata-fast",
+            totalHits: 0,
+            totalConversations: 120,
+            truncated: false,
+            indexStatus: migratingStatus,
+          });
+        }
+        return makeSearchOutput([makeHit({ agentId: "ag-migrated", title: "迁移完成后命中对话" })], {
+          searchMode: "full-text",
+          totalHits: 1,
+          totalConversations: 120,
+          truncated: false,
+          indexStatus: { ...baseIndexStatus, phase: "syncing-meta", totalConversations: 120, indexedConversations: 120, totalChunks: 4200 },
+        });
+      },
+    },
+    subscribe: (_name, _input, observer) => {
+      subObservers.push(observer);
+      observer.event(migratingStatus);
+      return () => {
+        const idx = subObservers.indexOf(observer);
+        if (idx >= 0) subObservers.splice(idx, 1);
+      };
+    },
+  });
+
+  const screenStore = createSearchSessionStore(() => 9_000_000);
+  const screen = await mount(
+    t,
+    React.createElement(FullSearchScreen, {
+      theme,
+      host: { id: "srv-preview", label: "Preview" },
+      layout: { compact: false, platform: "web" },
+      params: {},
+      navigation: { openAgent: () => {}, openWorkspace: () => {}, openSettings: () => {}, openScreen: () => {} },
+      sessionStore: screenStore,
+    } as never),
+  );
+  // Submit a deferred content query while migration is active
+  await act(async () => {
+    screen.root.findByProps({ testID: "full-search-input" }).props.onChangeText("tool:needle");
+  });
+  await act(async () => {
+    screen.root.findByProps({ testID: "full-search-input" }).props.onSubmitEditing();
+  });
+  const screenTexts = screen.root.findAllByType("Text" as never).map((n) => String(n.props.children ?? ""));
+  assert.ok(screenTexts.some((txt) => txt.includes("正在升级本地索引 45%（暂仅检索元数据）")));
+  const callsBeforeDone = searchCalls;
+
+  // Migration completes -> transitions directly to syncing-meta (no migrationProgress), then fails with error (never reaches idle!)
+  migrationFinished = true;
+  await act(async () => {
+    for (const obs of [...subObservers]) {
+      obs.event({
+        ...baseIndexStatus,
+        phase: "syncing-meta",
+        totalConversations: 120,
+        indexedConversations: 120,
+        totalChunks: 4200,
+      });
+    }
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 220));
+  });
+  await act(async () => {
+    for (const obs of [...subObservers]) {
+      obs.event({
+        ...baseIndexStatus,
+        phase: "error",
+        totalConversations: 120,
+        indexedConversations: 120,
+        totalChunks: 4200,
+        error: "upstream list failed",
+      });
+    }
+  });
+  assert.ok(searchCalls > callsBeforeDone, "deferred query must refresh immediately when migration finishes even if syncing-meta later errors");
+  assert.ok(screen.root.findByProps({ testID: "full-search-result-ag-migrated" }));
+
+  // FullSearchSettings live subscription: migrating -> completed -> error
+  const settings = await mount(
+    t,
+    React.createElement(FullSearchSettings, {
+      theme,
+      host: { id: "srv-preview", label: "Preview" },
+      layout: { compact: false, platform: "web" },
+    }),
+  );
+  const migratingJson = JSON.stringify(settings.toJSON());
+  assert.ok(migratingJson.includes("正在后台升级索引结构（45%）"));
+  assert.ok(migratingJson.includes("已存分片 4200"));
+
+  await act(async () => {
+    for (const obs of [...subObservers]) {
+      obs.event({
+        ...baseIndexStatus,
+        phase: "idle",
+        totalConversations: 120,
+        indexedConversations: 120,
+        totalChunks: 8400,
+        lastSyncedAt: "2026-12-21T05:00:00.000Z",
+      });
+    }
+  });
+  const idleJson = JSON.stringify(settings.toJSON());
+  assert.equal(idleJson.includes("正在后台升级索引结构"), false);
+  assert.ok(idleJson.includes("分片 8400"));
+
+  await act(async () => {
+    for (const obs of [...subObservers]) {
+      obs.event({
+        ...baseIndexStatus,
+        phase: "error",
+        totalConversations: 120,
+        indexedConversations: 120,
+        totalChunks: 8400,
+        error: "磁盘已满",
+        migrationProgress: 0.7,
+      });
+    }
+  });
+  const errorJson = JSON.stringify(settings.toJSON());
+  assert.ok(errorJson.includes("索引更新异常：磁盘已满"));
+});

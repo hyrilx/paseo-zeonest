@@ -18,6 +18,12 @@ function toEntries(contributions: FeatureContributionMap): Array<[string, Plugin
   return Object.entries(contributions);
 }
 
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+}
+
 export function contributeShell(
   server: PluginServerContext,
   featureCatalog: readonly FeatureMetadata[],
@@ -61,25 +67,41 @@ export function contributeShell(
   }
 
   // Entries must return cleanup synchronously. Defer host-backed reads, not the entry.
-  const ready = settings.read().then((state) => {
+  // Yield before and between enabled feature startups so Paseo's post-contribute async steps
+  // (e.g. UsageSource SVG icon loading before `ready`) and teardown signals can interleave cleanly.
+  const ready = settings.read().then(async (state) => {
     if (lifetime.closed) return;
     if (state.status !== "ready") throw new Error(state.error);
+    await yieldToEventLoop();
+    if (lifetime.closed) return;
     const enabledIds = enabledFeatureIds(featureCatalog, state.values.enabled);
     const startedIds: string[] = [];
     for (const id of enabledIds) {
+      if (lifetime.closed) return;
       if (featureErrors[id]) continue;
       const contribute = featureContributions[id];
       if (!contribute) {
         startedIds.push(id);
         continue;
       }
+      let featureCleanup: ReturnType<PluginServerContribution> | undefined;
+      // Reserve this feature's reverse-order cleanup slot before invoking contribute(server)
+      // so synchronous reentrant teardown still serializes and aggregates its cleanup.
+      lifetime.add(async () => {
+        if (featureCleanup) await featureCleanup();
+      });
       try {
-        lifetime.add(contribute(server));
-        startedIds.push(id);
+        featureCleanup = contribute(server);
       } catch (error) {
         recordFeatureError(id, "server startup", error);
+        await yieldToEventLoop();
+        continue;
       }
+      if (lifetime.closed) return;
+      startedIds.push(id);
+      await yieldToEventLoop();
     }
+    if (lifetime.closed) return;
     snapshot = { enabledIds: startedIds, error: null, featureErrors: { ...featureErrors } };
   }).catch((error: unknown) => {
     snapshot = { enabledIds: [], error: errorMessage(error), featureErrors: { ...featureErrors } };
