@@ -13,14 +13,17 @@ import { preferencesSchema, type Preferences } from "../shared/settings";
 import {
   baseTheme,
   contributeClient,
+  footerProps,
   getSubscriptionCalls,
   panelProps,
   pillProps,
   popoverProps,
   resetHostStubs,
+  SessionStatsChatFooter,
   SessionStatsPanel,
   SessionStatsPill,
   SessionStatsPopover,
+  setAgentSnapshot,
   setRpcHandlers,
   setSettingsState,
   setSubscriptionControl,
@@ -120,7 +123,7 @@ const strings = (root: ReactTestRenderer) => JSON.stringify(root.toJSON());
 const findButton = (root: ReactTestRenderer, label: string) =>
   root.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === label)[0]!;
 
-test("client/index registers declarative pill item, agent panel and command center item with idempotent cleanup", () => {
+test("client/index registers declarative pill item, chat footer item, agent panel and command center item with idempotent cleanup", () => {
   const registered: string[] = [];
   const removed: string[] = [];
   const opened: Array<{ target: unknown; options: unknown }> = [];
@@ -130,6 +133,10 @@ test("client/index registers declarative pill item, agent panel and command cent
       assert.equal(item.title, "会话洞察");
       registered.push(`pill:${item.id}`);
       return () => removed.push(`pill:${item.id}`);
+    },
+    addChatFooterItem(item: { id: string }) {
+      registered.push(`footer:${item.id}`);
+      return () => removed.push(`footer:${item.id}`);
     },
     addAgentPanel(panel: { id: string; title: string; locations?: readonly string[]; minWidth?: number }) {
       assert.equal(panel.title, "会话洞察");
@@ -154,15 +161,25 @@ test("client/index registers declarative pill item, agent panel and command cent
   } as unknown as PluginClientContext;
 
   const stop = contributeClient(client);
-  assert.deepEqual(registered, ["pill:session-stats-pill", "panel:session-stats-panel", "cmd:session-stats-open-panel"]);
+  assert.deepEqual(registered, [
+    "pill:session-stats-pill",
+    "footer:session-stats-live-footer",
+    "panel:session-stats-panel",
+    "cmd:session-stats-open-panel",
+  ]);
   assert.equal(opened.length, 1);
 
   stop();
   stop(); // idempotent!
-  assert.deepEqual(removed, ["cmd:session-stats-open-panel", "panel:session-stats-panel", "pill:session-stats-pill"]);
+  assert.deepEqual(removed, [
+    "cmd:session-stats-open-panel",
+    "panel:session-stats-panel",
+    "footer:session-stats-live-footer",
+    "pill:session-stats-pill",
+  ]);
 });
 
-test("declarative minimalist pill renders icon-only when idle by default, live TPS when streaming, and opens popover on press", async (t) => {
+test("declarative constant-width pill always keeps label empty across idle, streaming, tool and permission phases", async (t) => {
   resetHostStubs();
   const listeners = new Set<(event: AgentStatsSnapshot) => void>();
   setSubscriptionControl({ initialEvent: makeRichSnapshot(), listeners });
@@ -184,11 +201,11 @@ test("declarative minimalist pill renders icon-only when idle by default, live T
     await act(async () => root.unmount());
   });
 
-  const pillNode = root.root.findAll((n) => String(n.type) === "ComposerPill")[0]!;
-  assert.equal(pillNode.props.label, "", "idle default pill must be icon-only (empty label)");
-  assert.match(pillNode.props.title, /会话洞察/);
+  const getPill = () => root.root.findAll((n) => String(n.type) === "ComposerPill")[0]!;
+  assert.equal(getPill().props.label, "", "idle pill must be icon-only (empty label)");
+  assert.match(getPill().props.title, /会话洞察/);
 
-  // Streaming update displays live TPS immediately
+  // Streaming update MUST keep label === "" (zero width shift) while exposing live TPS in tooltip and success-tinted Zap icon
   const streaming = makeRichSnapshot({
     livePhase: { kind: "streaming", label: "输出中", detail: null, startedAt: Date.now(), elapsedMs: 600 },
     speed: {
@@ -203,11 +220,56 @@ test("declarative minimalist pill renders icon-only when idle by default, live T
   await act(async () => {
     for (const l of listeners) l(streaming);
   });
-  assert.equal(root.root.findAll((n) => String(n.type) === "ComposerPill")[0]!.props.label, "92.5 t/s");
+  const inspectTintedIcon = async (IconComp: React.ComponentType<{ size: number; color: string }>) => {
+    let iconRoot!: ReactTestRenderer;
+    await act(async () => {
+      iconRoot = create(React.createElement(IconComp, { size: 14, color: "#000" }));
+    });
+    const iconNode = iconRoot.root.findByType("Icon" as React.ElementType);
+    const result = { name: iconNode.props.name, color: iconNode.props.color };
+    await act(async () => {
+      iconRoot.unmount();
+    });
+    return result;
+  };
+
+  assert.equal(getPill().props.label, "", "streaming pill must remain icon-only");
+  assert.match(getPill().props.title, /92\.5 tok\/s/);
+  assert.deepEqual(
+    await inspectTintedIcon(getPill().props.icon as React.ComponentType<{ size: number; color: string }>),
+    { name: "Zap", color: baseTheme.colors.statusSuccess },
+  );
+
+  // Tool phase keeps label === "" and tints Wrench with accent color
+  const toolPhase = makeRichSnapshot({
+    livePhase: { kind: "tool", label: "执行工具", detail: "bash", startedAt: Date.now(), elapsedMs: 2400 },
+  });
+  await act(async () => {
+    for (const l of listeners) l(toolPhase);
+  });
+  assert.equal(getPill().props.label, "", "tool phase pill must remain icon-only");
+  assert.match(getPill().props.title, /bash/);
+  assert.deepEqual(
+    await inspectTintedIcon(getPill().props.icon as React.ComponentType<{ size: number; color: string }>),
+    { name: "Wrench", color: baseTheme.colors.accent },
+  );
+
+  // Permission phase keeps label === "" and tints ShieldAlert with warning color
+  const permPhase = makeRichSnapshot({
+    livePhase: { kind: "permission", label: "等待授权", detail: "bash", startedAt: Date.now(), elapsedMs: 1800 },
+  });
+  await act(async () => {
+    for (const l of listeners) l(permPhase);
+  });
+  assert.equal(getPill().props.label, "", "permission phase pill must remain icon-only");
+  assert.deepEqual(
+    await inspectTintedIcon(getPill().props.icon as React.ComponentType<{ size: number; color: string }>),
+    { name: "ShieldAlert", color: baseTheme.colors.statusWarning },
+  );
 
   // Press opens popover component
   await act(async () => {
-    root.root.findAll((n) => String(n.type) === "ComposerPill")[0]!.props.onPress();
+    getPill().props.onPress();
   });
   assert.equal(openedPopover, SessionStatsPopover);
 });
@@ -478,4 +540,272 @@ test("shared resubscribe recovers both pill and popover when pill subscription f
     root.root.findAll((n) => String(n.type) === "ComposerPill")[0]!.props.onPress();
   });
   assert.equal(getSubscriptionCalls().length, 6);
+});
+
+test("chat footer live strip skips subscription when disabled, hides when idle/error, and opens side panel when workspaceId is present", async (t) => {
+  resetHostStubs();
+  const listeners = new Set<(event: AgentStatsSnapshot) => void>();
+  setSubscriptionControl({ initialEvent: makeRichSnapshot(), listeners });
+  setSettingsState(readySettings({ showLiveFooter: false }));
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(React.createElement(SessionStatsChatFooter, footerProps));
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  // Disabled footer must render nothing and open ZERO subscriptions
+  assert.equal(root.toJSON(), null);
+  assert.equal(getSubscriptionCalls().length, 0);
+
+  // Enable footer while idle -> subscribes but stays hidden (null)
+  setSettingsState(readySettings({ showLiveFooter: true }));
+  await act(async () => {
+    root.update(React.createElement(SessionStatsChatFooter, footerProps));
+  });
+  assert.equal(getSubscriptionCalls().length, 1);
+  assert.equal(root.toJSON(), null);
+
+  // Active streaming without workspaceId -> renders non-interactive View strip with live TPS
+  const streaming = makeRichSnapshot({
+    livePhase: { kind: "streaming", label: "输出中", detail: null, startedAt: Date.now(), elapsedMs: 800 },
+    speed: {
+      liveTps: 84.6,
+      liveTpsByWindow: { w1: 90, w3: 84.6, w5: 78 },
+      lastTurnTps: 88.4,
+      lastTurnSource: "exact",
+      averageTps: 76.2,
+      averageSource: "calibrated",
+    },
+  });
+  await act(async () => {
+    for (const l of listeners) l(streaming);
+  });
+  assert.ok(strings(root).includes("输出中"));
+  assert.ok(strings(root).includes("84.6 t/s"));
+  assert.equal(root.root.findAll((n) => String(n.type) === "Pressable").length, 0);
+
+  // Active tool phase with workspaceId -> renders Pressable strip that opens side panel on press
+  const openedPanels: Array<{ target: unknown; options: unknown }> = [];
+  setWorkspaceLayoutOpen((target, options) => {
+    openedPanels.push({ target, options });
+  });
+  setAgentSnapshot({ id: "a1", workspaceId: "w1" });
+  const toolSnap = makeRichSnapshot({
+    livePhase: { kind: "tool", label: "执行工具", detail: "bash", startedAt: Date.now(), elapsedMs: 3200 },
+  });
+  await act(async () => {
+    for (const l of listeners) l(toolSnap);
+  });
+  assert.ok(strings(root).includes("执行工具"));
+  assert.ok(strings(root).includes("bash"));
+  assert.ok(strings(root).includes("3.2s"));
+  const btn = root.root.findAll((n) => String(n.type) === "Pressable")[0]!;
+  await act(async () => {
+    btn.props.onPress();
+  });
+  assert.deepEqual(openedPanels, [
+    { target: { panelId: "session-stats-panel", params: { agentId: "a1" } }, options: { placement: { type: "beside" } } },
+  ]);
+
+  // Error snapshot hides chat footer cleanly
+  await act(async () => {
+    for (const l of listeners) l(createEmptySnapshot("a1", "error", "disconnect"));
+  });
+  assert.equal(root.toJSON(), null);
+});
+
+for (const compact of [false, true]) {
+  for (const light of [false, true]) {
+    test(`chat footer live strip adapts cleanly across layout and theme (compact=${compact}, light=${light})`, async (t) => {
+      resetHostStubs();
+      setAgentSnapshot({ id: "a1", workspaceId: "w1" });
+      setSettingsState(readySettings({ showLiveFooter: true }));
+      setSubscriptionControl({
+        initialEvent: makeRichSnapshot({
+          livePhase: { kind: "permission", label: "等待授权", detail: "bash", startedAt: Date.now(), elapsedMs: 5000 },
+        }),
+      });
+      const theme = light
+        ? { colors: { ...baseTheme.colors, foreground: "#111111", foregroundMuted: "#555555", surface1: "#f5f5f5", border: "#dddddd" } }
+        : baseTheme;
+
+      let root!: ReactTestRenderer;
+      await act(async () => {
+        root = create(
+          React.createElement(SessionStatsChatFooter, {
+            ...footerProps,
+            layout: { ...footerProps.layout, compact },
+            theme,
+          }),
+        );
+      });
+      t.after(async () => {
+        await act(async () => root.unmount());
+      });
+
+      const out = strings(root);
+      for (const expected of ["等待授权", "bash", "5.0s", theme.colors.foreground, theme.colors.statusWarning]) {
+        assert.ok(out.includes(expected), `missing ${expected}`);
+      }
+      const btn = root.root.findAll((n) => String(n.type) === "Pressable")[0]!;
+      const resolvedStyle = typeof btn.props.style === "function" ? btn.props.style({ pressed: false }) : btn.props.style;
+      const flat = Array.isArray(resolvedStyle) ? Object.assign({}, ...resolvedStyle.filter(Boolean)) : resolvedStyle;
+      assert.equal(flat.minHeight, compact ? 36 : 28);
+      assert.equal(flat.backgroundColor, theme.colors.surface1);
+    });
+  }
+}
+
+test("chat footer waits for resolved settings before subscribing and hides stale live metrics while reconnecting", async (t) => {
+  resetHostStubs();
+  const listeners = new Set<(event: AgentStatsSnapshot) => void>();
+  const calls: Array<{ name: string; input: unknown }> = [];
+  setSubscriptionControl({ initialEvent: makeRichSnapshot(), listeners, calls });
+
+  // Cold mount while settings are still loading -> MUST NOT open subscription
+  setSettingsState({
+    status: "loading",
+    saving: false,
+    saveError: null,
+    save: async () => true,
+    reset: async () => true,
+    reload: async () => {},
+  } as SettingsState<typeof preferencesSchema>);
+
+  let footerOnly!: ReactTestRenderer;
+  await act(async () => {
+    footerOnly = create(React.createElement(SessionStatsChatFooter, footerProps));
+  });
+  t.after(async () => {
+    await act(async () => footerOnly.unmount());
+  });
+  assert.equal(footerOnly.toJSON(), null);
+  assert.equal(getSubscriptionCalls().length, 0);
+
+  // Settings resolve to showLiveFooter: false -> STILL zero subscriptions!
+  setSettingsState(readySettings({ showLiveFooter: false }));
+  await act(async () => {
+    footerOnly.update(React.createElement(SessionStatsChatFooter, footerProps));
+  });
+  assert.equal(footerOnly.toJSON(), null);
+  assert.equal(getSubscriptionCalls().length, 0);
+
+  // Failed cold settings read also keeps zero subscriptions
+  let failedFooter!: ReactTestRenderer;
+  setSettingsState({
+    status: "error",
+    error: "offline",
+    saving: false,
+    saveError: null,
+    save: async () => true,
+    reset: async () => true,
+    reload: async () => {},
+  } as SettingsState<typeof preferencesSchema>);
+  await act(async () => {
+    failedFooter = create(React.createElement(SessionStatsChatFooter, footerProps));
+  });
+  t.after(async () => {
+    await act(async () => failedFooter.unmount());
+  });
+  assert.equal(failedFooter.toJSON(), null);
+  assert.equal(getSubscriptionCalls().length, 0);
+
+  // Reconnect regression: streaming -> error -> retry (connecting with delayed first event) must NOT flash stale metrics
+  resetHostStubs();
+  const liveListeners = new Set<(event: AgentStatsSnapshot) => void>();
+  const liveCalls: Array<{ name: string; input: unknown }> = [];
+  const streamingA = makeRichSnapshot({
+    livePhase: { kind: "streaming", label: "输出中", detail: null, startedAt: Date.now(), elapsedMs: 900 },
+    speed: {
+      liveTps: 84.6,
+      liveTpsByWindow: { w1: 90, w3: 84.6, w5: 78 },
+      lastTurnTps: 88.4,
+      lastTurnSource: "exact",
+      averageTps: 76.2,
+      averageSource: "calibrated",
+    },
+  });
+  setSubscriptionControl({ status: { status: "live" }, initialEvent: streamingA, listeners: liveListeners, calls: liveCalls });
+  setSettingsState(readySettings({ showLiveFooter: true }));
+
+  let pair!: ReactTestRenderer;
+  await act(async () => {
+    pair = create(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(SessionStatsPill, pillProps),
+        React.createElement(SessionStatsChatFooter, footerProps),
+      ),
+    );
+  });
+  t.after(async () => {
+    await act(async () => pair.unmount());
+  });
+  assert.ok(strings(pair).includes("84.6 t/s"));
+
+  // Disconnect -> error hides footer
+  setSubscriptionControl({
+    status: { status: "error", error: new Error("dropped") },
+    initialEvent: null,
+    listeners: liveListeners,
+    calls: liveCalls,
+  });
+  await act(async () => {
+    pair.update(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(SessionStatsPill, pillProps),
+        React.createElement(SessionStatsChatFooter, footerProps),
+      ),
+    );
+  });
+  assert.equal(strings(pair).includes("84.6 t/s"), false);
+
+  // Retry via pill press while new subscription is connecting and first event has NOT arrived yet
+  setSubscriptionControl({
+    status: { status: "connecting" },
+    initialEvent: null,
+    listeners: liveListeners,
+    calls: liveCalls,
+  });
+  await act(async () => {
+    pair.root.findAll((n) => String(n.type) === "ComposerPill")[0]!.props.onPress();
+  });
+  assert.equal(strings(pair).includes("84.6 t/s"), false, "reconnecting must not resurrect stale live metrics");
+
+  // Delayed fresh event arrives on live subscription -> displays new speed cleanly
+  const streamingB = makeRichSnapshot({
+    livePhase: { kind: "streaming", label: "输出中", detail: null, startedAt: Date.now(), elapsedMs: 300 },
+    speed: {
+      liveTps: 62.4,
+      liveTpsByWindow: { w1: 65, w3: 62.4, w5: 60 },
+      lastTurnTps: 88.4,
+      lastTurnSource: "exact",
+      averageTps: 76.2,
+      averageSource: "calibrated",
+    },
+  });
+  setSubscriptionControl({
+    status: { status: "live" },
+    initialEvent: null,
+    listeners: liveListeners,
+    calls: liveCalls,
+  });
+  await act(async () => {
+    pair.update(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(SessionStatsPill, pillProps),
+        React.createElement(SessionStatsChatFooter, footerProps),
+      ),
+    );
+    for (const l of liveListeners) l(streamingB);
+  });
+  assert.ok(strings(pair).includes("62.4 t/s"));
 });

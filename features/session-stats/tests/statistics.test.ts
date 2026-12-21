@@ -23,7 +23,14 @@ import {
 import { sanitizeAgentSnapshot } from "../server/service";
 import { StatsStore } from "../server/stats-store";
 import { createEmptySnapshot } from "../shared/contracts";
-import { buildPillPresentation, formatCost, formatDuration, formatSpeed, formatTokens } from "../shared/format";
+import {
+  buildLiveFooterPresentation,
+  buildPillPresentation,
+  formatCost,
+  formatDuration,
+  formatSpeed,
+  formatTokens,
+} from "../shared/format";
 import { preferencesSchema } from "../shared/settings";
 
 const provider = "pi";
@@ -543,7 +550,7 @@ test("StatsStore persists >128 turns across restart, supports arbitrary-depth ha
   }
 });
 
-test("format helpers and minimalist pill presentation cover idle icon-only, active TPS, phase indicators and alerts", () => {
+test("format helpers, constant icon-only pill and active-turn chat footer presentation cover all phases and alerts", () => {
   assert.equal(formatSpeed(null), "未采集");
   assert.equal(formatSpeed(82.4, "exact"), "82.4 tok/s");
   assert.equal(formatSpeed(82.4, "estimated"), "≈ 82.4 tok/s");
@@ -562,39 +569,111 @@ test("format helpers and minimalist pill presentation cover idle icon-only, acti
   idleSnap.speed.lastTurnTps = 68;
   idleSnap.speed.lastTurnSource = "exact";
 
-  // Default idle = pure icon (empty label!)
+  // Connecting / loading / error states keep pill label strictly empty and hide chat footer
+  assert.equal(buildPillPresentation(null, prefs).label, "");
+  assert.equal(buildLiveFooterPresentation(null, prefs), null);
+  const loadingActiveSnap = {
+    ...createEmptySnapshot("a1", "loading"),
+    livePhase: { kind: "prefill" as const, label: "等待首字", detail: null, startedAt: 1000, elapsedMs: 600 },
+  };
+  assert.equal(buildPillPresentation(loadingActiveSnap, prefs).label, "");
+  assert.equal(buildLiveFooterPresentation(loadingActiveSnap, prefs), null);
+  const errSnap = createEmptySnapshot("a1", "error", "disconnect");
+  const pErr = buildPillPresentation(errSnap, prefs);
+  assert.equal(pErr.label, "");
+  assert.equal(pErr.icon, "AlertTriangle");
+  assert.equal(pErr.tone, "danger");
+  assert.equal(buildLiveFooterPresentation(errSnap, prefs), null);
+
+  // Idle: pure icon pill, footer hidden
   const pIdle = buildPillPresentation(idleSnap, prefs);
   assert.equal(pIdle.label, "");
   assert.equal(pIdle.icon, "Gauge");
+  assert.equal(pIdle.tone, "default");
   assert.match(pIdle.title, /会话洞察/);
+  assert.equal(buildLiveFooterPresentation(idleSnap, prefs), null);
 
-  // Configurable idle summary
-  assert.equal(buildPillPresentation(idleSnap, { ...prefs, idleDisplay: "lastTps" }).label, "68.0 t/s");
-  assert.equal(buildPillPresentation(idleSnap, { ...prefs, idleDisplay: "contextPct" }).label, "42%");
-
-  // Streaming shows live TPS
+  // Streaming: pill keeps label === "" with Zap/ok + live tooltip; footer shows live TPS per window
   const streamingSnap = {
     ...idleSnap,
     livePhase: { kind: "streaming" as const, label: "输出中", detail: null, startedAt: 1000, elapsedMs: 1200 },
     speed: { ...idleSnap.speed, liveTps: 88.2, liveTpsByWindow: { w1: 95, w3: 88.2, w5: 80 } },
   };
-  assert.equal(buildPillPresentation(streamingSnap, prefs).label, "88.2 t/s");
-  assert.equal(buildPillPresentation(streamingSnap, { ...prefs, instantWindowSeconds: 1 }).label, "95.0 t/s");
+  const pStream = buildPillPresentation(streamingSnap, prefs);
+  assert.equal(pStream.label, "");
+  assert.equal(pStream.icon, "Zap");
+  assert.equal(pStream.tone, "ok");
+  assert.match(pStream.title, /88\.2 tok\/s/);
+  assert.match(buildPillPresentation(streamingSnap, { ...prefs, instantWindowSeconds: 1 }).title, /95\.0 tok\/s/);
 
-  // Permission & tool phases
+  const fStream = buildLiveFooterPresentation(streamingSnap, prefs)!;
+  assert.equal(fStream.icon, "Zap");
+  assert.equal(fStream.tone, "ok");
+  assert.equal(fStream.phaseLabel, "输出中");
+  assert.equal(fStream.primaryMetric, "88.2 t/s");
+  assert.equal(buildLiveFooterPresentation(streamingSnap, { ...prefs, instantWindowSeconds: 1 })!.primaryMetric, "95.0 t/s");
+  assert.equal(buildLiveFooterPresentation(streamingSnap, { ...prefs, showLiveFooter: false }), null);
+
+  // Streaming before first live TPS window sample: pill stays active Zap, footer shows elapsed (never 0.0 t/s)
+  const earlyStreamSnap = {
+    ...idleSnap,
+    livePhase: { kind: "streaming" as const, label: "输出中", detail: null, startedAt: 1000, elapsedMs: 400 },
+  };
+  assert.equal(buildPillPresentation(earlyStreamSnap, prefs).label, "");
+  assert.equal(buildPillPresentation(earlyStreamSnap, prefs).icon, "Zap");
+  assert.equal(buildPillPresentation(earlyStreamSnap, prefs).tone, "active");
+  assert.equal(buildLiveFooterPresentation(earlyStreamSnap, prefs)!.primaryMetric, "400ms");
+
+  // Prefill & thinking: pill stays empty label with active tone; footer shows phase + elapsed
+  const prefillSnap = {
+    ...idleSnap,
+    livePhase: { kind: "prefill" as const, label: "等待首字", detail: null, startedAt: 1000, elapsedMs: 1400 },
+  };
+  assert.equal(buildPillPresentation(prefillSnap, prefs).label, "");
+  assert.equal(buildPillPresentation(prefillSnap, prefs).tone, "active");
+  assert.equal(buildLiveFooterPresentation(prefillSnap, prefs)!.phaseLabel, "等待首字");
+  assert.equal(buildLiveFooterPresentation(prefillSnap, prefs)!.primaryMetric, "1.4s");
+
+  const thinkingSnap = {
+    ...idleSnap,
+    livePhase: { kind: "thinking" as const, label: "思考中", detail: null, startedAt: 1000, elapsedMs: 2100 },
+  };
+  assert.equal(buildPillPresentation(thinkingSnap, prefs).label, "");
+  assert.equal(buildPillPresentation(thinkingSnap, prefs).icon, "Brain");
+  assert.equal(buildPillPresentation(thinkingSnap, prefs).tone, "active");
+  assert.equal(buildLiveFooterPresentation(thinkingSnap, prefs)!.phaseLabel, "思考中");
+  assert.equal(buildLiveFooterPresentation(thinkingSnap, prefs)!.primaryMetric, "2.1s");
+
+  // Permission & tool phases (with cross-device clock skew immunity via elapsedMs + localDeltaMs)
   const permSnap = {
     ...idleSnap,
-    livePhase: { kind: "permission" as const, label: "等待授权", detail: null, startedAt: 1000, elapsedMs: 4000 },
+    livePhase: { kind: "permission" as const, label: "等待授权", detail: "bash", startedAt: 1000, elapsedMs: 4000 },
   };
-  assert.equal(buildPillPresentation(permSnap, prefs).label, "等授权");
+  assert.equal(buildPillPresentation(permSnap, prefs).label, "");
+  assert.equal(buildPillPresentation(permSnap, prefs).icon, "ShieldAlert");
   assert.equal(buildPillPresentation(permSnap, prefs).tone, "warning");
+  const fPerm = buildLiveFooterPresentation(permSnap, prefs)!;
+  assert.equal(fPerm.icon, "ShieldAlert");
+  assert.equal(fPerm.tone, "warning");
+  assert.equal(fPerm.phaseLabel, "等待授权");
+  assert.equal(fPerm.detail, "bash");
+  assert.equal(fPerm.primaryMetric, "4.0s");
 
-  // Cross-device clock skew immunity: elapsed uses daemon elapsedMs + localDeltaMs, ignoring startedAt offset!
   const skewedToolSnap = {
     ...idleSnap,
     livePhase: { kind: "tool" as const, label: "执行工具", detail: "bash", startedAt: Date.now() - 60_000, elapsedMs: 1000 },
   };
-  assert.equal(buildPillPresentation(skewedToolSnap, prefs, 2000).label, "工具 3.0s");
+  const pTool = buildPillPresentation(skewedToolSnap, prefs, 2000);
+  assert.equal(pTool.label, "");
+  assert.equal(pTool.icon, "Wrench");
+  assert.equal(pTool.tone, "active");
+  assert.match(pTool.title, /bash.*3\.0s/);
+  const fTool = buildLiveFooterPresentation(skewedToolSnap, prefs, 2000)!;
+  assert.equal(fTool.icon, "Wrench");
+  assert.equal(fTool.tone, "active");
+  assert.equal(fTool.phaseLabel, "执行工具");
+  assert.equal(fTool.detail, "bash");
+  assert.equal(fTool.primaryMetric, "3.0s");
 });
 
 test("sanitizeCanonicalEntry strips chat text and tool args, sanitizeAgentSnapshot strips pending permission inputs, and hanging tools truncate unconditionally even during permission waits", () => {

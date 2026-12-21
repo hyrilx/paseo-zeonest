@@ -13,12 +13,6 @@ export type InsightSectionId = (typeof sectionOptions)[number]["id"];
 
 export const allSectionIds: readonly InsightSectionId[] = sectionOptions.map(({ id }) => id);
 
-export const idleDisplayOptions = [
-  { value: "icon", label: "仅图标（极简）" },
-  { value: "lastTps", label: "最近速度（tok/s）" },
-  { value: "contextPct", label: "上下文占用（%）" },
-] as const;
-
 export const missingValueOptions = [
   { value: "hide", label: "隐藏" },
   { value: "label", label: "显示「未采集」" },
@@ -30,11 +24,11 @@ export const instantWindowOptions = [
   { value: "5", label: "5 秒" },
 ] as const;
 
-export const idleDisplaySchema = z.enum(["icon", "lastTps", "contextPct"]);
 export const missingValuesSchema = z.enum(["hide", "label"]);
 export const instantWindowSchema = z.union([z.literal(1), z.literal(3), z.literal(5)]);
 export const sectionIdSchema = z.enum(["context", "speed", "time", "tools", "native"]);
 
+const legacyIdleDisplaySchema = z.enum(["icon", "lastTps", "contextPct"]);
 const legacyMetricEnum = z.enum(["modelMs", "toolMs", "ttftMs", "averageTps", "tools"]);
 const legacyVisibleMetricsSchema = z
   .array(legacyMetricEnum)
@@ -44,7 +38,7 @@ const legacyVisibleMetricsSchema = z
 const ALL_LEGACY_METRICS = ["modelMs", "toolMs", "ttftMs", "averageTps", "tools"] as const;
 
 /**
- * Losslessly maps legacy v0.2.x `visibleMetrics` to v0.3 `visibleSections` when `visibleSections`
+ * Losslessly maps legacy v0.2.x `visibleMetrics` to `visibleSections` when `visibleSections`
  * is absent. Preserves empty selection and subsets instead of silently re-enabling hidden metrics.
  */
 export function mapLegacyVisibleMetrics(legacy: readonly z.infer<typeof legacyMetricEnum>[]): InsightSectionId[] {
@@ -60,8 +54,7 @@ export function mapLegacyVisibleMetrics(legacy: readonly z.infer<typeof legacyMe
 }
 
 const basePreferencesSchema = z.object({
-  idleDisplay: idleDisplaySchema.default("icon"),
-  showPhaseInPill: z.boolean().default(true),
+  showLiveFooter: z.boolean().default(true),
   instantWindowSeconds: instantWindowSchema.default(3),
   showCounts: z.boolean().default(true),
   visibleSections: z
@@ -92,11 +85,29 @@ export const preferencesSchema = z.preprocess((raw) => {
 
 export type Preferences = z.infer<typeof preferencesSchema>;
 export type InstantWindowSeconds = z.infer<typeof instantWindowSchema>;
-export type IdleDisplayMode = z.infer<typeof idleDisplaySchema>;
+
+function migrateV1Preferences(raw: unknown): Preferences {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("无效的会话洞察旧版配置文档");
+  }
+  const record = raw as Record<string, unknown>;
+  if ("idleDisplay" in record && record.idleDisplay !== undefined) {
+    legacyIdleDisplaySchema.parse(record.idleDisplay);
+  }
+  if ("showPhaseInPill" in record && record.showPhaseInPill !== undefined) {
+    z.boolean().parse(record.showPhaseInPill);
+  }
+  const { idleDisplay: _idleDisplay, showPhaseInPill: _showPhaseInPill, ...rest } = record;
+  return preferencesSchema.parse(rest);
+}
 
 export const preferences = defineSettings({
   id: "session-stats-preferences",
   scope: "host",
-  version: 1,
+  version: 2,
   schema: preferencesSchema,
+  migrate: (values, fromVersion) => {
+    if (fromVersion !== 1) throw new Error("不支持的会话洞察配置版本");
+    return migrateV1Preferences(values);
+  },
 });

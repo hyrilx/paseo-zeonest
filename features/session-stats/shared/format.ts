@@ -64,11 +64,23 @@ export function precisionLabel(source: PrecisionSource | null): string {
   return "";
 }
 
+export type PillTone = HealthTone | "active";
+
 export interface PillPresentation {
   icon: "Gauge" | "Zap" | "Wrench" | "ShieldAlert" | "AlertTriangle" | "Brain";
-  label: string;
+  /** Constant empty label keeps the native ComposerPill width fixed across every phase. */
+  label: "";
   title: string;
-  tone: HealthTone;
+  tone: PillTone;
+}
+
+export interface LiveFooterPresentation {
+  icon: "Gauge" | "Zap" | "Wrench" | "ShieldAlert" | "Brain";
+  tone: PillTone;
+  phaseLabel: string;
+  detail: string | null;
+  primaryMetric: string;
+  accessibilityLabel: string;
 }
 
 export function buildPillPresentation(
@@ -79,7 +91,7 @@ export function buildPillPresentation(
   if (!snapshot) {
     return { icon: "Gauge", label: "", title: "会话洞察 · 正在连接…", tone: "default" };
   }
-  if (snapshot.status === "error") {
+  if (snapshot.status === "error" || snapshot.livePhase.kind === "error") {
     return {
       icon: "AlertTriangle",
       label: "",
@@ -91,6 +103,60 @@ export function buildPillPresentation(
   const liveTps = pickLiveTps(snapshot, preferences.instantWindowSeconds);
   const phase = snapshot.livePhase;
   const elapsedMs = phase.elapsedMs + Math.max(0, localDeltaMs);
+  const liveSource: PrecisionSource = snapshot.calibration.samples > 0 ? "calibrated" : "estimated";
+
+  if (phase.kind === "streaming" || phase.kind === "reasoning") {
+    const kindText = phase.kind === "reasoning" ? "思考中" : "输出中";
+    const icon = phase.kind === "reasoning" ? "Brain" : "Zap";
+    if (liveTps !== null) {
+      return {
+        icon,
+        label: "",
+        title: `会话洞察 · ${kindText} ${formatSpeed(liveTps, liveSource)}（近 ${preferences.instantWindowSeconds}s）`,
+        tone: "ok",
+      };
+    }
+    return {
+      icon,
+      label: "",
+      title: `会话洞察 · ${kindText}（${formatShortDuration(elapsedMs)}）`,
+      tone: "active",
+    };
+  }
+
+  if (phase.kind === "permission") {
+    return {
+      icon: "ShieldAlert",
+      label: "",
+      title: `会话洞察 · 等待权限确认（已等待 ${formatShortDuration(elapsedMs)}）`,
+      tone: "warning",
+    };
+  }
+  if (phase.kind === "tool") {
+    const toolDetail = phase.detail ? `（${phase.detail}）` : "";
+    return {
+      icon: "Wrench",
+      label: "",
+      title: `会话洞察 · 工具执行中${toolDetail} · ${formatShortDuration(elapsedMs)}`,
+      tone: "active",
+    };
+  }
+  if (phase.kind === "prefill") {
+    return {
+      icon: "Gauge",
+      label: "",
+      title: `会话洞察 · 等待首字输出（${formatShortDuration(elapsedMs)}）`,
+      tone: "active",
+    };
+  }
+  if (phase.kind === "thinking") {
+    return {
+      icon: "Brain",
+      label: "",
+      title: `会话洞察 · 思考处理中（${formatShortDuration(elapsedMs)}）`,
+      tone: "active",
+    };
+  }
 
   const summaryParts: string[] = ["会话洞察"];
   if (snapshot.status === "ready") {
@@ -103,87 +169,72 @@ export function buildPillPresentation(
     summaryParts.push(`均速 ${formatSpeed(snapshot.speed.averageTps, snapshot.speed.averageSource)}`);
   }
 
-  // Active streaming / reasoning with measured live TPS
-  if ((phase.kind === "streaming" || phase.kind === "reasoning") && liveTps !== null) {
-    const label = formatSpeed(liveTps, snapshot.calibration.samples > 0 ? "calibrated" : "estimated", true);
-    const kindText = phase.kind === "reasoning" ? "思考中" : "输出中";
-    return {
-      icon: phase.kind === "reasoning" ? "Brain" : "Zap",
-      label,
-      title: `会话洞察 · ${kindText} ${formatSpeed(liveTps, snapshot.calibration.samples > 0 ? "calibrated" : "estimated")}（近 ${preferences.instantWindowSeconds}s）`,
-      tone: "ok",
-    };
-  }
-
-  // Active phase indicators when enabled
-  if (preferences.showPhaseInPill && phase.kind !== "idle") {
-    if (phase.kind === "permission") {
-      return {
-        icon: "ShieldAlert",
-        label: "等授权",
-        title: `会话洞察 · 等待权限确认（已等待 ${formatShortDuration(elapsedMs)}）`,
-        tone: "warning",
-      };
-    }
-    if (phase.kind === "tool") {
-      const label = elapsedMs >= 500 ? `工具 ${formatShortDuration(elapsedMs)}` : "工具";
-      const toolDetail = phase.detail ? `（${phase.detail}）` : "";
-      return {
-        icon: "Wrench",
-        label,
-        title: `会话洞察 · 工具执行中${toolDetail} · ${formatShortDuration(elapsedMs)}`,
-        tone: "default",
-      };
-    }
-    if (phase.kind === "prefill") {
-      const label = elapsedMs >= 500 ? `首字 ${formatShortDuration(elapsedMs)}` : "";
-      return {
-        icon: "Gauge",
-        label,
-        title: `会话洞察 · 等待首字输出（${formatShortDuration(elapsedMs)}）`,
-        tone: "default",
-      };
-    }
-    if (phase.kind === "thinking" || phase.kind === "reasoning") {
-      const label = elapsedMs >= 500 ? `思考 ${formatShortDuration(elapsedMs)}` : "";
-      return {
-        icon: "Brain",
-        label,
-        title: `会话洞察 · 思考处理中（${formatShortDuration(elapsedMs)}）`,
-        tone: "default",
-      };
-    }
-  }
-
-  // Idle / fallback state: respect idleDisplay preference + surface ambient health tone
-  let idleTone: HealthTone = "default";
+  let idleTone: PillTone = "default";
   if (snapshot.alerts.some((alert) => alert.tone === "danger")) idleTone = "danger";
   else if (snapshot.alerts.some((alert) => alert.tone === "warning")) idleTone = "warning";
-
-  if (preferences.idleDisplay === "lastTps") {
-    const tps = snapshot.speed.lastTurnTps ?? snapshot.speed.averageTps;
-    const source = snapshot.speed.lastTurnTps === null ? snapshot.speed.averageSource : snapshot.speed.lastTurnSource;
-    return {
-      icon: "Gauge",
-      label: tps === null ? "" : formatSpeed(tps, source, true),
-      title: summaryParts.join(" · "),
-      tone: idleTone,
-    };
-  }
-  if (preferences.idleDisplay === "contextPct") {
-    return {
-      icon: "Gauge",
-      label: snapshot.context.percent === null ? "" : `${Math.round(snapshot.context.percent)}%`,
-      title: summaryParts.join(" · "),
-      tone: idleTone,
-    };
-  }
 
   return {
     icon: "Gauge",
     label: "",
     title: summaryParts.join(" · "),
     tone: idleTone,
+  };
+}
+
+export function buildLiveFooterPresentation(
+  snapshot: AgentStatsSnapshot | null,
+  preferences: Preferences,
+  localDeltaMs = 0,
+): LiveFooterPresentation | null {
+  if (!preferences.showLiveFooter || !snapshot || snapshot.status !== "ready") return null;
+  const phase = snapshot.livePhase;
+  if (phase.kind === "idle" || phase.kind === "error") return null;
+
+  const liveTps = pickLiveTps(snapshot, preferences.instantWindowSeconds);
+  const elapsedMs = phase.elapsedMs + Math.max(0, localDeltaMs);
+  const liveSource: PrecisionSource = snapshot.calibration.samples > 0 ? "calibrated" : "estimated";
+
+  let icon: LiveFooterPresentation["icon"] = "Gauge";
+  let tone: PillTone = "active";
+  let phaseLabel = phase.label || "运行中";
+  let detail: string | null = null;
+  let primaryMetric = formatShortDuration(elapsedMs);
+
+  if (phase.kind === "streaming" || phase.kind === "reasoning") {
+    icon = phase.kind === "reasoning" ? "Brain" : "Zap";
+    phaseLabel = phase.kind === "reasoning" ? "思考中" : "输出中";
+    if (liveTps !== null) {
+      tone = "ok";
+      primaryMetric = formatSpeed(liveTps, liveSource, true);
+    }
+  } else if (phase.kind === "permission") {
+    icon = "ShieldAlert";
+    tone = "warning";
+    phaseLabel = "等待授权";
+    detail = phase.detail;
+  } else if (phase.kind === "tool") {
+    icon = "Wrench";
+    tone = "active";
+    phaseLabel = "执行工具";
+    detail = phase.detail;
+  } else if (phase.kind === "prefill") {
+    icon = "Gauge";
+    tone = "active";
+    phaseLabel = "等待首字";
+  } else if (phase.kind === "thinking") {
+    icon = "Brain";
+    tone = "active";
+    phaseLabel = phase.label || "思考中";
+  }
+
+  const detailSuffix = detail ? `（${detail}）` : "";
+  return {
+    icon,
+    tone,
+    phaseLabel,
+    detail,
+    primaryMetric,
+    accessibilityLabel: `会话洞察 · ${phaseLabel}${detailSuffix} · ${primaryMetric}`,
   };
 }
 

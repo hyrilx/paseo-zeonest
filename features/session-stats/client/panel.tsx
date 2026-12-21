@@ -1,8 +1,22 @@
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { PluginAgentPanelProps } from "@getpaseo/plugin/client";
+import type { PluginAgentPanelProps, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { buildPanelTabTitle } from "../shared/format";
+
+export const SESSION_STATS_PANEL_ID = "session-stats-panel";
+
+export function openSessionStatsPanel(workspaceLayout: PluginWorkspaceLayout, agentId: string): void {
+  try {
+    workspaceLayout.open({ panelId: SESSION_STATS_PANEL_ID, params: { agentId } }, { placement: { type: "beside" } });
+  } catch {
+    try {
+      workspaceLayout.open({ panelId: SESSION_STATS_PANEL_ID, params: { agentId } }, { placement: { type: "explorer" } });
+    } catch {
+      // Ignore if workspace layout is unavailable on this host
+    }
+  }
+}
 import {
   ContextAndCacheSection,
   HealthAlertsSection,
