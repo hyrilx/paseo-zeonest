@@ -2,7 +2,7 @@
 feature: pi-settings
 status: active
 sdkBaseline: 0.22.1
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 
 # Pi 设置 规格契约
@@ -90,3 +90,4 @@ updated: 2026-12-20
 | 2026-12-04 | 对拍 `pi-web` 五分区列表/详情架构、插件三分法与 MCP 默认字面量转义；同时将宿主偏好迁入 `defineSettings("zeonest-pi-settings")` + `kit/client` 并与主面板彻底分离 | 否决搬入 `pi-web` 的 `Agents` 子代理运行时、`mcp-auth.json` 登录与独立 `skills` CLI（越过原生配置边界）；否决平铺包内扩展（十余个 `index.js` 刷屏）；否决不转义粘贴外部 MCP（`!command` 有命令执行风险）；否决把宿主偏好混入主面板或写入 `~/.pi/agent/`（多宿主互污且违背子功能设置页一致性红线） | Pi 原生内置通用 `Agents` 配置文件标准后再评估是否支持只读/表单编辑 |
 | 2026-12-04 | 现行 22 个 RPC 均留在 `server/settings.ts` 同步注册并惰性实例化 `PiSettingsService` | 首版曾将整张 `PiSettingsPage` 直接挂作 `client/settings.tsx` 配置页以支持关闭态访问，职责剥离后沿袭了单文件同步注册，导致未启用态下 20 个业务 RPC 仍可调用且残留零引用的 `subscriptions` RPC | 已于 2026-12-10 拍板排期 L1 收敛：按上文 5 条防雷约束保留 `readPreferences`（零 `PiSettingsService` 实例），将 20 个业务 RPC 拆入 `server/rpc.ts` + `server/index.ts` 加启用守卫并移除 `subscriptions` RPC |
 | 2026-12-05 | 用 `resolveProviderIcon` 别名/前缀映射 + `Object.hasOwn` 防护 + 固定尺寸 `ProviderBadgeIcon` 桥接 Paseo 原生 `ProviderIcon` | 否决拉取远程 favicon 或裸传 Pi 供应商 ID 给 `ProviderIcon`：远程图标有隐私与离线空白问题，Pi 与 Paseo 供应商 ID 命名大量不一致且缺少固定尺寸回退会导致宽窄屏列表塌陷 | Paseo SDK 扩充内置 `ProviderIcon` 目录时同步增补映射 |
+| 2026-12-21 | **[0.22.1 宿主能力边界]** 维持项目范围严禁客户端直传路径的安全底线；服务端虽已兼容 `projectId: null` 与空目录守卫，但受限于 Paseo `0.22.1` 插件服务端默认未开启 `CLIENT_CAPS.projectlessWorkspaces`，`listWorkspaces` 与 `workspaces.ref` 当前仅返回有项目工作区 | 否决为绕过宿主限制允许客户端直传磁盘路径写 `.pi/` 配置（破坏项目范围授权与防任意目录写盘红线） | 待上游 Paseo 插件服务端开启 `projectless_workspaces` 后自动支持无项目工作区 |

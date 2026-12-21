@@ -283,10 +283,23 @@ function findTab(root: ReactTestRenderer, label: string) {
   )[0];
 }
 
+const defaultClientStateSource = {
+  subscribe: () => () => {},
+  getWorkspace: () => null,
+  getAgent: () => null,
+  getProject: () => null,
+  getTerminal: () => null,
+  getSnapshot: () => ({ workspaces: [], agents: [], projects: [], terminals: [] }),
+} as unknown as PluginClientStateSource;
+
 async function mount(t: TestContext, element: React.ReactElement) {
   let root!: ReactTestRenderer;
   await act(async () => {
-    root = create(element);
+    root = create(
+      <PluginClientStateProvider source={defaultClientStateSource}>
+        {element}
+      </PluginClientStateProvider>,
+    );
   });
   t.after(async () => {
     await act(async () => {
@@ -613,9 +626,11 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
   assert.deepEqual(openedParams, { runId: liveRun.id });
   await act(async () => {
     root.update(
-      <PluginRpcProvider invoke={harness.invoke} subscribe={harness.subscribe}>
-        <BuildPanel {...panelProps("ws-a", openedParams, (title) => titles.push(title))} revision={2} />
-      </PluginRpcProvider>,
+      <PluginClientStateProvider source={defaultClientStateSource}>
+        <PluginRpcProvider invoke={harness.invoke} subscribe={harness.subscribe}>
+          <BuildPanel {...panelProps("ws-a", openedParams, (title) => titles.push(title))} revision={2} />
+        </PluginRpcProvider>
+      </PluginClientStateProvider>,
     );
   });
   const liveSub = harness.subs.filter((s) => s.method === rpc.watchRun.name).at(-1)!;
@@ -637,9 +652,11 @@ test("BuildPanel and RunDock use useSubscription for real-time runs, incremental
   // Switching workspaceId must release old subscriptions, reset runs, and open ws-b subscription.
   await act(async () => {
     root.update(
-      <PluginRpcProvider invoke={harness.invoke} subscribe={harness.subscribe}>
-        <BuildPanel {...panelProps("ws-b")} />
-      </PluginRpcProvider>,
+      <PluginClientStateProvider source={defaultClientStateSource}>
+        <PluginRpcProvider invoke={harness.invoke} subscribe={harness.subscribe}>
+          <BuildPanel {...panelProps("ws-b")} />
+        </PluginRpcProvider>
+      </PluginClientStateProvider>,
     );
   });
   assert.equal(runsSub2.released, true, "old workspace watchRuns must be released");
@@ -1021,9 +1038,11 @@ test("BuildPanel optimizes large target lists, large log streams, hidden modal z
   // Select the run via notification param update to open watchRun cleanly
   await act(async () => {
     root.update(
-      <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
-        <BuildPanel {...props} params={{ runId: run.id }} revision={2} />
-      </PluginRpcProvider>,
+      <PluginClientStateProvider source={defaultClientStateSource}>
+        <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+          <BuildPanel {...props} params={{ runId: run.id }} revision={2} />
+        </PluginRpcProvider>
+      </PluginClientStateProvider>,
     );
   });
   const runSub = subs.find((s) => s.method === rpc.watchRun.name)!;
@@ -1292,9 +1311,11 @@ test("BuildPanel and BuildScreen preserve full session state on unmount/remount 
   };
 
   const first = create(
-    <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
-      <BuildPanel {...panelProps("ws-reentry")} tab={tab} />
-    </PluginRpcProvider>,
+    <PluginClientStateProvider source={defaultClientStateSource}>
+      <PluginRpcProvider invoke={invoke} subscribe={subscribe}>
+        <BuildPanel {...panelProps("ws-reentry")} tab={tab} />
+      </PluginRpcProvider>
+    </PluginClientStateProvider>,
   );
   for (let i = 0; i < 6; i++) {
     await act(async () => { await Promise.resolve(); });
@@ -1615,4 +1636,94 @@ test("WorkspaceRowBadge and SidebarRow trailing reflect active, failed, and 30s-
   });
   assert.equal(view.root.findAll((n) => (n.type as string) === "WorkspaceRowBadge").length, 0, "focusing ws-1 panel tab must clear external failed badge");
   assert.equal(view.root.findAll((n) => (n.type as string) === "SidebarRow")[0]?.props.trailing, undefined, "sidebar badge must clear once acknowledged");
+});
+
+test("BuildPanel passes directory fallback only for active projectless workspaces and recovers on late state hydration", async (t) => {
+  clearWorkbenchSessions();
+  t.after(() => clearWorkbenchSessions());
+
+  const workspaces = new Map<string, Record<string, unknown>>([
+    ["ws-project", { id: "ws-project", project: { id: "prj-1", hostId: "host-1" }, projectId: "prj-1", directory: "/repo/project", archivingAt: null }],
+    ["ws-archiving", { id: "ws-archiving", project: null, projectId: null, directory: "/tmp/archiving", archivingAt: "2026-12-21T00:00:00.000Z" }],
+    ["ws-blank", { id: "ws-blank", project: null, projectId: null, directory: "   ", archivingAt: null }],
+  ]);
+  const listeners = new Set<() => void>();
+  const stateSource = {
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    getWorkspace: (id: string) => workspaces.get(id) ?? null,
+    getAgent: () => null,
+    getProject: () => null,
+    getTerminal: () => null,
+    getSnapshot: () => ({ workspaces: [], agents: [], projects: [], terminals: [] }),
+  } as unknown as PluginClientStateSource;
+
+  const harness = createRpcHarness();
+  const baseInvoke = harness.invoke;
+  const invoke = async (method: string, input: unknown) => {
+    const scope = input as { workspaceId?: string; directory?: string };
+    if (method === rpc.discover.name && scope.workspaceId === "ws-managed" && !scope.directory) {
+      harness.invoked.push({ method, input });
+      throw new Error("当前宿主找不到可用的工作区");
+    }
+    return baseInvoke(method, input);
+  };
+
+  // Project-owned, archiving, and blank-directory workspaces must NOT attach directory
+  await mount(
+    t,
+    <PluginClientStateProvider source={stateSource}>
+      <PluginRpcProvider invoke={invoke} subscribe={harness.subscribe}>
+        <>
+          <BuildPanel {...panelProps("ws-project")} />
+          <BuildPanel {...panelProps("ws-archiving")} />
+          <BuildPanel {...panelProps("ws-blank")} />
+        </>
+      </PluginRpcProvider>
+    </PluginClientStateProvider>,
+  );
+  for (const id of ["ws-project", "ws-archiving", "ws-blank"]) {
+    const discoverCall = harness.invoked.find((c) => c.method === rpc.discover.name && (c.input as { workspaceId?: string }).workspaceId === id);
+    assert.deepEqual(discoverCall?.input, { workspaceId: id });
+  }
+
+  // Projectless workspace initially missing in client state fails once, then auto-recovers once snapshot hydrates
+  const managedView = await mount(
+    t,
+    <PluginClientStateProvider source={stateSource}>
+      <PluginRpcProvider invoke={invoke} subscribe={harness.subscribe}>
+        <BuildPanel {...panelProps("ws-managed")} />
+      </PluginRpcProvider>
+    </PluginClientStateProvider>,
+  );
+  assert.match(allText(managedView), /当前宿主找不到可用的工作区/);
+
+  await act(async () => {
+    workspaces.set("ws-managed", {
+      id: "ws-managed",
+      project: null,
+      projectId: null,
+      directory: "/tmp/managed-ws ",
+      archivingAt: null,
+    });
+    for (const listener of listeners) listener();
+  });
+
+  const recoveredDiscover = harness.invoked.find(
+    (c) =>
+      c.method === rpc.discover.name &&
+      (c.input as { workspaceId?: string; directory?: string }).workspaceId === "ws-managed" &&
+      (c.input as { directory?: string }).directory === "/tmp/managed-ws ",
+  );
+  assert.ok(recoveredDiscover, "BuildPanel must re-discover with projectless fallback directory on hydration");
+  const recoveredSub = harness.subs.find(
+    (s) =>
+      s.method === rpc.watchRuns.name &&
+      (s.input as { workspaceId?: string; directory?: string }).workspaceId === "ws-managed" &&
+      (s.input as { directory?: string }).directory === "/tmp/managed-ws ",
+  );
+  assert.ok(recoveredSub, "watchRuns subscription must re-subscribe with projectless fallback directory");
+  assert.doesNotMatch(allText(managedView), /当前宿主找不到可用的工作区/);
 });

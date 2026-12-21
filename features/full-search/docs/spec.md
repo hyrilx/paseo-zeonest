@@ -2,7 +2,7 @@
 feature: full-search
 status: active
 sdkBaseline: 0.22.1
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 
 # 完整搜索 规格契约
@@ -88,3 +88,4 @@ updated: 2026-12-20
 | 2026-12-12 | 点击结果调用 `navigation.openAgent({ agentId, serverId })` 跳转到对话本身 | 否决伪造锚点或私有路由参数（`@getpaseo/plugin@0.20.0`～`0.22.1` 未暴露消息级 `seq` 跳转参数） | Paseo SDK `openAgent` 新增 `seq` / `messageId` 定位参数时重评 |
 | 2026-12-12 | 采用「短时保活（默认 10m）+ 超时自动焕新 + 一键新建搜索 + 最近搜索快照 + 上次查看标记」 | 否决永久不重置（新搜索需逐项清筛选）与多搜索标签页（compact 窄屏垂直开销大） | 宿主支持独立多页签插件容器时重评 |
 | 2026-12-13 | **[待演进 · 存量继承]** 暂保留既有 `FullSearchService` 增量同步与启动顺序（单会话 hook 刷新与全量同步并发写排序、时间线分页中途报错仍写 `content_indexed=1`、`startFullSearchServer` 挂钩中途抛错局部回滚、零宽正则 + `/u` 在代理对上的推进保护） | 本轮聚焦 `v2` 检索加速与结果页 UI 迭代，刻意避免扩大后台同步器与生命周期重构面 | 下次迭代后台同步可靠性或正则引擎时集中收敛 |
+| 2026-12-21 | **[0.22.1 宿主能力边界]** 保持通过官方插件 `paseo.agents.list()` / `paseo.workspaces.list()` 同步；受限于 Paseo `0.22.1` 插件服务端默认未开启 `CLIENT_CAPS.projectlessWorkspaces`，无项目（`managed`）工作区内的对话暂不可被插件服务端枚举与索引 | 否决直读宿主私有 `paseo.db` 或私建带自定义 capability 的 daemon WebSocket 连接（违背 Non-Goals 与官方插件边界） | 待上游 Paseo 插件服务端开启 `projectless_workspaces` 后自动覆盖并复测 |

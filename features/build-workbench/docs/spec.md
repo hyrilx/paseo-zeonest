@@ -2,7 +2,7 @@
 feature: build-workbench
 status: active
 sdkBaseline: 0.22.1
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 
 # 工作台：构建 规格契约
@@ -11,7 +11,7 @@ updated: 2026-12-20
 
 ### 核心术语
 
-- **构建作用域（`WorkbenchScope`）**：请求入参 `{ workspaceId?: string; directory?: string }`，服务端统一解析为 `{ id, root, workspaceId?, directory?, legacyIds? }`（`directory` 优先）。主键 `id` 统一为规范化物理路径 `realpath`（即 `id === root`），同一物理目录在工作区面板与侧边栏独立页下完全共享主状态 JSON、`ArtifactStore`、`GradleCache` 私有 `ws-*`、`XcodeCache`、`tool-checks` 键与 `watchRuns`/`watchRun` 订阅流，不同 Git worktree 因 `realpath` 不同天然隔离；单次运行记录保留触发来源容器（`origin: { workspaceId?, directory? }`）供终态通知精准回跳（严禁将主键 `id` 回退当成 `workspaceId`）；读取时对旧版 `<sha256(workspaceId)>.json` 与 `<sha256("dir:" + sha256(realpath))>.json` 及旧产物/Gradle 缓存目录执行兼容懒迁移（保留预设去重、固定产物、重写 `storedPath` 与坏文件防覆写保护）。
+- **构建作用域（`WorkbenchScope`）**：请求入参 `{ workspaceId?: string; directory?: string }`，服务端统一解析为 `{ id, root, workspaceId?, directory?, legacyIds? }`：传入 `workspaceId` 时优先向宿主 `workspaces.ref(id).refresh()` 核验权威快照（已归档、ID 不匹配或宿主明确返回空目录一律拒绝），仅当宿主返回 `null`（如 Paseo `0.22.1` 插件服务端默认未开启 `projectless_workspaces` 能力，查不到无项目 `managed` 工作区）时回退校验客户端提供的 `directory` 真实目录，并继续保留 `workspaceId` 来源容器与别名映射；仅传 `directory`（侧边栏独立页）时走 `resolveDirectoryPath` 并以 `directory` 作为来源容器。主键 `id` 统一为规范化物理路径 `realpath`（即 `id === root`），同一物理目录在工作区面板与侧边栏独立页下完全共享主状态 JSON、`ArtifactStore`、`GradleCache` 私有 `ws-*`、`XcodeCache`、`tool-checks` 键与 `watchRuns`/`watchRun` 订阅流，不同 Git worktree 因 `realpath` 不同天然隔离；单次运行记录保留触发来源容器（`origin: { workspaceId?, directory? }`）供终态通知精准回跳（严禁将主键 `id` 回退当成 `workspaceId`）；读取时对旧版 `<sha256(workspaceId)>.json` 与 `<sha256("dir:" + sha256(realpath))>.json` 及旧产物/Gradle 缓存目录执行兼容懒迁移（保留预设去重、固定产物、重写 `storedPath` 与坏文件防覆写保护）。
 - **目标与双阶发现（`Target`）**：由 8 类适配器（`android`、`gradle`、`cargo`、`cmake`、`tauri`、`npm`、`pnpm`、`xcode`）、工作区内相对路径 `project` 与目标名 `name` 唯一标识（`JSON.stringify([adapter, project, name])`）。
   - **只读静态发现**：零子进程扫描，直接产出 `android`、`cargo`、`tauri`、`npm`、`pnpm` 可执行目标，以及 `gradle`、`cmake`、`xcode` 的 `operation: "probe"` 探测入口。
   - **显式主动准备**：由用户触发 Gradle Sync（`tasks --all`）、CMake Configure（写入 File API query）或 Xcode Scheme 枚举（`xcodebuild -list -json`）。
@@ -74,7 +74,7 @@ updated: 2026-12-20
 
 - **静态发现有界只读与零软链越界**：打开面板、刷新目标与命令预览不得启动任何项目子进程或创建 `.zeonest-build` 目录；目录扫描限制深度 `< 6`、`<= 512` 目录、`<= 8192` 条目，且 `resolveWithin` 与 `readBounded` 逐层 `lstat` / `O_NOFOLLOW` 拒绝符号链接越界与超限文件（验证：[workbench.test.ts](../tests/workbench.test.ts)、[directory-screen.test.ts](../tests/directory-screen.test.ts)）。
 - **纯 `argv` 白名单与禁 Shell 执行**：所有子进程强制 `shell: false`；`parseArguments` 仅执行引号与反斜杠分词而不做 shell 变量/通配展开，`options.ts` 按技术栈与 `probe`/`build` 阶段白名单拦截越权或重定向参数（验证：[options.test.ts](../tests/options.test.ts)、[workbench.test.ts](../tests/workbench.test.ts)）。
-- **规范化 `realpath` 统一主键、懒迁移保真、无项目工作区兼容与通知来源保真**：工作区面板与侧边栏指向同一物理目录时解析出相同 `realpath` 主键并共享状态/历史/产物/缓存/订阅流，不同 Git worktree 天然隔离；目录枚举兼容 `0.22.1` 无项目工作区（`projectKind: null` 归一化为 `undefined`、过滤空目录）并严格通过 RPC 输出 schema；懒迁移旧哈希状态与产物目录保留预设去重、固定产物、重写 `storedPath` 且不覆写坏文件；终态通知只读取运行来源容器（`workspaceId` vs `directory`），绝不将 `realpath` 主键误作 `workspaceId`（验证：[directory-screen.test.ts](../tests/directory-screen.test.ts)、[workbench.test.ts](../tests/workbench.test.ts)）。
+- **规范化 `realpath` 统一主键、懒迁移保真、无项目工作区兼容与通知来源保真**：工作区面板与侧边栏指向同一物理目录时解析出相同 `realpath` 主键并共享状态/历史/产物/缓存/订阅流，不同 Git worktree 天然隔离；`resolveTarget` 在携带 `workspaceId` 时优先核验宿主快照且绝不因回退绕过已归档/异常工作区，仅在宿主返回 `null` 时接受客户端工作区面板为无项目未归档工作区提供的真实 `directory` 兜底并保持 `workspaceId` 来源容器与行徽标别名（且未经宿主核验的 `workspaceId` 绝不参与破坏性旧状态/产物迁移）；目录枚举兼容 `0.22.1` 无项目工作区（`projectKind: null` 归一化为 `undefined`、过滤空目录）并严格通过 RPC 输出 schema；懒迁移旧哈希状态与产物目录保留预设去重、固定产物、重写 `storedPath` 且不覆写坏文件；终态通知只读取运行来源容器（`workspaceId` vs `directory`），绝不将 `realpath` 主键误作 `workspaceId`（验证：[directory-screen.test.ts](../tests/directory-screen.test.ts)、[client-realtime.test.tsx](../tests/client-realtime.test.tsx)、[workbench.test.ts](../tests/workbench.test.ts)）。
 - **JS / Cargo / Tauri 归属边界、合法配置放行与单命令绑定**：所选 JS 包或 Cargo crate 归属工作区外父 workspace 时必须拒绝并提示打开父目录；npm/pnpm 四重校验拦截目标改写与外部 `lockfileDir` 越界（放行合法全局配置，报错不回显敏感值）；Tauri 强制绑定唯一应用与前端目录并按 CLI 主版本适配 `--bundles none` / `--no-bundle`；辅助工具通过 `0o700` 单命令软链绑定，绝不调用 `shims` / `corepack` / `rustup`（验证：[execution-context.test.ts](../tests/execution-context.test.ts)、[adapters-generality.test.ts](../tests/adapters-generality.test.ts)）。
 - **确定性依赖准备、失效工具禁静默降级与原快照重试**：有依赖声明的 npm/pnpm 与 JS Tauri 非 `clean` 构建必须同记录前置原生 `install`；用户已选工具失效、版本不匹配或无法解析显式 `mise` 约束时必须阻断并按工具签名持久化 `checkError`；`retry` 严格采用原运行记录配置快照，遇计划指纹漂移返回 `changed` 二次确认（验证：[preparation.test.ts](../tests/preparation.test.ts)、[execution-context.test.ts](../tests/execution-context.test.ts)、[workbench.test.ts](../tests/workbench.test.ts)、[client-realtime.test.tsx](../tests/client-realtime.test.tsx)）。
 - **CMake / Xcode 隔离与 Xcode Scheme 独立持久缓存**：CMake 禁强选 Ninja 或默认 `Debug` 并锁定 File API 传递写路径；Xcode 按 `project.pbxproj` 区分 `macos` / `ios` / `multiplatform` 且继续拦截 `iphoneos` 真机签名，Scheme 探测结果写入独立持久缓存不随 40 条运行历史淘汰（`volatile` 工程仅当前会话有效），已彻底移除 `consumed` 遗留字段（验证：[cmake.test.ts](../tests/cmake.test.ts)、[native-projects.test.ts](../tests/native-projects.test.ts)、[adapters-generality.test.ts](../tests/adapters-generality.test.ts)）。
@@ -93,3 +93,4 @@ updated: 2026-12-20
 | 2026-12-08 | 采用 Paseo `0.20.0` 面板与 Screen 原生 `params` schema（兼容 `{}` 启动器）及 `tab.setTitle` | 否决 `0.19.0` 模块级内存 `focus-store.ts` 路由表：多窗口/延迟挂载易丢焦点且与宿主路由生命周期脱节 | 无 |
 | 2026-12-16 | 按规范化 `realpath` 统一 `WorkbenchScope` 主键并懒迁移旧文件、移除外部 `list`/`detail` RPC、Xcode Scheme 迁入独立持久缓存并删除 `consumed` | 否决继续双入口五维分库、保留死 RPC/死字段及把 Xcode Scheme 寄生在 40 条运行历史中：跨入口数据割裂且 Scheme 易被历史滚动淘汰 | 无 |
 | 2026-12-16 | 客户端模块级有界 LRU 会话缓存（瞬时恢复全量数据与交互态）+ 轻量持久化（`tab.setState` 与 `screen-state.json` `preferences`）；外部状态采用单条 `watchStatus` 驱动工作区行徽标 + 侧边栏 `trailing` + Tab 标题，不注册顶栏按钮且不改壳 | 否决把未提交草稿/大日志写盘、否决每工作区各自订阅 `watchRuns`（N 工作区放大订阅与负载）、否决为折叠态外部汇总修改 `shell/`（保持 L1 边界与轻量外部呈现） | 若后续用户明确需要在折叠收起态感知非工作区目录构建，再单独评估 L2 壳层能力 |
+| 2026-12-21 | `BuildPanel` 通过 `useWorkspace` 仅为 `0.22.1` 无项目未归档工作区补充透传 `directory` 兜底，服务端 `resolveTarget` 改为 `workspaceId` 优先反查、仅当宿主返回 `null` 时回退 `directory` 并保留 `workspaceId` 来源；独立页「项目目录」列表继续以宿主 `projects.list` + `workspaces.list` 为准（受限于 `0.22.1` 插件服务端未开启 `CLIENT_CAPS.projectlessWorkspaces`，无项目目录可通过「系统路径」浏览） | 否决对普通有项目工作区无条件传 `directory` 或服务端 `directory` 优先于 `workspaceId`（会绕过宿主已归档工作区校验并篡改通知跳转为独立页）；亦否决在客户端私连底层 daemon WS 伪造 capability | 待上游 Paseo 插件服务端默认开启 `projectless_workspaces` 后重评是否仍需客户端兜底透传 |

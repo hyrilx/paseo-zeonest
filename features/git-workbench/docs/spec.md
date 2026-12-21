@@ -2,7 +2,7 @@
 feature: git-workbench
 status: active
 sdkBaseline: 0.22.1
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 
 # 工作台：Git 规格契约
@@ -11,7 +11,7 @@ updated: 2026-12-20
 
 ### 核心术语
 
-- **目标作用域（`GitTargetScope`）与双标签目录选择器**：贯穿全部业务 RPC 与订阅的 `{ workspaceId?: string; directory?: string }`（`directory` 优先，服务端展开 `~` 并经 `realpathSync` 核验真实目录；`workspaceId` 反查未归档工作区真实路径）。独立页目录选择器由服务端驱动，分「项目目录」（最近目录 + 聚合 `projects.list` 与未归档 `workspaces.list` 按真实路径去重，区分主工程与独立 worktree 并标注 `.git`）与「系统路径」（宿主路径手输、面包屑、隐藏目录开关与子目录 `.git` 探测）双标签。
+- **目标作用域（`GitTargetScope`）与双标签目录选择器**：贯穿全部业务 RPC 与订阅的 `{ workspaceId?: string; directory?: string }`：传入 `workspaceId` 时优先向宿主 `workspaces.ref(id).refresh()` 核验未归档权威快照（已归档、ID 不匹配或宿主明确返回空目录一律拒绝），仅当宿主返回 `null`（如 Paseo `0.22.1` 插件服务端未开启 `projectless_workspaces` 能力，查不到无项目 `managed` 工作区）时回退校验客户端面板为无项目未归档工作区提供的真实 `directory`；仅传 `directory`（侧边栏独立页）时展开 `~` 并经 `realpathSync` 核验真实目录。独立页目录选择器由服务端驱动，分「项目目录」（最近目录 + 聚合 `projects.list` 与未归档 `workspaces.list` 按真实路径去重，区分主工程与独立 worktree 并标注 `.git`）与「系统路径」（宿主路径手输、面包屑、隐藏目录开关与子目录 `.git` 探测）双标签。
 - **四态工作区变更、三态多选与紧凑嵌套树（Compact Middle Packages）**：变更按 `conflicted`、`staged`、`unstaged`、`untracked` 分组并支持文件/目录/分组三态复选框批量操作；`buildNestedTree` 默认将无直接叶子的单子目录链合并为单节点（根文件平齐 `depth 0`，缩进 `11px`/层、`66px` 封顶），配合 `CompactFolderLabel`「可收缩弱化前缀 + 固定加粗末级目录名」防止 Web 单行尾部省略裁掉关键末级包名，统一复用于变更树、`/` 分支标签树与检视器文件树。
 - **四态主检视器（`MainMode`）与块级补丁（Hunk Actions）**：主栏在 `working`（支持对已跟踪非冲突文件抽离单 `@@` 补丁经 `stdin` 执行 `stage` / `unstage` / `revert` / `revert-staged`，其中 `revert-staged` 双步反向 `git apply` 同步撤出暂存区与工作树）、`commit`（含合并提交 `-m --first-parent` 首父差异）、`compare`（`baseRef..targetRef`）与 `stash`（含 `^3` 未跟踪第 3 父提交回退提取）间切换。
 - **进行中操作态（`OperationState`）**：探测 `gitDir` 下 `MERGE_HEAD`、`rebase-merge` / `rebase-apply`、`CHERRY_PICK_HEAD`、`REVERT_HEAD` 识别 `merging` / `rebasing` / `cherry-picking` / `reverting` / `none`，驱动继续、跳过（仅变基）、中止及冲突 `ours` / `theirs` / `mark-resolved` 解决。
@@ -68,7 +68,7 @@ updated: 2026-12-20
 - **合并提交首父差异、Stash `^3` 回退提取与提交图引用隔离**：合并提交详情与单文件 Diff 必须携带 `-m --first-parent` 防止返回空文件列表；Stash 检视在常规 `stash show -p` 无输出时自动回退提取 `<ref>^3` 未跟踪父提交差异；`log --all` 全分支查询必须前置 `--exclude=refs/stash` 避免内部暂存节点污染拓扑图（验证：[git-service.test.ts](../tests/git-service.test.ts)）。
 - **提交并推送两阶段错误解耦**：`commit({ push: true })` 在本地提交已成功但后续推送失败时，必须正常返回已生成的 `hash`、`pushed: false` 与 `pushMessage`，严禁抛异常掩盖已提交事实导致重复提交（验证：[git-service.test.ts](../tests/git-service.test.ts)）。
 - **单子目录链折叠与窗口外泳道即时释放**：`buildNestedTree` 默认折叠无直接叶子的单子目录链并保留真实分叉点；`computeCommitGraph` 在父提交不在当前窗口后续行时必须立即释放该泳道，严禁筛选或分页时僵尸轨道无限右移覆盖提交说明（验证：[parsers-and-graph.test.ts](../tests/parsers-and-graph.test.ts)）。
-- **独立页无工作区布局依赖、无项目工作区兼容、目录记忆原子持久化与非 Git 态选择器保活**：`GitScreen` 不依赖 `PluginWorkspaceLayoutProvider` 即可独立运行；目录枚举兼容 `0.22.1` 无项目工作区（`projectKind: null` 归一化为 `undefined`、过滤空目录）并严格通过 RPC 输出 schema；`screen-state.json` 通过 `O_NOFOLLOW` 读与同目录 `.tmp` 原子写维护最近 `12` 条目录；上次目录失效或选定非 Git 目录时平稳降级，且非 Git 态顶栏必须保留目录选择器切换入口（验证：[directory-screen.test.ts](../tests/directory-screen.test.ts)、[client-panel.test.tsx](../tests/client-panel.test.tsx)）。
+- **独立页无工作区布局依赖、无项目工作区兼容、目录记忆原子持久化与非 Git 态选择器保活**：`GitScreen` 不依赖 `PluginWorkspaceLayoutProvider` 即可独立运行；`resolveTargetDir` 在携带 `workspaceId` 时优先核验宿主快照且绝不因回退绕过已归档/异常工作区，仅在宿主返回 `null` 时接受客户端工作区面板为无项目未归档工作区提供的真实 `directory` 兜底（且工作区面板非 Git 空态文案仍按 `workspaceId` 保持工作区语义）；目录枚举兼容 `0.22.1` 无项目工作区（`projectKind: null` 归一化为 `undefined`、过滤空目录）并严格通过 RPC 输出 schema；`screen-state.json` 通过 `O_NOFOLLOW` 读与同目录 `.tmp` 原子写维护最近 `12` 条目录；上次目录失效或选定非 Git 目录时平稳降级，且非 Git 态顶栏必须保留目录选择器切换入口（验证：[directory-screen.test.ts](../tests/directory-screen.test.ts)、[client-panel.test.tsx](../tests/client-panel.test.tsx)）。
 - **跨作用域整树重挂隔离与逆序幂等卸载**：切换 `host.id`、`workspaceId` 或 `activeDirectory` 时必须通过组件 `key` 整树卸载重挂，彻底隔离旧仓库表单草稿与在途慢请求响应，且客户端原生贡献 cleanup 逆序幂等释放（验证：[client-panel.test.tsx](../tests/client-panel.test.tsx)）。
 - **分域精准刷新防查询风暴**：首次打开 `status` 返回即优先呈现工作区；提交图筛选输入仅防抖重查 `log`，工作区局部暂存/块操作仅按 `RefreshScope` 刷新 `status`、当前 Diff 与 Console，严禁触发分支、Stash 与提交图全量重查（验证：[client-panel.test.tsx](../tests/client-panel.test.tsx)）。
 
@@ -85,3 +85,4 @@ updated: 2026-12-20
 | 2026-12-09 | 通过 `-c core.hooksPath=<NUL\|/dev/null>`（兼容时叠加 `--no-verify`）跨命令跳过客户端 Hook，开关仅保会话瞬态并支持弹窗单次覆盖 | 否决仅传 `--no-verify`（`pull`/`checkout`/`rebase`/`cherry-pick`/`revert` 不支持该参数但仍触发钩子），亦否决将 `skipHooks` 持久化至 `tab.state`（易导致跨会话长期静默漏检） | 无 |
 | 2026-12-09 | 侧边栏独立页通过服务端 `DirectoryStore`（双标签项目聚合/系统浏览 + `screen-state.json`）共用 `GitTargetScope` RPC，非 Git 态保留顶栏选择器 | 否决前端本地文件选择器或 `localStorage`（无法浏览/校验远程 daemon 宿主文件系统），亦否决非 Git 空态卸载顶栏（会导致误选普通目录后被困在初始化页无法切走） | 若后续需跨入口同步分栏宽度与审阅偏好，再评估为独立页补宿主侧布局记忆 |
 | 2026-12-10 | 保持服务端无跨请求写互斥队列，工作树路径维持词法边界 + `--` 分隔与 `git apply` 原生工作树校验 | 否决服务端 `repoRoot` 写锁队列与额外未跟踪软链 `O_NOFOLLOW` / 补丁头二次解析：外部终端与 Agent 仍会并发写同一仓，服务端排队会让慢远端/慢 Hook 挂起后续快速请求，不如单面板 `busy` + Git 原生 `index.lock`（退出码 128）快速失败透明；插件与用户选定本地仓共享信任域，仅对自有 `screen-state.json` 施加 `O_NOFOLLOW` 加固 | 无（已拍板定案） |
+| 2026-12-21 | `GitPanel` 通过 `useWorkspace` 仅为 `0.22.1` 无项目未归档工作区补充透传 `directory` 兜底，服务端 `resolveTargetDir` 改为 `workspaceId` 优先反查、仅当宿主返回 `null` 时回退 `directory`；独立页「项目目录」列表继续受限于 `0.22.1` 插件服务端未开启 `CLIENT_CAPS.projectlessWorkspaces`（无项目目录可通过「系统路径」浏览） | 否决服务端继续无条件 `directory` 优先于 `workspaceId`（会绕过宿主已归档工作区校验），亦否决客户端私连 daemon WS 伪造 capability | 待上游 Paseo 插件服务端默认开启 `projectless_workspaces` 后重评是否仍需客户端兜底透传 |

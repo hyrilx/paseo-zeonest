@@ -2,7 +2,7 @@
 feature: billion-context
 status: active
 sdkBaseline: 0.22.1
-updated: 2026-12-20
+updated: 2026-12-21
 ---
 
 # Billion Context 规格契约
@@ -85,3 +85,4 @@ updated: 2026-12-20
 | 2026-11-19 | HTTP 三元组核验进程归属、仅发 `SIGTERM` 等 6 秒不升级 `SIGKILL`、`win32` 原生宿主显式拒绝启动，服务端死守 `127.0.0.1` + `browserOrigin` 仅内存展开 | 否决仅按 PID/端口盲杀或容忍 Windows `.cmd` 包装器子进程 PID 偏离；否决 `--host 0.0.0.0` 直连（Bili 无内置鉴权且 `/__bili/*` 强制回环来源） | 待 Windows 下可建立可靠直连 PID 与 HTTP 归属证明后重评 |
 | 2026-12-05 | 将状态流 `defineSubscription` 与 `stop` 逃生控制置于 `server/settings.ts`，与 `server/rpc.ts` 业务门禁分离，并接入 60 秒去重异常通知 | 否决将服务控制全部封进受开关阻断的 `server/rpc.ts`（关闭功能或配置损坏后无法停止留存后台守护进程） | 无 |
 | 2026-12-12 | 侧边栏入口重构为 Paseo 原生总览页（聚合 Bili `/__bili/*` JSON 完整呈现 Web 总览全部内容 + 全部会话/上游检测/日志速览 + 托管服务管理），顶部「打开完整 Dashboard」统一走外部浏览器；当前会话命令中心（经独立 `billion-context-session` 路由）及原生页已关联工作区的会话详情在桌面端恢复优先于对应 Workspace 内置浏览器标签打开；配置页仅在未启用或坏配置且后台进程残留/异常时按需显示轻量停止逃生条 | 否决总览页继续借用无关工作区开浏览器（把侧边栏降格为跳板按钮）；否决 `<HtmlFrame>` 魔改硬嵌 Bili SPA（受 CSP 封杀 `http://127.0.0.1` 与沙箱禁存储）；否决在配置页完全删除停止通道（破坏关闭/坏配置态后台进程可停性） | 待宿主提供无工作区限制的原生受控本地 WebView 或命令中心直调 `openBrowser` 后重评 |
+| 2026-12-21 | **[0.22.1 宿主能力边界]** 保留 `resolveDashboard` 的宿主 `workspaces.ref(workspaceId).refresh()` 未归档核验；受限于 Paseo `0.22.1` 插件服务端未开启 `CLIENT_CAPS.projectlessWorkspaces`，从无项目（`managed`）工作区触发会话级命令打开精确会话详情时将被核验拦截（仍可通过侧边栏原生总览页查看全部会话） | 否决跳过工作区/会话双重核验或由客户端传参绕过服务端校验 | 待上游 Paseo 插件服务端开启 `projectless_workspaces` 后复测 |

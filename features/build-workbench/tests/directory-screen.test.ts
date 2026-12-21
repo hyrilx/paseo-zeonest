@@ -426,3 +426,110 @@ test("canonical realpath scope unifies workspace panel and directory screen, kee
   }]);
   assert.ok(rec[0]?.storedPath && existsSync(rec[0].storedPath));
 });
+
+test("resolveTarget prefers authoritative workspaceId snapshot, rejects archived workspaces, and falls back to directory only when daemon returns null", async (t) => {
+  const root = makeTempDir("bw-projectless-fallback-");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const authoritativeDir = join(root, "authoritative");
+  const clientDir = join(root, "client-dir");
+  const managedTrailingDir = join(root, "managed-ws ");
+  mkdirSync(authoritativeDir, { recursive: true });
+  mkdirSync(clientDir, { recursive: true });
+  mkdirSync(managedTrailingDir, { recursive: true });
+
+  const fakePaseo = {
+    workspaces: {
+      ref: (id: string) => ({
+        refresh: async () => {
+          if (id === "ws-known") return { id, workspaceDirectory: authoritativeDir, archivingAt: null };
+          if (id === "ws-archived") return { id, workspaceDirectory: authoritativeDir, archivingAt: "2026-12-21T00:00:00.000Z" };
+          if (id === "ws-empty-dir") return { id, workspaceDirectory: "", archivingAt: null };
+          return null;
+        },
+      }),
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+
+  // 1) Known workspace uses daemon authoritative directory even if directory was also provided
+  const known = await resolveTarget(fakePaseo, { workspaceId: "ws-known", directory: clientDir });
+  assert.equal(known.root, authoritativeDir);
+  assert.equal(known.id, authoritativeDir);
+  assert.equal(known.workspaceId, "ws-known");
+  assert.equal(known.directory, undefined);
+
+  // 2) Archived or empty-directory daemon snapshots must NEVER be bypassed via fallback directory
+  await assert.rejects(
+    () => resolveTarget(fakePaseo, { workspaceId: "ws-archived", directory: clientDir }),
+    /当前宿主找不到可用的工作区/u,
+  );
+  await assert.rejects(
+    () => resolveTarget(fakePaseo, { workspaceId: "ws-empty-dir", directory: clientDir }),
+    /当前宿主找不到可用的工作区/u,
+  );
+
+  // 3) Projectless managed workspace (daemon returns null under 0.22.1) falls back to exact client directory (including trailing space) while preserving workspaceId origin
+  const managed = await resolveTarget(fakePaseo, { workspaceId: "ws-managed", directory: managedTrailingDir });
+  assert.equal(managed.root, managedTrailingDir);
+  assert.equal(managed.id, managedTrailingDir);
+  assert.equal(managed.workspaceId, "ws-managed");
+  assert.equal(managed.directory, undefined);
+  assert.deepEqual(managed.legacyIds, [`dir:${digest(managedTrailingDir)}`]);
+
+  const sampleRun: rpc.Run = {
+    id: "22222222-2222-4222-8222-222222222222",
+    sequence: 1,
+    status: "success",
+    configuration: { target: { adapter: "npm", project: ".", name: "build" }, tool: "npm", options: [], artifacts: [] },
+    command: { cwd: ".", argv: ["npm", "run", "build"], source: "package.json", tool: { id: "npm", label: "npm", paths: [], requirement: "npm" } },
+    fingerprint: "b".repeat(64),
+    createdAt: Date.now(),
+  };
+  const notif = buildRunNotification(managed, sampleRun);
+  assert.deepEqual(notif.open, { type: "workspace", workspaceId: "ws-managed" });
+  assert.deepEqual(notif.data, { kind: rpc.NOTIFICATION_KIND, workspaceId: "ws-managed", runId: sampleRun.id });
+
+  // 4) Unverified fallback workspaceId matching another directory's canonical path must NEVER trigger cross-directory state/artifact migration
+  const dataDir = join(root, "isolation-data");
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(authoritativeDir, "package.json"), JSON.stringify({ name: "dir-a", scripts: { build: "echo a" } }));
+  writeFileSync(join(clientDir, "package.json"), JSON.stringify({ name: "dir-b", scripts: { build: "echo b" } }));
+  writeFileSync(join(authoritativeDir, "dir-a.bin"), "DIR-A");
+  const stateFileA = join(dataDir, `${digest(authoritativeDir)}.json`);
+  writeFileSync(stateFileA, JSON.stringify({
+    sequence: 1,
+    configurations: [
+      { name: "Dir A Preset", target: { adapter: "npm", project: ".", name: "build" }, tool: "npm", options: [], artifacts: [] },
+    ],
+    tools: {},
+    history: [],
+  }));
+  const artStoreA = new ArtifactStore(join(dataDir, "artifacts"));
+  artStoreA.record(authoritativeDir, authoritativeDir, [{
+    runId: "44444444-4444-4444-8444-444444444444",
+    runSequence: 1,
+    adapter: "npm",
+    project: ".",
+    targetName: "build",
+    kind: "binary",
+    name: "dir-a.bin",
+    sourcePath: "dir-a.bin",
+    archive: true,
+  }]);
+  const wb = new Workbench(dataDir, process.env);
+  t.after(() => wb.close());
+  const scopeA: Workspace = { id: authoritativeDir, root: authoritativeDir, directory: authoritativeDir };
+  assert.equal(existsSync(stateFileA), true);
+
+  const crossFallback = await resolveTarget(fakePaseo, { workspaceId: authoritativeDir, directory: clientDir });
+  assert.deepEqual(crossFallback.legacyIds, [`dir:${digest(clientDir)}`]);
+  assert.deepEqual(wb.discover(crossFallback).configurations, [], "dirB must NOT absorb dirA's saved presets");
+  assert.equal(wb.artifactsList(crossFallback).length, 0, "dirB must NOT absorb dirA's artifacts");
+  assert.equal(existsSync(stateFileA), true, "dirA state file must remain untouched on disk");
+  assert.deepEqual(wb.discover(scopeA).configurations.map((c) => c.name), ["Dir A Preset"]);
+  assert.equal(wb.artifactsList(scopeA).length, 1);
+
+  // 5) Daemon null without fallback directory still rejects; invalid fallback rejects
+  await assert.rejects(() => resolveTarget(fakePaseo, { workspaceId: "ws-managed" }), /当前宿主找不到可用的工作区/u);
+  await assert.rejects(() => resolveTarget(fakePaseo, { workspaceId: "ws-managed", directory: "relative/path" }), /目录无效/u);
+});
