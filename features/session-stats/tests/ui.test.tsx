@@ -587,7 +587,7 @@ test("chat footer live strip skips subscription when disabled, hides when idle/e
   assert.ok(strings(root).includes("84.6 t/s"));
   assert.equal(root.root.findAll((n) => String(n.type) === "Pressable").length, 0);
 
-  // Active tool phase with workspaceId -> renders Pressable strip that opens side panel on press
+  // Active tool phase with workspaceId -> renders concise inline Pressable (`bash · 3.2s`) that opens side panel
   const openedPanels: Array<{ target: unknown; options: unknown }> = [];
   setWorkspaceLayoutOpen((target, options) => {
     openedPanels.push({ target, options });
@@ -599,7 +599,6 @@ test("chat footer live strip skips subscription when disabled, hides when idle/e
   await act(async () => {
     for (const l of listeners) l(toolSnap);
   });
-  assert.ok(strings(root).includes("执行工具"));
   assert.ok(strings(root).includes("bash"));
   assert.ok(strings(root).includes("3.2s"));
   const btn = root.root.findAll((n) => String(n.type) === "Pressable")[0]!;
@@ -609,6 +608,16 @@ test("chat footer live strip skips subscription when disabled, hides when idle/e
   assert.deepEqual(openedPanels, [
     { target: { panelId: "session-stats-panel", params: { agentId: "a1" } }, options: { placement: { type: "beside" } } },
   ]);
+
+  // Unnamed tool falls back to phase label
+  const unnamedToolSnap = makeRichSnapshot({
+    livePhase: { kind: "tool", label: "执行工具", detail: null, startedAt: Date.now(), elapsedMs: 1200 },
+  });
+  await act(async () => {
+    for (const l of listeners) l(unnamedToolSnap);
+  });
+  assert.ok(strings(root).includes("执行工具"));
+  assert.ok(strings(root).includes("1.2s"));
 
   // Error snapshot hides chat footer cleanly
   await act(async () => {
@@ -647,14 +656,18 @@ for (const compact of [false, true]) {
       });
 
       const out = strings(root);
-      for (const expected of ["等待授权", "bash", "5.0s", theme.colors.foreground, theme.colors.statusWarning]) {
+      for (const expected of ["等待授权 · bash", "5.0s", theme.colors.foregroundMuted, theme.colors.statusWarning]) {
         assert.ok(out.includes(expected), `missing ${expected}`);
       }
       const btn = root.root.findAll((n) => String(n.type) === "Pressable")[0]!;
       const resolvedStyle = typeof btn.props.style === "function" ? btn.props.style({ pressed: false }) : btn.props.style;
       const flat = Array.isArray(resolvedStyle) ? Object.assign({}, ...resolvedStyle.filter(Boolean)) : resolvedStyle;
-      assert.equal(flat.minHeight, compact ? 36 : 28);
-      assert.equal(flat.backgroundColor, theme.colors.surface1);
+      assert.equal(flat.alignSelf, "flex-start");
+      assert.equal(flat.maxWidth, "100%");
+      assert.equal(flat.borderWidth, undefined);
+      assert.equal(flat.backgroundColor, undefined);
+      assert.equal(flat.paddingHorizontal, compact ? 8 : 0);
+      assert.equal(flat.minHeight, compact ? 28 : 22);
     });
   }
 }
