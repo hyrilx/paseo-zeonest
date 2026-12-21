@@ -55,7 +55,7 @@ updated: 2026-12-21
 - **SQLite 全轮次轻量化账本**：`agent_records` 存会话元数据、结构计数、校准结果、基线与原生 `lastUsage`/`sessionMetrics`；`turn_records` 按 `(agent_id, turn_key)` **全量保留每轮最小结构化贡献**（含 `epoch`、`seq_start`、`seq_end`、`turn_index`、计时、有效解码分子分母、工具聚合与原生字段），确保任意深度 `rewind` 可顺序精确重算汇总与 EWMA 校准；快照推送与 UI 展示层限最近 `128` 轮明细。
 - **界面与交互**：
   - **恒定纯图标胶囊**：原生 `<ComposerPill>` 全生命周期严格保持 `label === ""`（宽窄锁死、绝不推挤右侧胶囊），仅通过图标形状（`Gauge` / `Zap` / `Brain` / `Wrench` / `ShieldAlert` / `AlertTriangle`）与主题语义色（默认 / `accent` 运行态 / `statusSuccess` 实时测速 / `statusWarning` 等授权或预警 / `statusDanger` 异常或危险）指示状态，悬停 `title` 显示完整实时摘要与速度。
-  - **聊天底部实时状态条（`addChatFooterItem`）**：仅在 `showLiveFooter: true` 且轮次处于活跃阶段（`prefill` / `thinking` / `reasoning` / `streaming` / `tool` / `permission`）时渲染紧凑单行条（左：语义图标 + 阶段与工具明细；右：`tabular-nums` 实时 `t/s` 或阶段耗时 + 侧栏入口图标），空闲、加载或异常态返回 `null` 零占位；关闭 `showLiveFooter` 时不建立额外订阅；若 `useAgent` 可解析 `workspaceId`，点击条体直接打开侧栏深度面板（`beside` 回退 `explorer`）。
+  - **聊天底部实时状态行（`addChatFooterItem`）**：仅在设置解析就绪且开启 `showLiveFooter`、订阅为 `live` 且快照处于 `ready` 活跃阶段（`prefill` / `thinking` / `reasoning` / `streaming` / `tool` / `permission`）时，以左对齐无边框紧凑内联轻行（`alignSelf: "flex-start"`、`maxWidth: "100%"`，仅包住内容而不撑满整列，格式如 `思考中 · 147 t/s` 或 `bash · 1.4s`）渲染；空闲、加载、重连或异常态返回 `null` 零占位；关闭或未就绪时不建立额外订阅；若 `useAgent` 可解析 `workspaceId`，点击轻行直接打开侧栏深度面板（`beside` 回退 `explorer`）。
   - **Popover 与侧栏面板**：Popover 遵循 `0.20.0+` 有界画布（宽屏 `width: 340`、固定顶栏 + 自管边距 `<ScrollView>`、无多余内层边框），含「在侧栏打开」与 `minHeight: 44` 重建订阅重试按钮；侧栏面板动态更新 `tab.setTitle`，展示工具耗时/失败榜、逐轮明细与带确认的清空实测按钮。
 
 ### 公开测试接缝（Test Seams）
@@ -72,7 +72,7 @@ updated: 2026-12-21
 - **无栅栏误差 `averageTps`、同口径在线校准与死区隔离**：流式 `averageTps` 剔除首块且仅累加 `0 < dt <= 2500ms` 有效间隔；严禁整轮 `exactOutputTokens` 除以去首块流式 `decodeMs`；校准仅在完整无工具轮次以整轮比值更新有界 EWMA（验证：[statistics.test.ts](../tests/statistics.test.ts)）。
 - **互斥墙钟占比非负守恒、平滑 `liveTps` 无假归零与悬挂工具截断**：`permissionMs` / `toolWallMs` / `modelMs` 按互斥优先级归因且非负求和等于观测墙钟；`liveTps` 在 `1500ms` 内抗锯齿保持、超期切阶段绝不伪造 `0.0 tok/s`；中途接入不伪造 TTFT，悬挂工具遇新输出立即截断且迟到终态不双算（验证：[statistics.test.ts](../tests/statistics.test.ts)）。
 - **设置 `v1 → v2` 无损迁移与 `kit/client` 冲突保护**：`{}`、含旧版 `visibleMetrics`（含 `[]` 与子集）及含旧版 `idleDisplay` / `showPhaseInPill` 的 `v1` 文档均按语义无损迁移至 `v2`（移除胶囊变宽字段并校验非法旧值）且支持完整保存再读；配置页锁定 `revision` 保护未保存草稿（验证：[settings.test.tsx](../tests/settings.test.tsx)）。
-- **恒定纯图标胶囊、按需聊天底部实时状态条、有界 Popover 与侧栏深度面板**：原生胶囊全状态严格保持 `label === ""`（绝不因阶段/速度变更推挤右侧胶囊），仅通过图标、语义色与悬停 `title` 表达状态；`addChatFooterItem` 仅在开启 `showLiveFooter` 且处于活跃运行阶段时渲染紧凑单行状态条（关闭时不建立额外订阅，空闲/异常返回 `null`，有 `workspaceId` 时点击打开侧栏）；Popover 适配 `0.20.0+` 有界画布（宽屏 `340px`、固定顶栏 + 自管边距 `<ScrollView>`），重试递增 `nonce` 真正重建订阅并可一键展开 `addAgentPanel`（验证：[ui.test.tsx](../tests/ui.test.tsx)、[statistics.test.ts](../tests/statistics.test.ts)）。
+- **恒定纯图标胶囊、按需聊天底部极简内联状态行、有界 Popover 与侧栏深度面板**：原生胶囊全状态严格保持 `label === ""`（绝不因阶段/速度变更推挤右侧胶囊），仅通过图标、语义色与悬停 `title` 表达状态；`addChatFooterItem` 仅在设置就绪开启 `showLiveFooter`、订阅 `live` 且处于 `ready` 活跃阶段时以左对齐无边框紧凑内联轻行渲染（不撑满聊天列宽，未就绪/关闭不建订阅，空闲/加载/重连/异常返回 `null`，有 `workspaceId` 时点击打开侧栏）；Popover 适配 `0.20.0+` 有界画布（宽屏 `340px`、固定顶栏 + 自管边距 `<ScrollView>`），重试递增 `nonce` 真正重建订阅并可一键展开 `addAgentPanel`（验证：[ui.test.tsx](../tests/ui.test.tsx)、[statistics.test.ts](../tests/statistics.test.ts)）。
 
 ## 决策与否决记录
 

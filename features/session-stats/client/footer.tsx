@@ -24,7 +24,17 @@ function footerAccentColor(theme: PluginHostProps["theme"], tone: PillTone): str
   return theme.colors.foregroundMuted;
 }
 
-function FooterStripContent({
+function formatInlineLabel(presentation: LiveFooterPresentation): string {
+  if (presentation.icon === "Wrench" && presentation.detail) {
+    return presentation.detail;
+  }
+  if (presentation.detail) {
+    return `${presentation.phaseLabel} · ${presentation.detail}`;
+  }
+  return presentation.phaseLabel;
+}
+
+function FooterInlineContent({
   presentation,
   theme,
   interactive,
@@ -36,75 +46,73 @@ function FooterStripContent({
   const accent = footerAccentColor(theme, presentation.tone);
   const fontSize = theme.fontSize?.sm ?? 12;
   const lineHeight = Math.round(fontSize * 1.35);
+  const inlineLabel = formatInlineLabel(presentation);
 
   return (
     <>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
-        <Icon name={presentation.icon} size={13} color={accent} />
-        <Text
-          numberOfLines={1}
-          style={{
-            color: theme.colors.foreground,
-            fontSize,
-            lineHeight,
-            fontWeight: "600",
-            flexShrink: 0,
-          }}
-        >
-          {presentation.phaseLabel}
-        </Text>
-        {presentation.detail ? (
-          <Text
-            numberOfLines={1}
-            style={{
-              color: theme.colors.foregroundMuted,
-              fontSize,
-              lineHeight,
-              flexShrink: 1,
-            }}
-          >
-            {presentation.detail}
-          </Text>
-        ) : null}
+      <View style={{ flexShrink: 0 }}>
+        <Icon name={presentation.icon} size={12} color={accent} />
       </View>
-
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-        <Text
-          numberOfLines={1}
-          style={{
-            color: accent,
-            fontSize,
-            lineHeight,
-            fontWeight: "600",
-            fontVariant: ["tabular-nums"],
-          }}
-        >
-          {presentation.primaryMetric}
-        </Text>
-        {interactive ? <Icon name="PanelRight" size={12} color={theme.colors.foregroundMuted} /> : null}
-      </View>
+      <Text
+        numberOfLines={1}
+        style={{
+          color: theme.colors.foregroundMuted,
+          fontSize,
+          lineHeight,
+          fontWeight: "500",
+          flexShrink: 1,
+        }}
+      >
+        {inlineLabel}
+      </Text>
+      <Text
+        style={{
+          color: theme.colors.foregroundMuted,
+          fontSize,
+          lineHeight,
+          opacity: 0.55,
+          flexShrink: 0,
+        }}
+      >
+        ·
+      </Text>
+      <Text
+        numberOfLines={1}
+        style={{
+          color: accent,
+          fontSize,
+          lineHeight,
+          fontWeight: "600",
+          fontVariant: ["tabular-nums"],
+          flexShrink: 0,
+        }}
+      >
+        {presentation.primaryMetric}
+      </Text>
+      {interactive ? (
+        <View style={{ opacity: 0.6, flexShrink: 0 }}>
+          <Icon name="ChevronRight" size={12} color={theme.colors.foregroundMuted} />
+        </View>
+      ) : null}
     </>
   );
 }
 
-function buildRowStyle(theme: PluginHostProps["theme"], layout: PluginHostProps["layout"]) {
+function buildInlineRowStyle(layout: PluginHostProps["layout"]) {
   return {
+    alignSelf: "flex-start" as const,
+    maxWidth: "100%" as const,
     flexDirection: "row" as const,
     alignItems: "center" as const,
-    justifyContent: "space-between" as const,
-    gap: 8,
-    marginTop: 6,
-    paddingHorizontal: 10,
-    paddingVertical: layout.compact ? 7 : 5,
-    minHeight: layout.compact ? 36 : 28,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: theme.colors.border,
-    backgroundColor: theme.colors.surface1,
+    gap: 5,
+    marginTop: 4,
+    paddingHorizontal: layout.compact ? 8 : 0,
+    paddingVertical: layout.compact ? 4 : 2,
+    minHeight: layout.compact ? 28 : 22,
   };
 }
 
-function InteractiveFooterStrip({
+function InteractiveFooterInline({
   workspaceId,
   agentId,
   presentation,
@@ -122,16 +130,16 @@ function InteractiveFooterStrip({
     openSessionStatsPanel(workspaceLayout, agentId);
   }, [agentId, workspaceLayout]);
 
-  const rowStyle = useMemo(() => buildRowStyle(theme, layout), [theme, layout]);
+  const rowStyle = useMemo(() => buildInlineRowStyle(layout), [layout]);
 
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`${presentation.accessibilityLabel}，在侧栏查看详情`}
       onPress={handlePress}
-      style={({ pressed }) => [rowStyle, pressed ? { opacity: 0.78 } : null]}
+      style={({ pressed }) => [rowStyle, pressed ? { opacity: 0.6 } : null]}
     >
-      <FooterStripContent presentation={presentation} theme={theme} interactive />
+      <FooterInlineContent presentation={presentation} theme={theme} interactive />
     </Pressable>
   );
 }
@@ -154,13 +162,13 @@ function SessionStatsChatFooterLive({
     () => buildLiveFooterPresentation(snapshot, prefs, localDeltaMs),
     [snapshot, prefs, localDeltaMs],
   );
-  const rowStyle = useMemo(() => buildRowStyle(theme, layout), [theme, layout]);
+  const rowStyle = useMemo(() => buildInlineRowStyle(layout), [layout]);
 
   if (subscriptionStatus !== "live" || !presentation) return null;
 
   if (workspaceId) {
     return (
-      <InteractiveFooterStrip
+      <InteractiveFooterInline
         workspaceId={workspaceId}
         agentId={agentId}
         presentation={presentation}
@@ -172,7 +180,7 @@ function SessionStatsChatFooterLive({
 
   return (
     <View accessible accessibilityLabel={presentation.accessibilityLabel} style={rowStyle}>
-      <FooterStripContent presentation={presentation} theme={theme} interactive={false} />
+      <FooterInlineContent presentation={presentation} theme={theme} interactive={false} />
     </View>
   );
 }
