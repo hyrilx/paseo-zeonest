@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { View } from "react-native";
 import {
   useRpc,
+  useSubscription,
   type PluginSettingsScreenContribution,
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
@@ -15,7 +16,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { SettingsActionBar, SettingsStateGate, useDraftSettings } from "../../../kit/client";
-import { getIndexStatusRpc, triggerReindexRpc, type IndexStatus } from "../shared/contracts";
+import { getIndexStatusRpc, indexStatusSubscription, triggerReindexRpc, type IndexStatus } from "../shared/contracts";
 import {
   ALL_SEARCH_SCOPES,
   preferences,
@@ -83,6 +84,8 @@ const scopeSwitchItems: ReadonlyArray<{ key: SearchScope; label: string; hint: s
   { key: "tool", label: "工具调用", hint: "命令、文件读写 Diff、检索结果与工具输出。" },
 ];
 
+const EMPTY_SUB_INPUT = {} as const;
+
 export function FullSearchSettings({ theme, layout }: PluginSurfaceProps) {
   const controller = useDraftSettings(preferences, {
     savedMessage: "完整搜索配置已保存，新开搜索或下次同步生效。",
@@ -96,12 +99,17 @@ export function FullSearchSettings({ theme, layout }: PluginSurfaceProps) {
   const [statusError, setStatusError] = useState<string | null>(null);
   const [rebuilding, setRebuilding] = useState(false);
 
+  useSubscription(indexStatusSubscription, EMPTY_SUB_INPUT, (status) => {
+    setIndexStatus(status);
+    setStatusError(null);
+  });
+
   useEffect(() => {
     let active = true;
     void fetchStatus({})
       .then((status) => {
         if (active) {
-          setIndexStatus(status);
+          setIndexStatus((curr) => curr ?? status);
           setStatusError(null);
         }
       })
@@ -131,10 +139,16 @@ export function FullSearchSettings({ theme, layout }: PluginSurfaceProps) {
 
   let indexHint = "正在读取索引状态…";
   if (indexStatus) {
-    const syncSuffix = indexStatus.lastSyncedAt
-      ? ` · 最近同步 ${formatShortDate(indexStatus.lastSyncedAt)}`
-      : "";
-    indexHint = `共 ${indexStatus.totalConversations} 场对话（已索引正文 ${indexStatus.indexedConversations}，归档 ${indexStatus.archivedConversations}，分片 ${indexStatus.totalChunks}）${syncSuffix}`;
+    if (indexStatus.phase === "error" && indexStatus.error) {
+      indexHint = `索引更新异常：${indexStatus.error}`;
+    } else if (indexStatus.migrationProgress !== undefined) {
+      indexHint = `正在后台升级索引结构（${Math.round(indexStatus.migrationProgress * 100)}%）· 共 ${indexStatus.totalConversations} 场对话，已存分片 ${indexStatus.totalChunks}`;
+    } else {
+      const syncSuffix = indexStatus.lastSyncedAt
+        ? ` · 最近同步 ${formatShortDate(indexStatus.lastSyncedAt)}`
+        : "";
+      indexHint = `共 ${indexStatus.totalConversations} 场对话（已索引正文 ${indexStatus.indexedConversations}，归档 ${indexStatus.archivedConversations}，分片 ${indexStatus.totalChunks}）${syncSuffix}`;
+    }
   } else if (statusError) {
     indexHint = `功能未启用或暂未连接（${statusError}）`;
   }

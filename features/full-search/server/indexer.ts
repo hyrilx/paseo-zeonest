@@ -18,12 +18,38 @@ const MAX_TIMELINE_PAGES_PER_AGENT = 50;
 const INDEX_CONCURRENCY = 3;
 const HOOK_DEBOUNCE_MS = 600;
 const PROGRESS_EMIT_INTERVAL_MS = 250;
+const DEFAULT_MIGRATION_BATCH_BUDGET_MS = 25;
+const DEFAULT_MIGRATION_MAX_ROWS = 500;
+const DEFAULT_MIGRATION_YIELD_MS = 5;
+const DEFAULT_MIGRATION_INITIAL_DELAY_MS = 250;
 
 export interface FullSearchServiceOptions {
   paseo?: PaseoApi | null;
   dbPath?: string;
   maxToolOutputChars?: number;
   hookDebounceMs?: number;
+  initialMigrationBudgetMs?: number;
+  migrationBatchBudgetMs?: number;
+  migrationMaxRows?: number;
+  migrationYieldMs?: number;
+  migrationInitialDelayMs?: number;
+  autoStartMigration?: boolean;
+}
+
+function waitForNextTick(delayMs: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 type StatusListener = (status: IndexStatus) => void;
@@ -90,12 +116,19 @@ export class FullSearchService {
   private readonly listeners = new Set<StatusListener>();
   private readonly agentRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly hookDebounceMs: number;
+  private readonly migrationBatchBudgetMs: number;
+  private readonly migrationMaxRows: number;
+  private readonly migrationYieldMs: number;
+  private readonly migrationInitialDelayMs: number;
   private maxToolOutputChars: number;
   private disposed = false;
   private initialSyncTriggered = false;
   private syncGeneration = 0;
   private activeAbort: AbortController | null = null;
   private activeSyncPromise: Promise<IndexStatus> | null = null;
+  private migrationGeneration = 0;
+  private migrationAbort: AbortController | null = null;
+  private migrationPromise: Promise<void> | null = null;
   private metadataReady = false;
   private phase: IndexStatus["phase"] = "idle";
   private lastSyncedAt: string | null = null;
@@ -104,15 +137,120 @@ export class FullSearchService {
 
   constructor(options: FullSearchServiceOptions = {}) {
     this.paseo = options.paseo ?? null;
-    this.store = new SearchIndexStore(options.dbPath);
+    this.store = new SearchIndexStore(options.dbPath, {
+      initialMigrationBudgetMs: options.initialMigrationBudgetMs,
+    });
     this.maxToolOutputChars = options.maxToolOutputChars ?? DEFAULT_MAX_TOOL_OUTPUT_CHARS;
     this.hookDebounceMs = options.hookDebounceMs ?? HOOK_DEBOUNCE_MS;
+    this.migrationBatchBudgetMs = Math.max(1, options.migrationBatchBudgetMs ?? DEFAULT_MIGRATION_BATCH_BUDGET_MS);
+    this.migrationMaxRows = Math.max(1, Math.floor(options.migrationMaxRows ?? DEFAULT_MIGRATION_MAX_ROWS));
+    this.migrationYieldMs = Math.max(0, options.migrationYieldMs ?? DEFAULT_MIGRATION_YIELD_MS);
+    this.migrationInitialDelayMs = Math.max(
+      0,
+      options.migrationInitialDelayMs ??
+        (options.migrationYieldMs !== undefined ? options.migrationYieldMs : DEFAULT_MIGRATION_INITIAL_DELAY_MS),
+    );
 
     // If persisted DB already has conversations, metadata is immediately searchable!
     const existingStats = this.store.getStats();
     if (existingStats.totalConversations > 0) {
       this.metadataReady = true;
     }
+
+    if (this.store.hasPendingMigration()) {
+      this.phase = "indexing-content";
+      if (options.autoStartMigration !== false) {
+        this.startBackgroundMigration();
+      }
+    }
+  }
+
+  startBackgroundMigration(): void {
+    if (this.disposed || !this.store.hasPendingMigration()) return;
+    void this.ensureBackgroundMigration();
+  }
+
+  waitForMigration(): Promise<void> {
+    return this.migrationPromise ?? Promise.resolve();
+  }
+
+  private cancelBackgroundMigration(): void {
+    this.migrationGeneration++;
+    if (this.migrationAbort) {
+      this.migrationAbort.abort();
+      this.migrationAbort = null;
+    }
+    this.migrationPromise = null;
+  }
+
+  private ensureBackgroundMigration(): Promise<void> {
+    if (this.disposed || !this.store.hasPendingMigration()) {
+      return Promise.resolve();
+    }
+    if (this.migrationPromise) {
+      return this.migrationPromise;
+    }
+
+    const generation = ++this.migrationGeneration;
+    const abort = new AbortController();
+    this.migrationAbort = abort;
+    this.phase = "indexing-content";
+    this.lastError = null;
+    this.emitStatus(true);
+
+    const promise = (async () => {
+      try {
+        let firstTick = true;
+        while (!this.disposed && !abort.signal.aborted && this.migrationGeneration === generation) {
+          if (!this.store.hasPendingMigration()) break;
+          await waitForNextTick(firstTick ? this.migrationInitialDelayMs : this.migrationYieldMs, abort.signal);
+          firstTick = false;
+          if (this.disposed || abort.signal.aborted || this.migrationGeneration !== generation) return;
+          if (!this.store.hasPendingMigration()) break;
+
+          const step = this.store.stepMigration({
+            budgetMs: this.migrationBatchBudgetMs,
+            maxRows: this.migrationMaxRows,
+          });
+          if (step.done) break;
+          if (step.processedRows > 0) {
+            this.emitStatus(false);
+          }
+        }
+      } catch (error) {
+        if (this.disposed || abort.signal.aborted || this.migrationGeneration !== generation) return;
+        this.phase = "error";
+        this.lastError = error instanceof Error ? error.message : String(error);
+        this.emitStatus(true);
+        return;
+      }
+
+      if (this.disposed || abort.signal.aborted || this.migrationGeneration !== generation) return;
+
+      // Release migration ownership BEFORE deciding whether to hand off to incremental sync.
+      if (this.migrationGeneration === generation) {
+        this.migrationPromise = null;
+        this.migrationAbort = null;
+      }
+
+      if (!this.store.hasPendingMigration() && !this.activeSyncPromise) {
+        if (this.paseo && !this.initialSyncTriggered) {
+          this.initialSyncTriggered = true;
+          void this.startSync("incremental").catch(() => {});
+        } else {
+          this.phase = "idle";
+          this.emitStatus(true);
+        }
+      }
+    })().finally(() => {
+      if (this.migrationGeneration === generation) {
+        this.migrationPromise = null;
+        this.migrationAbort = null;
+      }
+    });
+
+    this.migrationPromise = promise;
+    return promise;
   }
 
   attachPaseo(paseo: PaseoApi): void {
@@ -150,8 +288,9 @@ export class FullSearchService {
       };
     }
     const stats = this.store.getStats();
+    const migrating = this.store.hasPendingMigration();
     return {
-      phase: this.phase,
+      phase: migrating && this.phase !== "error" ? "indexing-content" : this.phase,
       metadataReady: this.metadataReady,
       totalConversations: stats.totalConversations,
       indexedConversations: stats.indexedConversations,
@@ -160,6 +299,7 @@ export class FullSearchService {
       totalChunks: stats.totalChunks,
       lastSyncedAt: this.lastSyncedAt,
       error: this.lastError,
+      ...(migrating ? { migrationProgress: this.store.getMigrationProgress() } : {}),
     };
   }
 
@@ -207,7 +347,10 @@ export class FullSearchService {
       return this.activeSyncPromise;
     }
 
-    // For full reindex, cancel any prior in-flight sync
+    // For full reindex, cancel any prior in-flight sync and any pending legacy migration
+    if (mode === "full") {
+      this.cancelBackgroundMigration();
+    }
     if (this.activeAbort) {
       this.activeAbort.abort();
       this.activeAbort = null;
@@ -372,6 +515,16 @@ export class FullSearchService {
     generation: number,
     signal: AbortSignal,
   ): Promise<IndexStatus> {
+    if (mode === "incremental" && this.store.hasPendingMigration()) {
+      this.phase = "indexing-content";
+      this.lastError = null;
+      this.emitStatus(true);
+      await this.ensureBackgroundMigration();
+      if (!this.isRunAlive(generation, signal) || this.store.hasPendingMigration()) {
+        return this.getStatus();
+      }
+    }
+
     this.phase = "syncing-meta";
     this.lastError = null;
     this.emitStatus(true);
@@ -481,6 +634,7 @@ export class FullSearchService {
     if (this.disposed) return;
     this.disposed = true;
     this.syncGeneration++;
+    this.cancelBackgroundMigration();
     if (this.activeAbort) {
       this.activeAbort.abort();
       this.activeAbort = null;

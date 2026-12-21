@@ -130,6 +130,7 @@ export const indexStatusSchema = z.object({
   totalChunks: z.number().int().min(0),
   lastSyncedAt: z.string().nullable(),
   error: z.string().nullable(),
+  migrationProgress: z.number().min(0).max(1).optional(),
 });
 export type IndexStatus = z.infer<typeof indexStatusSchema>;
 

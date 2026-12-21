@@ -1438,3 +1438,556 @@ test("v1 migration handles triggers, orphan rows, reopen, empty DB and repeated 
   assert.equal(s2.findChunkRefsByTrigram("TOKEN_ROUND_11", ["user"]).size, 0);
   assert.equal(s2.findChunkRefsByTrigram("...", ["tool"]).size, 0);
 });
+
+function createLegacyV1FixtureDb(
+  dbPath: string,
+  conversations: Array<{ agentId: string; title: string; updatedAt?: string; archived?: boolean; contentIndexed?: boolean }>,
+  chunks: Array<{ id?: number; agentId: string; seq: number; kind: string; label: string; text: string }>,
+): void {
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    PRAGMA foreign_keys = OFF;
+    CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    INSERT INTO schema_meta (key, value) VALUES ('version', '1');
+    CREATE TABLE conversations (
+      agent_id TEXT PRIMARY KEY, short_id TEXT NOT NULL, workspace_id TEXT, workspace_name TEXT,
+      project_key TEXT, project_name TEXT, title TEXT NOT NULL, branch TEXT, cwd TEXT NOT NULL,
+      provider TEXT NOT NULL, model TEXT, status TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0,
+      archived_at TEXT, background INTEGER NOT NULL DEFAULT 0, requires_attention INTEGER NOT NULL DEFAULT 0,
+      attention_reason TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL, last_activity_at TEXT NOT NULL, last_user_message_at TEXT,
+      timeline_epoch TEXT, timeline_indexed_updated_at TEXT, content_indexed INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE chunks (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      agent_id TEXT NOT NULL,
+      seq INTEGER NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, text TEXT NOT NULL, timestamp TEXT
+    );
+    CREATE INDEX idx_chunks_agent_kind ON chunks(agent_id, kind, seq);
+    CREATE VIRTUAL TABLE chunks_fts USING fts5(agent_id UNINDEXED, kind UNINDEXED, label, text, content='chunks', content_rowid='id', tokenize='trigram');
+    CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+      INSERT INTO chunks_fts(rowid, agent_id, kind, label, text) VALUES (new.id, new.agent_id, new.kind, new.label, new.text);
+    END;
+  `);
+  const insConv = legacy.prepare(`
+    INSERT INTO conversations (
+      agent_id, short_id, workspace_id, workspace_name, project_key, project_name,
+      title, branch, cwd, provider, model, status, archived, archived_at,
+      background, requires_attention, attention_reason, labels_json,
+      created_at, updated_at, last_activity_at, last_user_message_at,
+      timeline_epoch, timeline_indexed_updated_at, content_indexed
+    ) VALUES (
+      ?, ?, 'ws-1', 'ws', 'p1', 'proj', ?, 'main', '/tmp', 'pi', 'gemini', 'closed', ?, ?,
+      0, 0, NULL, '{}', '2026-11-01T00:00:00.000Z', ?, ?, NULL, 'ep-1', ?, ?
+    )
+  `);
+  for (const c of conversations) {
+    const updatedAt = c.updatedAt ?? "2026-11-02T00:00:00.000Z";
+    const archived = c.archived ?? true;
+    const indexed = c.contentIndexed ?? true;
+    insConv.run(
+      c.agentId,
+      c.agentId.slice(0, 7),
+      c.title,
+      archived ? 1 : 0,
+      archived ? "2026-11-01T00:00:00.000Z" : null,
+      updatedAt,
+      updatedAt,
+      indexed ? updatedAt : null,
+      indexed ? 1 : 0,
+    );
+  }
+  const insWithId = legacy.prepare(
+    "INSERT INTO chunks (id, agent_id, seq, kind, label, text, timestamp) VALUES (?, ?, ?, ?, ?, ?, '2026-11-02T00:00:00.000Z')",
+  );
+  const insAuto = legacy.prepare(
+    "INSERT INTO chunks (agent_id, seq, kind, label, text, timestamp) VALUES (?, ?, ?, ?, ?, '2026-11-02T00:00:00.000Z')",
+  );
+  for (const ch of chunks) {
+    if (ch.id !== undefined) insWithId.run(ch.id, ch.agentId, ch.seq, ch.kind, ch.label, ch.text);
+    else insAuto.run(ch.agentId, ch.seq, ch.kind, ch.label, ch.text);
+  }
+  legacy.close();
+}
+
+test("resumable v1 -> v2 migration handles empty, single-row, sparse, supersede/orphan tail, reopen, and metadata-fast policy", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zeonest-full-search-resumable-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // 0a. Empty v1 legacy chunks table finishes immediately during prepare even with budget=0
+  const emptyPath = join(dir, "empty.sqlite");
+  createLegacyV1FixtureDb(emptyPath, [{ agentId: "ag-empty", title: "空会话", contentIndexed: false }], []);
+  const emptyStore = new SearchIndexStore(emptyPath, { initialMigrationBudgetMs: 0 });
+  assert.equal(emptyStore.hasPendingMigration(), false);
+  assert.equal(emptyStore.getConfigMarker("version"), "2");
+  assert.equal(emptyStore.getStats().totalConversations, 1);
+  assert.equal(emptyStore.getStats().totalChunks, 0);
+  emptyStore.close();
+
+  // 0b. Single-row v1 legacy table with budget=0 defers, then finishes in one step cleanly
+  const singlePath = join(dir, "single.sqlite");
+  createLegacyV1FixtureDb(
+    singlePath,
+    [{ agentId: "ag-one", title: "单行会话" }],
+    [{ id: 42, agentId: "ag-one", seq: 1, kind: "user", label: "输入", text: "SINGLE_ROW_MIGRATE 单行" }],
+  );
+  const singleStore = new SearchIndexStore(singlePath, { initialMigrationBudgetMs: 0 });
+  assert.equal(singleStore.hasPendingMigration(), true);
+  const singleStep = singleStore.stepMigration({ maxRows: 1, budgetMs: 10_000 });
+  assert.equal(singleStep.processedRows, 1);
+  assert.equal(singleStep.migratedRows, 1);
+  // Either finishes on first step or next exhaustion check
+  if (!singleStep.done) {
+    const finishStep = singleStore.stepMigration({ maxRows: 1, budgetMs: 10_000 });
+    assert.equal(finishStep.done, true);
+  }
+  assert.equal(singleStore.hasPendingMigration(), false);
+  assert.equal(singleStore.findChunkRefsByTrigram("SINGLE_ROW_MIGRATE", ["user"]).size, 1);
+  singleStore.close();
+
+  const dbPath = join(dir, "index.sqlite");
+  createLegacyV1FixtureDb(
+    dbPath,
+    [
+      { agentId: "ag-1", title: "第一归档会话 ALPHA_TITLE" },
+      { agentId: "ag-2", title: "第二归档会话 BETA_TITLE" },
+      { agentId: "ag-superseded", title: "实时更新会话" },
+      { agentId: "ag-deleted", title: "待删除会话" },
+    ],
+    [
+      { id: 10, agentId: "ag-1", seq: 1, kind: "tool", label: "shell", text: "forbidden secret FORBIDDEN_TOKEN_A 迁移首条" },
+      { id: 50, agentId: "ag-2", seq: 1, kind: "assistant", label: "回复", text: "SPARSE_ROW_BODY 稀疏分片" },
+      { id: 100, agentId: "ag-superseded", seq: 1, kind: "user", label: "输入", text: "STALE_LEGACY_PAYLOAD" },
+      { id: 200, agentId: "ag-deleted", seq: 1, kind: "user", label: "输入", text: "DELETED_LEGACY_PAYLOAD" },
+      { id: 300, agentId: "ag-orphan", seq: 1, kind: "user", label: "输入", text: "ORPHAN_TAIL_PAYLOAD" },
+    ],
+  );
+
+  // 1. Open with initialMigrationBudgetMs: 0 -> O(1) prepare only, zero rows migrated synchronously
+  const s1 = new SearchIndexStore(dbPath, { initialMigrationBudgetMs: 0 });
+  assert.equal(s1.hasPendingMigration(), true);
+  assert.equal(s1.getConfigMarker("version"), "2");
+  assert.equal(s1.getStats().totalChunks, 0);
+  // Persisted freshness flags remain intact so unchanged archives will not be re-fetched
+  assert.equal(s1.getStats().indexedConversations, 4);
+
+  // 2. Reopen immediately after prepare (before any step) -> must resume cleanly without recreating fresh v2
+  s1.close();
+  const s2 = new SearchIndexStore(dbPath, { initialMigrationBudgetMs: 0 });
+  assert.equal(s2.hasPendingMigration(), true);
+  assert.equal(s2.getStats().totalConversations, 4);
+
+  // 3. During incomplete migration, metadata search works while explicit content queries (including negation!) defer safely
+  const pendingStatus: IndexStatus = {
+    phase: "indexing-content",
+    metadataReady: true,
+    ...s2.getStats(),
+    lastSyncedAt: null,
+    error: null,
+    migrationProgress: s2.getMigrationProgress(),
+  };
+  const metaRes = executeSearch(
+    s2,
+    {
+      query: "ALPHA_TITLE",
+      scopes: [...ALL_SEARCH_SCOPES],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    },
+    pendingStatus,
+  );
+  assert.equal(metaRes.searchMode, "metadata-fast");
+  assert.equal(metaRes.totalHits, 1);
+  assert.equal(metaRes.hits[0]!.agentId, "ag-1");
+
+  // Negated content query MUST NOT falsely match ag-1 whose FORBIDDEN_TOKEN_A is not yet migrated!
+  const negRes = executeSearch(
+    s2,
+    {
+      query: "-tool:FORBIDDEN_TOKEN_A",
+      scopes: [...ALL_SEARCH_SCOPES],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    },
+    pendingStatus,
+  );
+  assert.equal(negRes.searchMode, "metadata-fast");
+  assert.equal(negRes.totalHits, 0);
+
+  const detailRes = executeConversationMatches(s2, {
+    agentId: "ag-1",
+    query: "-tool:FORBIDDEN_TOKEN_A",
+    scopes: [...ALL_SEARCH_SCOPES],
+    limit: 10,
+    offset: 0,
+  });
+  assert.equal(detailRes.totalMatches, 0);
+
+  // Content-only scope selection (excluding `meta`) with free-text negation MUST ALSO defer safely!
+  const toolOnlyNeg = executeSearch(
+    s2,
+    {
+      query: "-FORBIDDEN_TOKEN_A",
+      scopes: ["tool"],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    },
+    pendingStatus,
+  );
+  assert.equal(toolOnlyNeg.searchMode, "metadata-fast");
+  assert.equal(toolOnlyNeg.totalHits, 0);
+
+  const toolOnlyDetail = executeConversationMatches(s2, {
+    agentId: "ag-1",
+    query: "-FORBIDDEN_TOKEN_A",
+    scopes: ["tool"],
+    limit: 10,
+    offset: 0,
+  });
+  assert.equal(toolOnlyDetail.totalMatches, 0);
+
+  // Explicit metadata qualifier under content-only scopes still works cleanly during migration
+  const toolScopeMetaQualifier = executeSearch(
+    s2,
+    {
+      query: "title:ALPHA_TITLE",
+      scopes: ["tool"],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    },
+    pendingStatus,
+  );
+  assert.equal(toolScopeMetaQualifier.totalHits, 1);
+  assert.equal(toolScopeMetaQualifier.hits[0]!.agentId, "ag-1");
+
+  // 4. Advance one deterministic raw-row slice (maxRows: 1) -> migrates id=10 only and incrementally prunes it from chunks_v1_legacy
+  const step1 = s2.stepMigration({ maxRows: 1, budgetMs: 10_000 });
+  assert.equal(step1.done, false);
+  assert.equal(step1.processedRows, 1);
+  assert.equal(step1.migratedRows, 1);
+  assert.equal(s2.getStats().totalChunks, 1);
+  {
+    const inspectLegacy = new DatabaseSync(dbPath, { readOnly: true });
+    const legacyRemaining = inspectLegacy.prepare("SELECT COUNT(*) AS n FROM chunks_v1_legacy").get() as { n: number };
+    inspectLegacy.close();
+    assert.equal(legacyRemaining.n, 4, "migrated legacy row must be pruned incrementally inside the same batch transaction");
+  }
+
+  // Live update to ag-superseded & deletion of ag-deleted mid-migration
+  s2.replaceConversationChunks("ag-superseded", "ep-live", "2026-12-01T00:00:00.000Z", [
+    { seq: 1, kind: "user", label: "输入", text: "FRESH_LIVE_PAYLOAD", timestamp: null },
+  ]);
+  s2.upsertConversationsMetadata(
+    s2.getAllConversations().filter((c) => c.agentId !== "ag-deleted"),
+    { fullSnapshot: true },
+  );
+
+  // 5. Reopen midway through migration WITH default budget (>0) -> resumed migration MUST NOT synchronously
+  // finalize/drop chunks_v1_legacy inside the constructor even near the tail!
+  s2.close();
+  const s3 = new SearchIndexStore(dbPath);
+  t.after(() => s3.close());
+  assert.equal(s3.hasPendingMigration(), true);
+
+  // Step through sparse row (id=50), superseded row (id=100), deleted row (id=200), and orphan tail (id=300)
+  let guard = 0;
+  while (s3.hasPendingMigration() && guard < 10) {
+    guard++;
+    const r = s3.stepMigration({ maxRows: 2, budgetMs: 10_000 });
+    if (r.done) break;
+  }
+  assert.equal(s3.hasPendingMigration(), false);
+  assert.ok(guard < 10, "migration must terminate cleanly on source exhaustion even with superseded/orphan tail");
+
+  // Verify exact final state: legacy chunks migrated, live chunk preserved without stale duplicate, deleted & orphan absent
+  assert.equal(s3.findChunkRefsByTrigram("FORBIDDEN_TOKEN_A", ["tool"]).size, 1);
+  assert.equal(s3.findChunkRefsByTrigram("SPARSE_ROW_BODY", ["assistant"]).size, 1);
+  assert.equal(s3.findChunkRefsByBigram("稀疏", ["assistant"]).size, 1);
+  assert.equal(s3.findChunkRefsByTrigram("FRESH_LIVE_PAYLOAD", ["user"]).size, 1);
+  assert.equal(s3.findChunkRefsByTrigram("STALE_LEGACY_PAYLOAD", ["user"]).size, 0);
+  assert.equal(s3.findChunkRefsByTrigram("DELETED_LEGACY_PAYLOAD", ["user"]).size, 0);
+  assert.equal(s3.findChunkRefsByTrigram("ORPHAN_TAIL_PAYLOAD", ["user"]).size, 0);
+
+  // After completion, -tool:FORBIDDEN_TOKEN_A accurately excludes ag-1 and matches remaining 2 conversations
+  const doneStatus: IndexStatus = {
+    phase: "idle",
+    metadataReady: true,
+    ...s3.getStats(),
+    lastSyncedAt: null,
+    error: null,
+  };
+  const exactNeg = executeSearch(
+    s3,
+    {
+      query: "-tool:FORBIDDEN_TOKEN_A",
+      scopes: [...ALL_SEARCH_SCOPES],
+      archiveScope: "all",
+      sort: "relevance",
+      sortDirection: "desc",
+      limit: 10,
+      offset: 0,
+      maxSnippets: 2,
+      allowSingleCharFullText: true,
+    },
+    doneStatus,
+  );
+  assert.equal(exactNeg.searchMode, "full-text");
+  assert.deepEqual(exactNeg.hits.map((h) => h.agentId).sort(), ["ag-2", "ag-superseded"]);
+});
+
+test("resumable rebuild_trigram_fts handles reopen, deleted max_id ceiling, and newly inserted chunks without duplicates", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zeonest-full-search-trigram-"));
+  const dbPath = join(dir, "index.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // Build valid v2 DB then remove fts_norm marker to simulate legacy v2 needing trigram rebuild
+  const initStore = new SearchIndexStore(dbPath);
+  initStore.upsertConversationsMetadata(
+    [
+      {
+        agentId: "ag-a", shortId: "ag-a", workspaceId: "ws-1", workspaceName: "ws", projectKey: "p1", projectName: "p",
+        title: "A", branch: "main", cwd: "/tmp", provider: "pi", model: null, status: "closed",
+        archived: true, archivedAt: "2026-11-01T00:00:00.000Z", background: false, requiresAttention: false,
+        attentionReason: null, labels: {}, createdAt: "2026-11-01T00:00:00.000Z", updatedAt: "2026-11-02T00:00:00.000Z",
+        lastActivityAt: "2026-11-02T00:00:00.000Z", lastUserMessageAt: null,
+      },
+      {
+        agentId: "ag-max", shortId: "ag-max", workspaceId: "ws-1", workspaceName: "ws", projectKey: "p1", projectName: "p",
+        title: "Max", branch: "main", cwd: "/tmp", provider: "pi", model: null, status: "closed",
+        archived: true, archivedAt: "2026-11-01T00:00:00.000Z", background: false, requiresAttention: false,
+        attentionReason: null, labels: {}, createdAt: "2026-11-01T00:00:00.000Z", updatedAt: "2026-11-02T00:00:00.000Z",
+        lastActivityAt: "2026-11-02T00:00:00.000Z", lastUserMessageAt: null,
+      },
+    ],
+    { fullSnapshot: true },
+  );
+  initStore.replaceConversationChunks("ag-a", "e1", "2026-11-02T00:00:00.000Z", [
+    { seq: 1, kind: "user", label: "输入", text: "FIRST_KEEP_TRIGRAM", timestamp: null },
+  ]);
+  initStore.replaceConversationChunks("ag-max", "e1", "2026-11-02T00:00:00.000Z", [
+    { seq: 1, kind: "user", label: "输入", text: "MAX_ID_WILL_BE_REPLACED", timestamp: null },
+  ]);
+  initStore.close();
+
+  const raw = new DatabaseSync(dbPath);
+  raw.exec("DELETE FROM schema_meta WHERE key = 'fts_norm';");
+  raw.close();
+
+  // Open with budget=0 -> prepares rebuild_trigram_fts without completing synchronously
+  const s1 = new SearchIndexStore(dbPath, { initialMigrationBudgetMs: 0 });
+  assert.equal(s1.hasPendingMigration(), true);
+  // Step 1 processes ag-a only
+  const r1 = s1.stepMigration({ maxRows: 1, budgetMs: 10_000 });
+  assert.equal(r1.done, false);
+  // Now replace ag-max (deletes original max_id row and inserts a new higher AUTOINCREMENT row!)
+  s1.replaceConversationChunks("ag-max", "e2", "2026-12-01T00:00:00.000Z", [
+    { seq: 1, kind: "user", label: "输入", text: "NEW_POST_CEILING_TRIGRAM", timestamp: null },
+  ]);
+  s1.close();
+
+  // Reopen -> must resume from cursor (not restart rebuild!) and terminate cleanly even though original max_id was deleted
+  const s2 = new SearchIndexStore(dbPath, { initialMigrationBudgetMs: 0 });
+  t.after(() => s2.close());
+  assert.equal(s2.hasPendingMigration(), true);
+  const r2 = s2.stepMigration({ maxRows: 10, budgetMs: 10_000 });
+  assert.equal(r2.done, true);
+  assert.equal(s2.hasPendingMigration(), false);
+  assert.equal(s2.findChunkRefsByTrigram("FIRST_KEEP_TRIGRAM", ["user"]).size, 1);
+  assert.equal(s2.findChunkRefsByTrigram("NEW_POST_CEILING_TRIGRAM", ["user"]).size, 1);
+  assert.equal(s2.findChunkRefsByTrigram("MAX_ID_WILL_BE_REPLACED", ["user"]).size, 0);
+});
+
+test("FullSearchService background migration hands off cleanly to single incremental sync, cancels on full reindex, and rolls back on hook failure", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zeonest-full-search-bg-"));
+  const dbPath = join(dir, "index.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  createLegacyV1FixtureDb(
+    dbPath,
+    [{ agentId: "ag-v1", title: "历史归档对话", updatedAt: "2026-11-02T00:00:00.000Z", archived: true }],
+    [
+      { id: 1, agentId: "ag-v1", seq: 1, kind: "assistant", label: "回复", text: "BG_MIGRATION_CHUNK_ONE 首次" },
+      { id: 2, agentId: "ag-v1", seq: 2, kind: "assistant", label: "回复", text: "BG_MIGRATION_CHUNK_TWO 二次" },
+      { id: 3, agentId: "ag-v1", seq: 3, kind: "assistant", label: "回复", text: "BG_MIGRATION_CHUNK_THREE 三次" },
+    ],
+  );
+
+  // 1. Partial-startup rollback in startFullSearchServer must dispose service and prevent background migration writes
+  let hookCount = 0;
+  const removedHooks: string[] = [];
+  const failingServer = {
+    addHook: (name: string) => {
+      hookCount++;
+      if (hookCount === 3) throw new Error("boom on third hook");
+      return () => { removedHooks.push(name); };
+    },
+  } as unknown as PluginServerContext;
+
+  assert.throws(
+    () =>
+      startFullSearchServer(failingServer, {
+        dbPath,
+        initialMigrationBudgetMs: 0,
+        migrationMaxRows: 1,
+        migrationYieldMs: 1,
+      }),
+    /boom on third hook/,
+  );
+  assert.equal(removedHooks.length, 2);
+  // Wait briefly to ensure no background writer mutates DB after failed startup
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const checkAfterFail = new SearchIndexStore(dbPath, { initialMigrationBudgetMs: 0 });
+  assert.equal(checkAfterFail.hasPendingMigration(), true);
+  assert.equal(checkAfterFail.getStats().totalChunks, 0);
+  checkAfterFail.close();
+
+  // 2. First attachPaseo during background migration -> completes migration, then triggers exactly ONE metadata sync without re-fetching unchanged archive
+  let listAgentsCalls = 0;
+  let timelineCalls = 0;
+  const mockPaseo = {
+    workspaces: {
+      list: async () => ({ entries: [], pageInfo: { hasMore: false } }),
+      ref: () => ({ refresh: async () => null }),
+    },
+    agents: {
+      list: async () => {
+        listAgentsCalls++;
+        return {
+          entries: [
+            {
+              agent: {
+                id: "ag-v1",
+                provider: "pi",
+                cwd: "/tmp",
+                workspaceId: "ws-1",
+                model: "gemini",
+                createdAt: "2026-11-01T00:00:00.000Z",
+                updatedAt: "2026-11-02T00:00:00.000Z",
+                lastUserMessageAt: null,
+                status: "closed",
+                title: "历史归档对话",
+                labels: {},
+                archivedAt: "2026-11-01T00:00:00.000Z",
+                background: false,
+                requiresAttention: false,
+                attentionReason: null,
+              },
+              project: null,
+            },
+          ],
+          pageInfo: { hasMore: false },
+        };
+      },
+      ref: () => ({
+        refresh: async () => null,
+        timeline: {
+          refetch: async () => {
+            timelineCalls++;
+            return { agentId: "ag-v1", epoch: "ep-1", entries: [], hasOlder: false, startCursor: null };
+          },
+        },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const service = new FullSearchService({
+    dbPath,
+    initialMigrationBudgetMs: 0,
+    migrationMaxRows: 1,
+    migrationYieldMs: 2,
+  });
+  t.after(() => service.dispose());
+  const observedStatuses: IndexStatus[] = [];
+  let resolveAutoIdle!: () => void;
+  const autoIdleReached = new Promise<void>((resolve) => { resolveAutoIdle = resolve; });
+  service.subscribeStatus((st) => {
+    observedStatuses.push(st);
+    if (st.phase === "idle" && st.lastSyncedAt !== null) {
+      resolveAutoIdle();
+    }
+  });
+
+  assert.equal(service.getStatus().phase, "indexing-content");
+  assert.equal(typeof service.getStatus().migrationProgress, "number");
+  // Attach paseo mid-migration -> MUST automatically hand off to ONE incremental sync without manually calling startSync!
+  service.attachPaseo(mockPaseo);
+  await Promise.race([
+    autoIdleReached,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out waiting for automatic handoff")), 2000)),
+  ]);
+
+  assert.equal(service.store.hasPendingMigration(), false);
+  assert.equal(service.getStatus().phase, "idle");
+  assert.equal(service.getStatus().migrationProgress, undefined);
+  assert.equal(listAgentsCalls, 1, "expected exactly one metadata fetch from automatic migration handoff");
+  assert.equal(timelineCalls, 0, "unchanged archived conversation must not be re-fetched after migration");
+  const fullHit = service.search({
+    query: "BG_MIGRATION_CHUNK_THREE",
+    scopes: [...ALL_SEARCH_SCOPES],
+    archiveScope: "all",
+    sort: "relevance",
+    sortDirection: "desc",
+    limit: 10,
+    offset: 0,
+    maxSnippets: 2,
+    allowSingleCharFullText: true,
+  });
+  assert.equal(fullHit.totalHits, 1);
+
+  // 3. startSync("full") during pending migration cancels migration and never fires a late incremental restart
+  const dir2 = mkdtempSync(join(tmpdir(), "zeonest-full-search-cancel-"));
+  const dbPath2 = join(dir2, "index.sqlite");
+  t.after(() => rmSync(dir2, { recursive: true, force: true }));
+  createLegacyV1FixtureDb(
+    dbPath2,
+    [{ agentId: "ag-v1", title: "旧对话", updatedAt: "2026-11-02T00:00:00.000Z" }],
+    [
+      { id: 1, agentId: "ag-v1", seq: 1, kind: "user", label: "输入", text: "LEGACY_CANCEL_1" },
+      { id: 2, agentId: "ag-v1", seq: 2, kind: "user", label: "输入", text: "LEGACY_CANCEL_2" },
+    ],
+  );
+  let fullListCalls = 0;
+  const mockPaseo2 = {
+    ...mockPaseo,
+    agents: {
+      ...mockPaseo.agents,
+      list: async () => {
+        fullListCalls++;
+        return { entries: [], pageInfo: { hasMore: false } };
+      },
+    },
+  } as unknown as PaseoApi;
+  const service2 = new FullSearchService({
+    dbPath: dbPath2,
+    initialMigrationBudgetMs: 0,
+    migrationMaxRows: 1,
+    migrationYieldMs: 15,
+  });
+  t.after(() => service2.dispose());
+  service2.attachPaseo(mockPaseo2);
+  const fullStatus = await service2.startSync("full");
+  assert.equal(fullStatus.phase, "idle");
+  assert.equal(service2.store.hasPendingMigration(), false);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(fullListCalls, 1, "cancelled migration must not trigger a late incremental sync");
+});

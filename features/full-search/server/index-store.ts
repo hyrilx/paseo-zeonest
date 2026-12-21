@@ -8,6 +8,51 @@ import type { SearchableChunk } from "../shared/query-language";
 
 const INDEX_SCHEMA_VERSION = "2";
 const FTS_NORM_MARKER = "js-lower-cs1";
+const DEFAULT_INITIAL_MIGRATION_BUDGET_MS = 40;
+const DEFAULT_STEP_MIGRATION_BUDGET_MS = 25;
+const DEFAULT_STEP_MIGRATION_MAX_ROWS = 500;
+const MIGRATION_FETCH_CHUNK_SIZE = 64;
+// Only allow synchronous constructor migration/finalization on small DBs (<= ~16 MiB at 4 KiB pages)
+// so large or resumed DBs never execute bulk page reclamation synchronously on startup.
+const SMALL_DB_PAGE_COUNT_THRESHOLD = 4096;
+const MIGRATION_META_KEYS = [
+  "migration_kind",
+  "migration_cursor",
+  "migration_min_id",
+  "migration_max_id",
+] as const;
+
+export type MigrationKind = "v1_to_v2" | "rebuild_trigram_fts";
+
+export interface SearchIndexStoreOptions {
+  /**
+   * Maximum synchronous time budget (ms) spent migrating legacy data inside the constructor.
+   * Small databases finish immediately on open; multi-GB databases commit their first slice
+   * and hand off remaining batches to `stepMigration()`. Pass `0` to defer all row migration.
+   */
+  initialMigrationBudgetMs?: number;
+  /** Maximum raw source rows processed during the constructor's initial slice. */
+  initialMigrationMaxRows?: number;
+}
+
+export interface StepMigrationOptions {
+  budgetMs?: number;
+  maxRows?: number;
+}
+
+export interface MigrationStepResult {
+  done: boolean;
+  processedRows: number;
+  migratedRows: number;
+  progress: number;
+}
+
+interface PendingMigrationState {
+  kind: MigrationKind;
+  cursor: number;
+  minId: number;
+  maxId: number;
+}
 
 export interface ConversationMetadataRow {
   agentId: string;
@@ -176,13 +221,34 @@ export class SearchIndexStore {
   private conversationsCache: StoredConversationRow[] | null = null;
   private conversationsByIdCache: Map<string, StoredConversationRow> | null = null;
   private statsCache: IndexStoreStats | null = null;
+  private pendingMigration: PendingMigrationState | null = null;
 
-  constructor(readonly dbPath: string = resolveIndexDbPath()) {
+  constructor(
+    readonly dbPath: string = resolveIndexDbPath(),
+    options: SearchIndexStoreOptions = {},
+  ) {
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
-    this.initSchema();
+    const initialBudgetMs = Math.max(0, options.initialMigrationBudgetMs ?? DEFAULT_INITIAL_MIGRATION_BUDGET_MS);
+    const initialMaxRows = Math.max(
+      0,
+      Math.floor(options.initialMigrationMaxRows ?? DEFAULT_STEP_MIGRATION_MAX_ROWS),
+    );
+    this.initSchema(initialBudgetMs, initialMaxRows);
+  }
+
+  hasPendingMigration(): boolean {
+    return this.pendingMigration !== null;
+  }
+
+  getMigrationProgress(): number {
+    if (!this.pendingMigration) return 1;
+    const { cursor, minId, maxId } = this.pendingMigration;
+    if (maxId <= minId) return cursor >= maxId ? 0.99 : 0;
+    if (cursor < minId) return 0;
+    return Math.max(0, Math.min(0.99, (cursor - minId) / (maxId - minId)));
   }
 
   private assertOpen(): void {
@@ -265,70 +331,398 @@ export class SearchIndexStore {
     return REQUIRED_V1_CHUNK_COLS.every((col) => chunkCols.has(col));
   }
 
-  private migrateV1ToV2(): void {
+  private hasTable(tableName: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?")
+      .get(tableName) as { ok?: number } | undefined;
+    return row?.ok === 1;
+  }
+
+  private getPageCount(): number {
+    const row = this.db.prepare("PRAGMA page_count").get() as { page_count?: number } | undefined;
+    return Number(row?.page_count ?? 0);
+  }
+
+  /**
+   * Separate single-endpoint PK lookups so SQLite always uses O(log N) B-tree seek
+   * (combined SELECT MIN(id), MAX(id) disables SQLite's MIN/MAX index optimization).
+   */
+  private readTableIdBounds(tableName: "chunks_v1_legacy" | "chunks"): { minId: number; maxId: number } | null {
+    const minRow = this.db
+      .prepare(`SELECT id FROM ${tableName} ORDER BY id ASC LIMIT 1`)
+      .get() as { id?: number } | undefined;
+    if (typeof minRow?.id !== "number") return null;
+    const maxRow = this.db
+      .prepare(`SELECT id FROM ${tableName} ORDER BY id DESC LIMIT 1`)
+      .get() as { id?: number } | undefined;
+    if (typeof maxRow?.id !== "number") return null;
+    return { minId: minRow.id, maxId: maxRow.id };
+  }
+
+  private clearMigrationMetaInTx(): void {
+    this.prepareMutation(
+      `DELETE FROM schema_meta WHERE key IN (${MIGRATION_META_KEYS.map(() => "?").join(", ")})`,
+    ).run(...MIGRATION_META_KEYS);
+  }
+
+  private writeMigrationMetaInTx(state: PendingMigrationState): void {
+    const upsert = this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)");
+    upsert.run("migration_kind", state.kind);
+    upsert.run("migration_cursor", String(state.cursor));
+    upsert.run("migration_min_id", String(state.minId));
+    upsert.run("migration_max_id", String(state.maxId));
+  }
+
+  private readPersistedMigrationState(): PendingMigrationState | null {
+    const rows = this.db
+      .prepare(
+        `SELECT key, value FROM schema_meta WHERE key IN (${MIGRATION_META_KEYS.map(() => "?").join(", ")})`,
+      )
+      .all(...MIGRATION_META_KEYS) as Array<{ key?: string; value?: string }>;
+    if (!rows.length) return null;
+    const map = new Map<string, string>();
+    for (const row of rows) {
+      if (typeof row.key === "string" && typeof row.value === "string") map.set(row.key, row.value);
+    }
+    const kind = map.get("migration_kind");
+    if (kind !== "v1_to_v2" && kind !== "rebuild_trigram_fts") return null;
+    const cursor = Number(map.get("migration_cursor"));
+    const minId = Number(map.get("migration_min_id"));
+    const maxId = Number(map.get("migration_max_id"));
+    if (!Number.isSafeInteger(cursor) || !Number.isSafeInteger(minId) || !Number.isSafeInteger(maxId)) {
+      return null;
+    }
+    if (!this.hasValidV2Schema()) return null;
+    if (kind === "v1_to_v2") {
+      if (!this.hasTable("chunks_v1_legacy")) return null;
+      this.db.exec("CREATE TABLE IF NOT EXISTS migration_superseded_agents (agent_id TEXT PRIMARY KEY);");
+    }
+    return { kind, cursor, minId, maxId };
+  }
+
+  private prepareV1ToV2Migration(): void {
+    const hasLegacyFts = this.hasTable("chunks_fts");
     this.db.exec("BEGIN");
     try {
       this.db.exec(`
         DROP TRIGGER IF EXISTS chunks_ai;
         DROP TRIGGER IF EXISTS chunks_ad;
         DROP TRIGGER IF EXISTS chunks_au;
-        DROP TABLE IF EXISTS chunks_fts;
+        DROP TABLE IF EXISTS chunks_fts_legacy;
         DROP TABLE IF EXISTS chunks_bigram_fts;
         DROP TABLE IF EXISTS chunk_bodies;
+        DROP TABLE IF EXISTS migration_superseded_agents;
         DROP INDEX IF EXISTS idx_chunks_agent_kind;
         DROP INDEX IF EXISTS idx_chunks_kind_agent;
-        ALTER TABLE chunks RENAME TO chunks_v1_legacy;
       `);
+      // Rename old FTS5 table in O(1) metadata time; defer bulk page reclamation to background stepMigration().
+      if (hasLegacyFts) {
+        this.db.exec("ALTER TABLE chunks_fts RENAME TO chunks_fts_legacy;");
+      }
+      this.db.exec("ALTER TABLE chunks RENAME TO chunks_v1_legacy;");
 
       this.createV2ContentTables();
-
-      const insertMeta = this.prepareMutation(
-        "INSERT INTO chunks (id, agent_id, seq, kind, label, timestamp) VALUES (?, ?, ?, ?, ?, ?)",
-      );
-      const insertBody = this.prepareMutation("INSERT INTO chunk_bodies (chunk_id, text) VALUES (?, ?)");
-      const insertFts = this.prepareMutation("INSERT INTO chunks_fts (rowid, label, text) VALUES (?, ?, ?)");
-      const insertBigram = this.prepareMutation("INSERT INTO chunks_bigram_fts (rowid, bigrams) VALUES (?, ?)");
-
-      // Inner join conversations so any legacy orphan chunks never abort FK insertion
-      const legacyIter = this.db
-        .prepare(
-          `SELECT l.id, l.agent_id, l.seq, l.kind, l.label, l.text, l.timestamp
-           FROM chunks_v1_legacy l
-           INNER JOIN conversations c ON c.agent_id = l.agent_id
-           ORDER BY l.id ASC`,
-        )
-        .iterate() as Iterable<Record<string, unknown>>;
-
-      for (const row of legacyIter) {
-        const id = Number(row.id);
-        const agentId = String(row.agent_id);
-        const seq = Number(row.seq);
-        const kind = String(row.kind);
-        const label = String(row.label);
-        const text = String(row.text ?? "");
-        const timestamp = typeof row.timestamp === "string" ? row.timestamp : null;
-
-        insertMeta.run(id, agentId, seq, kind, label, timestamp);
-        insertBody.run(id, text);
-        insertFts.run(id, label.toLowerCase(), text.toLowerCase());
-        const bigrams = buildChunkBigrams(label, text);
-        if (bigrams) insertBigram.run(id, bigrams);
-      }
-
-      this.db.exec("DROP TABLE chunks_v1_legacy;");
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_conversations_activity ON conversations(last_activity_at DESC);");
       this.db.exec("CREATE INDEX IF NOT EXISTS idx_conversations_archived ON conversations(archived);");
+      this.db.exec("CREATE TABLE migration_superseded_agents (agent_id TEXT PRIMARY KEY);");
+
+      const bounds = this.readTableIdBounds("chunks_v1_legacy");
+
       this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)").run(
         INDEX_SCHEMA_VERSION,
       );
       this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('fts_norm', ?)").run(
         FTS_NORM_MARKER,
       );
+
+      if (bounds) {
+        const state: PendingMigrationState = {
+          kind: "v1_to_v2",
+          cursor: 0,
+          minId: bounds.minId,
+          maxId: bounds.maxId,
+        };
+        this.writeMigrationMetaInTx(state);
+        this.db.exec("COMMIT");
+        this.pendingMigration = state;
+      } else {
+        this.db.exec("DROP TABLE chunks_v1_legacy;");
+        this.db.exec("DROP TABLE IF EXISTS chunks_fts_legacy;");
+        this.db.exec("DROP TABLE migration_superseded_agents;");
+        this.clearMigrationMetaInTx();
+        this.db.exec("COMMIT");
+        this.pendingMigration = null;
+      }
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private prepareTrigramRebuild(): void {
+    const hasLegacyFts = this.hasTable("chunks_fts");
+    this.db.exec("BEGIN");
+    try {
+      this.db.exec("DROP TABLE IF EXISTS chunks_fts_legacy;");
+      if (hasLegacyFts) {
+        this.db.exec("ALTER TABLE chunks_fts RENAME TO chunks_fts_legacy;");
+      }
+      this.db.exec(`
+        CREATE VIRTUAL TABLE chunks_fts USING fts5(
+          label,
+          text,
+          content='',
+          contentless_delete=1,
+          tokenize='trigram case_sensitive 1'
+        );
+      `);
+      const bounds = this.readTableIdBounds("chunks");
+
+      if (bounds) {
+        const state: PendingMigrationState = {
+          kind: "rebuild_trigram_fts",
+          cursor: 0,
+          minId: bounds.minId,
+          maxId: bounds.maxId,
+        };
+        this.writeMigrationMetaInTx(state);
+        this.db.exec("COMMIT");
+        this.pendingMigration = state;
+      } else {
+        this.db.exec("DROP TABLE IF EXISTS chunks_fts_legacy;");
+        this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('fts_norm', ?)").run(
+          FTS_NORM_MARKER,
+        );
+        this.clearMigrationMetaInTx();
+        this.db.exec("COMMIT");
+        this.pendingMigration = null;
+      }
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  stepMigration(options: StepMigrationOptions = {}): MigrationStepResult {
+    this.assertOpen();
+    if (!this.pendingMigration) {
+      return { done: true, processedRows: 0, migratedRows: 0, progress: 1 };
+    }
+
+    const budgetMs = Math.max(0, options.budgetMs ?? DEFAULT_STEP_MIGRATION_BUDGET_MS);
+    const maxRows = Math.max(1, Math.floor(options.maxRows ?? DEFAULT_STEP_MIGRATION_MAX_ROWS));
+    const startedAt = performance.now();
+
+    // Reclaim deferred legacy FTS5 pages early in the background so freed pages can be reused by new indexes.
+    if (this.hasTable("chunks_fts_legacy")) {
+      this.db.exec("BEGIN");
+      try {
+        this.db.exec("DROP TABLE IF EXISTS chunks_fts_legacy;");
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+      if (performance.now() - startedAt >= budgetMs && budgetMs > 0) {
+        return {
+          done: false,
+          processedRows: 0,
+          migratedRows: 0,
+          progress: this.getMigrationProgress(),
+        };
+      }
+    }
+
+    const state = this.pendingMigration;
+    const startCursor = state.cursor;
+    let cursor = state.cursor;
+    let processedRows = 0;
+    let migratedRows = 0;
+    let exhausted = false;
+
+    this.db.exec("BEGIN");
+    try {
+      if (state.kind === "v1_to_v2") {
+        const selectBatch = this.db.prepare(
+          `SELECT id, agent_id, seq, kind, label, text, timestamp
+           FROM chunks_v1_legacy
+           WHERE id > ?
+           ORDER BY id ASC
+           LIMIT ?`,
+        );
+        const checkAgentValid = this.db.prepare(
+          `SELECT 1 AS ok
+           FROM conversations c
+           WHERE c.agent_id = ?
+             AND NOT EXISTS (SELECT 1 FROM migration_superseded_agents s WHERE s.agent_id = c.agent_id)`,
+        );
+        const insertMeta = this.prepareMutation(
+          "INSERT INTO chunks (agent_id, seq, kind, label, timestamp) VALUES (?, ?, ?, ?, ?)",
+        );
+        const insertBody = this.prepareMutation("INSERT INTO chunk_bodies (chunk_id, text) VALUES (?, ?)");
+        const insertFts = this.prepareMutation("INSERT INTO chunks_fts (rowid, label, text) VALUES (?, ?, ?)");
+        const insertBigram = this.prepareMutation("INSERT INTO chunks_bigram_fts (rowid, bigrams) VALUES (?, ?)");
+        const agentValidityCache = new Map<string, boolean>();
+
+        while (processedRows < maxRows) {
+          const remaining = maxRows - processedRows;
+          const batchCap = Math.min(MIGRATION_FETCH_CHUNK_SIZE, remaining);
+          // Peek +1 raw row on the primary key B-tree so source exhaustion is detected without an extra round-trip.
+          const fetched = selectBatch.all(cursor, batchCap + 1) as Array<Record<string, unknown>>;
+          if (fetched.length === 0) {
+            exhausted = true;
+            break;
+          }
+          const hasMoreAfterFetched = fetched.length > batchCap;
+          const rows = hasMoreAfterFetched ? fetched.slice(0, batchCap) : fetched;
+          let stoppedEarly = false;
+
+          for (let i = 0; i < rows.length; i++) {
+            const row = rows[i]!;
+            const rowId = Number(row.id);
+            cursor = rowId;
+            processedRows++;
+
+            const agentId = String(row.agent_id);
+            let isValid = agentValidityCache.get(agentId);
+            if (isValid === undefined) {
+              const found = checkAgentValid.get(agentId) as { ok?: number } | undefined;
+              isValid = found?.ok === 1;
+              agentValidityCache.set(agentId, isValid);
+            }
+
+            if (isValid) {
+              const seq = Number(row.seq);
+              const kind = String(row.kind);
+              const label = String(row.label);
+              const text = String(row.text ?? "");
+              const timestamp = typeof row.timestamp === "string" ? row.timestamp : null;
+
+              const res = insertMeta.run(agentId, seq, kind, label, timestamp);
+              const newId = Number(res.lastInsertRowid);
+              insertBody.run(newId, text);
+              insertFts.run(newId, label.toLowerCase(), text.toLowerCase());
+              const bigrams = buildChunkBigrams(label, text);
+              if (bigrams) insertBigram.run(newId, bigrams);
+              migratedRows++;
+            }
+
+            const isLastInBatch = i === rows.length - 1;
+            if (processedRows >= maxRows || performance.now() - startedAt >= budgetMs) {
+              if (!isLastInBatch) stoppedEarly = true;
+              break;
+            }
+          }
+
+          if (!stoppedEarly && !hasMoreAfterFetched) {
+            exhausted = true;
+            break;
+          }
+          if (stoppedEarly || performance.now() - startedAt >= budgetMs) {
+            break;
+          }
+        }
+
+        // Incrementally prune migrated/skipped legacy rows in the same atomic transaction
+        // so pages are reused continuously and final DROP TABLE chunks_v1_legacy is O(1).
+        if (cursor > startCursor) {
+          this.prepareMutation("DELETE FROM chunks_v1_legacy WHERE id > ? AND id <= ?").run(startCursor, cursor);
+        }
+
+        if (exhausted) {
+          this.db.exec("DROP TABLE IF EXISTS chunks_v1_legacy;");
+          this.db.exec("DROP TABLE IF EXISTS migration_superseded_agents;");
+          this.clearMigrationMetaInTx();
+        } else {
+          this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('migration_cursor', ?)").run(
+            String(cursor),
+          );
+        }
+      } else {
+        const selectBatch = this.db.prepare(
+          `SELECT c.id, c.label, b.text
+           FROM chunks c
+           JOIN chunk_bodies b ON b.chunk_id = c.id
+           WHERE c.id > ? AND c.id <= ?
+           ORDER BY c.id ASC
+           LIMIT ?`,
+        );
+        const insertFts = this.prepareMutation("INSERT INTO chunks_fts (rowid, label, text) VALUES (?, ?, ?)");
+
+        while (processedRows < maxRows) {
+          const remaining = maxRows - processedRows;
+          const batchCap = Math.min(MIGRATION_FETCH_CHUNK_SIZE, remaining);
+          const fetched = selectBatch.all(cursor, state.maxId, batchCap + 1) as Array<Record<string, unknown>>;
+          if (fetched.length === 0) {
+            exhausted = true;
+            break;
+          }
+          const hasMoreAfterFetched = fetched.length > batchCap;
+          const rows = hasMoreAfterFetched ? fetched.slice(0, batchCap) : fetched;
+          let stoppedEarly = false;
+
+          for (let i = 0; i < rows.length; i++) {
+            const row = rows[i]!;
+            const rowId = Number(row.id);
+            cursor = rowId;
+            processedRows++;
+            insertFts.run(rowId, String(row.label ?? "").toLowerCase(), String(row.text ?? "").toLowerCase());
+            migratedRows++;
+
+            const isLastInBatch = i === rows.length - 1;
+            if (processedRows >= maxRows || performance.now() - startedAt >= budgetMs) {
+              if (!isLastInBatch) stoppedEarly = true;
+              break;
+            }
+          }
+
+          if (!stoppedEarly && !hasMoreAfterFetched) {
+            exhausted = true;
+            break;
+          }
+          if (stoppedEarly || performance.now() - startedAt >= budgetMs) {
+            break;
+          }
+        }
+
+        if (exhausted) {
+          this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('fts_norm', ?)").run(
+            FTS_NORM_MARKER,
+          );
+          this.clearMigrationMetaInTx();
+        } else {
+          this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('migration_cursor', ?)").run(
+            String(cursor),
+          );
+        }
+      }
+
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+
+    if (exhausted) {
+      this.pendingMigration = null;
+      this.invalidateCaches();
+      return { done: true, processedRows, migratedRows, progress: 1 };
+    }
+
+    state.cursor = cursor;
+    // Update cached chunk count in O(1) without forcing repeated full-table recounts during background progress ticks.
+    if (migratedRows > 0 && state.kind === "v1_to_v2" && this.statsCache) {
+      this.statsCache = {
+        ...this.statsCache,
+        totalChunks: this.statsCache.totalChunks + migratedRows,
+      };
+    }
+    return {
+      done: false,
+      processedRows,
+      migratedRows,
+      progress: this.getMigrationProgress(),
+    };
   }
 
   private createFreshV2Schema(): void {
@@ -339,10 +733,12 @@ export class SearchIndexStore {
         DROP TRIGGER IF EXISTS chunks_ad;
         DROP TRIGGER IF EXISTS chunks_au;
         DROP TABLE IF EXISTS chunks_fts;
+        DROP TABLE IF EXISTS chunks_fts_legacy;
         DROP TABLE IF EXISTS chunks_bigram_fts;
         DROP TABLE IF EXISTS chunk_bodies;
         DROP TABLE IF EXISTS chunks;
         DROP TABLE IF EXISTS chunks_v1_legacy;
+        DROP TABLE IF EXISTS migration_superseded_agents;
         DROP TABLE IF EXISTS conversations;
 
         CREATE TABLE conversations (
@@ -384,14 +780,16 @@ export class SearchIndexStore {
       this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('fts_norm', ?)").run(
         FTS_NORM_MARKER,
       );
+      this.clearMigrationMetaInTx();
       this.db.exec("COMMIT");
+      this.pendingMigration = null;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
   }
 
-  private initSchema(): void {
+  private initSchema(initialBudgetMs: number, initialMaxRows: number): void {
     if (this.dbPath !== ":memory:") {
       this.db.exec("PRAGMA journal_mode = WAL;");
       this.db.exec("PRAGMA synchronous = NORMAL;");
@@ -408,59 +806,53 @@ export class SearchIndexStore {
       );
     `);
 
+    // 1. Prioritize persisted pending migration state before ordinary version / fts_norm checks.
+    // Never run synchronous migration or legacy-table reclamation in the constructor when resuming
+    // an interrupted migration (even near the tail of a large DB); let the background pump finish it.
+    const resumed = this.readPersistedMigrationState();
+    if (resumed) {
+      this.pendingMigration = resumed;
+      return;
+    }
+
+    const canRunInitialSyncSlice =
+      initialBudgetMs > 0 && initialMaxRows > 0 && this.getPageCount() <= SMALL_DB_PAGE_COUNT_THRESHOLD;
+
     const currentVersion = this.db
       .prepare("SELECT value FROM schema_meta WHERE key = 'version'")
       .get() as { value?: string } | undefined;
 
+    // 2. Valid v2 schema: either ready or requires resumable trigram FTS rebuild.
     if (currentVersion?.value === INDEX_SCHEMA_VERSION && this.hasValidV2Schema()) {
       const ftsNorm = this.db
         .prepare("SELECT value FROM schema_meta WHERE key = 'fts_norm'")
         .get() as { value?: string } | undefined;
       if (ftsNorm?.value !== FTS_NORM_MARKER) {
-        this.rebuildTrigramFtsInPlace();
+        this.prepareTrigramRebuild();
+        if (this.pendingMigration && canRunInitialSyncSlice) {
+          this.stepMigration({ budgetMs: initialBudgetMs, maxRows: initialMaxRows });
+        }
       }
       return;
     }
 
+    // 3. Migratable legacy v1 schema: O(1) atomic prepare + optional small-DB initial slice.
     if (currentVersion?.value === "1" && this.hasMigratableLegacyV1Schema()) {
-      this.migrateV1ToV2();
+      this.prepareV1ToV2Migration();
+      if (this.pendingMigration && canRunInitialSyncSlice) {
+        this.stepMigration({ budgetMs: initialBudgetMs, maxRows: initialMaxRows });
+      }
       return;
     }
 
+    // 4. Fresh or incompatible schema.
     this.createFreshV2Schema();
   }
 
-  private rebuildTrigramFtsInPlace(): void {
-    this.db.exec("BEGIN");
-    try {
-      this.db.exec(`
-        DROP TABLE IF EXISTS chunks_fts;
-        CREATE VIRTUAL TABLE chunks_fts USING fts5(
-          label,
-          text,
-          content='',
-          contentless_delete=1,
-          tokenize='trigram case_sensitive 1'
-        );
-      `);
-      const insertFts = this.prepareMutation("INSERT INTO chunks_fts (rowid, label, text) VALUES (?, ?, ?)");
-      const iter = this.db
-        .prepare("SELECT c.id, c.label, b.text FROM chunks c JOIN chunk_bodies b ON b.chunk_id = c.id ORDER BY c.id ASC")
-        .iterate() as Iterable<Record<string, unknown>>;
-      for (const row of iter) {
-        insertFts.run(Number(row.id), String(row.label ?? "").toLowerCase(), String(row.text ?? "").toLowerCase());
-      }
-      this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('fts_norm', ?)").run(
-        FTS_NORM_MARKER,
-      );
-      this.db.exec("COMMIT");
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
   private deleteChunksForAgentInTx(agentId: string): void {
+    if (this.pendingMigration?.kind === "v1_to_v2") {
+      this.prepareMutation("INSERT OR IGNORE INTO migration_superseded_agents (agent_id) VALUES (?)").run(agentId);
+    }
     this.prepareMutation("DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE agent_id = ?)").run(
       agentId,
     );
@@ -648,10 +1040,18 @@ export class SearchIndexStore {
       this.db.exec("DELETE FROM chunks_bigram_fts;");
       this.db.exec("DELETE FROM chunk_bodies;");
       this.db.exec("DELETE FROM chunks;");
+      this.db.exec("DROP TABLE IF EXISTS chunks_v1_legacy;");
+      this.db.exec("DROP TABLE IF EXISTS chunks_fts_legacy;");
+      this.db.exec("DROP TABLE IF EXISTS migration_superseded_agents;");
+      this.clearMigrationMetaInTx();
+      this.prepareMutation("INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('fts_norm', ?)").run(
+        FTS_NORM_MARKER,
+      );
       this.db.exec(
         "UPDATE conversations SET timeline_epoch = NULL, timeline_indexed_updated_at = NULL, content_indexed = 0;",
       );
       this.db.exec("COMMIT");
+      this.pendingMigration = null;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
