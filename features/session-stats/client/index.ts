@@ -1,6 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { SessionStatsChatFooter } from "./footer";
 import { openSessionStatsPanel, SESSION_STATS_PANEL_ID, SessionStatsPanel } from "./panel";
+import { clearAllPanelIntents } from "./panel-intent";
 import { SessionStatsPill } from "./pill";
 
 export default function contribute(client: PluginClientContext) {
@@ -42,9 +43,35 @@ export default function contribute(client: PluginClientContext) {
       title: "会话洞察：打开详情面板",
       icon: "Gauge",
       context: "agent",
-      keywords: ["stats", "insight", "tps", "ttft", "统计", "洞察", "速度"],
+      keywords: ["stats", "insight", "tps", "ttft", "统计", "洞察", "速度", "总览"],
       onSelect({ agent, workspaceLayout }) {
-        openSessionStatsPanel(workspaceLayout, agent.id);
+        openSessionStatsPanel(workspaceLayout, agent.id, { tab: "overview" });
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addCommandCenterItem({
+      id: "session-stats-open-timeline",
+      title: "会话洞察：打开执行时间轴",
+      icon: "GanttChart",
+      context: "agent",
+      keywords: ["timeline", "trajectory", "时间轴", "轨迹", "泳道", "工具"],
+      onSelect({ agent, workspaceLayout }) {
+        openSessionStatsPanel(workspaceLayout, agent.id, { tab: "timeline" });
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addCommandCenterItem({
+      id: "session-stats-open-context",
+      title: "会话洞察：打开上下文分析",
+      icon: "Layers",
+      context: "agent",
+      keywords: ["context", "token", "compaction", "上下文", "窗口", "压缩", "组成"],
+      onSelect({ agent, workspaceLayout }) {
+        openSessionStatsPanel(workspaceLayout, agent.id, { tab: "context" });
       },
     }),
   );
@@ -53,6 +80,7 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     if (cleaned) return;
     cleaned = true;
+    clearAllPanelIntents();
     for (let i = cleanups.length - 1; i >= 0; i -= 1) {
       try {
         cleanups[i]?.();

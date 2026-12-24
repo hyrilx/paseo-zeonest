@@ -1,5 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  getAgentActionDetailRpc,
+  inspectAgentSessionRpc,
   refreshAgentStatsRpc,
   resetAgentStatsRpc,
   watchAgentStatsSubscription,
@@ -27,12 +29,30 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(refreshAgentStatsRpc, async (input, context) => {
     const service = ensureService();
-    return service.refreshAgent(input.agentId, context?.paseo);
+    const res = await service.refreshAgent(input.agentId, context?.paseo);
+    if (closed || service.isDisposed()) throw new Error("会话洞察 未启用或已停止。");
+    return res;
   });
 
   server.handle(resetAgentStatsRpc, async (input, context) => {
     const service = ensureService();
-    return service.resetAgent(input.agentId, context?.paseo);
+    const res = await service.resetAgent(input.agentId, context?.paseo);
+    if (closed || service.isDisposed()) throw new Error("会话洞察 未启用或已停止。");
+    return res;
+  });
+
+  server.handle(inspectAgentSessionRpc, async (input, context) => {
+    const service = ensureService();
+    const res = await service.inspectSession(input.agentId, input.revision, context?.paseo);
+    if (closed || service.isDisposed()) throw new Error("会话洞察 未启用或已停止。");
+    return res;
+  });
+
+  server.handle(getAgentActionDetailRpc, async (input, context) => {
+    const service = ensureService();
+    const res = await service.getActionDetail(input, context?.paseo);
+    if (closed || service.isDisposed()) throw new Error("会话洞察 未启用或已停止。");
+    return res;
   });
 
   server.handle(watchAgentStatsSubscription, (input, context) => {

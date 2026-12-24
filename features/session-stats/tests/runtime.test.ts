@@ -11,10 +11,14 @@ import { startSessionStatsServer } from "../server/index";
 import contributeRpc from "../server/rpc";
 import { SessionStatsService } from "../server/service";
 import {
+  getAgentActionDetailRpc,
+  inspectAgentSessionRpc,
   refreshAgentStatsRpc,
   resetAgentStatsRpc,
   watchAgentStatsSubscription,
+  type ActionDetailPayload,
   type AgentStatsSnapshot,
+  type SessionInspectionResponse,
 } from "../shared/contracts";
 
 function deferred<T>() {
@@ -231,11 +235,19 @@ test("server/rpc rejects business calls when disabled/stopped, never registers a
 
   const refreshHandler = server.rpcHandlers.get(refreshAgentStatsRpc.name)!;
   const resetHandler = server.rpcHandlers.get(resetAgentStatsRpc.name)!;
+  const inspectHandler = server.rpcHandlers.get(inspectAgentSessionRpc.name)!;
+  const detailHandler = server.rpcHandlers.get(getAgentActionDetailRpc.name)!;
   const watchHandler = server.rpcHandlers.get(watchAgentStatsSubscription.name)!;
 
   // Before index starts -> all must reject
   await assert.rejects(async () => refreshHandler({ agentId: "a1" }, { paseo: fake.paseo }), /未启用/);
   await assert.rejects(async () => resetHandler({ agentId: "a1" }, { paseo: fake.paseo }), /未启用/);
+  await assert.rejects(async () => inspectHandler({ agentId: "a1" }, { paseo: fake.paseo }), /未启用/);
+  await assert.rejects(
+    async () =>
+      detailHandler({ agentId: "a1", snapshotToken: "e1:1:abc", actionId: "e1:1", seqStart: 1, seqEnd: 1 }, { paseo: fake.paseo }),
+    /未启用/,
+  );
   await assert.rejects(
     async () =>
       watchHandler({ agentId: "a1" }, { paseo: fake.paseo, push: async () => {}, signal: new AbortController().signal }),
@@ -505,11 +517,11 @@ test("reset atomically increments generation and blocks stale in-flight refresh 
   assert.equal(resetResult.timeSplit.modelMs, null);
   assert.equal(resetResult.recentTurns.length, 0);
 
-  // Stale refresh resolves late with old entry -> MUST BE IGNORED!
+  // Stale refresh superseded by reset resolves late -> MUST REJECT rather than returning post-reset snapshot under stale request!
   stalePage.resolve(
     makePage("a1", [makeEntry({ type: "user_message", messageId: "u-stale", text: "stale" }, 1, { turnId: "old-t" })], { epoch: "e1" }),
   );
-  await refreshPromise;
+  await assert.rejects(async () => refreshPromise, /重置|停止/);
   await flush();
 
   // Late turn.after from old turn -> MUST NOT resurrect observed timings!
@@ -1092,4 +1104,478 @@ test("round-3 final hardening: late text cannot bind closed T1 onto un-IDd T2, r
   fake.emit("store-err-agent", { agentId: "store-err-agent", epoch: "e1", seq: 6, timestamp: "2026-12-20T00:00:04Z", event: { type: "turn_completed", provider: "pi", turnId: "ok-after-busy" } });
   await flush();
   assert.equal(service.getSnapshot("store-err-agent").status, "ready");
+});
+
+test("inspect and action-detail RPCs enforce revision delta, cross-page rewind consistency, stale snapshot rejection, reset/stop async generation guards, and zero SQLite prose/path/command leakage", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zeonest-stats-inspect-"));
+  const dbPath = join(dir, "stats.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const fake = createFakePaseo();
+  const server = createFakeServerContext();
+  const stopRpc = contributeRpc(server.context);
+  t.after(stopRpc);
+
+  const secretUser = "SENSITIVE_PROMPT_ALPHA_98765";
+  const secretPath = "/Users/secret/private_project/credentials.ts";
+  const secretCmd = "cat /Users/secret/private_project/credentials.ts && echo LEAK_CMD_777";
+  const secretOut = "SECRET_TOKEN_VALUE_XYZ_55555";
+
+  fake.setRead(async (agentId) =>
+    makePage(
+      agentId,
+      [
+        makeEntry({ type: "user_message", messageId: "u1", text: secretUser }, 1, { turnId: "t1" }),
+        makeEntry(
+          {
+            type: "tool_call",
+            callId: "c1",
+            name: "read",
+            status: "completed",
+            error: null,
+            detail: { type: "read", filePath: secretPath, content: secretOut },
+          },
+          2,
+          { turnId: "t1" },
+        ),
+        makeEntry(
+          {
+            type: "tool_call",
+            callId: "c2",
+            name: "bash",
+            status: "completed",
+            error: null,
+            detail: { type: "shell", command: secretCmd, exitCode: 0, output: secretOut },
+          },
+          3,
+          {
+            turnId: "t1",
+            turnMetrics: [
+              { label: "Model", value: "./src/secret_turn_model.ts" },
+              { label: "Model", value: "C:/Users/id_rsa" },
+              { label: "Model", value: "src/config.go" },
+              { label: "Model", value: "config/.env.local" },
+              { label: "Model", value: "google/anthropic.key" },
+              { label: "Model", value: "anthropic.secret.pem" },
+              { label: "Speed", value: "cat /tmp/private_turn.txt" },
+            ],
+          },
+        ),
+      ],
+      {
+        epoch: "e1",
+        agent: makeAgentSnapshot(agentId, {
+          lastUsage: { contextWindowUsedTokens: 20_000, contextWindowMaxTokens: 200_000, inputTokens: 1000, outputTokens: 200 },
+          sessionMetrics: [
+            { label: "Cache (last reply)", value: "88%", tone: "ok" },
+            { label: "Model", value: secretPath },
+            { label: "Model", value: "./src/secret.ts" },
+            { label: "Model", value: "C:/Users/id_rsa" },
+            { label: "Model", value: "src/config.go" },
+            { label: "Model", value: "config/.env.local" },
+            { label: "Model", value: "google/anthropic.key" },
+            { label: "Model", value: "anthropic.secret.pem" },
+            { label: "Speed", value: "cat /tmp/private.txt" },
+            { label: "Input", value: "confidential prompt" },
+            { label: "Command", value: secretCmd },
+          ],
+        }),
+      },
+    ),
+  );
+
+  const stopIndex = startSessionStatsServer(server.context, {
+    dbPath,
+    paseo: fake.paseo,
+    pushThrottleMs: 0,
+    liveTickMs: 60_000,
+  });
+
+  const inspectHandler = server.rpcHandlers.get(inspectAgentSessionRpc.name)!;
+  const detailHandler = server.rpcHandlers.get(getAgentActionDetailRpc.name)!;
+  const refreshHandler = server.rpcHandlers.get(refreshAgentStatsRpc.name)!;
+  const resetHandler = server.rpcHandlers.get(resetAgentStatsRpc.name)!;
+
+  await refreshHandler({ agentId: "a-sec" }, { paseo: fake.paseo });
+  const res1 = (await inspectHandler({ agentId: "a-sec" }, { paseo: fake.paseo })) as SessionInspectionResponse;
+  assert.equal(res1.mode, "full");
+  if (res1.mode !== "full") throw new Error("expected full");
+  assert.equal(res1.timeline.actions.length, 3);
+
+  // Matching revision returns lightweight `unchanged`
+  const resUnchanged = (await inspectHandler(
+    { agentId: "a-sec", revision: res1.revision },
+    { paseo: fake.paseo },
+  )) as SessionInspectionResponse;
+  assert.equal(resUnchanged.mode, "unchanged");
+
+  // Fetch 6-dimension action detail for `read`
+  const readAction = res1.timeline.actions.find((a) => a.callId === "c1")!;
+  const detail = (await detailHandler(
+    {
+      agentId: "a-sec",
+      snapshotToken: res1.snapshotToken,
+      actionId: readAction.actionId,
+      seqStart: readAction.seqStart,
+      seqEnd: readAction.seqEnd,
+      callId: readAction.callId,
+    },
+    { paseo: fake.paseo },
+  )) as ActionDetailPayload;
+  assert.equal(detail.overview.axis, "read");
+  assert.ok(detail.result.body.text.includes(secretOut));
+
+  // Verify SQLite + WAL on disk contain ZERO prose, paths, tool args, or rogue sessionMetrics commands!
+  let dbBytes = readFileSync(dbPath, "utf8");
+  try {
+    dbBytes += readFileSync(`${dbPath}-wal`, "utf8");
+  } catch {
+    // optional wal
+  }
+  for (const forbidden of [
+    secretUser,
+    secretPath,
+    secretCmd,
+    secretOut,
+    "credentials.ts",
+    "LEAK_CMD_777",
+    "private.txt",
+    "private_turn.txt",
+    "confidential prompt",
+    "./src/secret.ts",
+    "secret_turn_model.ts",
+    "id_rsa",
+    "config.go",
+    ".env.local",
+    "anthropic.key",
+    "secret.pem",
+  ]) {
+    assert.equal(dbBytes.includes(forbidden), false, `SQLite must NOT contain ${forbidden}`);
+  }
+
+  // Mismatched `actionId` MUST NOT silently fall back to `callId` of a different action!
+  await assert.rejects(
+    async () =>
+      detailHandler(
+        {
+          agentId: "a-sec",
+          snapshotToken: res1.snapshotToken,
+          actionId: "e1:99999",
+          seqStart: readAction.seqStart,
+          seqEnd: readAction.seqEnd,
+          callId: "c1",
+        },
+        { paseo: fake.paseo },
+      ),
+    /未找到|不一致|撤回/,
+  );
+
+  // Mid-pagination same-epoch rewind during inspect MUST NOT resurrect retired [20, 30) entries!
+  // First establish a live watcher on `a-rewind` so live rewind events are observed
+  fake.setRead(async (agentId) =>
+    makePage(agentId, [makeEntry({ type: "user_message", messageId: "u1", text: "kept" }, 10, { turnId: "t1" })], {
+      epoch: "e1",
+      hasOlder: false,
+    }),
+  );
+  await refreshHandler({ agentId: "a-rewind" }, { paseo: fake.paseo });
+  await flush();
+
+  let rewound = false;
+
+  const inspectPage2Gate = deferred<FakePage>();
+  fake.setRead(async (agentId, opts) => {
+    const o = (opts ?? {}) as { direction?: string };
+    if (agentId !== "a-rewind") return makePage(agentId);
+    if (!o.direction || o.direction === "tail") {
+      if (!rewound) {
+        return makePage(
+          agentId,
+          [makeEntry({ type: "assistant_message", text: "retired reply" }, 25, { turnId: "t2" })],
+          { epoch: "e1", hasOlder: true, startCursor: { epoch: "e1", seq: 25 } },
+        );
+      }
+      return makePage(
+        agentId,
+        [makeEntry({ type: "user_message", messageId: "u1", text: "kept" }, 10, { turnId: "t1" })],
+        { epoch: "e1", hasOlder: false, retirements: [{ retireFromSeq: 20, seq: 30 }] },
+      );
+    }
+    return inspectPage2Gate.promise;
+  });
+
+  const inFlightInspect = Promise.resolve(inspectHandler({ agentId: "a-rewind" }, { paseo: fake.paseo }));
+  await flush();
+  // Same-epoch rewind arrives while page 2 is still in flight!
+  rewound = true;
+  fake.emit("a-rewind", { agentId: "a-rewind", event: { type: "rewind", epoch: "e1", retireFromSeq: 20, seq: 30 } });
+  inspectPage2Gate.resolve(
+    makePage(
+      "a-rewind",
+      [makeEntry({ type: "user_message", messageId: "u1", text: "kept" }, 10, { turnId: "t1" })],
+      { epoch: "e1", hasOlder: false, retirements: [{ retireFromSeq: 20, seq: 30 }] },
+    ),
+  );
+  const rewindInspectRes = (await inFlightInspect) as SessionInspectionResponse;
+  assert.equal(rewindInspectRes.mode, "full");
+  if (rewindInspectRes.mode === "full") {
+    assert.equal(
+      rewindInspectRes.timeline.actions.some((a) => a.seqStart === 25),
+      false,
+      "retired seq 25 MUST NOT survive cross-page rewind",
+    );
+  }
+
+  // Stale snapshotToken on `action-detail` after rewind MUST reject!
+  await assert.rejects(
+    async () =>
+      detailHandler(
+        {
+          agentId: "a-rewind",
+          snapshotToken: "e1:25:stale-token",
+          actionId: "e1:25",
+          seqStart: 25,
+          seqEnd: 25,
+        },
+        { paseo: fake.paseo },
+      ),
+    /过期|刷新|撤回/,
+  );
+
+  // In-flight unary inspect completing AFTER reset or stop MUST reject and not populate cache!
+  const resetGate = deferred<FakePage>();
+  let blockResetAgent = true;
+  fake.setRead(async (agentId) => {
+    if (agentId === "a-reset-race" && blockResetAgent) return resetGate.promise;
+    return makePage(agentId, [makeEntry({ type: "user_message", messageId: "u1", text: "hi" }, 1)], { epoch: "e1" });
+  });
+  const pendingInspectBeforeReset = Promise.resolve(inspectHandler({ agentId: "a-reset-race" }, { paseo: fake.paseo }));
+  await flush();
+  blockResetAgent = false;
+  await resetHandler({ agentId: "a-reset-race" }, { paseo: fake.paseo });
+  resetGate.resolve(makePage("a-reset-race", [makeEntry({ type: "user_message", messageId: "old", text: "stale" }, 1)], { epoch: "e1" }));
+  await assert.rejects(async () => pendingInspectBeforeReset, /重置|刷新|停止/);
+
+  // Same for stop() while inspect is in-flight
+  const stopGate = deferred<FakePage>();
+  fake.setRead(async () => stopGate.promise);
+  const pendingInspectBeforeStop = Promise.resolve(inspectHandler({ agentId: "a-stop-race" }, { paseo: fake.paseo }));
+  await flush();
+  const stopPromise = stopIndex();
+  stopGate.resolve(makePage("a-stop-race", [], { epoch: "e1" }));
+  await stopPromise;
+  await assert.rejects(async () => pendingInspectBeforeStop, /未启用|已停止/);
+});
+
+test("snapshotToken never reuses across reset + idle watcher eviction + reopen, and single oversized page enforces 12 MiB budget", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zeonest-stats-inc-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const fake = createFakePaseo();
+  fake.setRead(async (agentId) => {
+    if (agentId === "a-oversized") {
+      // Single page (`hasOlder: false`) with two 7 MiB plugin payloads (> 12 MiB combined)
+      const sevenMb = "P".repeat(3.6 * 1024 * 1024); // ~7.2 MB UTF-16 bytes
+      return makePage(
+        agentId,
+        [
+          makeEntry({ type: "plugin", id: "pl-1", version: 1, pluginId: "p", kind: "blob", data: sevenMb }, 1, { turnId: "t1" }),
+          makeEntry({ type: "plugin", id: "pl-2", version: 1, pluginId: "p", kind: "blob", data: sevenMb }, 2, { turnId: "t1" }),
+        ],
+        { epoch: "e1", hasOlder: false },
+      );
+    }
+    return makePage(
+      agentId,
+      [makeEntry({ type: "user_message", messageId: "u1", text: "hello" }, 1, { turnId: "t1" })],
+      { epoch: "e1", hasOlder: false },
+    );
+  });
+
+  const service = new SessionStatsService({
+    dbPath: join(dir, "stats.sqlite"),
+    paseo: fake.paseo,
+    graceMs: 10,
+    pushThrottleMs: 0,
+    liveTickMs: 60_000,
+  });
+  t.after(() => service.stop());
+
+  // 1. Inspect at projectionVersion 0 -> record initial snapshotToken
+  const firstInspect = await service.inspectSession("a-inc");
+  assert.equal(firstInspect.mode, "full");
+  if (firstInspect.mode !== "full") throw new Error("expected full");
+  const originalToken = firstInspect.snapshotToken;
+
+  // 2. Reset, wait for idle watcher eviction (`graceMs: 10`), then reopen the exact same epoch!
+  await service.resetAgent("a-inc");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const reopenedInspect = await service.inspectSession("a-inc");
+  assert.equal(reopenedInspect.mode, "full");
+  if (reopenedInspect.mode !== "full") throw new Error("expected full");
+  assert.notEqual(reopenedInspect.snapshotToken, originalToken, "monotonic watcher incarnation must prevent token reuse");
+  await assert.rejects(
+    async () =>
+      service.getActionDetail({
+        agentId: "a-inc",
+        snapshotToken: originalToken,
+        actionId: "e1:1",
+        seqStart: 1,
+        seqEnd: 1,
+      }),
+    /过期|重置|刷新/,
+  );
+
+  // 3. Single oversized final page (`hasOlder: false`) enforces 12 MiB cap and marks `truncated: true`
+  const oversizedRes = await service.inspectSession("a-oversized");
+  assert.equal(oversizedRes.mode, "full");
+  if (oversizedRes.mode !== "full") throw new Error("expected full");
+  assert.equal(oversizedRes.truncated, true);
+  assert.equal(oversizedRes.loadedEntries, 1, "must retain only entries fitting within 12 MiB budget");
+
+  // 4. Contained subrange (`seqEnd` smaller than node's actual `seqEnd`) MUST be rejected by `getActionDetail`!
+  fake.setRead(async (agentId) => {
+    if (agentId === "a-span") {
+      return makePage(
+        agentId,
+        [
+          makeEntry(
+            { type: "tool_call", callId: "c-span", name: "bash", status: "running", error: null, detail: { type: "shell", command: "echo 1" } },
+            10,
+            { turnId: "t1" },
+          ),
+          makeEntry(
+            {
+              type: "tool_call",
+              callId: "c-span",
+              name: "bash",
+              status: "completed",
+              error: null,
+              detail: { type: "shell", command: "echo 1", exitCode: 0, output: "1" },
+              metadata: { hugeUnusedBlob: "M".repeat(7 * 1024 * 1024) },
+            } as unknown as Parameters<typeof makeEntry>[0],
+            15,
+            { turnId: "t1" },
+          ),
+        ],
+        { epoch: "e1", hasOlder: false },
+      );
+    }
+    return makePage(agentId, [], { epoch: "e1" });
+  });
+  const spanInspect = await service.inspectSession("a-span");
+  assert.equal(spanInspect.mode, "full");
+  if (spanInspect.mode !== "full") throw new Error("expected full");
+  assert.equal(spanInspect.truncated, false, "unused tool_call.metadata must be stripped before 12 MiB accounting");
+  await assert.rejects(
+    async () =>
+      service.getActionDetail({
+        agentId: "a-span",
+        snapshotToken: spanInspect.snapshotToken,
+        actionId: "e1:10",
+        seqStart: 10,
+        seqEnd: 10, // stale pre-completion subrange against actual [10, 15]
+        callId: "c-span",
+      }),
+    /不一致|刷新/,
+  );
+
+  // 5. Mid-refresh `rewind` awaits replacement backfill rather than returning pre-rewind stale counts early!
+  fake.setRead(async (agentId) =>
+    makePage(
+      agentId,
+      [
+        makeEntry({ type: "user_message", messageId: "u1", text: "t1" }, 1, { turnId: "t1" }),
+        makeEntry({ type: "user_message", messageId: "u2", text: "t2" }, 20, { turnId: "t2" }),
+      ],
+      { epoch: "e1", hasOlder: false },
+    ),
+  );
+  const initialSnap = await service.refreshAgent("a-mid-rewind");
+  assert.equal(initialSnap.counts.rounds, 2);
+
+  const slowPreRewindGate = deferred<FakePage>();
+  let midRewound = false;
+  fake.setRead(async (agentId) => {
+    if (agentId === "a-mid-rewind" && !midRewound) {
+      return slowPreRewindGate.promise;
+    }
+    return makePage(
+      agentId,
+      [makeEntry({ type: "user_message", messageId: "u1", text: "t1" }, 1, { turnId: "t1" })],
+      { epoch: "e1", hasOlder: false, retirements: [{ retireFromSeq: 20, seq: 30 }] },
+    );
+  });
+  const pendingRefresh = service.refreshAgent("a-mid-rewind");
+  await flush();
+  midRewound = true;
+  fake.emit("a-mid-rewind", { agentId: "a-mid-rewind", event: { type: "rewind", epoch: "e1", retireFromSeq: 20, seq: 30 } });
+  slowPreRewindGate.resolve(
+    makePage(
+      "a-mid-rewind",
+      [
+        makeEntry({ type: "user_message", messageId: "u1", text: "t1" }, 1, { turnId: "t1" }),
+        makeEntry({ type: "user_message", messageId: "u2", text: "t2" }, 20, { turnId: "t2" }),
+      ],
+      { epoch: "e1", hasOlder: false },
+    ),
+  );
+  const refreshedAfterMidRewind = await pendingRefresh;
+  assert.equal(refreshedAfterMidRewind.counts.rounds, 1, "refreshAgent must await post-rewind replacement backfill");
+
+  // 6. Complete projected-entry sizing enforces 12 MiB cap even when `item` is tiny and `turnId` carries multi-megabyte strings
+  const fourMbTurnId = `turn-${"T".repeat(3.6 * 1024 * 1024)}`;
+  fake.setRead(async (agentId) => {
+    if (agentId === "a-oversized-meta-fields") {
+      return makePage(
+        agentId,
+        [
+          makeEntry({ type: "user_message", messageId: "u1", text: "tiny1" }, 1, { turnId: fourMbTurnId }),
+          makeEntry({ type: "assistant_message", text: "tiny2" }, 2, { turnId: fourMbTurnId }),
+        ],
+        { epoch: "e1", hasOlder: false },
+      );
+    }
+    if (agentId === "a-late-comp-terminal") {
+      return makePage(
+        agentId,
+        [
+          makeEntry({ type: "user_message", messageId: "u1", text: "compact" }, 1, { turnId: "t-comp" }),
+          makeEntry({ type: "compaction", status: "completed", trigger: "manual", preTokens: 42_000 }, 4, { turnId: "t-comp" }),
+        ],
+        { epoch: "e1", hasOlder: false },
+      );
+    }
+    return makePage(agentId, [], { epoch: "e1" });
+  });
+  const oversizedEnvelopeRes = await service.inspectSession("a-oversized-meta-fields");
+  assert.equal(oversizedEnvelopeRes.mode, "full");
+  if (oversizedEnvelopeRes.mode !== "full") throw new Error("expected full");
+  assert.equal(oversizedEnvelopeRes.truncated, true, "oversized turnId/envelope fields must trigger 12 MiB truncation");
+  assert.equal(oversizedEnvelopeRes.loadedEntries, 1);
+
+  // 7. Late `turn_completed` enriching a turn ending at manual compaction (`seqEnd === compactionSeq === 4`)
+  //    MUST NOT attribute unverified occupancy as post-compaction in either summary or inspection!
+  await service.refreshAgent("a-late-comp-terminal");
+  fake.emit("a-late-comp-terminal", {
+    agentId: "a-late-comp-terminal",
+    epoch: "e1",
+    seq: 4,
+    timestamp: "2026-12-20T00:00:05Z",
+    event: {
+      type: "turn_completed",
+      provider: "claude",
+      turnId: "t-comp",
+      usage: { contextWindowUsedTokens: 20_000, contextWindowMaxTokens: 200_000, inputTokens: 500, outputTokens: 50 },
+    },
+  });
+  await flush();
+  const snapAfterLateComp = service.getSnapshot("a-late-comp-terminal");
+  assert.equal(snapAfterLateComp.context.reclaimedTokens, null, "unverified late terminal at compaction seq must not claim 22K recovery");
+  assert.equal(snapAfterLateComp.context.usedTokens, null);
+  const inspAfterLateComp = await service.inspectSession("a-late-comp-terminal");
+  assert.equal(inspAfterLateComp.mode, "full");
+  if (inspAfterLateComp.mode !== "full") throw new Error("expected full");
+  assert.equal(inspAfterLateComp.context.events[0]!.deltaTokens, null);
+  assert.equal(inspAfterLateComp.context.baselineTokens, null);
 });

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { AgentStreamEvent } from "@getpaseo/protocol/agent-types";
+import { sanitizeModelIdentifier } from "../server/classify";
 import {
   buildAgentStatsSnapshot,
   classifyProviderUsageScope,
@@ -12,11 +13,13 @@ import {
   estimateTokens,
   extractCountSignal,
   LiveTurnTracker,
+  mergeTurnRecords,
   parseNativeMetrics,
   projectCanonicalHistory,
   recomputeCalibration,
   resolveTurnUsageDelta,
   sanitizeCanonicalEntry,
+  sanitizePersistedSessionMetrics,
   type CanonicalTimelineEntry,
   type PersistedTurnRecord,
 } from "../server/metrics-engine";
@@ -221,6 +224,8 @@ test("mutually exclusive wall-clock attribution (permission > tool > model) stay
   assert.equal((finished.modelMs ?? 0) + (finished.toolWallMs ?? 0) + (finished.permissionMs ?? 0), 10000);
   // Independent tool cumulative time: c1 (2000..9000 = 7000) + c2 (7500..9000 = 1500) = 8500
   assert.equal(finished.toolCumulativeMs, 8500);
+  // Pure concurrent tool overlap is strictly [7500, 9000] = 1500ms (NEVER 8500 - 3000 = 5500ms counting permission wait!)
+  assert.equal(finished.parallelSavedMs, 1500);
 });
 
 test("hanging unclosed tool is truncated when new model output arrives and late terminal status does not double-count duration", () => {
@@ -548,6 +553,98 @@ test("StatsStore persists >128 turns across restart, supports arbitrary-depth ha
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("sanitizeModelIdentifier blocks Bedrock-prefixed filenames and cross-epoch mergeTurnRecords invalidates stale occupancy seq", () => {
+  assert.equal(sanitizeModelIdentifier("google/anthropic.key"), null);
+  assert.equal(sanitizeModelIdentifier("anthropic.key"), null);
+  assert.equal(sanitizeModelIdentifier("anthropic.secret-file.pem"), null);
+  assert.equal(
+    sanitizeModelIdentifier("us.anthropic.claude-3-7-sonnet-20250219-v1:0"),
+    "us.anthropic.claude-3-7-sonnet-20250219-v1:0",
+  );
+  assert.equal(
+    sanitizeModelIdentifier("bedrock/amazon.nova-pro-v1:0"),
+    "bedrock/amazon.nova-pro-v1:0",
+  );
+
+  // Epoch E1 observed turn with `contextWindowUsedSeq: 100` (20K) merged with E2 canonical turn having trailing compaction at seq 10 (42K)
+  const e1Turn: PersistedTurnRecord = {
+    turnKey: "turn:t1",
+    turnIndex: 1,
+    epoch: "e1",
+    seqStart: 90,
+    seqEnd: 100,
+    turnId: "t1",
+    userMessageKey: "u1",
+    provider: "claude",
+    outcome: "completed",
+    source: "observed",
+    model: "claude-4-sonnet",
+    startedAt: 1000,
+    endedAt: 2000,
+    completeObserved: true,
+    modelMs: 800,
+    toolWallMs: 0,
+    toolCumulativeMs: 0,
+    parallelSavedMs: 0,
+    permissionMs: 0,
+    ttftSumMs: 120,
+    ttftCount: 1,
+    decodeTokens: 50,
+    decodeMs: 500,
+    fullEstimatedTokens: 60,
+    steps: 1,
+    toolCount: 0,
+    toolFailedCount: 0,
+    toolCanceledCount: 0,
+    tools: [],
+    nativeSpeedTps: null,
+    nativeModelMs: null,
+    nativeToolMs: null,
+    nativeTtftMs: null,
+    nativeSteps: null,
+    nativeInputTokens: 1000,
+    nativeOutputTokens: 100,
+    nativeCacheHitPercent: 80,
+    nativeCostUsd: 0.01,
+    contextWindowUsedTokens: 20_000,
+    contextWindowMaxTokens: 200_000,
+    contextWindowUsedSeq: 100,
+  };
+  const e2CanonicalTurn: PersistedTurnRecord = {
+    ...e1Turn,
+    epoch: "e2",
+    seqStart: 1,
+    seqEnd: 10,
+    source: "native",
+    completeObserved: false,
+    contextWindowUsedTokens: null,
+    contextWindowUsedSeq: null,
+    compactionPreTokens: 42_000,
+    compactionSeq: 10,
+  };
+  const mergedCrossEpoch = mergeTurnRecords(e1Turn, e2CanonicalTurn);
+  assert.equal(mergedCrossEpoch.epoch, "e2");
+  assert.equal(mergedCrossEpoch.contextWindowUsedSeq, -1, "prior-epoch occupancy seq must downgrade to -1 across replacement");
+
+  const snap = buildAgentStatsSnapshot({
+    agentId: "a-epoch",
+    status: "ready",
+    partial: false,
+    warning: "",
+    agentMeta: { provider: "claude", model: "claude-4-sonnet", thinkingOptionId: null, status: "idle" },
+    counts: { rounds: 1, steps: 1, tools: 0, toolsCompleted: 0, toolsFailed: 0, toolsCanceled: 0, compactions: 1 },
+    turns: [mergedCrossEpoch],
+    liveTurn: null,
+    canonicalToolsByName: new Map(),
+    sessionMetrics: [],
+    latestUsage: null,
+    latestUsageAligned: false,
+    updatedAt: 3000,
+  });
+  assert.equal(snap.context.reclaimedTokens, null, "prior-epoch E1 20K occupancy must NOT fabricate 22K recovery against E2 compaction");
+  assert.equal(snap.context.usedTokens, null);
 });
 
 test("format helpers, constant icon-only pill and active-turn chat footer presentation cover all phases and alerts", () => {
@@ -1010,4 +1107,373 @@ test("dual start without turnId coalesces into one turn, >4096 tools preserve co
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("sanitizePersistedSessionMetrics allowlists scalar/model metrics and strips paths, commands and prose, while 4-category analytics compute runway, cache drop, fail streaks, checks and keep info highlights out of pill warning tint", () => {
+  const sanitized = sanitizePersistedSessionMetrics([
+    { label: "Cache (last reply)", value: "92%", tone: "ok" },
+    { label: "Speed", value: "142 tok/s" },
+    { label: "Model", value: "openai/gpt-6.3-astra" },
+    { label: "Cost", value: "$0.0420" },
+    { label: "Last Command", value: "rm -rf /Users/secret/project && npm test" },
+    { label: "Model", value: "/Users/hyrilx/private/repo/secret.ts" },
+    { label: "Prompt", value: "line1\nline2 secret prose" },
+  ]);
+  assert.deepEqual(sanitized, [
+    { label: "Cache (last reply)", value: "92%", tone: "ok" },
+    { label: "Speed", value: "142 tok/s" },
+    { label: "Model", value: "openai/gpt-6.3-astra" },
+    { label: "Cost", value: "$0.0420" },
+  ]);
+
+  const entries: CanonicalTimelineEntry[] = [
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-24T00:00:00Z", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: "u1", text: "implement feature" } },
+    {
+      provider: "claude",
+      turnId: "t1",
+      timestamp: "2026-12-24T00:00:02Z",
+      seqStart: 2,
+      seqEnd: 3,
+      item: {
+        type: "tool_call",
+        callId: "edit-1",
+        name: "edit",
+        status: "completed",
+        error: null,
+        detail: { type: "edit", filePath: "src/app.ts", oldString: "const a = 1;\n", newString: "const a = 2;\nconst b = 3;\n" },
+      },
+    },
+    {
+      provider: "claude",
+      turnId: "t1",
+      timestamp: "2026-12-24T00:00:05Z",
+      seqStart: 4,
+      seqEnd: 5,
+      item: { type: "assistant_message", text: "edited app.ts" },
+      turnMetrics: [
+        { label: "Model", value: "claude-sonnet-4" },
+        { label: "Speed", value: "120 tok/s" },
+        { label: "Model time", value: "2.0s" },
+        { label: "TTFT", value: "400ms" },
+        { label: "Cache", value: "90%" },
+        { label: "Cost", value: "$0.02" },
+      ],
+    },
+    { provider: "claude", turnId: "t2", timestamp: "2026-12-24T00:01:00Z", seqStart: 6, seqEnd: 6, item: { type: "user_message", messageId: "u2", text: "run tests" } },
+    {
+      provider: "claude",
+      turnId: "t2",
+      timestamp: "2026-12-24T00:01:04Z",
+      seqStart: 7,
+      seqEnd: 8,
+      item: {
+        type: "tool_call",
+        callId: "sh-1",
+        name: "bash",
+        status: "failed",
+        error: "exit 1",
+        detail: { type: "shell", command: "npm test", exitCode: 1, output: "1 failing test\n".repeat(120) },
+      },
+    },
+    {
+      provider: "claude",
+      turnId: "t2",
+      timestamp: "2026-12-24T00:01:08Z",
+      seqStart: 9,
+      seqEnd: 10,
+      item: {
+        type: "tool_call",
+        callId: "sh-2",
+        name: "bash",
+        status: "failed",
+        error: "exit 1",
+        detail: { type: "shell", command: "npm test", exitCode: 1, output: "still failing" },
+      },
+    },
+    {
+      provider: "claude",
+      turnId: "t2",
+      timestamp: "2026-12-24T00:01:12Z",
+      seqStart: 11,
+      seqEnd: 12,
+      item: { type: "assistant_message", text: "fixing test" },
+      turnMetrics: [
+        { label: "Model", value: "claude-opus-4" },
+        { label: "Speed", value: "60 tok/s" },
+        { label: "Model time", value: "4.0s" },
+        { label: "TTFT", value: "2400ms" },
+        { label: "Cache", value: "45%" },
+        { label: "Cost", value: "$0.10" },
+      ],
+    },
+  ];
+
+  const projection = projectCanonicalHistory("e1", entries, []);
+  const t1: PersistedTurnRecord = { ...projection.turns[0]!, contextWindowUsedTokens: 40_000, contextWindowMaxTokens: 200_000, parallelSavedMs: 1200 };
+  const t2: PersistedTurnRecord = { ...projection.turns[1]!, contextWindowUsedTokens: 80_000, contextWindowMaxTokens: 200_000, parallelSavedMs: 800 };
+
+  const snap = buildAgentStatsSnapshot({
+    agentId: "a1",
+    status: "ready",
+    partial: false,
+    warning: "",
+    agentMeta: { provider: "claude", model: "claude-opus-4", thinkingOptionId: "high", status: "idle" },
+    counts: projection.counts,
+    turns: [t1, t2],
+    liveTurn: null,
+    latestUsage: {
+      contextWindowUsedTokens: 80_000,
+      contextWindowMaxTokens: 200_000,
+      inputTokens: 30_000,
+      cachedInputTokens: 24_500,
+      outputTokens: 1_000,
+      totalCostUsd: 0.12,
+    },
+    sessionMetrics: [],
+    canonicalToolsByName: projection.canonicalToolsByName,
+    executionSummary: projection.executionSummary,
+    contextSummary: projection.contextSummary,
+    updatedAt: 10_000,
+  });
+
+  // Category 1: Speed & Timing
+  assert.equal(snap.speed.peakTps, 120);
+  assert.ok(snap.speed.tpsChangeRatio !== null && snap.speed.tpsChangeRatio < -0.2);
+  assert.equal(snap.latency.maxTtftMs, 2400);
+  assert.equal(snap.timeSplit.parallelSavedMs, 2000);
+
+  // Category 2: Context & Memory (80K / 200K => 120K remaining, +40K/turn growth => ~3 turns runway)
+  assert.equal(snap.context.remainingTokens, 120_000);
+  assert.equal(snap.context.avgTurnGrowthTokens, 40_000);
+  assert.equal(snap.context.estimatedTurnsRemaining, 3);
+  assert.equal(snap.context.topCategory, "tool_output");
+
+  // Category 3: Usage & Cache
+  assert.ok(snap.usage.ioRatio !== null && Math.abs(snap.usage.ioRatio - 54.5) < 0.1);
+  assert.equal(snap.usage.cacheDropPercent, 45);
+  assert.equal(snap.usage.modelSwitches, 1);
+  assert.equal(snap.usage.maxCostTurnIndex, 2);
+
+  // Category 4: Tools & Execution
+  assert.equal(snap.execution.maxFailStreak, 2);
+  assert.equal(snap.execution.filesTouched, 1);
+  assert.equal(snap.execution.linesAdded, 2);
+  assert.equal(snap.execution.linesRemoved, 1);
+  assert.equal(snap.execution.checksFailed, 2);
+  assert.equal(snap.execution.lastFailedCheck, "test");
+
+  // Highlights vs Alerts: informational highlights do NOT tint an otherwise healthy idle pill!
+  const calmSnap = buildAgentStatsSnapshot({
+    agentId: "a2",
+    status: "ready",
+    partial: false,
+    warning: "",
+    agentMeta: { provider: "claude", model: "claude-sonnet-4", thinkingOptionId: null, status: "idle" },
+    counts: { rounds: 1, steps: 2, tools: 2, toolsCompleted: 2, toolsFailed: 0, toolsCanceled: 0, compactions: 0 },
+    turns: [{ ...t1, toolCount: 2, toolFailedCount: 0 }],
+    liveTurn: null,
+    latestUsage: { contextWindowUsedTokens: 40_000, contextWindowMaxTokens: 200_000, inputTokens: 2000, cachedInputTokens: 8000, outputTokens: 500 },
+    sessionMetrics: [],
+    canonicalToolsByName: new Map(),
+    updatedAt: 5000,
+  });
+  assert.equal(calmSnap.alerts.length, 0);
+  assert.ok(calmSnap.highlights.some((h) => h.id === "parallel-saved"));
+  const pill = buildPillPresentation(calmSnap, preferencesSchema.parse({}));
+  assert.equal(pill.tone, "default");
+  assert.equal(pill.label, "");
+});
+
+test("strict native metric validation, per_turn session aggregation, unanchored compaction safety, and actionable highlight seqStart anchors", () => {
+  // 1. Allowed labels carrying commands, prose, drive paths, or relative paths MUST be stripped,
+  //    while previously supported scalar formats (`~45 tok/s`, `1000 input / 200 output`) MUST survive!
+  const strictClean = sanitizePersistedSessionMetrics([
+    { label: "Speed", value: "cat /tmp/private.txt" },
+    { label: "Input", value: "confidential prompt" },
+    { label: "Model", value: "./src/secret.ts" },
+    { label: "Model", value: "../secret" },
+    { label: "Model", value: "C:/Users/id_rsa" },
+    { label: "Model", value: "src/config.go" },
+    { label: "Model", value: "config/.env.local" },
+    { label: "Model", value: "pi/openai/gpt-6.3-astra" },
+    { label: "Speed", value: "~45 tok/s" },
+    { label: "Tokens", value: "1000 input / 200 output" },
+    { label: "Tokens", value: "25.0K ↑ · 1.2K ↓" },
+  ]);
+  assert.deepEqual(strictClean, [
+    { label: "Model", value: "pi/openai/gpt-6.3-astra" },
+    { label: "Speed", value: "~45 tok/s" },
+    { label: "Tokens", value: "1000 input / 200 output" },
+    { label: "Tokens", value: "25.0K ↑ · 1.2K ↓" },
+  ]);
+
+  // 2. Canonical projection ignores unapplied diff lines from failed edits and records failed action seqStart anchors
+  const canonical = projectCanonicalHistory("e1", [
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T00:00:00Z", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: "u1", text: "go" } },
+    {
+      provider: "claude",
+      turnId: "t1",
+      timestamp: "2026-12-25T00:00:01Z",
+      seqStart: 5,
+      seqEnd: 6,
+      item: {
+        type: "tool_call",
+        callId: "bad-edit",
+        name: "edit",
+        status: "failed",
+        error: "conflict",
+        detail: { type: "edit", filePath: "a.ts", oldString: "x\n", newString: "y\nz\nw\n" },
+      },
+    },
+    {
+      provider: "claude",
+      turnId: "t1",
+      timestamp: "2026-12-25T00:00:02Z",
+      seqStart: 8,
+      seqEnd: 9,
+      turnMetrics: [{ label: "Model", value: "./src/secret.ts" }],
+      item: {
+        type: "tool_call",
+        callId: "bad-test",
+        name: "bash",
+        status: "failed",
+        error: "exit 1",
+        detail: { type: "shell", command: "npm test", exitCode: 1, output: "fail" },
+      },
+    },
+  ]);
+  assert.equal(canonical.executionSummary.linesAdded, 0, "failed edit must not contribute applied lines");
+  assert.equal(canonical.executionSummary.lastFailedCheckSeqStart, 8);
+  assert.equal(canonical.executionSummary.lastFailedToolSeqStart, 8);
+  assert.equal(canonical.turns[0]!.model, null, "turnMetrics Model with path must be stripped");
+
+  // 3. Single-turn (`per_turn`) provider aggregates deduplicated turns ($2 + $1 = $3 total, $1.50 avg)
+  //    even when `latestUsage` only holds Turn 2 ($1), and stale T1 occupancy does NOT fabricate T2 compaction recovery
+  const baseTurn: PersistedTurnRecord = {
+    turnKey: "turn:t1",
+    turnIndex: 1,
+    epoch: "e1",
+    seqStart: 1,
+    seqEnd: 9,
+    turnId: "t1",
+    userMessageKey: "u1",
+    provider: "claude",
+    outcome: "completed",
+    source: "fused",
+    model: "claude-sonnet-4",
+    startedAt: 1000,
+    endedAt: 3000,
+    completeObserved: true,
+    modelMs: 1000,
+    toolWallMs: 1000,
+    toolCumulativeMs: 1000,
+    parallelSavedMs: 0,
+    permissionMs: 0,
+    ttftSumMs: 200,
+    ttftCount: 1,
+    decodeTokens: 100,
+    decodeMs: 1000,
+    fullEstimatedTokens: 100,
+    steps: 2,
+    toolCount: 2,
+    toolFailedCount: 2,
+    toolCanceledCount: 0,
+    tools: canonical.turns[0]!.tools,
+    nativeSpeedTps: null,
+    nativeModelMs: null,
+    nativeToolMs: null,
+    nativeTtftMs: null,
+    nativeSteps: null,
+    nativeInputTokens: 1000,
+    nativeCachedInputTokens: 500,
+    nativeOutputTokens: 200,
+    nativeCacheHitPercent: 33.3,
+    nativeCostUsd: 2.0,
+    contextWindowUsedTokens: 20_000,
+    contextWindowMaxTokens: 200_000,
+    compactionPreTokens: null,
+  };
+  const turn2: PersistedTurnRecord = {
+    ...baseTurn,
+    turnKey: "turn:t2",
+    turnIndex: 2,
+    turnId: "t2",
+    seqStart: 10,
+    seqEnd: 15,
+    toolCount: 0,
+    toolFailedCount: 0,
+    tools: [],
+    nativeInputTokens: 800,
+    nativeCachedInputTokens: 1200,
+    nativeOutputTokens: 150,
+    nativeCacheHitPercent: 60,
+    nativeCostUsd: 1.0,
+    contextWindowUsedTokens: null,
+    compactionPreTokens: 42_000,
+  };
+
+  const snap = buildAgentStatsSnapshot({
+    agentId: "a-per-turn",
+    status: "ready",
+    partial: false,
+    warning: "",
+    agentMeta: { provider: "claude", model: "claude-sonnet-4", thinkingOptionId: null, status: "idle" },
+    counts: { rounds: 2, steps: 3, tools: 2, toolsCompleted: 0, toolsFailed: 2, toolsCanceled: 0, compactions: 1 },
+    turns: [baseTurn, turn2],
+    liveTurn: null,
+    // Stale occupancy retained from T1 (20K), plus T2's single-turn cost ($1)
+    latestUsage: {
+      inputTokens: 800,
+      cachedInputTokens: 1200,
+      outputTokens: 150,
+      totalCostUsd: 1.0,
+      contextWindowUsedTokens: 20_000,
+      contextWindowMaxTokens: 200_000,
+    },
+    latestUsageAligned: false,
+    sessionMetrics: [],
+    canonicalToolsByName: canonical.canonicalToolsByName,
+    executionSummary: canonical.executionSummary,
+    contextSummary: canonical.contextSummary,
+    updatedAt: 9000,
+  });
+
+  assert.equal(snap.usage.totalCostUsd, 3.0, "per_turn total cost must sum deduplicated turns ($2 + $1)");
+  assert.equal(snap.usage.avgTurnCostUsd, 1.5);
+  assert.equal(snap.usage.inputTokens, 1800);
+  assert.equal(snap.usage.cachedInputTokens, 1700);
+  assert.equal(snap.usage.outputTokens, 350);
+  assert.equal(snap.usage.ioRatio, 10);
+  assert.equal(snap.context.reclaimedTokens, null, "stale pre-compaction occupancy must not fabricate 22K recovery");
+  const checkHl = snap.highlights.find((h) => h.id === "check-unrepaired");
+  assert.ok(checkHl);
+  assert.equal(checkHl.actionId, "e1:8", "production highlight must carry epoch-qualified actionId");
+  assert.equal(checkHl.seqStart, 8, "production highlight must carry actionable seqStart anchor");
+
+  // Same-turn trailing manual compaction (`compactionSeq: 12 > contextWindowUsedSeq: 9`) must NOT reuse 20K pre-compaction occupancy
+  const sameTurnCompSnap = buildAgentStatsSnapshot({
+    agentId: "a-same-turn-comp",
+    status: "ready",
+    partial: false,
+    warning: "",
+    agentMeta: { provider: "claude", model: "claude-sonnet-4", thinkingOptionId: null, status: "idle" },
+    counts: { rounds: 1, steps: 2, tools: 0, toolsCompleted: 0, toolsFailed: 0, toolsCanceled: 0, compactions: 1 },
+    turns: [
+      {
+        ...baseTurn,
+        contextWindowUsedTokens: 20_000,
+        contextWindowUsedSeq: 9,
+        compactionPreTokens: 42_000,
+        compactionSeq: 12,
+      },
+    ],
+    liveTurn: null,
+    latestUsage: { contextWindowUsedTokens: 20_000, contextWindowMaxTokens: 200_000 },
+    latestUsageAligned: false,
+    sessionMetrics: [],
+    canonicalToolsByName: new Map(),
+    updatedAt: 9500,
+  });
+  assert.equal(sameTurnCompSnap.context.usedTokens, null);
+  assert.equal(sameTurnCompSnap.context.reclaimedTokens, null);
 });
