@@ -3,11 +3,11 @@ import type { PluginSettingsScreenContribution, PluginSurfaceProps } from "@getp
 import { SettingsCard, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { SettingsActionBar, SettingsStateGate, useDraftSettings } from "../../../kit/client";
 import {
+  categoryOptions,
   instantWindowOptions,
   instantWindowSchema,
   missingValueOptions,
   preferences,
-  sectionOptions,
 } from "../shared/settings";
 
 export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
@@ -19,14 +19,14 @@ export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
   return (
     <View style={{ gap: layout.compact ? 14 : 18, backgroundColor: theme.colors.surface0 }}>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-        显示偏好保存后立即同步到当前宿主的胶囊、聊天底部状态条、浮层与侧栏面板，无需重载插件；功能启停开关仍需整体重载 Zeonest。
+        显示偏好保存后立即同步到当前宿主的胶囊、聊天底部状态条、巡检浮层与侧栏「总览 / 时间轴 / 上下文」面板，无需重载插件；功能启停开关仍需整体重载 Zeonest。
       </Text>
 
       <SettingsStateGate
         controller={controller}
         loadingLabel="正在读取会话洞察配置…"
         errorLabel="无法读取会话洞察配置"
-        invalidResetLabel="恢复默认显示与采样窗口"
+        invalidResetLabel="恢复默认显示类别与采样窗口"
       >
         {(draft) => (
           <>
@@ -34,7 +34,7 @@ export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
               <SettingsCard>
                 <SettingsRow
                   label="输入框胶囊固定为纯图标"
-                  hint="胶囊全阶段保持恒定宽度不推挤后续胶囊，仅以图标与语义色区分运行阶段与健康预警；悬停可看实时速览，点击展开洞察浮层。"
+                  hint="胶囊全阶段保持恒定宽度不推挤后续胶囊，仅以图标与语义色区分运行阶段与健康预警；悬停可看实时速览，点击展开精简巡检与跳板浮层。"
                 />
                 <SettingsSwitch
                   label="聊天底部实时状态条"
@@ -57,7 +57,7 @@ export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
               </SettingsCard>
             </SettingsSection>
 
-            <SettingsSection title="浮层与面板显示">
+            <SettingsSection title="浮层与总览指标类别">
               <SettingsCard>
                 <SettingsSwitch
                   label="轮数与步数"
@@ -65,18 +65,18 @@ export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
                   disabled={disabled}
                   onValueChange={(showCounts) => controller.patchDraft({ showCounts })}
                 />
-                {sectionOptions.map(({ id, label }) => (
+                {categoryOptions.map(({ id, label }) => (
                   <SettingsSwitch
                     key={id}
                     label={label}
-                    value={draft.visibleSections.includes(id)}
+                    value={draft.visibleCategories.includes(id)}
                     disabled={disabled}
                     onValueChange={(visible) =>
                       controller.setDraft((current) => ({
                         ...current,
-                        visibleSections: sectionOptions
-                          .filter((section) => (section.id === id ? visible : current.visibleSections.includes(section.id)))
-                          .map((section) => section.id),
+                        visibleCategories: categoryOptions
+                          .filter((cat) => (cat.id === id ? visible : current.visibleCategories.includes(cat.id)))
+                          .map((cat) => cat.id),
                       }))}
                   />
                 ))}
@@ -103,16 +103,16 @@ export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
       <SettingsSection title="统计口径">
         <SettingsCard>
           <SettingsRow
-            label="速度与在线校准（精确 / 已校准 / 估算）"
-            hint="提供方原生上报速度时优先展示精确值；流式测速剔除首块并过滤超过 2.5 秒的静默死区，避免短段虚高与思考停顿失真。纯文本轮次存在精确产出时自动在线校准估算系数，且停顿时切为阶段状态而不伪造 0 tok/s。"
+            label="四维正交分类与重点提炼"
+            hint="将会话指标划分为「速度与耗时」「上下文与记忆」「用量与缓存」「工具与执行」四大正交类别，自动高亮速度退化、上下文触顶余量、缓存失温与工具连续失败打转。"
           />
           <SettingsRow
-            label="互斥时间占比与工具明细"
-            hint="总活跃墙钟按「权限等待 > 工具执行 > 模型」互斥归因，三项恒非负且之和等于观测墙钟；并行工具同时在工具明细中独立统计每项耗时、均值与失败次数。"
+            label="速度校准、互斥时间与并发节省"
+            hint="流式测速剔除首块与超过 2.5 秒的静默死区，无工具纯文本轮次自动在线校准；总活跃墙钟按「权限等待 > 工具执行 > 模型」互斥归因，并发重叠节省时长严格剔除授权等待。"
           />
           <SettingsRow
-            label="上下文、缓存与健康预警"
-            hint="直接融合提供方上报的上下文窗口占用、最近回复 Prompt 缓存命中率、费用与压缩次数，在高水位上下文、低缓存命中或连续工具失败时给出直观预警。"
+            label="执行时间轴与上下文演变投影"
+            hint="侧栏「时间轴」将动作映射至 9 条语义轴并支持点击定位 6 维检查器；「上下文」基于官方 SDK 还原 7 类组成、按轮/按步增减趋势、变化原因与分组/DNA 上下文浏览器。"
           />
         </SettingsCard>
       </SettingsSection>
@@ -121,11 +121,11 @@ export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsRow
             label="服务端持续采集与跨重载留存"
-            hint="由 daemon 侧采集并持久化至 $PASEO_HOME/zeonest/session-stats/stats.sqlite（SQLite WAL）。Agent 重载、插件重载、刷新页面或后台运行均不丢失历史实测指标，会话回退（rewind）自动扣减撤回轮次。"
+            hint="由 daemon 侧采集并持久化至 $PASEO_HOME/zeonest/session-stats/stats.sqlite（SQLite WAL）。Agent 重载、插件重载、刷新页面或后台运行均保留历史实测指标，会话回退（rewind）自动扣减撤回轮次。"
           />
           <SettingsRow
-            label="零正文落盘与零 Agent 重启干扰"
-            hint="账本仅保存数值、工具名称与聚合结构，绝不保存聊天正文或工具参数；不注册 agent.open.before，插件重载不会触发已打开的 Agent 重启，亦不读取供应商本地会话文件或访问外网。"
+            label="零正文落盘、按需只读投影与零重启干扰"
+            hint="SQLite 账本仅存纯数值与工具名（原生指标经白名单清洗），绝不保存聊天正文、工具参数或路径命令；时间轴与上下文正文仅在打开对应面板时经官方 SDK 按需读取。不注册 agent.open.before，不重启活跃 Agent，不读供应商私有日志或访问外网。"
           />
         </SettingsCard>
       </SettingsSection>

@@ -5,15 +5,21 @@ import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import type { PluginClientContext, SettingsState } from "@getpaseo/plugin/client";
 import {
   createEmptySnapshot,
+  getAgentActionDetailRpc,
+  inspectAgentSessionRpc,
   refreshAgentStatsRpc,
   resetAgentStatsRpc,
+  type ActionDetailPayload,
   type AgentStatsSnapshot,
+  type SessionInspectionFull,
 } from "../shared/contracts";
 import { preferencesSchema, type Preferences } from "../shared/settings";
 import {
   baseTheme,
   contributeClient,
   footerProps,
+  getCopiedTexts,
+  getScrollCalls,
   getSubscriptionCalls,
   panelProps,
   pillProps,
@@ -53,15 +59,48 @@ function makeRichSnapshot(patch: Partial<AgentStatsSnapshot> = {}): AgentStatsSn
     context: {
       usedTokens: 160_000,
       maxTokens: 200_000,
+      remainingTokens: 40_000,
       percent: 80,
       tone: "warning",
       compactions: 1,
+      reclaimedTokens: 32_000,
+      avgTurnGrowthTokens: 14_500,
+      estimatedTurnsRemaining: 3,
+      topCategory: "tool_output",
+      topCategoryPercent: 48,
       inputTokens: 12_000,
       cachedInputTokens: 10_000,
       outputTokens: 1800,
       totalCostUsd: 0.042,
     },
     cache: { hitPercent: 91, tone: "ok", scope: "last_turn" },
+    usage: {
+      inputTokens: 12_000,
+      cachedInputTokens: 10_000,
+      outputTokens: 1800,
+      totalBillableTokens: 13_800,
+      ioRatio: 6.7,
+      totalCostUsd: 0.042,
+      avgTurnCostUsd: 0.0105,
+      maxCostTurnIndex: 4,
+      maxCostTurnUsd: 0.018,
+      cacheDropPercent: null,
+      modelSwitches: 1,
+    },
+    execution: {
+      avgStepsPerTurn: 2.3,
+      toolSuccessPercent: 83.3,
+      toolsTruncated: 1,
+      maxFailStreak: 2,
+      currentFailStreak: 0,
+      repeatedFailTool: "bash",
+      filesTouched: 5,
+      linesAdded: 128,
+      linesRemoved: 34,
+      checksPassed: 2,
+      checksFailed: 1,
+      lastFailedCheck: "test",
+    },
     speed: {
       liveTps: null,
       liveTpsByWindow: { w1: null, w3: null, w5: null },
@@ -69,23 +108,29 @@ function makeRichSnapshot(patch: Partial<AgentStatsSnapshot> = {}): AgentStatsSn
       lastTurnSource: "exact",
       averageTps: 76.2,
       averageSource: "calibrated",
+      peakTps: 104.2,
+      tpsChangeRatio: 0.16,
     },
-    latency: { lastTurnTtftMs: 420, averageTtftMs: 650, ttftSamples: 4 },
+    latency: { lastTurnTtftMs: 420, averageTtftMs: 650, maxTtftMs: 1450, ttftSamples: 4 },
     timeSplit: {
       observedWallMs: 10_000,
       modelMs: 4500,
       toolWallMs: 4500,
       toolCumulativeMs: 6200,
+      parallelSavedMs: 1700,
       permissionMs: 1000,
       modelShare: 0.45,
       toolShare: 0.45,
       permissionShare: 0.1,
+      avgTurnWallMs: 2500,
+      maxTurnWallMs: 4000,
+      maxTurnIndex: 4,
     },
     toolBreakdown: [
-      { name: "bash", count: 6, completed: 4, failed: 2, canceled: 0, truncated: 0, totalMs: 3200, avgMs: 533, maxMs: 1200 },
-      { name: "edit", count: 4, completed: 4, failed: 0, canceled: 0, truncated: 0, totalMs: 900, avgMs: 225, maxMs: 400 },
-      { name: "read", count: 1, completed: 1, failed: 0, canceled: 0, truncated: 0, totalMs: 300, avgMs: 300, maxMs: 300 },
-      { name: "search", count: 1, completed: 1, failed: 0, canceled: 0, truncated: 0, totalMs: 100, avgMs: 100, maxMs: 100 },
+      { name: "bash", axis: "shell", count: 6, completed: 4, failed: 2, canceled: 0, truncated: 0, totalMs: 3200, avgMs: 533, maxMs: 1200 },
+      { name: "edit", axis: "write", count: 4, completed: 4, failed: 0, canceled: 0, truncated: 0, totalMs: 900, avgMs: 225, maxMs: 400 },
+      { name: "read", axis: "read", count: 1, completed: 1, failed: 0, canceled: 0, truncated: 0, totalMs: 300, avgMs: 300, maxMs: 300 },
+      { name: "search", axis: "search", count: 1, completed: 1, failed: 0, canceled: 0, truncated: 0, totalMs: 100, avgMs: 100, maxMs: 100 },
     ],
     recentTurns: [
       {
@@ -107,23 +152,733 @@ function makeRichSnapshot(patch: Partial<AgentStatsSnapshot> = {}): AgentStatsSn
         toolFailedCount: 2,
         outputTokens: 450,
         cacheHitPercent: 91,
-        costUsd: 0.015,
+        costUsd: 0.018,
+        contextUsedTokens: 160_000,
         source: "fused",
       },
     ],
     nativeMetrics: [{ label: "Cache (last reply)", value: "91%", tone: "ok" }],
-    alerts: [{ id: "context-high", tone: "warning", message: "上下文占用 80%，接近高水位" }],
+    alerts: [
+      {
+        id: "context-high",
+        tone: "warning",
+        message: "上下文占用 80%，预计约剩 3 轮触顶",
+        category: "context",
+        targetTab: "context",
+        turnKey: "turn:t4",
+        turnIndex: 4,
+        seqStart: 12,
+      },
+    ],
+    highlights: [
+      {
+        id: "hl-context-high",
+        category: "context",
+        tone: "warning",
+        title: "上下文高水位 80%",
+        detail: "头号占用为工具返回结果（48%），预计约剩 3 轮触顶",
+        badge: "余 3 轮",
+        targetTab: "context",
+        turnKey: "turn:t4",
+        turnIndex: 4,
+        seqStart: 12,
+      },
+      {
+        id: "hl-tool-streak",
+        category: "tools",
+        tone: "danger",
+        title: "bash 连续失败 2 次",
+        detail: "最近测试检查未通过，建议定位失败退出码",
+        badge: "2 连败",
+        targetTab: "timeline",
+        turnKey: "turn:t4",
+        turnIndex: 4,
+        seqStart: 12,
+      },
+      {
+        id: "hl-parallel",
+        category: "speed",
+        tone: "ok",
+        title: "并行工具节省 1.7s",
+        detail: "多工具并发重叠执行缩短了墙钟等待",
+        badge: "-1.7s",
+        targetTab: "timeline",
+        turnKey: "turn:t4",
+        turnIndex: 4,
+        seqStart: 10,
+      },
+      {
+        id: "hl-extra-fourth",
+        category: "usage",
+        tone: "ok",
+        title: "缓存命中稳定 91%",
+        detail: "仅侧栏完整展示第 4 条重点",
+        badge: "91%",
+        targetTab: "overview",
+        turnKey: null,
+        turnIndex: null,
+        seqStart: null,
+      },
+    ],
     calibration: { factor: 1.12, samples: 2 },
     updatedAt: 5000,
     ...patch,
   };
 }
 
-const strings = (root: ReactTestRenderer) => JSON.stringify(root.toJSON());
-const findButton = (root: ReactTestRenderer, label: string) =>
-  root.root.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === label)[0]!;
+function makeRichInspection(): SessionInspectionFull {
+  return {
+    mode: "full",
+    revision: "rev-1",
+    snapshotToken: "ep1:pv1:0",
+    agentId: "a1",
+    epoch: "ep1",
+    truncated: false,
+    loadedEntries: 16,
+    generatedAt: 6000,
+    timeline: {
+      activeAxes: ["thinking", "read", "write", "shell", "system"],
+      totalActiveMs: 9500,
+      parallelSavedMs: 1700,
+      turns: [
+        {
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          outcome: "completed",
+          promptExcerpt: "阅读配置并梳理指标分类",
+          replyExcerpt: "已完成配置读取与方案梳理。",
+          startedAt: 1_000_000,
+          endedAt: 1_003_000,
+          durationMs: 3000,
+          actionCount: 2,
+          toolCount: 1,
+          failedCount: 0,
+          outputTokens: 220,
+          costUsd: 0.008,
+        },
+        {
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          outcome: "completed",
+          promptExcerpt: "实现时间轴与上下文浏览器并跑单测",
+          replyExcerpt: "已修复单测并通过验证。",
+          startedAt: 1_200_000,
+          endedAt: 1_206_500,
+          durationMs: 6500,
+          actionCount: 3,
+          toolCount: 2,
+          failedCount: 1,
+          outputTokens: 450,
+          costUsd: 0.018,
+        },
+      ],
+      actions: [
+        {
+          actionId: "ep1:2",
+          actionOrder: 1,
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          turnActionIndex: 1,
+          axis: "read",
+          itemType: "tool_call",
+          name: "read_file",
+          target: "features/session-stats/docs/spec.md",
+          summary: "读取规格契约 (86 行)",
+          previewExcerpt: "# 会话洞察 规格契约",
+          status: "completed",
+          startedAt: 1_000_100,
+          endedAt: 1_000_500,
+          durationMs: 400,
+          ttftMs: null,
+          tps: null,
+          tpsSource: null,
+          timingSource: "observed",
+          seqStart: 2,
+          seqEnd: 3,
+          callId: "call-read-1",
+          linesAdded: 0,
+          linesRemoved: 0,
+          exitCode: null,
+          checkKind: null,
+          estimatedTokens: 1800,
+          attachmentCount: 0,
+          hasDetail: true,
+        },
+        {
+          actionId: "ep1:5",
+          actionOrder: 2,
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          turnActionIndex: 2,
+          axis: "system",
+          itemType: "compaction",
+          name: "上下文压缩",
+          target: "auto",
+          summary: "自动压缩早期历史消息",
+          previewExcerpt: "Compaction completed",
+          status: "completed",
+          startedAt: 1_002_000,
+          endedAt: 1_002_900,
+          durationMs: 900,
+          ttftMs: null,
+          tps: null,
+          tpsSource: null,
+          timingSource: "timeline",
+          seqStart: 5,
+          seqEnd: 5,
+          callId: null,
+          linesAdded: 0,
+          linesRemoved: 0,
+          exitCode: null,
+          checkKind: null,
+          estimatedTokens: 120,
+          attachmentCount: 0,
+          hasDetail: true,
+        },
+        {
+          actionId: "ep1:10",
+          actionOrder: 3,
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          turnActionIndex: 1,
+          axis: "thinking",
+          itemType: "reasoning",
+          name: "思考与回复",
+          target: "gemini-4-neon",
+          summary: "分析泳道交互与上下文快照重建",
+          previewExcerpt: "先设计单调递增的面板深链意图...",
+          status: "completed",
+          startedAt: 1_200_100,
+          endedAt: 1_201_600,
+          durationMs: 1500,
+          ttftMs: 420,
+          tps: 88.4,
+          tpsSource: "exact",
+          timingSource: "observed",
+          seqStart: 10,
+          seqEnd: 11,
+          callId: null,
+          linesAdded: 0,
+          linesRemoved: 0,
+          exitCode: null,
+          checkKind: null,
+          estimatedTokens: 950,
+          attachmentCount: 0,
+          hasDetail: true,
+        },
+        {
+          actionId: "ep1:12",
+          actionOrder: 4,
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          turnActionIndex: 2,
+          axis: "shell",
+          itemType: "tool_call",
+          name: "bash",
+          target: "npm test -- features/session-stats/tests/ui.test.tsx",
+          summary: "退出码 1 · 测试断言失败",
+          previewExcerpt: "AssertionError: expected label to equal ''",
+          status: "failed",
+          startedAt: 1_201_700,
+          endedAt: 1_204_900,
+          durationMs: 3200,
+          ttftMs: null,
+          tps: null,
+          tpsSource: null,
+          timingSource: "observed",
+          seqStart: 12,
+          seqEnd: 13,
+          callId: "call-bash-4",
+          linesAdded: 0,
+          linesRemoved: 0,
+          exitCode: 1,
+          checkKind: "test",
+          estimatedTokens: 4200,
+          attachmentCount: 0,
+          hasDetail: true,
+        },
+        {
+          actionId: "ep1:14",
+          actionOrder: 5,
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          turnActionIndex: 3,
+          axis: "write",
+          itemType: "tool_call",
+          name: "edit_file",
+          target: "features/session-stats/client/panel.tsx",
+          summary: "更新三页签面板 (+48 / -12)",
+          previewExcerpt: "+ export function SessionStatsPanel",
+          status: "running",
+          startedAt: 1_205_000,
+          endedAt: null,
+          durationMs: null,
+          ttftMs: null,
+          tps: null,
+          tpsSource: null,
+          timingSource: "running",
+          seqStart: 14,
+          seqEnd: 14,
+          callId: "call-edit-5",
+          linesAdded: 48,
+          linesRemoved: 12,
+          exitCode: null,
+          checkKind: null,
+          estimatedTokens: 1100,
+          attachmentCount: 0,
+          hasDetail: true,
+        },
+      ],
+      highlights: [
+        {
+          id: "tl-fail-bash",
+          tone: "danger",
+          title: "命令执行失败：bash",
+          detail: "第 4 轮 #4.2 退出码 1（耗时 3.2s）",
+          badge: "exit 1",
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          actionId: "ep1:12",
+          seqStart: 12,
+        },
+      ],
+    },
+    context: {
+      windowMaxTokens: 200_000,
+      windowUsedTokens: 24_000,
+      remainingTokens: 176_000,
+      windowPercent: 12,
+      baselineTokens: 15_000,
+      baselineReason: "window_anchor",
+      currentComposition: [
+        { category: "baseline", tokens: 15_000, sharePercent: 62.5, windowPercent: 7.5, itemCount: 1, deltaTokens: 0, deltaItems: 0, estimated: true },
+        { category: "tool_output", tokens: 4200, sharePercent: 17.5, windowPercent: 2.1, itemCount: 1, deltaTokens: 4200, deltaItems: 1, estimated: true },
+        { category: "injected", tokens: 1800, sharePercent: 7.5, windowPercent: 0.9, itemCount: 1, deltaTokens: 0, deltaItems: 0, estimated: true },
+        { category: "tool_input", tokens: 1100, sharePercent: 4.6, windowPercent: 0.55, itemCount: 2, deltaTokens: 800, deltaItems: 1, estimated: true },
+        { category: "reasoning", tokens: 950, sharePercent: 4.0, windowPercent: 0.48, itemCount: 1, deltaTokens: 950, deltaItems: 1, estimated: true },
+        { category: "user", tokens: 550, sharePercent: 2.3, windowPercent: 0.28, itemCount: 1, deltaTokens: 550, deltaItems: 1, estimated: true },
+        { category: "assistant", tokens: 400, sharePercent: 1.6, windowPercent: 0.2, itemCount: 1, deltaTokens: 400, deltaItems: 1, estimated: true },
+      ],
+      turnPoints: [
+        {
+          pointId: "turn:1",
+          granularity: "turn",
+          order: 1,
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          actionOrder: 2,
+          label: "#1",
+          timestamp: 1_002_900,
+          totalVisibleTokens: 120,
+          totalEstimatedWindowTokens: null,
+          netDeltaTokens: -1980,
+          compactedDropTokens: 2100,
+          categories: { baseline: 0, user: 0, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 120 },
+          deltas: { baseline: 0, user: -300, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: -1680 },
+          flags: ["compaction"],
+          brief: {
+            user: "阅读配置并梳理指标分类",
+            incoming: "自动压缩早期历史消息",
+            response: "已完成配置读取与方案梳理。",
+            userItemId: "item-u1",
+            incomingItemId: "item-compact",
+            responseItemId: null,
+          },
+          reportedWindowUsedTokens: null,
+          reportedOutputTokens: 220,
+          reportedCacheHitPercent: 85,
+        },
+        {
+          pointId: "turn:4",
+          granularity: "turn",
+          order: 2,
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          actionOrder: 5,
+          label: "#4",
+          timestamp: 1_205_000,
+          totalVisibleTokens: 9000,
+          totalEstimatedWindowTokens: 24_000,
+          netDeltaTokens: 8880,
+          compactedDropTokens: 0,
+          categories: {
+            baseline: 15_000,
+            user: 550,
+            tool_output: 4200,
+            tool_input: 1100,
+            assistant: 400,
+            reasoning: 950,
+            injected: 1800,
+          },
+          deltas: {
+            baseline: 0,
+            user: 550,
+            tool_output: 4200,
+            tool_input: 1100,
+            assistant: 400,
+            reasoning: 950,
+            injected: 1680,
+          },
+          flags: ["heavy_output", "skill_injection"],
+          brief: {
+            user: "实现时间轴与上下文浏览器并跑单测",
+            incoming: "bash 返回 4.20K Token 测试日志",
+            response: "更新三页签面板 (+48 / -12)",
+            userItemId: "item-u4",
+            incomingItemId: "item-bash-out",
+            responseItemId: "item-edit-in",
+          },
+          reportedWindowUsedTokens: 24_000,
+          reportedOutputTokens: 450,
+          reportedCacheHitPercent: 91,
+        },
+      ],
+      stepPoints: [
+        {
+          pointId: "step:1",
+          granularity: "step",
+          order: 1,
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          actionOrder: 1,
+          label: "S1",
+          timestamp: 1_000_500,
+          totalVisibleTokens: 2100,
+          totalEstimatedWindowTokens: null,
+          netDeltaTokens: 2100,
+          compactedDropTokens: 0,
+          categories: { baseline: 0, user: 300, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 1800 },
+          deltas: { baseline: 0, user: 300, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 1800 },
+          flags: ["skill_injection"],
+          brief: {
+            user: "阅读配置并梳理指标分类",
+            incoming: "读取 spec.md 契约",
+            response: "准备梳理四分类",
+            userItemId: "item-u1",
+            incomingItemId: "item-archived-spec",
+            responseItemId: null,
+          },
+          reportedWindowUsedTokens: null,
+          reportedOutputTokens: null,
+          reportedCacheHitPercent: null,
+        },
+        {
+          pointId: "step:4",
+          granularity: "step",
+          order: 2,
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          actionOrder: 4,
+          label: "S4",
+          timestamp: 1_204_900,
+          totalVisibleTokens: 7900,
+          totalEstimatedWindowTokens: null,
+          netDeltaTokens: 4200,
+          compactedDropTokens: 0,
+          categories: { baseline: 0, user: 550, tool_output: 4200, tool_input: 300, assistant: 400, reasoning: 950, injected: 1500 },
+          deltas: { baseline: 0, user: 0, tool_output: 4200, tool_input: 300, assistant: 0, reasoning: 0, injected: 0 },
+          flags: ["heavy_output"],
+          brief: {
+            user: "实现时间轴与上下文浏览器并跑单测",
+            incoming: "bash 输出 4.20K Token",
+            response: "定位失败断言",
+            userItemId: "item-u4",
+            incomingItemId: "item-bash-out",
+            responseItemId: null,
+          },
+          reportedWindowUsedTokens: null,
+          reportedOutputTokens: null,
+          reportedCacheHitPercent: null,
+        },
+      ],
+      events: [
+        {
+          eventId: "ev-compact-1",
+          kind: "compaction",
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          actionOrder: 2,
+          actionId: "ep1:5",
+          itemId: "item-compact",
+          timestamp: 1_002_900,
+          title: "上下文自动压缩",
+          source: "auto",
+          deltaTokens: null,
+          estimated: true,
+        },
+        {
+          eventId: "ev-skill-1",
+          kind: "skill_injection",
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          actionOrder: 3,
+          actionId: "ep1:10",
+          itemId: "item-skill-ui",
+          timestamp: 1_200_100,
+          title: "加载技能规范 SKILL.md",
+          source: ".agents/skills/zeonest-feature/SKILL.md",
+          deltaTokens: 1800,
+          estimated: true,
+        },
+        {
+          eventId: "ev-heavy-4",
+          kind: "heavy_output",
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          actionOrder: 4,
+          actionId: "ep1:12",
+          itemId: "item-bash-out",
+          timestamp: 1_204_900,
+          title: "bash 大体积测试输出",
+          source: "bash",
+          deltaTokens: 4200,
+          estimated: true,
+        },
+      ],
+      items: [
+        {
+          itemId: "item-u1",
+          actionId: "ep1:2",
+          actionOrder: 1,
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          seqStart: 1,
+          seqEnd: 1,
+          category: "user",
+          assistantKind: null,
+          title: "用户消息 #1",
+          subtitle: "第 1 轮提问",
+          excerpt: "阅读配置并梳理指标分类",
+          tokens: 300,
+          attachmentCount: 0,
+          estimatedCompactedAtOrder: 2,
+        },
+        {
+          itemId: "item-archived-spec",
+          actionId: "ep1:2",
+          actionOrder: 1,
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          seqStart: 2,
+          seqEnd: 3,
+          category: "injected",
+          assistantKind: null,
+          title: "读取契约 spec.md",
+          subtitle: "features/session-stats/docs/spec.md",
+          excerpt: "# 会话洞察 规格契约",
+          tokens: 1800,
+          attachmentCount: 0,
+          estimatedCompactedAtOrder: 2,
+        },
+        {
+          itemId: "item-u4",
+          actionId: "ep1:10",
+          actionOrder: 3,
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          seqStart: 9,
+          seqEnd: 9,
+          category: "user",
+          assistantKind: null,
+          title: "用户消息 #4",
+          subtitle: "第 4 轮提问",
+          excerpt: "实现时间轴与上下文浏览器并跑单测",
+          tokens: 550,
+          attachmentCount: 0,
+          estimatedCompactedAtOrder: null,
+        },
+        {
+          itemId: "item-skill-ui",
+          actionId: "ep1:10",
+          actionOrder: 3,
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          seqStart: 10,
+          seqEnd: 10,
+          category: "injected",
+          assistantKind: null,
+          title: "技能注入 zeonest-feature",
+          subtitle: ".agents/skills/zeonest-feature/SKILL.md",
+          excerpt: "公开接缝垂直切片 TDD",
+          tokens: 1800,
+          attachmentCount: 0,
+          estimatedCompactedAtOrder: null,
+        },
+        {
+          itemId: "item-think-4",
+          actionId: "ep1:10",
+          actionOrder: 3,
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          seqStart: 10,
+          seqEnd: 11,
+          category: "reasoning",
+          assistantKind: "thinking",
+          title: "思考推理 #4",
+          subtitle: "gemini-4-neon",
+          excerpt: "先设计单调递增的面板深链意图...",
+          tokens: 950,
+          attachmentCount: 0,
+          estimatedCompactedAtOrder: null,
+        },
+        {
+          itemId: "item-bash-out",
+          actionId: "ep1:12",
+          actionOrder: 4,
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          seqStart: 12,
+          seqEnd: 13,
+          category: "tool_output",
+          assistantKind: null,
+          title: "bash 返回结果",
+          subtitle: "npm test -- features/session-stats/tests/ui.test.tsx",
+          excerpt: "AssertionError: expected label to equal ''",
+          tokens: 4200,
+          attachmentCount: 0,
+          estimatedCompactedAtOrder: null,
+        },
+        {
+          itemId: "item-edit-in",
+          actionId: "ep1:14",
+          actionOrder: 5,
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          seqStart: 14,
+          seqEnd: 14,
+          category: "tool_input",
+          assistantKind: "tool",
+          title: "edit_file 调用参数",
+          subtitle: "features/session-stats/client/panel.tsx",
+          excerpt: "export function SessionStatsPanel",
+          tokens: 1100,
+          attachmentCount: 0,
+          estimatedCompactedAtOrder: null,
+        },
+        {
+          itemId: "item-ans-4",
+          actionId: "ep1:14",
+          actionOrder: 5,
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          seqStart: 14,
+          seqEnd: 14,
+          category: "assistant",
+          assistantKind: "answer",
+          title: "助手回复 #4",
+          subtitle: "gemini-4-neon",
+          excerpt: "已修复单测并通过验证。",
+          tokens: 400,
+          attachmentCount: 0,
+          estimatedCompactedAtOrder: null,
+        },
+      ],
+      observedTools: [
+        { name: "bash", sourceKind: "builtin", sourceLabel: "内置工具", calls: 6, inputTokens: 400, outputTokens: 4200, totalTokens: 4600 },
+        { name: "mcp__codegraph__explore", sourceKind: "mcp", sourceLabel: "MCP: codegraph", calls: 2, inputTokens: 180, outputTokens: 920, totalTokens: 1100 },
+      ],
+      highlights: [
+        {
+          id: "ctx-hl-bash",
+          tone: "warning",
+          title: "单次工具结果注入 4.20K Token",
+          detail: "bash 测试失败日志占可见上下文 46.7%",
+          badge: "+4.20K",
+          targetCategory: "tool_output",
+          targetActionOrder: 4,
+          targetItemId: "item-bash-out",
+        },
+      ],
+    },
+  };
+}
 
-test("client/index registers declarative pill item, chat footer item, agent panel and command center item with idempotent cleanup", () => {
+function makeBashActionDetail(expandFull = false): ActionDetailPayload {
+  return {
+    agentId: "a1",
+    snapshotToken: "ep1:pv1:0",
+    actionId: "ep1:12",
+    overview: {
+      axis: "shell",
+      itemType: "tool_call",
+      name: "bash",
+      status: "failed",
+      turnIndex: 4,
+      turnActionIndex: 2,
+      target: "npm test -- features/session-stats/tests/ui.test.tsx",
+      summary: "退出码 1 · 测试断言失败",
+      linesAdded: 0,
+      linesRemoved: 0,
+      exitCode: 1,
+      errorMessage: "Command exited with code 1",
+      estimatedTokens: 4200,
+      attachments: [],
+    },
+    preview: {
+      kind: "shell",
+      title: "npm test -- features/session-stats/tests/ui.test.tsx",
+      body: {
+        text: expandFull
+          ? "$ npm test\nAssertionError: FULL_EXPANDED_SHELL_OUTPUT_LINE"
+          : "$ npm test\nAssertionError: TRUNCATED_SHELL_PREVIEW",
+        truncated: !expandFull,
+        totalChars: 9800,
+      },
+      metaLines: ["退出码 1", "检查类型：测试"],
+      todoItems: [],
+    },
+    params: {
+      entries: [
+        { key: "command", value: "npm test -- features/session-stats/tests/ui.test.tsx" },
+        { key: "timeoutMs", value: "30000" },
+      ],
+      raw: {
+        text: '{"command":"npm test -- features/session-stats/tests/ui.test.tsx","timeoutMs":30000}',
+        truncated: false,
+        totalChars: 85,
+      },
+    },
+    result: {
+      hasResult: true,
+      isError: true,
+      body: {
+        text: expandFull
+          ? "FULL_RESULT_STACK_TRACE_FROM_NODE_TEST"
+          : "TRUNCATED_RESULT_STACK_TRACE",
+        truncated: !expandFull,
+        totalChars: 8400,
+      },
+    },
+    raw: {
+      text: expandFull ? '{"seq":12,"full":true}' : '{"seq":12,"truncated":true}',
+      truncated: !expandFull,
+      totalChars: 12_400,
+    },
+    timing: {
+      startedAt: 1_201_700,
+      endedAt: 1_204_900,
+      durationMs: 3200,
+      ttftMs: null,
+      decodeMs: null,
+      tps: null,
+      tpsSource: null,
+      timingSource: "observed",
+      seqStart: 12,
+      seqEnd: 13,
+    },
+  };
+}
+
+const strings = (root: ReactTestRenderer) => JSON.stringify(root.toJSON());
+const findButton = (root: ReactTestRenderer, label: string) => {
+  const match = root.root.findAll(
+    (node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === label,
+  )[0];
+  assert.ok(match, `Pressable with accessibilityLabel="${label}" not found`);
+  return match;
+};
+
+test("client/index registers declarative pill, live footer, agent panel and 3 command center jump items with idempotent cleanup", () => {
   const registered: string[] = [];
   const removed: string[] = [];
   const opened: Array<{ target: unknown; options: unknown }> = [];
@@ -166,12 +921,16 @@ test("client/index registers declarative pill item, chat footer item, agent pane
     "footer:session-stats-live-footer",
     "panel:session-stats-panel",
     "cmd:session-stats-open-panel",
+    "cmd:session-stats-open-timeline",
+    "cmd:session-stats-open-context",
   ]);
-  assert.equal(opened.length, 1);
+  assert.equal(opened.length, 3);
 
   stop();
   stop(); // idempotent!
   assert.deepEqual(removed, [
+    "cmd:session-stats-open-context",
+    "cmd:session-stats-open-timeline",
     "cmd:session-stats-open-panel",
     "panel:session-stats-panel",
     "footer:session-stats-live-footer",
@@ -179,10 +938,27 @@ test("client/index registers declarative pill item, chat footer item, agent pane
   ]);
 });
 
-test("declarative constant-width pill always keeps label empty across idle, streaming, tool and permission phases", async (t) => {
+test("declarative constant-width pill keeps label empty across phases and never tints idle pill on informational highlights alone", async (t) => {
   resetHostStubs();
   const listeners = new Set<(event: AgentStatsSnapshot) => void>();
-  setSubscriptionControl({ initialEvent: makeRichSnapshot(), listeners });
+  const healthyWithOkHighlight = makeRichSnapshot({
+    alerts: [],
+    highlights: [
+      {
+        id: "hl-parallel",
+        category: "speed",
+        tone: "ok",
+        title: "并行工具节省 1.7s",
+        detail: "多工具并发重叠缩短等待",
+        badge: "-1.7s",
+        targetTab: "timeline",
+        turnKey: "turn:t4",
+        turnIndex: 4,
+        seqStart: 10,
+      },
+    ],
+  });
+  setSubscriptionControl({ initialEvent: healthyWithOkHighlight, listeners });
   setSettingsState(readySettings());
 
   let openedPopover: unknown = null;
@@ -203,18 +979,16 @@ test("declarative constant-width pill always keeps label empty across idle, stre
 
   const getPill = () => root.root.findAll((n) => String(n.type) === "ComposerPill")[0]!;
   assert.equal(getPill().props.label, "", "idle pill must be icon-only (empty label)");
+  assert.equal(getPill().props.icon, "Gauge", "healthy idle pill with ok highlight must remain untinted string icon");
   assert.match(getPill().props.title, /会话洞察/);
 
-  // Streaming update MUST keep label === "" (zero width shift) while exposing live TPS in tooltip and success-tinted Zap icon
+  // Streaming update MUST keep label === "" while exposing live TPS in tooltip and success-tinted Zap icon
   const streaming = makeRichSnapshot({
     livePhase: { kind: "streaming", label: "输出中", detail: null, startedAt: Date.now(), elapsedMs: 600 },
     speed: {
+      ...makeRichSnapshot().speed,
       liveTps: 92.5,
       liveTpsByWindow: { w1: 105, w3: 92.5, w5: 84 },
-      lastTurnTps: 88.4,
-      lastTurnSource: "exact",
-      averageTps: 76.2,
-      averageSource: "calibrated",
     },
   });
   await act(async () => {
@@ -247,7 +1021,7 @@ test("declarative constant-width pill always keeps label empty across idle, stre
   await act(async () => {
     for (const l of listeners) l(toolPhase);
   });
-  assert.equal(getPill().props.label, "", "tool phase pill must remain icon-only");
+  assert.equal(getPill().props.label, "");
   assert.match(getPill().props.title, /bash/);
   assert.deepEqual(
     await inspectTintedIcon(getPill().props.icon as React.ComponentType<{ size: number; color: string }>),
@@ -261,13 +1035,12 @@ test("declarative constant-width pill always keeps label empty across idle, stre
   await act(async () => {
     for (const l of listeners) l(permPhase);
   });
-  assert.equal(getPill().props.label, "", "permission phase pill must remain icon-only");
+  assert.equal(getPill().props.label, "");
   assert.deepEqual(
     await inspectTintedIcon(getPill().props.icon as React.ComponentType<{ size: number; color: string }>),
     { name: "ShieldAlert", color: baseTheme.colors.statusWarning },
   );
 
-  // Press opens popover component
   await act(async () => {
     getPill().props.onPress();
   });
@@ -276,7 +1049,7 @@ test("declarative constant-width pill always keeps label empty across idle, stre
 
 for (const compact of [false, true]) {
   for (const light of [false, true]) {
-    test(`structured insight popover follows 0.20.0 raw bounded canvas across theme/layout (compact=${compact}, light=${light})`, async (t) => {
+    test(`concise jumpboard popover follows raw 360px bounded canvas across theme/layout (compact=${compact}, light=${light})`, async (t) => {
       resetHostStubs();
       setSubscriptionControl({ initialEvent: makeRichSnapshot() });
       setSettingsState(readySettings());
@@ -287,7 +1060,7 @@ for (const compact of [false, true]) {
       });
 
       const theme = light
-        ? { colors: { ...baseTheme.colors, foreground: "#111111", foregroundMuted: "#555555", surface0: "#ffffff" } }
+        ? { colors: { ...baseTheme.colors, foreground: "#111111", foregroundMuted: "#555555", surface0: "#ffffff", surface1: "#f4f5f7", surface2: "#e8eaee", border: "#d6d9e0" } }
         : baseTheme;
 
       let closed = 0;
@@ -313,37 +1086,41 @@ for (const compact of [false, true]) {
         "会话洞察",
         "gemini-4-neon · high",
         "4 轮 9 步",
-        "上下文与缓存",
-        "160.0K / 200.0K · 80%",
-        "91%",
-        "已压缩 1 次",
-        "$0.04",
+        // Top 3 highlights shown, 4th capped in popover
+        "上下文高水位 80%",
+        "bash 连续失败 2 次",
+        "并行工具节省 1.7s",
+        // 4 orthogonal concise categories
+        "速度与耗时",
         "88.4 tok/s",
         "420ms",
-        "时间占比分布",
-        "模型 45%",
-        "工具 45%",
-        "授权 10%",
-        "工具健康度",
-        "bash",
-        "2 失败",
-        "其余 1 种工具可在侧栏详情查看",
+        "上下文与记忆",
+        "160.0K / 200.0K · 80%",
+        "用量与缓存",
+        "91%",
+        "$0.04",
+        "工具与执行",
+        "12",
+        "总览",
+        "时间轴",
+        "上下文",
         theme.colors.foreground,
       ]) {
-        assert.ok(content.includes(expected), `missing ${expected}`);
+        assert.ok(content.includes(expected), `missing ${expected} in popover`);
       }
+      assert.equal(content.includes("仅侧栏完整展示第 4 条重点"), false, "popover must cap pinned highlights to top 3");
 
       const outerStyle = root.root.findAll((node) => String(node.type) === "View")[0]!.props.style;
-      assert.equal(outerStyle.width, compact ? undefined : 340);
+      assert.equal(outerStyle.width, compact ? undefined : 360);
       assert.equal(outerStyle.flex, 1);
       for (const forbidden of ["backgroundColor", "borderRadius", "borderWidth"]) {
         assert.equal(outerStyle[forbidden], undefined, `outer canvas must omit ${forbidden}`);
       }
       assert.ok(content.includes("ScrollView"), "popover body must render inside ScrollView");
 
-      // Pop-out button opens side panel and closes popover
+      // Direct jump buttons in footer open side panel and close popover
       await act(async () => {
-        findButton(root, "在侧栏打开会话洞察").props.onPress();
+        findButton(root, "在侧栏打开时间轴").props.onPress();
       });
       assert.equal(openedPanels.length, 1);
       assert.equal(closed, 1);
@@ -377,7 +1154,7 @@ test("popover retry increments subscription nonce to rebuild closed/failed subsc
   assert.deepEqual(getSubscriptionCalls()[1]!.input, { agentId: "a1", nonce: 1 });
 });
 
-test("side panel sets dynamic tab title, lists all tools and recent turns, and guards reset behind confirmation", async (t) => {
+test("side panel overview renders 4 orthogonal expanded categories without eager inspect RPC, respects visibleCategories, and confirms reset", async (t) => {
   resetHostStubs();
   const snap = makeRichSnapshot();
   setSubscriptionControl({ initialEvent: snap });
@@ -385,6 +1162,7 @@ test("side panel sets dynamic tab title, lists all tools and recent turns, and g
 
   let refreshes = 0;
   let resets = 0;
+  let inspectCalls = 0;
   setRpcHandlers({
     [refreshAgentStatsRpc.name]: async () => {
       refreshes += 1;
@@ -393,6 +1171,10 @@ test("side panel sets dynamic tab title, lists all tools and recent turns, and g
     [resetAgentStatsRpc.name]: async () => {
       resets += 1;
       return createEmptySnapshot("a1", "ready");
+    },
+    [inspectAgentSessionRpc.name]: async () => {
+      inspectCalls += 1;
+      return makeRichInspection();
     },
   });
 
@@ -416,74 +1198,57 @@ test("side panel sets dynamic tab title, lists all tools and recent turns, and g
   });
 
   assert.equal(titles.at(-1), "会话洞察 · 80%");
+  assert.equal(inspectCalls, 0, "overview tab must not eagerly call inspect RPC");
+
   const content = strings(root);
-  for (const expected of ["最近轮次明细", "#4", "search", "系数 1.12×"]) {
-    assert.ok(content.includes(expected), `missing ${expected}`);
+  for (const expected of [
+    "速度与耗时",
+    "1.7s",
+    "上下文与记忆",
+    "32.0K",
+    "用量与缓存",
+    "6.7:1",
+    "Cache (last reply)",
+    "工具与执行",
+    "+128",
+    "-34",
+    "测试",
+    "最近轮次明细",
+    "#4",
+    "search",
+    "系数 1.12×",
+  ]) {
+    assert.ok(content.includes(expected), `missing ${expected} in overview`);
   }
 
-  // Refresh RPC
+  // Refresh & two-step reset confirmation
   await act(async () => {
     findButton(root, "刷新会话洞察").props.onPress();
   });
   assert.equal(refreshes, 1);
 
-  // Two-step reset confirmation
   await act(async () => {
     findButton(root, "清空本会话实测记录").props.onPress();
   });
-  assert.equal(resets, 0, "first tap must ask for confirmation");
+  assert.equal(resets, 0);
   await act(async () => {
     findButton(root, "确认清空实测记录").props.onPress();
   });
   assert.equal(resets, 1);
-});
 
-test("side panel respects visibleSections and showCounts preferences, including empty selection and tab title", async (t) => {
-  resetHostStubs();
+  // Respect visibleCategories=[] and showCounts=false
   const noContextSnap = makeRichSnapshot({
     context: {
+      ...makeRichSnapshot().context,
       usedTokens: null,
       maxTokens: null,
+      remainingTokens: null,
       percent: null,
-      tone: "default",
-      compactions: 0,
-      inputTokens: null,
-      cachedInputTokens: null,
-      outputTokens: null,
-      totalCostUsd: null,
     },
   });
   setSubscriptionControl({ initialEvent: noContextSnap });
-  setSettingsState(readySettings({ showCounts: false, visibleSections: [] }));
-
-  const titles: Array<string | null> = [];
-  let root!: ReactTestRenderer;
+  setSettingsState(readySettings({ showCounts: false, visibleCategories: [] }));
   await act(async () => {
-    root = create(
-      React.createElement(SessionStatsPanel, {
-        ...panelProps,
-        tab: {
-          ...panelProps.tab,
-          setTitle(title) {
-            titles.push(title);
-          },
-        },
-      }),
-    );
-  });
-  t.after(async () => {
-    await act(async () => root.unmount());
-  });
-
-  assert.equal(titles.at(-1), "会话洞察", "tab title must omit round count when showCounts is false");
-  const emptyContent = strings(root);
-  assert.ok(emptyContent.includes("未选择显示分区"));
-  for (const hidden of ["4 轮", "上下文与缓存", "速度与首字延迟", "时间占比分布", "工具健康度", "提供方原生指标"]) {
-    assert.equal(emptyContent.includes(hidden), false, `expected ${hidden} to be hidden`);
-  }
-
-  await act(async () => {
-    setSettingsState(readySettings({ showCounts: true, visibleSections: ["speed"] }));
     root.update(
       React.createElement(SessionStatsPanel, {
         ...panelProps,
@@ -496,11 +1261,746 @@ test("side panel respects visibleSections and showCounts preferences, including 
       }),
     );
   });
-  assert.equal(titles.at(-1), "会话洞察 · 4 轮");
-  const subsetContent = strings(root);
-  assert.ok(subsetContent.includes("速度与首字延迟"));
-  assert.ok(subsetContent.includes("4 轮"));
-  assert.equal(subsetContent.includes("工具健康度"), false);
+
+  assert.equal(titles.at(-1), "会话洞察");
+  const emptyContent = strings(root);
+  assert.ok(emptyContent.includes("未选择显示类别"));
+  for (const hidden of ["速度与耗时", "上下文与记忆", "用量与缓存", "工具与执行"]) {
+    assert.equal(emptyContent.includes(hidden), false, `expected category ${hidden} to be hidden`);
+  }
+});
+
+test("already-mounted side panel retargets on repeated identical deep-link clicks and shows warning banner for retired/missing targets", async (t) => {
+  resetHostStubs();
+  const snap = makeRichSnapshot({
+    highlights: [
+      {
+        id: "hl-tool-streak",
+        category: "tools",
+        tone: "danger",
+        title: "bash 连续失败 2 次",
+        detail: "点击定位时间轴动作",
+        badge: "2 连败",
+        targetTab: "timeline",
+        turnKey: "turn:t4",
+        turnIndex: 4,
+        seqStart: 12,
+      },
+      {
+        id: "hl-retired",
+        category: "tools",
+        tone: "warning",
+        title: "已撤回的旧动作",
+        detail: "测试 rewind 后深链降级提示",
+        badge: "旧锚点",
+        targetTab: "timeline",
+        turnKey: "turn:t4",
+        turnIndex: 4,
+        seqStart: 999,
+      },
+    ],
+  });
+  setSubscriptionControl({ initialEvent: snap });
+  setSettingsState(readySettings());
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => makeRichInspection(),
+    [getAgentActionDetailRpc.name]: async (rawInput) => {
+      const input = rawInput as { actionId: string };
+      if (input.actionId === "ep1:10") {
+        const base = makeBashActionDetail(false);
+        return {
+          ...base,
+          actionId: "ep1:10",
+          preview: {
+            ...base.preview,
+            body: { text: "USER_MESSAGE_4_DISTINCT_PREVIEW", truncated: false, totalChars: 31 },
+          },
+        };
+      }
+      return makeBashActionDetail(false);
+    },
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(SessionStatsPopover, popoverProps),
+        React.createElement(SessionStatsPanel, panelProps),
+      ),
+    );
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  // 1st click on highlight in Popover -> mounted Panel switches to Timeline tab & loads bash action detail
+  await act(async () => {
+    findButton(root, "查看重点：bash 连续失败 2 次").props.onPress();
+  });
+  assert.ok(strings(root).includes("执行泳道"), "panel must switch to timeline tab on 1st highlight click");
+
+  // User manually switches Panel back to Overview tab
+  await act(async () => {
+    findButton(root, "切换到总览页签").props.onPress();
+  });
+  assert.ok(strings(root).includes("最近轮次明细"));
+
+  // 2nd click on the EXACT SAME highlight in Popover -> mounted Panel MUST retarget back to Timeline tab!
+  await act(async () => {
+    findButton(root, "查看重点：bash 连续失败 2 次").props.onPress();
+  });
+  assert.ok(strings(root).includes("执行泳道"), "panel must retarget on repeated identical deep-link click");
+
+  // Clicking a highlight pointing to a retired/truncated seqStart (999) shows non-crashing unavailable banner
+  await act(async () => {
+    findButton(root, "查看重点：已撤回的旧动作").props.onPress();
+  });
+  assert.ok(
+    strings(root).includes("目标动作已被撤回或超出当前加载窗口"),
+    "missing/retired deep-link target must show explicit warning banner",
+  );
+});
+
+test("timeline tab renders auto-collapsed 9-axis swimlane, scrolls ledger on block click, and inspects all 6 action dimensions with full expansion and copy", async (t) => {
+  resetHostStubs();
+  setSubscriptionControl({ initialEvent: makeRichSnapshot() });
+  setSettingsState(readySettings());
+
+  const detailCalls: Array<{ actionId: string; expandFull?: boolean }> = [];
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => makeRichInspection(),
+    [getAgentActionDetailRpc.name]: async (rawInput) => {
+      const input = rawInput as { actionId: string; expandFull?: boolean };
+      detailCalls.push(input);
+      return makeBashActionDetail(Boolean(input.expandFull));
+    },
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(React.createElement(SessionStatsPanel, panelProps));
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  // Switch to Timeline tab
+  await act(async () => {
+    findButton(root, "切换到时间轴页签").props.onPress();
+  });
+
+  const timelineText = strings(root);
+  for (const expected of [
+    "命令执行失败：bash",
+    "已自动折叠 4 条空轴",
+    "思考",
+    "读文件",
+    "写文件",
+    "命令",
+    "系统",
+    "运行中", // ongoing edit_file action never fabricates completion duration
+  ]) {
+    assert.ok(timelineText.includes(expected), `missing ${expected} in timeline tab`);
+  }
+
+  // Click swimlane block for #4.2 bash -> scrolls FlatList ledger and opens 6-tab Action Inspector
+  await act(async () => {
+    findButton(root, "时间轴块 #4.2 bash").props.onPress();
+  });
+  assert.ok(getScrollCalls().length >= 1, "clicking swimlane block must scroll FlatList to corresponding action row");
+  assert.equal(detailCalls.length, 1);
+  assert.equal(detailCalls[0]!.actionId, "ep1:12");
+
+  // Dimension 1: 概述 (default active inspector tab)
+  assert.ok(strings(root).includes("Command exited with code 1"));
+
+  // Dimension 2: 预览 (with truncated indicator & full expansion)
+  await act(async () => {
+    findButton(root, "动作详情页签：预览").props.onPress();
+  });
+  assert.ok(strings(root).includes("TRUNCATED_SHELL_PREVIEW"));
+  await act(async () => {
+    findButton(root, "加载完整动作内容").props.onPress();
+  });
+  assert.equal(detailCalls.at(-1)?.expandFull, true);
+  assert.ok(strings(root).includes("FULL_EXPANDED_SHELL_OUTPUT_LINE"));
+
+  // Copy button copies active inspector text
+  await act(async () => {
+    findButton(root, "复制动作详情内容").props.onPress();
+  });
+  assert.ok(getCopiedTexts().some((txt) => txt.includes("FULL_EXPANDED_SHELL_OUTPUT_LINE")));
+
+  // Dimension 3: 参数
+  await act(async () => {
+    findButton(root, "动作详情页签：参数").props.onPress();
+  });
+  assert.ok(strings(root).includes("timeoutMs"));
+
+  // Dimension 4: 结果
+  await act(async () => {
+    findButton(root, "动作详情页签：结果").props.onPress();
+  });
+  assert.ok(strings(root).includes("FULL_RESULT_STACK_TRACE_FROM_NODE_TEST"));
+
+  // Dimension 5: 原始内容
+  await act(async () => {
+    findButton(root, "动作详情页签：原始内容").props.onPress();
+  });
+  assert.ok(strings(root).includes('{\\"seq\\":12,\\"full\\":true}'));
+
+  // Dimension 6: 计时
+  await act(async () => {
+    findButton(root, "动作详情页签：计时").props.onPress();
+  });
+  assert.ok(strings(root).includes("seq 12..13"));
+  assert.ok(strings(root).includes("3.2s"));
+
+  // Cross-tab jump from Timeline Inspector to Context tab pinned at this action
+  await act(async () => {
+    findButton(root, "在上下文查看此步").props.onPress();
+  });
+  assert.ok(strings(root).includes("组成类别及比例"), "must switch to Context tab pinned at selected action");
+});
+
+test("context tab renders 7-category composition, Total/Delta step & turn timeline, historical pinning without retroactive baseline, change reasons, and Grouped/DNA browser", async (t) => {
+  resetHostStubs();
+  setSubscriptionControl({ initialEvent: makeRichSnapshot() });
+  setSettingsState(readySettings());
+
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => makeRichInspection(),
+    [getAgentActionDetailRpc.name]: async (rawInput) => {
+      const input = rawInput as { actionId: string };
+      if (input.actionId === "ep1:10") {
+        const base = makeBashActionDetail(false);
+        return {
+          ...base,
+          actionId: "ep1:10",
+          preview: {
+            ...base.preview,
+            body: { text: "USER_MESSAGE_4_DISTINCT_PREVIEW", truncated: false, totalChars: 31 },
+          },
+        };
+      }
+      return makeBashActionDetail(false);
+    },
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(React.createElement(SessionStatsPanel, panelProps));
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  await act(async () => {
+    findButton(root, "切换到上下文页签").props.onPress();
+  });
+
+  const initialText = strings(root);
+  for (const expected of [
+    "单次工具结果注入 4.20K Token",
+    "组成类别及比例",
+    "系统与工具基座",
+    "15.0K",
+    "工具返回结果",
+    "4.20K",
+    "变化原因",
+    "上下文自动压缩",
+    "未上报后置窗口锚点",
+    "加载技能规范 SKILL.md",
+    "MCP: codegraph",
+  ]) {
+    assert.ok(initialText.includes(expected), `missing ${expected} in context tab`);
+  }
+
+  // Switch Context Timeline to Step granularity + Delta mode, then pin historical Step S1 (before compaction!)
+  await act(async () => {
+    findButton(root, "上下文粒度：按步").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文趋势：净变化").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文时间线节点 S1").props.onPress();
+  });
+
+  const pinnedText = strings(root);
+  assert.ok(pinnedText.includes("正在回溯动作 #1"), "must show historical pin banner for S1");
+  assert.ok(pinnedText.includes("读取契约 spec.md"), "pre-compaction item must be active when pinned at S1");
+  assert.equal(
+    pinnedText.includes("15.0K"),
+    false,
+    "historical step S1 must NOT retroactively fabricate latest 15.0K baseline",
+  );
+
+  // Return to latest context snapshot
+  await act(async () => {
+    findButton(root, "回到最新上下文状态").props.onPress();
+  });
+  assert.ok(strings(root).includes("15.0K"));
+
+  // Switch Context Browser to DNA reverse-chronological flat view & toggle archived items
+  await act(async () => {
+    findButton(root, "上下文浏览器视图：DNA 平铺").props.onPress();
+  });
+  assert.ok(strings(root).includes("bash 返回结果"));
+
+  await act(async () => {
+    findButton(root, "切换显示估算已压缩归档").props.onPress();
+  });
+  assert.ok(strings(root).includes("读取契约 spec.md"), "enabling archived toggle reveals estimated compacted items");
+
+  // Click an item in Context Browser to inspect its detail via action-detail RPC in the fixed bottom-docked pane
+  await act(async () => {
+    findButton(root, "上下文条目：bash 返回结果").props.onPress();
+  });
+  assert.ok(strings(root).includes("TRUNCATED_SHELL_PREVIEW"));
+
+  // Verify the inspector is docked in a fixed bottom sibling pane OUTSIDE the main upper Context ScrollView,
+  // switches items in place with distinct payload replacement, clears on non-item compaction event click, and closes cleanly!
+  const topScrollViews = root.root.findAll((n) => String(n.type) === "ScrollView");
+  const mainContextScroll = topScrollViews.find(
+    (sv) => sv.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch.includes("上下文浏览器"))).length > 0,
+  )!;
+  assert.ok(strings(root).includes("TRUNCATED_SHELL_PREVIEW"), "root must display docked bash preview");
+  assert.equal(
+    mainContextScroll.findAll(
+      (c) => c.children.some((ch) => typeof ch === "string" && ch.includes("TRUNCATED_SHELL_PREVIEW")),
+    ).length,
+    0,
+    "Context Browser inspector MUST be docked outside the main scrollable list (substring check)",
+  );
+
+  // Switch directly to another Context Browser item (`ep1:10`) -> replaces old bash preview in place!
+  await act(async () => {
+    findButton(root, "上下文条目：用户消息 #4").props.onPress();
+  });
+  assert.ok(strings(root).includes("USER_MESSAGE_4_DISTINCT_PREVIEW"), "switching browser items loads new item payload in fixed bottom dock");
+  assert.equal(strings(root).includes("TRUNCATED_SHELL_PREVIEW"), false, "old item payload must be replaced");
+
+  // Re-open item, then click a compaction event without a browser item (`itemId: null`) -> clears unrelated docked detail!
+  const inspWithNullCompItem = makeRichInspection();
+  inspWithNullCompItem.context.events[0]!.itemId = null;
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => inspWithNullCompItem,
+    [getAgentActionDetailRpc.name]: async () => makeBashActionDetail(false),
+  });
+  await act(async () => {
+    findButton(root, "刷新会话洞察").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文条目：bash 返回结果").props.onPress();
+  });
+  assert.ok(strings(root).includes("TRUNCATED_SHELL_PREVIEW"));
+  await act(async () => {
+    findButton(root, "变化事件：上下文自动压缩").props.onPress();
+  });
+  assert.equal(
+    strings(root).includes("TRUNCATED_SHELL_PREVIEW"),
+    false,
+    "navigating to a compaction event without a browser item must clear stale docked inspector",
+  );
+  await act(async () => {
+    findButton(root, "回到最新上下文状态").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文条目：bash 返回结果").props.onPress();
+  });
+  assert.ok(strings(root).includes("TRUNCATED_SHELL_PREVIEW"));
+  await act(async () => {
+    findButton(root, "收起动作详情").props.onPress();
+  });
+  assert.equal(strings(root).includes("TRUNCATED_SHELL_PREVIEW"), false);
+});
+
+test("turn-level context jump pins target turn, running-to-completed action updates detail cache, and 160K ceiling hides expand button", async (t) => {
+  resetHostStubs();
+  const snapWithTurn1 = makeRichSnapshot({
+    recentTurns: [
+      {
+        turnKey: "turn:t1",
+        turnIndex: 1,
+        outcome: "completed",
+        model: "gemini-4-neon",
+        startedAt: 100,
+        endedAt: 900,
+        wallMs: 800,
+        modelMs: 500,
+        toolWallMs: 300,
+        permissionMs: 0,
+        ttftMs: 200,
+        tps: 70,
+        tpsSource: "exact",
+        steps: 2,
+        toolCount: 1,
+        toolFailedCount: 0,
+        outputTokens: 220,
+        cacheHitPercent: 85,
+        costUsd: 0.008,
+        contextUsedTokens: null,
+        source: "fused",
+      },
+      ...makeRichSnapshot().recentTurns,
+    ],
+  });
+  const listeners = new Set<(event: AgentStatsSnapshot) => void>();
+  setSubscriptionControl({ initialEvent: snapWithTurn1, listeners });
+  setSettingsState(readySettings());
+
+  let currentInspection = makeRichInspection();
+  let editCompleted = false;
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => currentInspection,
+    [getAgentActionDetailRpc.name]: async (rawInput) => {
+      const input = rawInput as { actionId: string; seqEnd: number; expandFull?: boolean };
+      if (input.actionId === "ep1:14") {
+        const base = makeBashActionDetail(Boolean(input.expandFull));
+        return {
+          ...base,
+          actionId: "ep1:14",
+          expanded: Boolean(input.expandFull),
+          overview: {
+            ...base.overview,
+            axis: "write",
+            name: "edit_file",
+            status: editCompleted ? "completed" : "running",
+            summary: editCompleted ? "FINISHED_EDIT_SUMMARY" : "RUNNING_EDIT_SUMMARY",
+          },
+          preview: {
+            ...base.preview,
+            body: {
+              text: editCompleted ? "COMPLETED_EDIT_DIFF" : "RUNNING_EDIT_DIFF",
+              truncated: true,
+              totalChars: 200_000,
+            },
+          },
+        };
+      }
+      return makeBashActionDetail(Boolean(input.expandFull));
+    },
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(React.createElement(SessionStatsPanel, panelProps));
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  // 1. Clicking "在上下文查看第 1 轮" from Overview Recent Turns jumps to Context tab AND pins Turn #1 (`actionOrder: 2`)!
+  await act(async () => {
+    findButton(root, "在上下文查看第 1 轮").props.onPress();
+  });
+  assert.ok(strings(root).includes("正在回溯动作 #2"), "must pin Context tab to historical Turn #1");
+
+  // 2. Switch to Timeline tab, inspect running `edit_file` (`ep1:14`), then complete `ep1:14` (`seqEnd: 15`) -> open detail refreshes!
+  await act(async () => {
+    findButton(root, "切换到时间轴页签").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "时间轴块 #4.3 edit_file").props.onPress();
+  });
+  assert.ok(strings(root).includes("RUNNING_EDIT_SUMMARY"));
+
+  editCompleted = true;
+  const completedInspection = makeRichInspection();
+  completedInspection.revision = "rev-2";
+  const editNode = completedInspection.timeline.actions.find((a) => a.actionId === "ep1:14")!;
+  editNode.status = "completed";
+  editNode.seqEnd = 15;
+  editNode.durationMs = 1100;
+  editNode.endedAt = 1_206_100;
+  currentInspection = completedInspection;
+
+  await act(async () => {
+    for (const l of listeners) l(makeRichSnapshot({ updatedAt: 9999 }));
+  });
+  assert.ok(strings(root).includes("FINISHED_EDIT_SUMMARY"), "completed open action must invalidate running detail cache");
+
+  // 3. When expanded payload still hits the 160K ceiling (`expanded: true, truncated: true`), hide no-op expand button
+  await act(async () => {
+    findButton(root, "动作详情页签：预览").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "加载完整动作内容").props.onPress();
+  });
+  assert.ok(strings(root).includes("已达单步展开安全上限"));
+  const remainingExpandButtons = root.root.findAll(
+    (node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "加载完整动作内容",
+  );
+  assert.equal(remainingExpandButtons.length, 0, "must replace expand button with ceiling notice once expanded=true");
+});
+
+test("parallel tool seqStart selects exact starting action, newly appended highlight retries after fresh inspection, and step-level context jump syncs step brief", async (t) => {
+  resetHostStubs();
+  const listeners = new Set<(event: AgentStatsSnapshot) => void>();
+  const initialSnap = makeRichSnapshot({ highlights: [] });
+  setSubscriptionControl({ initialEvent: initialSnap, listeners });
+  setSettingsState(readySettings());
+
+  // Parallel tools: `parallel_outer` spans `[10, 15]` while `parallel_failed` starts at `12` (`[12, 13]`)
+  const baseInsp = makeRichInspection();
+  baseInsp.timeline.actions = [
+    {
+      ...baseInsp.timeline.actions[0]!,
+      actionId: "ep1:10",
+      actionOrder: 1,
+      turnKey: "turn:t4",
+      turnIndex: 4,
+      turnActionIndex: 1,
+      axis: "read",
+      name: "parallel_outer",
+      seqStart: 10,
+      seqEnd: 15,
+      callId: "c-outer",
+    },
+    {
+      ...baseInsp.timeline.actions[3]!,
+      actionId: "ep1:12",
+      actionOrder: 2,
+      turnKey: "turn:t4",
+      turnIndex: 4,
+      turnActionIndex: 2,
+      axis: "shell",
+      name: "parallel_failed",
+      seqStart: 12,
+      seqEnd: 13,
+      callId: "c-inner-fail",
+    },
+  ];
+
+  let liveInsp = baseInsp;
+  const requestedDetailIds: string[] = [];
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => liveInsp,
+    [getAgentActionDetailRpc.name]: async (rawInput) => {
+      const input = rawInput as { actionId: string };
+      requestedDetailIds.push(input.actionId);
+      return {
+        ...makeBashActionDetail(false),
+        actionId: input.actionId,
+        overview: {
+          ...makeBashActionDetail(false).overview,
+          name: input.actionId === "ep1:12" ? "parallel_failed" : input.actionId === "ep1:20" ? "newly_appended_fail" : "parallel_outer",
+        },
+      };
+    },
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(React.createElement(SessionStatsPanel, panelProps));
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  // 1. Visit Timeline once so `rev-1` is cached in `SessionStatsPanel`
+  await act(async () => {
+    findButton(root, "切换到时间轴页签").props.onPress();
+  });
+
+  // 2. Switch back to Overview; emit a highlight with `seqStart: 12` (overlapping `parallel_outer` [10..15]!)
+  await act(async () => {
+    findButton(root, "切换到总览页签").props.onPress();
+  });
+  await act(async () => {
+    for (const l of listeners) {
+      l(
+        makeRichSnapshot({
+          updatedAt: 7000,
+          highlights: [
+            {
+              id: "hl-parallel-fail",
+              category: "tools",
+              tone: "danger",
+              title: "并行内层命令失败",
+              detail: "应精确命中 seqStart=12 而非外层 [10,15]",
+              badge: "exit 1",
+              targetTab: "timeline",
+              turnKey: "turn:t4",
+              turnIndex: 4,
+              seqStart: 12,
+            },
+          ],
+        }),
+      );
+    }
+  });
+  await act(async () => {
+    findButton(root, "查看重点：并行内层命令失败").props.onPress();
+  });
+  assert.equal(requestedDetailIds.at(-1), "ep1:12", "must select exact seqStart=12 action, not overlapping [10,15] action");
+
+  // 3. Cross-tab step jump from `#4.2` (`actionOrder: 2`) to Context tab switches to step granularity & syncs Step Brief!
+  const fullInsp = makeRichInspection();
+  liveInsp = fullInsp;
+  await act(async () => {
+    for (const l of listeners) l(makeRichSnapshot({ updatedAt: 7500 }));
+  });
+  await act(async () => {
+    findButton(root, "时间轴块 #4.2 bash").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "在上下文查看此步").props.onPress();
+  });
+  assert.ok(strings(root).includes("节点 S4（第 4 轮 · 动作 #4）"), "step jump must switch Context timeline to exact step S4 brief");
+
+  // 4. Switch to Overview, append a brand-new action `ep1:20` (`same snapshotToken`, newer `revision`), and click its highlight:
+  //    must wait for fresh inspection and select `ep1:20` without flashing the unavailable warning banner!
+  await act(async () => {
+    findButton(root, "切换到总览页签").props.onPress();
+  });
+  const appendedInsp = makeRichInspection();
+  appendedInsp.revision = "rev-appended-20";
+  appendedInsp.timeline.actions.push({
+    ...appendedInsp.timeline.actions[3]!,
+    actionId: "ep1:20",
+    actionOrder: 6,
+    turnActionIndex: 4,
+    name: "newly_appended_fail",
+    seqStart: 20,
+    seqEnd: 21,
+    callId: "c-new-20",
+  });
+  liveInsp = appendedInsp;
+
+  await act(async () => {
+    for (const l of listeners) {
+      l(
+        makeRichSnapshot({
+          updatedAt: 12_000,
+          highlights: [
+            {
+              id: "hl-new-20",
+              category: "tools",
+              tone: "danger",
+              title: "新追加命令失败",
+              detail: "刚产生的 seq 20 失败",
+              badge: "exit 1",
+              targetTab: "timeline",
+              turnKey: "turn:t4",
+              turnIndex: 4,
+              seqStart: 20,
+            },
+          ],
+        }),
+      );
+    }
+  });
+  await act(async () => {
+    findButton(root, "查看重点：新追加命令失败").props.onPress();
+  });
+  assert.equal(requestedDetailIds.at(-1), "ep1:20", "deep link must retry against newly fetched revision and select ep1:20");
+  assert.equal(
+    strings(root).includes("目标动作已被撤回或超出当前加载窗口"),
+    false,
+    "must not show false unavailable banner for newly appended action",
+  );
+
+  // 5. Calibration update changing `estimatedTokens` on currently open action `ep1:20` invalidates detail cache & reloads detail!
+  const beforeCalCount = requestedDetailIds.length;
+  const calibratedInsp = makeRichInspection();
+  calibratedInsp.revision = "rev-calibrated-20";
+  calibratedInsp.timeline.actions.push({
+    ...calibratedInsp.timeline.actions[3]!,
+    actionId: "ep1:20",
+    actionOrder: 6,
+    turnActionIndex: 4,
+    name: "newly_appended_fail",
+    seqStart: 20,
+    seqEnd: 21,
+    callId: "c-new-20",
+    estimatedTokens: 9999, // calibrated token estimate changed without changing span/status/duration/summary!
+  });
+  liveInsp = calibratedInsp;
+  await act(async () => {
+    for (const l of listeners) l(makeRichSnapshot({ updatedAt: 13_000 }));
+  });
+  assert.equal(requestedDetailIds.length, beforeCalCount + 1, "calibrated estimatedTokens change must reload open action detail");
+
+  // 6. Switch to Overview, rewind removes `ep1:20` (`rev-rewound-no-20`), and click stale highlight for `seqStart: 20`:
+  //    must NOT prematurely consume against retained `calibratedInsp`; once `rev-rewound-no-20` settles, shows retired warning!
+  await act(async () => {
+    findButton(root, "切换到总览页签").props.onPress();
+  });
+  const rewoundInsp = makeRichInspection();
+  rewoundInsp.revision = "rev-rewound-no-20";
+  liveInsp = rewoundInsp;
+  await act(async () => {
+    for (const l of listeners) {
+      l(
+        makeRichSnapshot({
+          updatedAt: 14_000,
+          highlights: [
+            {
+              id: "hl-stale-rewound-20",
+              category: "tools",
+              tone: "warning",
+              title: "已撤回动作跳转",
+              detail: "已被撤回的 seq 20",
+              badge: "rewound",
+              targetTab: "timeline",
+              turnKey: "turn:t4",
+              turnIndex: 4,
+              seqStart: 20,
+            },
+          ],
+        }),
+      );
+    }
+  });
+  await act(async () => {
+    findButton(root, "查看重点：已撤回动作跳转").props.onPress();
+  });
+  assert.ok(
+    strings(root).includes("目标动作已被撤回或超出当前加载窗口"),
+    "stale hit in retained inspection must wait for pending rewind refresh and then show retired banner",
+  );
+
+  // 7. Jump to current final step (`#4.2`, `actionOrder: 4 === maxActionOrder` in `stepPoints`) on ContextTab,
+  //    then append a new step `S5` (`actionOrder: 6`): Context browser & 3-line brief stay synchronized on `S4`!
+  const fourStepInsp = makeRichInspection();
+  fourStepInsp.revision = "rev-four-step";
+  // Align maxActionOrder to 4 so `actionOrder: 4` is the current final step
+  fourStepInsp.timeline.actions = fourStepInsp.timeline.actions.slice(0, 4);
+  fourStepInsp.context.items = fourStepInsp.context.items.filter((item) => item.actionOrder <= 4);
+  liveInsp = fourStepInsp;
+  await act(async () => {
+    for (const l of listeners) l(makeRichSnapshot({ updatedAt: 15_000 }));
+  });
+  await act(async () => {
+    findButton(root, "时间轴块 #4.2 bash").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "在上下文查看此步").props.onPress();
+  });
+  assert.ok(strings(root).includes("节点 S4（第 4 轮 · 动作 #4）"));
+
+  // Append step 5 (`actionOrder: 5`) -> both brief (`节点 S4`) and historical pin banner (`截止动作 #4`) stay locked together!
+  const fiveStepInsp = makeRichInspection();
+  fiveStepInsp.revision = "rev-five-step";
+  fiveStepInsp.context.items = fiveStepInsp.context.items.map((it) =>
+    it.itemId === "item-edit-in" ? { ...it, title: "新追加第5步编辑项_STEP5_SENTINEL" } : it,
+  );
+  liveInsp = fiveStepInsp;
+  await act(async () => {
+    for (const l of listeners) l(makeRichSnapshot({ updatedAt: 16_000 }));
+  });
+  assert.ok(strings(root).includes("节点 S4（第 4 轮 · 动作 #4）"), "brief must remain on explicitly selected S4");
+  assert.equal(
+    strings(root).includes("新追加第5步编辑项_STEP5_SENTINEL"),
+    false,
+    "pinned browser snapshot must remain synchronized on S4 instead of advancing ahead of brief",
+  );
+  assert.ok(strings(root).includes("回到最新"), "historical banner appears once a newer step arrives after pinned S4");
 });
 
 test("shared resubscribe recovers both pill and popover when pill subscription fails", async (t) => {
@@ -523,10 +2023,8 @@ test("shared resubscribe recovers both pill and popover when pill subscription f
     await act(async () => root.unmount());
   });
 
-  // Both pill and popover mounted with nonce: 0
   assert.equal(getSubscriptionCalls().length, 2);
 
-  // Clicking retry in popover broadcasts resubscribe to BOTH pill and popover!
   await act(async () => {
     findButton(root, "重新连接会话洞察").props.onPress();
   });
@@ -535,7 +2033,6 @@ test("shared resubscribe recovers both pill and popover when pill subscription f
   assert.deepEqual(callsAfterPopoverRetry[2]!.input, { agentId: "a1", nonce: 1 });
   assert.deepEqual(callsAfterPopoverRetry[3]!.input, { agentId: "a1", nonce: 1 });
 
-  // Clicking errored pill directly also triggers resubscribe!
   await act(async () => {
     root.root.findAll((n) => String(n.type) === "ComposerPill")[0]!.props.onPress();
   });
@@ -556,11 +2053,9 @@ test("chat footer live strip skips subscription when disabled, hides when idle/e
     await act(async () => root.unmount());
   });
 
-  // Disabled footer must render nothing and open ZERO subscriptions
   assert.equal(root.toJSON(), null);
   assert.equal(getSubscriptionCalls().length, 0);
 
-  // Enable footer while idle -> subscribes but stays hidden (null)
   setSettingsState(readySettings({ showLiveFooter: true }));
   await act(async () => {
     root.update(React.createElement(SessionStatsChatFooter, footerProps));
@@ -568,16 +2063,12 @@ test("chat footer live strip skips subscription when disabled, hides when idle/e
   assert.equal(getSubscriptionCalls().length, 1);
   assert.equal(root.toJSON(), null);
 
-  // Active streaming without workspaceId -> renders non-interactive View strip with live TPS
   const streaming = makeRichSnapshot({
     livePhase: { kind: "streaming", label: "输出中", detail: null, startedAt: Date.now(), elapsedMs: 800 },
     speed: {
+      ...makeRichSnapshot().speed,
       liveTps: 84.6,
       liveTpsByWindow: { w1: 90, w3: 84.6, w5: 78 },
-      lastTurnTps: 88.4,
-      lastTurnSource: "exact",
-      averageTps: 76.2,
-      averageSource: "calibrated",
     },
   });
   await act(async () => {
@@ -587,7 +2078,6 @@ test("chat footer live strip skips subscription when disabled, hides when idle/e
   assert.ok(strings(root).includes("84.6 t/s"));
   assert.equal(root.root.findAll((n) => String(n.type) === "Pressable").length, 0);
 
-  // Active tool phase with workspaceId -> renders concise inline Pressable (`bash · 3.2s`) that opens side panel
   const openedPanels: Array<{ target: unknown; options: unknown }> = [];
   setWorkspaceLayoutOpen((target, options) => {
     openedPanels.push({ target, options });
@@ -609,7 +2099,6 @@ test("chat footer live strip skips subscription when disabled, hides when idle/e
     { target: { panelId: "session-stats-panel", params: { agentId: "a1" } }, options: { placement: { type: "beside" } } },
   ]);
 
-  // Unnamed tool falls back to phase label
   const unnamedToolSnap = makeRichSnapshot({
     livePhase: { kind: "tool", label: "执行工具", detail: null, startedAt: Date.now(), elapsedMs: 1200 },
   });
@@ -619,7 +2108,6 @@ test("chat footer live strip skips subscription when disabled, hides when idle/e
   assert.ok(strings(root).includes("执行工具"));
   assert.ok(strings(root).includes("1.2s"));
 
-  // Error snapshot hides chat footer cleanly
   await act(async () => {
     for (const l of listeners) l(createEmptySnapshot("a1", "error", "disconnect"));
   });
@@ -678,7 +2166,6 @@ test("chat footer waits for resolved settings before subscribing and hides stale
   const calls: Array<{ name: string; input: unknown }> = [];
   setSubscriptionControl({ initialEvent: makeRichSnapshot(), listeners, calls });
 
-  // Cold mount while settings are still loading -> MUST NOT open subscription
   setSettingsState({
     status: "loading",
     saving: false,
@@ -698,7 +2185,6 @@ test("chat footer waits for resolved settings before subscribing and hides stale
   assert.equal(footerOnly.toJSON(), null);
   assert.equal(getSubscriptionCalls().length, 0);
 
-  // Settings resolve to showLiveFooter: false -> STILL zero subscriptions!
   setSettingsState(readySettings({ showLiveFooter: false }));
   await act(async () => {
     footerOnly.update(React.createElement(SessionStatsChatFooter, footerProps));
@@ -706,7 +2192,6 @@ test("chat footer waits for resolved settings before subscribing and hides stale
   assert.equal(footerOnly.toJSON(), null);
   assert.equal(getSubscriptionCalls().length, 0);
 
-  // Failed cold settings read also keeps zero subscriptions
   let failedFooter!: ReactTestRenderer;
   setSettingsState({
     status: "error",
@@ -726,19 +2211,15 @@ test("chat footer waits for resolved settings before subscribing and hides stale
   assert.equal(failedFooter.toJSON(), null);
   assert.equal(getSubscriptionCalls().length, 0);
 
-  // Reconnect regression: streaming -> error -> retry (connecting with delayed first event) must NOT flash stale metrics
   resetHostStubs();
   const liveListeners = new Set<(event: AgentStatsSnapshot) => void>();
   const liveCalls: Array<{ name: string; input: unknown }> = [];
   const streamingA = makeRichSnapshot({
     livePhase: { kind: "streaming", label: "输出中", detail: null, startedAt: Date.now(), elapsedMs: 900 },
     speed: {
+      ...makeRichSnapshot().speed,
       liveTps: 84.6,
       liveTpsByWindow: { w1: 90, w3: 84.6, w5: 78 },
-      lastTurnTps: 88.4,
-      lastTurnSource: "exact",
-      averageTps: 76.2,
-      averageSource: "calibrated",
     },
   });
   setSubscriptionControl({ status: { status: "live" }, initialEvent: streamingA, listeners: liveListeners, calls: liveCalls });
@@ -760,7 +2241,6 @@ test("chat footer waits for resolved settings before subscribing and hides stale
   });
   assert.ok(strings(pair).includes("84.6 t/s"));
 
-  // Disconnect -> error hides footer
   setSubscriptionControl({
     status: { status: "error", error: new Error("dropped") },
     initialEvent: null,
@@ -779,7 +2259,6 @@ test("chat footer waits for resolved settings before subscribing and hides stale
   });
   assert.equal(strings(pair).includes("84.6 t/s"), false);
 
-  // Retry via pill press while new subscription is connecting and first event has NOT arrived yet
   setSubscriptionControl({
     status: { status: "connecting" },
     initialEvent: null,
@@ -791,16 +2270,12 @@ test("chat footer waits for resolved settings before subscribing and hides stale
   });
   assert.equal(strings(pair).includes("84.6 t/s"), false, "reconnecting must not resurrect stale live metrics");
 
-  // Delayed fresh event arrives on live subscription -> displays new speed cleanly
   const streamingB = makeRichSnapshot({
     livePhase: { kind: "streaming", label: "输出中", detail: null, startedAt: Date.now(), elapsedMs: 300 },
     speed: {
+      ...makeRichSnapshot().speed,
       liveTps: 62.4,
       liveTpsByWindow: { w1: 65, w3: 62.4, w5: 60 },
-      lastTurnTps: 88.4,
-      lastTurnSource: "exact",
-      averageTps: 76.2,
-      averageSource: "calibrated",
     },
   });
   setSubscriptionControl({

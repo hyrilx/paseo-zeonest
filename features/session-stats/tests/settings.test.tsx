@@ -5,7 +5,13 @@ import { act, create, type ReactTestRenderer } from "react-test-renderer";
 import type { SettingsState } from "@getpaseo/plugin/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contributeSettings from "../server/settings";
-import { mapLegacyVisibleMetrics, preferences, preferencesSchema, type Preferences } from "../shared/settings";
+import {
+  mapLegacyVisibleMetrics,
+  mapLegacyVisibleSections,
+  preferences,
+  preferencesSchema,
+  type Preferences,
+} from "../shared/settings";
 import { deferred, SessionStatsSettings, setSettingsState, surfaceProps } from "./fixtures/host";
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -46,17 +52,17 @@ async function update(root: ReactTestRenderer, state: State) {
   });
 }
 
-test("native preferences register as v2, parse {} defaults and losslessly migrate v1 (v0.2 visibleMetrics & v0.3 pill options)", () => {
-  assert.equal(preferences.version, 2);
+test("native preferences register as v3, parse {} defaults and losslessly migrate v1 (both v0.2 & v0.3 shapes) and v2", () => {
+  assert.equal(preferences.version, 3);
   assert.deepEqual(defaults(), {
     showLiveFooter: true,
     instantWindowSeconds: 3,
     showCounts: true,
-    visibleSections: ["context", "speed", "time", "tools", "native"],
+    visibleCategories: ["speed", "context", "usage", "tools"],
     missingValues: "hide",
   });
 
-  // Explicit legacy v0.2 migration: empty selection and subsets MUST NOT re-enable hidden sections!
+  // Explicit legacy v0.2 (v1 with visibleMetrics) direct migration to v3
   assert.deepEqual(mapLegacyVisibleMetrics([]), []);
   assert.deepEqual(
     preferences.migrate!({ showCounts: false, visibleMetrics: [], missingValues: "label", instantWindowSeconds: 5 }, 1),
@@ -64,24 +70,30 @@ test("native preferences register as v2, parse {} defaults and losslessly migrat
       showLiveFooter: true,
       instantWindowSeconds: 5,
       showCounts: false,
-      visibleSections: [],
+      visibleCategories: [],
       missingValues: "label",
     },
   );
   assert.deepEqual(
-    preferencesSchema.parse({ visibleMetrics: ["averageTps"] }).visibleSections,
+    preferences.migrate!({ visibleMetrics: ["modelMs", "tools"], instantWindowSeconds: 1 }, 1),
+    {
+      showLiveFooter: true,
+      instantWindowSeconds: 1,
+      showCounts: true,
+      visibleCategories: ["speed", "tools"],
+      missingValues: "hide",
+    },
+  );
+  assert.deepEqual(
+    preferencesSchema.parse({ visibleMetrics: ["averageTps"] }).visibleCategories,
     ["speed"],
   );
   assert.deepEqual(
-    preferencesSchema.parse({ visibleMetrics: ["modelMs", "tools"] }).visibleSections,
-    ["time", "tools"],
-  );
-  assert.deepEqual(
-    preferencesSchema.parse({ visibleMetrics: ["modelMs", "toolMs", "ttftMs", "averageTps", "tools"] }).visibleSections,
-    ["context", "speed", "time", "tools", "native"],
+    preferencesSchema.parse({ visibleMetrics: ["modelMs", "toolMs", "ttftMs", "averageTps", "tools"] }).visibleCategories,
+    ["speed", "context", "usage", "tools"],
   );
 
-  // Explicit v1 (v0.3) -> v2 migration drops legacy pill width knobs while preserving all other preferences
+  // Explicit v1 (v0.3 with visibleSections + pill width knobs) direct migration to v3
   assert.deepEqual(
     preferences.migrate!(
       {
@@ -98,21 +110,54 @@ test("native preferences register as v2, parse {} defaults and losslessly migrat
       showLiveFooter: true,
       instantWindowSeconds: 5,
       showCounts: false,
-      visibleSections: ["context", "speed"],
+      visibleCategories: ["speed", "context", "usage"],
       missingValues: "label",
     },
   );
 
-  // Saved migrated output round-trips identically
-  const migrated = preferencesSchema.parse({ visibleMetrics: ["averageTps"], instantWindowSeconds: 1 });
+  // Explicit v2 (visibleSections) direct migration to v3
+  assert.deepEqual(mapLegacyVisibleSections([]), []);
+  assert.deepEqual(mapLegacyVisibleSections(["time"]), ["speed"]);
+  assert.deepEqual(mapLegacyVisibleSections(["native"]), ["usage"]);
+  assert.deepEqual(mapLegacyVisibleSections(["context"]), ["context", "usage"]);
+  assert.deepEqual(mapLegacyVisibleSections(["context", "speed", "time", "tools", "native"]), [
+    "speed",
+    "context",
+    "usage",
+    "tools",
+  ]);
+  assert.deepEqual(
+    preferences.migrate!(
+      {
+        showLiveFooter: false,
+        instantWindowSeconds: 1,
+        showCounts: true,
+        visibleSections: ["time", "tools"],
+        missingValues: "label",
+      },
+      2,
+    ),
+    {
+      showLiveFooter: false,
+      instantWindowSeconds: 1,
+      showCounts: true,
+      visibleCategories: ["speed", "tools"],
+      missingValues: "label",
+    },
+  );
+
+  // Explicit visibleCategories takes precedence and round-trips identically
+  const migrated = preferencesSchema.parse({ visibleCategories: ["context", "tools"], instantWindowSeconds: 1 });
   assert.deepEqual(preferencesSchema.parse(migrated), migrated);
 
-  // Invalid legacy v1 values or unsupported migration versions fail explicitly
+  // Invalid legacy values or unsupported migration versions fail explicitly
   assert.throws(() => preferences.migrate!({}, 99));
   assert.throws(() => preferences.migrate!(null, 1));
+  assert.throws(() => preferences.migrate!(null, 2));
   assert.throws(() => preferences.migrate!({ idleDisplay: "banner" }, 1));
   assert.throws(() => preferences.migrate!({ showPhaseInPill: "yes" }, 1));
   assert.throws(() => preferences.migrate!({ visibleMetrics: ["bad"] }, 1));
+  assert.throws(() => preferences.migrate!({ visibleSections: ["bad"] }, 2));
 
   // Invalid current schema values are rejected explicitly
   for (const invalid of [
@@ -124,6 +169,8 @@ test("native preferences register as v2, parse {} defaults and losslessly migrat
     { visibleMetrics: ["modelMs", "modelMs"] },
     { visibleSections: ["bad"] },
     { visibleSections: ["speed", "speed"] },
+    { visibleCategories: ["bad"] },
+    { visibleCategories: ["speed", "speed"] },
     { missingValues: "zero" },
   ]) {
     assert.equal(preferencesSchema.safeParse(invalid).success, false, JSON.stringify(invalid));
@@ -140,7 +187,7 @@ test("native preferences register as v2, parse {} defaults and losslessly migrat
   cleanup();
 });
 
-test("settings omit duplicate top section, expose constant-pill & live footer controls and persistence notes", async (t) => {
+test("settings omit duplicate top section, expose 4 orthogonal categories, constant-pill & live footer controls and persistence notes", async (t) => {
   const root = await render(ready());
   t.after(async () => {
     await act(async () => root.unmount());
@@ -151,12 +198,15 @@ test("settings omit duplicate top section, expose constant-pill & live footer co
   assert.equal(control(root, "SettingsSwitch", "聊天底部实时状态条").props.value, true);
   assert.equal(control(root, "SettingsSelect", "实时速度采样窗口").props.value, "3");
   assert.equal(control(root, "SettingsSelect", "没有样本的指标").props.value, "hide");
+  for (const categoryLabel of ["速度与耗时", "上下文与记忆", "用量与缓存", "工具与执行"]) {
+    assert.equal(control(root, "SettingsSwitch", categoryLabel).props.value, true, categoryLabel);
+  }
   for (const text of ["纯图标", "统计口径", "数据持久化与边界", "stats.sqlite", "零正文落盘", "agent.open.before"]) {
     assert.ok(strings(root).includes(text), text);
   }
 });
 
-test("saves the entire draft against original revision and blocks double-submit", async (t) => {
+test("saves the entire v3 draft against original revision and blocks double-submit", async (t) => {
   const pending = deferred<boolean>();
   const calls: { values: Preferences; revision: string }[] = [];
   const state = ready({
@@ -174,7 +224,7 @@ test("saves the entire draft against original revision and blocks double-submit"
     control(root, "SettingsSwitch", "聊天底部实时状态条").props.onValueChange(false);
     control(root, "SettingsSelect", "实时速度采样窗口").props.onValueChange("5");
     control(root, "SettingsSwitch", "轮数与步数").props.onValueChange(false);
-    control(root, "SettingsSwitch", "提供方原生指标").props.onValueChange(false);
+    control(root, "SettingsSwitch", "用量与缓存").props.onValueChange(false);
     control(root, "SettingsSelect", "没有样本的指标").props.onValueChange("label");
   });
 
@@ -190,7 +240,7 @@ test("saves the entire draft against original revision and blocks double-submit"
     showLiveFooter: false,
     instantWindowSeconds: 5,
     showCounts: false,
-    visibleSections: ["context", "speed", "time", "tools"],
+    visibleCategories: ["speed", "context", "tools"],
     missingValues: "label",
   });
   assert.equal(kit(root, "zeonest-kit-save").props.disabled, true);

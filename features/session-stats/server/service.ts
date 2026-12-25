@@ -2,9 +2,12 @@ import type { PaseoApi, PaseoAgent, PaseoAgentHandle, PaseoAgentTimelineEvent } 
 import type { AgentMetric, AgentUsage } from "@getpaseo/protocol/agent-types";
 import {
   createEmptySnapshot,
+  type ActionDetailPayload,
   type AgentMeta,
   type AgentStatsSnapshot,
   type SessionCounts,
+  type SessionInspectionFull,
+  type SessionInspectionResponse,
 } from "../shared/contracts";
 import {
   buildAgentStatsSnapshot,
@@ -14,22 +17,33 @@ import {
   emptyUsageBaseline,
   extractCountSignal,
   isSeqRetired,
+  isSpanRetired,
   LiveTurnTracker,
   parseNativeMetrics,
   projectCanonicalHistory,
   recomputeCalibration,
   resolveTurnUsageDelta,
   sanitizeCanonicalEntry,
+  sanitizeModelIdentifier,
+  sanitizePersistedSessionMetrics,
+  type CanonicalTimelineEntry,
   type CountSignal,
   type PersistedTurnRecord,
   type SanitizedCanonicalEntry,
   type StructuralCounter,
   type TimelineRetirement,
   type UsageBaseline,
+  type ZeroProseContextSummary,
+  type ZeroProseExecutionSummary,
 } from "./metrics-engine";
+import { buildActionDetailFromEntries, buildSessionInspection } from "./projection-engine";
 import { StatsStore, type PersistedAgentRecord } from "./stats-store";
 
 const PAGE_SIZE = 100;
+const INSPECT_PAGE_SIZE = 200;
+const MAX_INSPECT_PAGES = 32;
+const MAX_INSPECT_BYTES = 12 * 1024 * 1024;
+const MAX_INSPECT_CACHE_AGENTS = 2;
 const MAX_BUFFER = 4096;
 const MAX_CONCURRENT_READS = 4;
 const MAX_CLOSED_TURN_IDS = 128;
@@ -87,19 +101,13 @@ export function sanitizeAgentSnapshot(agent: PaseoAgent): SanitizedAgentSnapshot
     : null;
 
   return {
-    provider: agent.provider ?? null,
-    model: agent.model ?? agent.runtimeInfo?.model ?? null,
-    thinkingOptionId: agent.effectiveThinkingOptionId ?? agent.thinkingOptionId ?? null,
-    status: agent.status ?? null,
+    provider: sanitizeModelIdentifier(agent.provider),
+    model: sanitizeModelIdentifier(agent.model ?? agent.runtimeInfo?.model),
+    thinkingOptionId: sanitizeModelIdentifier(agent.effectiveThinkingOptionId ?? agent.thinkingOptionId),
+    status: sanitizeModelIdentifier(agent.status),
     usageScopeKey: agent.usageScopeKey ?? null,
     lastUsage,
-    sessionMetrics: agent.sessionMetrics
-      ? agent.sessionMetrics.map((m) => ({
-          label: m.label,
-          value: m.value,
-          ...(m.tone ? { tone: m.tone } : {}),
-        }))
-      : [],
+    sessionMetrics: sanitizePersistedSessionMetrics(agent.sessionMetrics),
     activeTurnId: agent.activeTurn?.turnId ?? null,
     hasActiveTurnField: agent.activeTurn !== undefined,
     pendingPermissionIds: Array.isArray(agent.pendingPermissions)
@@ -110,6 +118,7 @@ export function sanitizeAgentSnapshot(agent: PaseoAgent): SanitizedAgentSnapshot
 
 interface AgentWatcher {
   agentId: string;
+  incarnation: number;
   subscribers: Set<SnapshotListener>;
   subscription?: TimelineSub;
   readyPromise?: Promise<boolean>;
@@ -124,6 +133,7 @@ interface AgentWatcher {
   backfillGen: number;
   activeBackfillGen: number | null;
   resetGeneration: number;
+  projectionVersion: number;
   turnEventVersion: number;
   permissionEventVersion: number;
   usageEventVersion: number;
@@ -147,9 +157,14 @@ interface AgentWatcher {
   agentMeta: AgentMeta;
   usageScopeKey: string | null;
   latestUsage: AgentUsage | null;
+  latestUsageSeq: number | null;
+  latestUsageTurnKey: string | null;
+  latestUsageAligned: boolean;
   usageBaseline: UsageBaseline;
   sessionMetrics: AgentMetric[];
   canonicalToolsByName: Map<string, { count: number; completed: number; failed: number; canceled: number }>;
+  executionSummary: ZeroProseExecutionSummary | null;
+  contextSummary: ZeroProseContextSummary | null;
   turns: PersistedTurnRecord[];
   counts: SessionCounts;
   partial: boolean;
@@ -227,8 +242,22 @@ export class SessionStatsService {
   private readonly liveTickTimer: ReturnType<typeof setInterval>;
 
   private readonly watchers = new Map<string, AgentWatcher>();
+  private readonly inspectionCache = new Map<
+    string,
+    {
+      resetGeneration: number;
+      projectionVersion: number;
+      epoch: string | null;
+      highSeq: number;
+      truncated: boolean;
+      entries: CanonicalTimelineEntry[];
+      retirements: TimelineRetirement[];
+      full: SessionInspectionFull;
+    }
+  >();
   private readonly pendingReads = new Set<AgentWatcher>();
   private readonly releases = new Set<Promise<void>>();
+  private nextWatcherIncarnation = 1;
   private activeReads = 0;
   private disposed = false;
 
@@ -298,8 +327,18 @@ export class SessionStatsService {
         }
       }
     }
+    const loadedTurns = loaded?.turns ?? [];
+    const lastLoadedTurn = loadedTurns.at(-1) ?? null;
+    const loadedUsageAligned = Boolean(
+      loaded?.record.latestUsage &&
+        (!lastLoadedTurn ||
+          lastLoadedTurn.contextWindowUsedTokens !== null ||
+          (!lastLoadedTurn.compactionPreTokens &&
+            !loadedTurns.slice(0, -1).some((t) => t.contextWindowUsedTokens !== null))),
+    );
     const watcher: AgentWatcher = {
       agentId,
+      incarnation: this.nextWatcherIncarnation++,
       subscribers: new Set(),
       lastPushedAt: 0,
       lastSnapshotJson: "",
@@ -307,6 +346,7 @@ export class SessionStatsService {
       backfillGen: 0,
       activeBackfillGen: null,
       resetGeneration: 0,
+      projectionVersion: 0,
       turnEventVersion: 0,
       permissionEventVersion: 0,
       usageEventVersion: 0,
@@ -325,9 +365,14 @@ export class SessionStatsService {
       agentMeta: loaded?.record.agentMeta ?? { provider: null, model: null, thinkingOptionId: null, status: null },
       usageScopeKey: loaded?.record.usageBaseline.usageScopeKey ?? null,
       latestUsage: loaded?.record.latestUsage ?? null,
+      latestUsageSeq: lastLoadedTurn?.contextWindowUsedSeq ?? null,
+      latestUsageTurnKey: loaded?.record.usageBaseline.lastTurnKey ?? null,
+      latestUsageAligned: loadedUsageAligned,
       usageBaseline: loaded?.record.usageBaseline ?? emptyUsageBaseline(),
       sessionMetrics: loaded?.record.sessionMetrics ?? [],
       canonicalToolsByName: loaded ? plainToRecordMap(loaded.record.canonicalToolsByName) : new Map(),
+      executionSummary: null,
+      contextSummary: null,
       turns: loaded?.turns ?? [],
       counts: loaded?.record.counts ?? { ...ZERO_COUNTS },
       partial: loaded?.record.partial ?? false,
@@ -347,6 +392,50 @@ export class SessionStatsService {
     return "ready";
   }
 
+  private isWatcherUsageAligned(watcher: AgentWatcher): boolean {
+    if (!watcher.latestUsage) return false;
+    if (!watcher.latestUsageAligned) return false;
+    if (watcher.liveTracker.isActive()) return false;
+    const tailTurn = watcher.turns.at(-1);
+    if (tailTurn) {
+      if (watcher.latestUsageTurnKey !== null && tailTurn.turnKey !== watcher.latestUsageTurnKey) {
+        return false;
+      }
+      if (
+        tailTurn.compactionSeq !== null &&
+        tailTurn.compactionSeq !== undefined &&
+        (watcher.latestUsageSeq === null || watcher.latestUsageSeq <= tailTurn.compactionSeq) &&
+        (tailTurn.contextWindowUsedSeq === null ||
+          tailTurn.contextWindowUsedSeq === undefined ||
+          tailTurn.contextWindowUsedSeq <= tailTurn.compactionSeq)
+      ) {
+        return false;
+      }
+      if (
+        (tailTurn.contextWindowUsedTokens === null || tailTurn.contextWindowUsedTokens === undefined) &&
+        tailTurn.compactionPreTokens !== null &&
+        tailTurn.compactionPreTokens !== undefined &&
+        watcher.turns.slice(0, -1).some((t) => t.contextWindowUsedTokens !== null)
+      ) {
+        return false;
+      }
+      if (
+        watcher.turns.length >= 2 &&
+        (tailTurn.contextWindowUsedTokens === null || tailTurn.contextWindowUsedTokens === undefined) &&
+        watcher.turns
+          .slice(0, -1)
+          .some(
+            (t) =>
+              t.contextWindowUsedTokens !== null &&
+              t.contextWindowUsedTokens === watcher.latestUsage?.contextWindowUsedTokens,
+          )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private buildSnapshot(watcher: AgentWatcher): AgentStatsSnapshot {
     const now = this.now();
     const calibration = recomputeCalibration(watcher.turns, watcher.agentMeta.provider);
@@ -361,8 +450,11 @@ export class SessionStatsService {
       turns: watcher.turns,
       liveTurn,
       latestUsage: watcher.latestUsage,
+      latestUsageAligned: this.isWatcherUsageAligned(watcher),
       sessionMetrics: watcher.sessionMetrics,
       canonicalToolsByName: watcher.canonicalToolsByName,
+      executionSummary: watcher.executionSummary,
+      contextSummary: watcher.contextSummary,
       updatedAt: now,
     });
   }
@@ -485,9 +577,36 @@ export class SessionStatsService {
     watcher.idleTimer.unref?.();
   }
 
+  private invalidateInspectionCache(agentId: string): void {
+    this.inspectionCache.delete(agentId);
+  }
+
+  private putInspectionCache(
+    agentId: string,
+    value: {
+      resetGeneration: number;
+      projectionVersion: number;
+      epoch: string | null;
+      highSeq: number;
+      truncated: boolean;
+      entries: CanonicalTimelineEntry[];
+      retirements: TimelineRetirement[];
+      full: SessionInspectionFull;
+    },
+  ): void {
+    this.inspectionCache.delete(agentId);
+    this.inspectionCache.set(agentId, value);
+    while (this.inspectionCache.size > MAX_INSPECT_CACHE_AGENTS) {
+      const oldestKey = this.inspectionCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.inspectionCache.delete(oldestKey);
+    }
+  }
+
   private releaseWatcher(watcher: AgentWatcher): void {
     if (this.watchers.get(watcher.agentId) !== watcher) return;
     this.watchers.delete(watcher.agentId);
+    this.invalidateInspectionCache(watcher.agentId);
     this.pendingReads.delete(watcher);
     clearTimeout(watcher.retryTimer);
     clearTimeout(watcher.idleTimer);
@@ -522,6 +641,10 @@ export class SessionStatsService {
     watcher.epoch = nextEpoch;
     if (!epochChanged) return;
 
+    watcher.projectionVersion += 1;
+    this.invalidateInspectionCache(watcher.agentId);
+    watcher.executionSummary = null;
+    watcher.contextSummary = null;
     watcher.lastSeq = -1;
     watcher.countSeq = -1;
     // Isolate pre-backfill queue from old-epoch signals so queued watchers never leak stale seqs into new epoch!
@@ -534,6 +657,10 @@ export class SessionStatsService {
       }
     }
     watcher.usageBaseline = emptyUsageBaseline();
+    watcher.latestUsage = null;
+    watcher.latestUsageSeq = null;
+    watcher.latestUsageTurnKey = null;
+    watcher.latestUsageAligned = false;
   }
 
   private applySanitizedAgentMeta(
@@ -552,8 +679,12 @@ export class SessionStatsService {
     if (agent.usageScopeKey !== null) {
       watcher.usageScopeKey = agent.usageScopeKey;
     }
+    // Never blindly promote cold `agent.lastUsage` to `latestUsageAligned = true` before backfill has reconciled turns!
     if (agent.lastUsage && snapshotFresh) {
       watcher.latestUsage = agent.lastUsage;
+      if (agent.activeTurnId) {
+        watcher.latestUsageAligned = false;
+      }
       watcher.usageEventVersion += 1;
     } else if (agent.lastUsage && !watcher.latestUsage) {
       watcher.latestUsage = agent.lastUsage;
@@ -788,7 +919,7 @@ export class SessionStatsService {
 
         const counter = createStructuralCounter();
         for (const entry of orderedEntries) {
-          if (isSeqRetired(entry.seqStart, allRetirements)) continue;
+          if (isSpanRetired(entry.seqStart, entry.seqEnd, allRetirements)) continue;
           if (entry.signal) counter.add(entry.signal);
         }
 
@@ -813,7 +944,42 @@ export class SessionStatsService {
         watcher.counter = counter;
         watcher.counts = counter.get();
         watcher.turns = reconciled.turns;
+        if (latestSanitizedAgent?.lastUsage && snapshotFresh && !latestSanitizedAgent.activeTurnId) {
+          const tail = reconciled.turns.at(-1);
+          const tailHasTrailingUnanchoredComp =
+            tail !== undefined &&
+            tail.compactionSeq !== null &&
+            tail.compactionSeq !== undefined &&
+            (tail.contextWindowUsedSeq === null ||
+              tail.contextWindowUsedSeq === undefined ||
+              tail.contextWindowUsedSeq <= tail.compactionSeq) &&
+            !orderedEntries.some(
+              (e) =>
+                e.seqStart > tail.compactionSeq! &&
+                !isSpanRetired(e.seqStart, e.seqEnd, allRetirements) &&
+                e.signal?.type === "output",
+            );
+          const staleFromOlderTurn =
+            tailHasTrailingUnanchoredComp ||
+            (tail !== undefined &&
+              ((tail.compactionPreTokens !== null &&
+                tail.compactionPreTokens !== undefined &&
+                (tail.contextWindowUsedTokens === null || tail.contextWindowUsedTokens === undefined) &&
+                reconciled.turns.slice(0, -1).some((t) => t.contextWindowUsedTokens !== null)) ||
+                (reconciled.turns.length >= 2 &&
+                  (tail.contextWindowUsedTokens === null || tail.contextWindowUsedTokens === undefined) &&
+                  reconciled.turns
+                    .slice(0, -1)
+                    .some(
+                      (t) =>
+                        t.contextWindowUsedTokens !== null &&
+                        t.contextWindowUsedTokens === latestSanitizedAgent?.lastUsage?.contextWindowUsedTokens,
+                    ))));
+          watcher.latestUsageAligned = !staleFromOlderTurn;
+        }
         watcher.canonicalToolsByName = projection.canonicalToolsByName;
+        watcher.executionSummary = projection.executionSummary;
+        watcher.contextSummary = projection.contextSummary;
         watcher.historyLoaded = true;
         watcher.loading = false;
         watcher.streamError = false;
@@ -855,6 +1021,7 @@ export class SessionStatsService {
       const isNewestTurn = existing.turnIndex >= maxTurnIndex;
 
       let lateIn: number | null = null;
+      let lateCached: number | null = null;
       let lateOut: number | null = null;
       let lateCache: number | null = null;
       let lateCost: number | null = null;
@@ -865,16 +1032,44 @@ export class SessionStatsService {
         const cachedTok = typeof usage.cachedInputTokens === "number" && Number.isFinite(usage.cachedInputTokens) && usage.cachedInputTokens >= 0 ? usage.cachedInputTokens : null;
         const cost = typeof usage.totalCostUsd === "number" && Number.isFinite(usage.totalCostUsd) && usage.totalCostUsd >= 0 ? usage.totalCostUsd : null;
         lateIn = inTok;
+        lateCached = cachedTok;
         lateOut = outTok;
         lateCache = computeCacheHitPercent(inTok, cachedTok);
         lateCost = cost;
         if (isNewestTurn && watcher.usageEventVersion === capturedUsageVersion) {
+          const hasSubsequentComp =
+            existing.compactionSeq !== null &&
+            existing.compactionSeq !== undefined &&
+            (existing.seqEnd === null || existing.compactionSeq >= existing.seqEnd);
           watcher.latestUsage = usage;
+          watcher.latestUsageSeq = hasSubsequentComp ? null : existing.seqEnd;
+          watcher.latestUsageTurnKey = existing.turnKey;
+          watcher.latestUsageAligned = !hasSubsequentComp;
           watcher.usageEventVersion += 1;
         }
       }
       // For cumulative providers (pi / omp): out-of-order late terminal events NEVER overwrite or rewind
       // watcher.usageBaseline or watcher.latestUsage; only explicit per-turn `metrics` enrich the original record.
+
+      const lateCtxUsed =
+        usage &&
+        typeof usage.contextWindowUsedTokens === "number" &&
+        Number.isFinite(usage.contextWindowUsedTokens) &&
+        usage.contextWindowUsedTokens >= 0
+          ? usage.contextWindowUsedTokens
+          : null;
+      const lateCtxMax =
+        usage &&
+        typeof usage.contextWindowMaxTokens === "number" &&
+        Number.isFinite(usage.contextWindowMaxTokens) &&
+        usage.contextWindowMaxTokens > 0
+          ? usage.contextWindowMaxTokens
+          : null;
+
+      const existingHasTrailingComp =
+        existing.compactionSeq !== null &&
+        existing.compactionSeq !== undefined &&
+        (existing.seqEnd === null || existing.compactionSeq >= existing.seqEnd);
 
       const enriched: PersistedTurnRecord = {
         ...existing,
@@ -885,9 +1080,15 @@ export class SessionStatsService {
         nativeTtftMs: parsed.ttftMs ?? existing.nativeTtftMs,
         nativeSteps: parsed.steps ?? existing.nativeSteps,
         nativeInputTokens: parsed.inputTokens ?? existing.nativeInputTokens ?? lateIn,
+        nativeCachedInputTokens: existing.nativeCachedInputTokens ?? lateCached,
         nativeOutputTokens: parsed.outputTokens ?? existing.nativeOutputTokens ?? lateOut,
         nativeCacheHitPercent: parsed.cacheHitPercent ?? existing.nativeCacheHitPercent ?? lateCache,
         nativeCostUsd: parsed.costUsd ?? existing.nativeCostUsd ?? lateCost,
+        contextWindowUsedTokens: existing.contextWindowUsedTokens ?? lateCtxUsed,
+        contextWindowMaxTokens: existing.contextWindowMaxTokens ?? lateCtxMax,
+        contextWindowUsedSeq:
+          existing.contextWindowUsedSeq ??
+          (lateCtxUsed !== null && !existingHasTrailingComp ? existing.seqEnd : null),
       };
 
       watcher.turns = this.store.upsertTurn(watcher.agentId, enriched);
@@ -922,6 +1123,8 @@ export class SessionStatsService {
       const retireFromSeq = event.retireFromSeq;
       const seq = event.seq;
       const resetGen = watcher.resetGeneration;
+      watcher.projectionVersion += 1;
+      this.invalidateInspectionCache(watcher.agentId);
       const liveSnap = watcher.liveTracker.getSnapshot(this.now(), 1);
       if (
         liveSnap &&
@@ -941,12 +1144,20 @@ export class SessionStatsService {
         );
       }
       watcher.historyLoaded = false;
+      watcher.latestUsage = null;
+      watcher.latestUsageSeq = null;
+      watcher.latestUsageTurnKey = null;
+      watcher.latestUsageAligned = false;
       this.supersedeBackfill(watcher);
       this.ensurePreBackfillBuffer(watcher);
       this.commitBackground(watcher, () => {
         if (watcher.resetGeneration !== resetGen) return;
         watcher.turns = this.store.applyRetirements(watcher.agentId, rewindEpoch, [{ retireFromSeq, seq }]);
         watcher.usageBaseline = emptyUsageBaseline();
+        watcher.latestUsage = null;
+        watcher.latestUsageSeq = null;
+        watcher.latestUsageTurnKey = null;
+        watcher.latestUsageAligned = false;
         this.persistAgentMeta(watcher);
         this.pushNow(watcher, true);
       });
@@ -955,6 +1166,8 @@ export class SessionStatsService {
     }
 
     if (event.type === "subscription_restored") {
+      watcher.projectionVersion += 1;
+      this.invalidateInspectionCache(watcher.agentId);
       watcher.liveTracker.markObservationGap();
       watcher.historyLoaded = false;
       this.supersedeBackfill(watcher);
@@ -986,6 +1199,10 @@ export class SessionStatsService {
 
     if (event.type === "turn_started") {
       watcher.turnEventVersion += 1;
+      watcher.latestUsageAligned = false;
+    }
+    if (event.type === "timeline" && event.item.type === "compaction" && event.item.status === "completed") {
+      watcher.latestUsageAligned = false;
     }
     if (event.type === "permission_requested" || event.type === "permission_resolved") {
       watcher.permissionEventVersion += 1;
@@ -1030,7 +1247,12 @@ export class SessionStatsService {
       if (event.type === "turn_completed") {
         if (event.usage) {
           watcher.latestUsage = event.usage;
+          watcher.latestUsageSeq = msgSeq ?? (watcher.lastSeq >= 0 ? watcher.lastSeq : null);
+          watcher.latestUsageTurnKey = turnKey;
+          watcher.latestUsageAligned = true;
           watcher.usageEventVersion += 1;
+        } else {
+          watcher.latestUsageAligned = false;
         }
         usageDelta = resolveTurnUsageDelta({
           provider: effectiveProvider,
@@ -1040,16 +1262,19 @@ export class SessionStatsService {
           baseline: watcher.usageBaseline,
         });
         watcher.usageBaseline = usageDelta.nextBaseline;
-      } else if (classifyProviderUsageScope(effectiveProvider) === "cumulative") {
-        // Failed or canceled turn on a cumulative provider also breaks usage continuity across the gap
-        const broken = resolveTurnUsageDelta({
-          provider: effectiveProvider,
-          usageScopeKey: watcher.usageScopeKey,
-          turnKey,
-          usage: undefined,
-          baseline: watcher.usageBaseline,
-        });
-        watcher.usageBaseline = broken.nextBaseline;
+      } else {
+        watcher.latestUsageAligned = false;
+        if (classifyProviderUsageScope(effectiveProvider) === "cumulative") {
+          // Failed or canceled turn on a cumulative provider also breaks usage continuity across the gap
+          const broken = resolveTurnUsageDelta({
+            provider: effectiveProvider,
+            usageScopeKey: watcher.usageScopeKey,
+            turnKey,
+            usage: undefined,
+            baseline: watcher.usageBaseline,
+          });
+          watcher.usageBaseline = broken.nextBaseline;
+        }
       }
 
       if (!turnMatchesTracker) {
@@ -1227,40 +1452,69 @@ export class SessionStatsService {
     if (paseo) this.attachPaseo(paseo);
     const watcher = this.ensureWatcher(agentId);
     this.cancelIdleRelease(watcher);
+    const capturedResetGen = watcher.resetGeneration;
+    const assertCurrent = () => {
+      if (this.disposed || this.watchers.get(agentId) !== watcher) {
+        throw new Error("会话洞察 未启用或已停止。");
+      }
+      if (watcher.resetGeneration !== capturedResetGen) {
+        throw new Error("会话实测记录已重置，请重新刷新。");
+      }
+    };
 
-    if (!this.paseo) {
-      return this.buildSnapshot(watcher);
-    }
-
-    if (!watcher.subscription || watcher.streamError) {
-      const ok = await this.attachWatcher(watcher);
-      if (!ok) {
-        this.maybeScheduleIdleRelease(watcher);
+    try {
+      if (!this.paseo) {
+        assertCurrent();
         return this.buildSnapshot(watcher);
       }
-    } else if (!watcher.ready && watcher.readyPromise) {
-      const ok = await watcher.readyPromise;
-      if (!ok) {
-        this.maybeScheduleIdleRelease(watcher);
+
+      if (!watcher.subscription || watcher.streamError) {
+        const ok = await this.attachWatcher(watcher);
+        assertCurrent();
+        if (!ok) {
+          return this.buildSnapshot(watcher);
+        }
+      } else if (!watcher.ready && watcher.readyPromise) {
+        const ok = await watcher.readyPromise;
+        assertCurrent();
+        if (!ok) {
+          return this.buildSnapshot(watcher);
+        }
+      }
+
+      if (!watcher.ready || watcher.streamError) {
+        assertCurrent();
         return this.buildSnapshot(watcher);
       }
-    }
 
-    if (!watcher.ready || watcher.streamError) {
-      this.maybeScheduleIdleRelease(watcher);
+      for (let round = 0; round < 3; round += 1) {
+        const startProjVer = watcher.projectionVersion;
+        const queued =
+          round === 0
+            ? this.requestBackfill(watcher)
+            : watcher.activeBackfillGen !== null || this.pendingReads.has(watcher) || this.requestBackfill(watcher);
+        if (queued) {
+          const done = new Promise<void>((resolve) => {
+            watcher.pendingBackfillResolvers.push(resolve);
+          });
+          await done;
+          assertCurrent();
+          await watcher.commitChain;
+          assertCurrent();
+        }
+        if (watcher.projectionVersion === startProjVer) break;
+        if (!watcher.ready || watcher.streamError) break;
+        if (round === 2) {
+          throw new Error("会话时间线持续回退或重载变更中，请稍后刷新重试。");
+        }
+      }
+      assertCurrent();
       return this.buildSnapshot(watcher);
+    } finally {
+      if (!this.disposed && this.watchers.get(agentId) === watcher) {
+        this.maybeScheduleIdleRelease(watcher);
+      }
     }
-
-    const queued = this.requestBackfill(watcher);
-    if (queued) {
-      const done = new Promise<void>((resolve) => {
-        watcher.pendingBackfillResolvers.push(resolve);
-      });
-      await done;
-      await watcher.commitChain;
-    }
-    this.maybeScheduleIdleRelease(watcher);
-    return this.buildSnapshot(watcher);
   }
 
   async resetAgent(agentId: string, paseo?: PaseoApi): Promise<AgentStatsSnapshot> {
@@ -1277,6 +1531,8 @@ export class SessionStatsService {
         // Preserve bounded completedTurnIds tombstones + add cleared active turnId so pre-reset hooks/events never hijack post-reset turns!
         rememberCompletedTurnId(watcher.completedTurnIds, watcher.liveTracker.getTurnId());
         const gen = ++watcher.resetGeneration;
+        watcher.projectionVersion += 1;
+        this.invalidateInspectionCache(agentId);
         watcher.turnEventVersion += 1;
         watcher.permissionEventVersion += 1;
         this.supersedeBackfill(watcher);
@@ -1286,7 +1542,12 @@ export class SessionStatsService {
         watcher.counter = createStructuralCounter();
         watcher.counts = { ...ZERO_COUNTS };
         watcher.canonicalToolsByName = new Map();
+        watcher.executionSummary = null;
+        watcher.contextSummary = null;
         watcher.usageBaseline = emptyUsageBaseline();
+        watcher.latestUsageAligned = false;
+        watcher.latestUsageSeq = null;
+        watcher.latestUsageTurnKey = null;
         watcher.partial = false;
         watcher.warning = "";
         watcher.storageError = "";
@@ -1299,34 +1560,62 @@ export class SessionStatsService {
       throw error;
     }
 
-    if (this.paseo) {
-      if (!watcher.subscription || watcher.streamError) {
-        const ok = await this.attachWatcher(watcher);
-        if (!ok) {
-          this.maybeScheduleIdleRelease(watcher);
-          return this.buildSnapshot(watcher);
+    const assertResetCurrent = () => {
+      if (this.disposed || this.watchers.get(agentId) !== watcher) {
+        throw new Error("会话洞察 未启用或已停止。");
+      }
+      if (watcher.resetGeneration !== nextResetGen) {
+        throw new Error("会话实测重置已被后续操作取代。");
+      }
+    };
+
+    try {
+      assertResetCurrent();
+      if (this.paseo) {
+        if (!watcher.subscription || watcher.streamError) {
+          const ok = await this.attachWatcher(watcher);
+          assertResetCurrent();
+          if (!ok) {
+            return this.buildSnapshot(watcher);
+          }
+        } else if (!watcher.ready && watcher.readyPromise) {
+          const ok = await watcher.readyPromise;
+          assertResetCurrent();
+          if (!ok) {
+            return this.buildSnapshot(watcher);
+          }
         }
-      } else if (!watcher.ready && watcher.readyPromise) {
-        const ok = await watcher.readyPromise;
-        if (!ok) {
-          this.maybeScheduleIdleRelease(watcher);
-          return this.buildSnapshot(watcher);
+        if (watcher.ready && !watcher.streamError) {
+          for (let round = 0; round < 3; round += 1) {
+            const startProjVer = watcher.projectionVersion;
+            const queued =
+              round === 0
+                ? this.requestBackfill(watcher)
+                : watcher.activeBackfillGen !== null || this.pendingReads.has(watcher) || this.requestBackfill(watcher);
+            if (queued) {
+              const done = new Promise<void>((resolve) => {
+                watcher.pendingBackfillResolvers.push(resolve);
+              });
+              await done;
+              assertResetCurrent();
+              await watcher.commitChain;
+              assertResetCurrent();
+            }
+            if (watcher.projectionVersion === startProjVer) break;
+            if (!watcher.ready || watcher.streamError) break;
+            if (round === 2) {
+              throw new Error("会话时间线持续回退或重载变更中，请稍后重试。");
+            }
+          }
         }
       }
-      if (watcher.resetGeneration === nextResetGen && watcher.ready && !watcher.streamError) {
-        const queued = this.requestBackfill(watcher);
-        if (queued) {
-          const done = new Promise<void>((resolve) => {
-            watcher.pendingBackfillResolvers.push(resolve);
-          });
-          await done;
-          await watcher.commitChain;
-        }
+      assertResetCurrent();
+      return this.buildSnapshot(watcher);
+    } finally {
+      if (!this.disposed && this.watchers.get(agentId) === watcher) {
+        this.maybeScheduleIdleRelease(watcher);
       }
     }
-
-    this.maybeScheduleIdleRelease(watcher);
-    return this.buildSnapshot(watcher);
   }
 
   onHookAgentCreated(agent: { id: string; provider: string }, paseo: PaseoApi): void {
@@ -1345,7 +1634,8 @@ export class SessionStatsService {
     const watcher = this.ensureWatcher(agent.id);
     this.cancelIdleRelease(watcher);
     watcher.turnEventVersion += 1;
-    watcher.agentMeta = { ...watcher.agentMeta, provider: agent.provider, status: "running" };
+    watcher.latestUsageAligned = false;
+    watcher.agentMeta = { ...watcher.agentMeta, provider: sanitizeModelIdentifier(agent.provider), status: "running" };
     if (!watcher.subscription) {
       void this.attachWatcher(watcher);
     }
@@ -1494,10 +1784,368 @@ export class SessionStatsService {
     return this.buildSnapshot(watcher);
   }
 
+  private projectRetainedTimelineItem(item: CanonicalTimelineEntry["item"]): CanonicalTimelineEntry["item"] {
+    // Strip unused SDK fields (`tool_call.metadata`, `tool_call.agentMessage`) so arbitrary metadata blobs never consume cache memory!
+    if (item.type === "tool_call") {
+      if (item.status === "failed") {
+        return {
+          type: "tool_call",
+          callId: item.callId,
+          name: item.name,
+          status: "failed",
+          detail: item.detail,
+          error: item.error,
+        };
+      }
+      return {
+        type: "tool_call",
+        callId: item.callId,
+        name: item.name,
+        status: item.status,
+        detail: item.detail,
+        error: null,
+      };
+    }
+    return item;
+  }
+
+  private estimateEntryBytes(entry: CanonicalTimelineEntry): number {
+    const serialized = JSON.stringify(entry);
+    return 128 + (serialized ? Buffer.byteLength(serialized, "utf8") * 2 : 0);
+  }
+
+  private async loadOrFetchInspectionCache(
+    watcher: AgentWatcher,
+    capturedResetGen: number,
+  ) {
+    const assertActive = () => {
+      if (this.disposed || this.watchers.get(watcher.agentId) !== watcher) {
+        throw new Error("会话洞察 未启用或已停止。");
+      }
+      if (watcher.resetGeneration !== capturedResetGen) {
+        throw new Error("会话实测记录已重置，请重新刷新视图。");
+      }
+    };
+
+    assertActive();
+
+    if (!this.paseo) {
+      const calibration = recomputeCalibration(watcher.turns, watcher.agentMeta.provider);
+      const liveTurn = watcher.liveTracker.getSnapshot(this.now(), calibration.factor);
+      const emptyFull = buildSessionInspection({
+        agentId: watcher.agentId,
+        provider: watcher.agentMeta.provider,
+        epoch: watcher.epoch,
+        incarnation: watcher.incarnation,
+        projectionVersion: watcher.projectionVersion,
+        entries: [],
+        retirements: [],
+        persistedTurns: watcher.turns,
+        liveTurn,
+        latestUsage: watcher.latestUsage,
+        latestUsageSeq: watcher.latestUsageSeq,
+        latestUsageAligned: watcher.historyLoaded ? this.isWatcherUsageAligned(watcher) : undefined,
+        calibrationFactor: calibration.factor,
+        truncated: false,
+        now: this.now(),
+      });
+      return {
+        resetGeneration: capturedResetGen,
+        projectionVersion: watcher.projectionVersion,
+        epoch: watcher.epoch,
+        highSeq: -1,
+        truncated: false,
+        entries: [],
+        retirements: [],
+        full: emptyFull,
+      };
+    }
+
+    if (!watcher.subscription && watcher.retryTimer === undefined) {
+      void this.attachWatcher(watcher);
+    }
+
+    const existing = this.inspectionCache.get(watcher.agentId);
+    if (
+      existing &&
+      existing.resetGeneration === capturedResetGen &&
+      existing.projectionVersion === watcher.projectionVersion &&
+      watcher.lastSeq >= 0 &&
+      existing.highSeq >= watcher.lastSeq
+    ) {
+      const calibration = recomputeCalibration(watcher.turns, watcher.agentMeta.provider);
+      const liveTurn = watcher.liveTracker.getSnapshot(this.now(), calibration.factor);
+      const refreshedFull = buildSessionInspection({
+        agentId: watcher.agentId,
+        provider: watcher.agentMeta.provider,
+        epoch: existing.epoch,
+        incarnation: watcher.incarnation,
+        projectionVersion: existing.projectionVersion,
+        entries: existing.entries,
+        retirements: existing.retirements,
+        persistedTurns: watcher.turns,
+        liveTurn,
+        latestUsage: watcher.latestUsage,
+        latestUsageSeq: watcher.latestUsageSeq,
+        latestUsageAligned: watcher.historyLoaded ? this.isWatcherUsageAligned(watcher) : undefined,
+        calibrationFactor: calibration.factor,
+        truncated: existing.truncated,
+        now: this.now(),
+      });
+      const updated = { ...existing, full: refreshedFull };
+      this.putInspectionCache(watcher.agentId, updated);
+      return updated;
+    }
+
+    const handle = this.paseo.agents.ref(watcher.agentId);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      assertActive();
+      const startProjVer = watcher.projectionVersion;
+      const startTurnVer = watcher.turnEventVersion;
+      const startPermVer = watcher.permissionEventVersion;
+      let cursor: TimelinePage["startCursor"] = null;
+      const pages: CanonicalTimelineEntry[][] = [];
+      const allRetirements: TimelineRetirement[] = [];
+      let latestSanitizedAgent: SanitizedAgentSnapshot | null = null;
+      let resolvedEpoch: string | null = null;
+      let highSeq = -1;
+      let totalBytes = 0;
+      let truncated = false;
+      let raced = false;
+
+      for (let pageCount = 0; pageCount < MAX_INSPECT_PAGES; pageCount += 1) {
+        if (pageCount > 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          assertActive();
+          if (watcher.projectionVersion !== startProjVer) {
+            raced = true;
+            break;
+          }
+        }
+        const response = await handle.timeline.refetch({
+          direction: cursor ? "before" : "tail",
+          ...(cursor ? { cursor } : {}),
+          limit: INSPECT_PAGE_SIZE,
+          projection: "canonical",
+        });
+        assertActive();
+        if (watcher.projectionVersion !== startProjVer) {
+          raced = true;
+          break;
+        }
+        if (response.error || response.agentId !== watcher.agentId) {
+          throw new Error(response.error || "读取会话时间线失败");
+        }
+        if (resolvedEpoch !== null && response.epoch !== resolvedEpoch) {
+          raced = true;
+          break;
+        }
+        resolvedEpoch = response.epoch;
+        if (response.staleCursor || response.gap) {
+          truncated = true;
+          break;
+        }
+        if (!latestSanitizedAgent && response.agent) {
+          latestSanitizedAgent = sanitizeAgentSnapshot(response.agent);
+        }
+        if (response.retirements) {
+          for (const r of response.retirements) {
+            allRetirements.push({ seq: r.seq, retireFromSeq: r.retireFromSeq });
+          }
+        }
+
+        // Enforce 12 MiB retention budget on complete projected canonical entries BEFORE accepting (newest-to-oldest within each page)
+        const acceptedNewestFirst: CanonicalTimelineEntry[] = [];
+        let budgetExceeded = false;
+        for (let i = response.entries.length - 1; i >= 0; i -= 1) {
+          const entry = response.entries[i]!;
+          highSeq = Math.max(highSeq, entry.seqEnd);
+          const projectedItem = this.projectRetainedTimelineItem(entry.item);
+          const cleanMetrics = sanitizePersistedSessionMetrics(entry.turnMetrics);
+          const projectedEntry: CanonicalTimelineEntry = {
+            provider: entry.provider,
+            item: projectedItem,
+            turnId: entry.turnId,
+            timestamp: entry.timestamp,
+            seqStart: entry.seqStart,
+            seqEnd: entry.seqEnd,
+            ...(cleanMetrics.length > 0 ? { turnMetrics: cleanMetrics } : {}),
+          };
+          const entryBytes = this.estimateEntryBytes(projectedEntry);
+          if (totalBytes + entryBytes > MAX_INSPECT_BYTES) {
+            budgetExceeded = true;
+            truncated = true;
+            break;
+          }
+          totalBytes += entryBytes;
+          acceptedNewestFirst.push(projectedEntry);
+        }
+        if (acceptedNewestFirst.length > 0) {
+          pages.push(acceptedNewestFirst.toReversed());
+        }
+        if (budgetExceeded) break;
+
+        if (!response.hasOlder) break;
+        if (
+          pageCount + 1 >= MAX_INSPECT_PAGES ||
+          totalBytes >= MAX_INSPECT_BYTES ||
+          !response.startCursor ||
+          response.startCursor.epoch !== response.epoch ||
+          (cursor && response.startCursor.seq >= cursor.seq)
+        ) {
+          truncated = true;
+          break;
+        }
+        cursor = response.startCursor;
+      }
+
+      if (raced) continue;
+
+      assertActive();
+      if (watcher.projectionVersion !== startProjVer) continue;
+
+      if (latestSanitizedAgent) {
+        this.applySanitizedAgentMeta(
+          watcher,
+          latestSanitizedAgent,
+          watcher.turnEventVersion === startTurnVer,
+          watcher.permissionEventVersion === startPermVer,
+        );
+      }
+
+      const orderedEntries: CanonicalTimelineEntry[] = [];
+      for (const p of pages.toReversed()) {
+        for (const entry of p) orderedEntries.push(entry);
+      }
+
+      const calibration = recomputeCalibration(watcher.turns, watcher.agentMeta.provider);
+      const liveTurn = watcher.liveTracker.getSnapshot(this.now(), calibration.factor);
+      const epoch = resolvedEpoch ?? watcher.epoch;
+      const full = buildSessionInspection({
+        agentId: watcher.agentId,
+        provider: watcher.agentMeta.provider,
+        epoch,
+        incarnation: watcher.incarnation,
+        projectionVersion: startProjVer,
+        entries: orderedEntries,
+        retirements: allRetirements,
+        persistedTurns: watcher.turns,
+        liveTurn,
+        latestUsage: watcher.latestUsage,
+        latestUsageSeq: watcher.latestUsageSeq,
+        latestUsageAligned: watcher.historyLoaded ? this.isWatcherUsageAligned(watcher) : undefined,
+        calibrationFactor: calibration.factor,
+        truncated,
+        now: this.now(),
+      });
+
+      assertActive();
+      if (watcher.projectionVersion !== startProjVer) continue;
+
+      const cacheEntry = {
+        resetGeneration: capturedResetGen,
+        projectionVersion: startProjVer,
+        epoch,
+        highSeq,
+        truncated,
+        entries: orderedEntries,
+        retirements: allRetirements,
+        full,
+      };
+      this.putInspectionCache(watcher.agentId, cacheEntry);
+      return cacheEntry;
+    }
+
+    throw new Error("会话时间线正在回退或重载变更中，请稍后刷新重试。");
+  }
+
+  async inspectSession(agentId: string, revision?: string, paseo?: PaseoApi): Promise<SessionInspectionResponse> {
+    if (this.disposed) throw new Error("会话洞察 未启用或已停止。");
+    if (paseo) this.attachPaseo(paseo);
+    const watcher = this.ensureWatcher(agentId);
+    this.cancelIdleRelease(watcher);
+    const capturedResetGen = watcher.resetGeneration;
+    try {
+      const cached = await this.loadOrFetchInspectionCache(watcher, capturedResetGen);
+      if (this.disposed || this.watchers.get(agentId) !== watcher) {
+        throw new Error("会话洞察 未启用或已停止。");
+      }
+      if (watcher.resetGeneration !== capturedResetGen || watcher.projectionVersion !== cached.projectionVersion) {
+        throw new Error("会话视图在读取期间已变更或重置，请重新刷新。");
+      }
+      if (revision && cached.full.revision === revision) {
+        return { mode: "unchanged", revision: cached.full.revision };
+      }
+      return cached.full;
+    } finally {
+      if (!this.disposed && this.watchers.get(agentId) === watcher) {
+        this.maybeScheduleIdleRelease(watcher);
+      }
+    }
+  }
+
+  async getActionDetail(
+    input: {
+      agentId: string;
+      snapshotToken: string;
+      actionId: string;
+      seqStart: number;
+      seqEnd: number;
+      callId?: string | null;
+      expandFull?: boolean;
+    },
+    paseo?: PaseoApi,
+  ): Promise<ActionDetailPayload> {
+    if (this.disposed) throw new Error("会话洞察 未启用或已停止。");
+    if (paseo) this.attachPaseo(paseo);
+    const watcher = this.ensureWatcher(input.agentId);
+    this.cancelIdleRelease(watcher);
+    const capturedResetGen = watcher.resetGeneration;
+    try {
+      const cached = await this.loadOrFetchInspectionCache(watcher, capturedResetGen);
+      if (this.disposed || this.watchers.get(input.agentId) !== watcher) {
+        throw new Error("会话洞察 未启用或已停止。");
+      }
+      if (watcher.resetGeneration !== capturedResetGen || watcher.projectionVersion !== cached.projectionVersion) {
+        throw new Error("会话实测记录或快照已重置，请刷新后重试。");
+      }
+      if (cached.full.snapshotToken !== input.snapshotToken) {
+        throw new Error("视图快照已过期或会话已回退，请刷新后重新选择动作。");
+      }
+      if (input.seqEnd < input.seqStart || isSpanRetired(input.seqStart, input.seqEnd, cached.retirements)) {
+        throw new Error("目标动作已在会话回退中撤回，请刷新时间轴。");
+      }
+      const node = cached.full.timeline.actions.find((a) => a.actionId === input.actionId);
+      if (!node) {
+        throw new Error("未找到对应动作节点，可能已撤回或超出保留历史范围。");
+      }
+      if (input.seqStart !== node.seqStart || input.seqEnd !== node.seqEnd) {
+        throw new Error("目标动作序号区间与当前快照不一致，请刷新时间轴。");
+      }
+      if (input.callId !== undefined && input.callId !== null && node.callId !== input.callId) {
+        throw new Error("目标动作调用标识与当前快照不一致，请刷新时间轴。");
+      }
+      return buildActionDetailFromEntries({
+        agentId: input.agentId,
+        snapshotToken: cached.full.snapshotToken,
+        node,
+        entries: cached.entries,
+        retirements: cached.retirements,
+        expandFull: input.expandFull,
+      });
+    } finally {
+      if (!this.disposed && this.watchers.get(input.agentId) === watcher) {
+        this.maybeScheduleIdleRelease(watcher);
+      }
+    }
+  }
+
   async stop(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
     clearInterval(this.liveTickTimer);
+    this.inspectionCache.clear();
     for (const watcher of [...this.watchers.values()]) {
       this.releaseWatcher(watcher);
     }

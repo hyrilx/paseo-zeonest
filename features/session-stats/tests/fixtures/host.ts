@@ -24,6 +24,7 @@ const compiled = await build({
       export { SessionStatsChatFooter } from './footer';
       export { SessionStatsPopover } from './popover';
       export { SessionStatsPanel } from './panel';
+      export { clearAllPanelIntents } from './panel-intent';
       export { SessionStatsSettings } from './settings';
       export {
         setSettingsState,
@@ -32,6 +33,8 @@ const compiled = await build({
         setWorkspaceLayoutOpen,
         setAgentSnapshot,
         getSubscriptionCalls,
+        getCopiedTexts,
+        getScrollCalls,
         resetHostStubs,
       } from '@getpaseo/plugin/client';
     `,
@@ -48,8 +51,8 @@ const compiled = await build({
     {
       name: "native-host",
       setup(builder) {
-        builder.onResolve({ filter: /^(@getpaseo\/plugin\/client(?:\/ui)?|react-native)$/ }, (args) => ({
-          path: args.path,
+        builder.onResolve({ filter: /^(@getpaseo\/plugin\/client(?:\/ui)?|react-native)$/ }, () => ({
+          path: "test-host-singleton",
           namespace: "test-host",
         }));
         builder.onLoad({ filter: /.*/, namespace: "test-host" }, () => ({
@@ -61,8 +64,44 @@ const compiled = await build({
             export const View = component('View');
             export const Pressable = component('Pressable');
             export const ScrollView = component('ScrollView');
+            export const TextInput = component('TextInput');
             export const Icon = component('Icon');
+            export const Markdown = component('Markdown');
             export const ComposerPill = component('ComposerPill');
+            export const copyText = async (val) => { copiedTexts.push(String(val)); };
+            export const FlatList = React.forwardRef((props, ref) => {
+              React.useImperativeHandle(ref, () => ({
+                scrollToIndex(params) { scrollCalls.push(params); },
+                scrollToOffset(params) { scrollCalls.push(params); },
+              }));
+              const {
+                data: rawData,
+                renderItem,
+                keyExtractor,
+                ListHeaderComponent,
+                ListFooterComponent,
+                ListEmptyComponent,
+                onScrollToIndexFailed: _onFail,
+                ...restProps
+              } = props;
+              const data = Array.isArray(rawData) ? rawData : [];
+              const resolveSlot = (slot) => (typeof slot === 'function' ? React.createElement(slot) : slot ?? null);
+              return React.createElement(
+                'FlatList',
+                restProps,
+                resolveSlot(ListHeaderComponent),
+                data.length === 0
+                  ? resolveSlot(ListEmptyComponent)
+                  : data.map((item, index) =>
+                      React.createElement(
+                        React.Fragment,
+                        { key: keyExtractor ? keyExtractor(item, index) : String(index) },
+                        renderItem ? renderItem({ item, index }) : null,
+                      ),
+                    ),
+                resolveSlot(ListFooterComponent),
+              );
+            });
             export const SettingsAction = component('SettingsAction');
             export const SettingsCard = component('SettingsCard');
             export const SettingsRow = component('SettingsRow');
@@ -80,6 +119,8 @@ const compiled = await build({
             let rpcHandlers = {};
             let workspaceLayoutOpen = () => ({ tabId: 'tab-1', paneId: 'pane-1' });
             let agentSnapshot = null;
+            let copiedTexts = [];
+            let scrollCalls = [];
 
             export const setSettingsState = (value) => { settingsState = value; };
             export const useSettings = () => settingsState;
@@ -143,7 +184,11 @@ const compiled = await build({
               rpcHandlers = {};
               workspaceLayoutOpen = () => ({ tabId: 'tab-1', paneId: 'pane-1' });
               agentSnapshot = null;
+              copiedTexts = [];
+              scrollCalls = [];
             };
+            export const getCopiedTexts = () => copiedTexts;
+            export const getScrollCalls = () => scrollCalls;
           `,
         }));
       },
@@ -157,6 +202,7 @@ interface CompiledExports {
   SessionStatsChatFooter: typeof import("../../client/footer").SessionStatsChatFooter;
   SessionStatsPopover: typeof import("../../client/popover").SessionStatsPopover;
   SessionStatsPanel: typeof import("../../client/panel").SessionStatsPanel;
+  clearAllPanelIntents: typeof import("../../client/panel-intent").clearAllPanelIntents;
   SessionStatsSettings: typeof import("../../client/settings").SessionStatsSettings;
   setSettingsState(state: SettingsState<typeof preferencesSchema>): void;
   setSubscriptionControl(next: {
@@ -169,13 +215,39 @@ interface CompiledExports {
   setWorkspaceLayoutOpen(fn: (target: unknown, options: unknown) => unknown): void;
   setAgentSnapshot(agent: Partial<PluginAgentSnapshot> | null): void;
   getSubscriptionCalls(): Array<{ name: string; input: unknown }>;
+  getCopiedTexts(): string[];
+  getScrollCalls(): unknown[];
   resetHostStubs(): void;
 }
 
 const mod = { exports: {} as CompiledExports };
 new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, mod, mod.exports);
 
-export const {
+const {
+  contributeClient,
+  SessionStatsPill,
+  SessionStatsChatFooter,
+  SessionStatsPopover,
+  SessionStatsPanel,
+  clearAllPanelIntents,
+  SessionStatsSettings,
+  setSettingsState,
+  setSubscriptionControl,
+  setRpcHandlers,
+  setWorkspaceLayoutOpen,
+  setAgentSnapshot,
+  getSubscriptionCalls,
+  getCopiedTexts,
+  getScrollCalls,
+  resetHostStubs: rawResetHostStubs,
+} = mod.exports;
+
+export function resetHostStubs(): void {
+  clearAllPanelIntents();
+  rawResetHostStubs();
+}
+
+export {
   contributeClient,
   SessionStatsPill,
   SessionStatsChatFooter,
@@ -188,8 +260,9 @@ export const {
   setWorkspaceLayoutOpen,
   setAgentSnapshot,
   getSubscriptionCalls,
-  resetHostStubs,
-} = mod.exports;
+  getCopiedTexts,
+  getScrollCalls,
+};
 
 export const baseTheme = {
   colors: {

@@ -1,19 +1,59 @@
 import type { AgentMetric, AgentStreamEvent, AgentTimelineItem, AgentUsage } from "@getpaseo/protocol/agent-types";
+import {
+  CHECK_KIND_LABELS,
+  CONTEXT_CATEGORY_META,
+  formatCost,
+  formatDuration,
+  formatPercent,
+  formatRatio,
+  formatTokens,
+} from "../shared/format";
 import type {
   AgentMeta,
   AgentStatsSnapshot,
   CacheHealth,
+  CheckKind,
+  ContextCategoryId,
   ContextHealth,
+  ExecutionStats,
   HealthAlert,
   HealthTone,
+  InsightHighlight,
   LivePhase,
   LiveTpsByWindow,
   NativeMetric,
   PrecisionSource,
   SessionCounts,
+  TimelineAxisId,
   ToolStat,
   TurnSummary,
+  UsageStats,
 } from "../shared/contracts";
+import {
+  classifyTimelineItemAxis,
+  classifyToolAxis,
+  countToolDiffLines,
+  detectCheckKind,
+  hashPathIdentity,
+  measureItemTokenFootprint,
+  parseMetricCostUsd,
+  parseMetricDurationMs,
+  parseMetricPercent,
+  parseMetricSpeedTps,
+  parseMetricTokenPair,
+  sanitizeModelIdentifier,
+  sanitizePersistedSessionMetrics,
+} from "./classify";
+
+export {
+  parseMetricCostUsd,
+  parseMetricDurationMs,
+  parseMetricPercent,
+  parseMetricSpeedTps,
+  parseMetricTokenPair,
+  sanitizeModelIdentifier,
+  sanitizePersistedSessionMetrics,
+};
 
 export const MIN_BURST_MS = 5;
 export const MAX_ACTIVE_GAP_MS = 2500;
@@ -80,80 +120,6 @@ export interface ParsedNativeMetrics {
   costUsd: number | null;
 }
 
-function parseScaledNumber(raw: string): number | null {
-  const cleaned = raw.trim().replace(/,/g, "");
-  const match = cleaned.match(/^(\d+(?:\.\d+)?)\s*([kKmMbB])?$/);
-  if (!match) return null;
-  const base = Number(match[1]);
-  if (!Number.isFinite(base) || base < 0) return null;
-  const suffix = match[2]?.toLowerCase();
-  if (suffix === "k") return base * 1000;
-  if (suffix === "m") return base * 1_000_000;
-  if (suffix === "b") return base * 1_000_000_000;
-  return base;
-}
-
-export function parseMetricDurationMs(raw: string): number | null {
-  const text = raw.trim().toLowerCase();
-  if (!text) return null;
-  const msOnly = text.match(/^(\d+(?:\.\d+)?)\s*ms$/);
-  if (msOnly) {
-    const val = Number(msOnly[1]);
-    return Number.isFinite(val) && val >= 0 ? val : null;
-  }
-  let totalMs = 0;
-  let matched = false;
-  const tokenPattern = /(\d+(?:\.\d+)?)\s*(h|hr|hrs|m|min|mins|s|sec|secs|ms)\b/g;
-  let consumedLength = 0;
-  for (const match of text.matchAll(tokenPattern)) {
-    const val = Number(match[1]);
-    const unit = match[2];
-    if (!Number.isFinite(val) || val < 0) return null;
-    matched = true;
-    consumedLength += match[0].length;
-    if (unit === "h" || unit === "hr" || unit === "hrs") totalMs += val * 3_600_000;
-    else if (unit === "m" || unit === "min" || unit === "mins") totalMs += val * 60_000;
-    else if (unit === "s" || unit === "sec" || unit === "secs") totalMs += val * 1000;
-    else if (unit === "ms") totalMs += val;
-  }
-  const remainder = text.replace(tokenPattern, "").trim();
-  if (!matched || consumedLength === 0 || remainder.length > 0) return null;
-  return Math.round(totalMs);
-}
-
-export function parseMetricSpeedTps(raw: string): number | null {
-  const match = raw.trim().match(/^[~≈]?\s*(\d+(?:,\d+)*(?:\.\d+)?\s*[kKmM]?)\s*(?:tok(?:en)?s?\/s|t\/s)$/i);
-  if (!match || !match[1]) return null;
-  return parseScaledNumber(match[1]);
-}
-
-export function parseMetricTokenPair(raw: string): { input: number; output: number } | null {
-  const cleaned = raw.trim();
-  const explicit = cleaned.match(
-    /^(\d+(?:,\d+)*(?:\.\d+)?\s*[kKmMbB]?)\s*(?:in|input|↑)?\s*(?:\/|·|\||,)\s*(\d+(?:,\d+)*(?:\.\d+)?\s*[kKmMbB]?)\s*(?:out|output|↓)?$/i,
-  );
-  if (!explicit || !explicit[1] || !explicit[2]) return null;
-  const input = parseScaledNumber(explicit[1]);
-  const output = parseScaledNumber(explicit[2]);
-  if (input === null || output === null) return null;
-  return { input, output };
-}
-
-export function parseMetricPercent(raw: string): number | null {
-  const match = raw.trim().match(/^(\d+(?:\.\d+)?)\s*%$/);
-  if (!match) return null;
-  const value = Number(match[1]);
-  if (!Number.isFinite(value) || value < 0 || value > 100) return null;
-  return value;
-}
-
-export function parseMetricCostUsd(raw: string): number | null {
-  const match = raw.trim().match(/^\$\s*(\d+(?:\.\d+)?)$/);
-  if (!match) return null;
-  const value = Number(match[1]);
-  return Number.isFinite(value) && value >= 0 ? value : null;
-}
-
 export function parseNativeMetrics(metrics: readonly AgentMetric[] | undefined): ParsedNativeMetrics {
   const result: ParsedNativeMetrics = {
     model: null,
@@ -173,7 +139,7 @@ export function parseNativeMetrics(metrics: readonly AgentMetric[] | undefined):
     const key = metric.label.trim().toLowerCase();
     const val = metric.value.trim();
     if (!val) continue;
-    if (key === "model") result.model = val;
+    if (key === "model") result.model = sanitizeModelIdentifier(val);
     else if (key === "speed") result.speedTps = parseMetricSpeedTps(val);
     else if (key === "elapsed") result.elapsedMs = parseMetricDurationMs(val);
     else if (key === "model time") result.modelMs = parseMetricDurationMs(val);
@@ -200,9 +166,11 @@ export function parseNativeMetrics(metrics: readonly AgentMetric[] | undefined):
 export interface TurnToolEntry {
   callId: string;
   name: string;
+  axis?: TimelineAxisId;
   status: "running" | "completed" | "failed" | "canceled";
   durationMs: number | null;
   truncated: boolean;
+  seqStart?: number | null;
 }
 
 export interface PersistedTurnRecord {
@@ -224,6 +192,8 @@ export interface PersistedTurnRecord {
   modelMs: number | null;
   toolWallMs: number | null;
   toolCumulativeMs: number | null;
+  /** Strictly permission-excluded concurrent tool overlap savings ((activeTools - 1) * dt). */
+  parallelSavedMs?: number | null;
   permissionMs: number | null;
   ttftSumMs: number;
   ttftCount: number;
@@ -245,9 +215,17 @@ export interface PersistedTurnRecord {
   nativeTtftMs: number | null;
   nativeSteps: number | null;
   nativeInputTokens: number | null;
+  nativeCachedInputTokens?: number | null;
   nativeOutputTokens: number | null;
   nativeCacheHitPercent: number | null;
   nativeCostUsd: number | null;
+  /** Point-in-time context window occupancy captured at turn end (pure numbers, zero prose). */
+  contextWindowUsedTokens?: number | null;
+  contextWindowMaxTokens?: number | null;
+  /** Timeline sequence number at which `contextWindowUsedTokens` was captured (prevents pre-compaction reuse). */
+  contextWindowUsedSeq?: number | null;
+  compactionPreTokens?: number | null;
+  compactionSeq?: number | null;
 }
 
 export interface UsageBaseline {
@@ -278,6 +256,8 @@ export interface ExtractedTurnUsage {
   cachedInputTokens: number | null;
   costUsd: number | null;
   cacheHitPercent: number | null;
+  contextWindowUsedTokens?: number | null;
+  contextWindowMaxTokens?: number | null;
   nextBaseline: UsageBaseline;
 }
 
@@ -296,19 +276,33 @@ export function resolveTurnUsageDelta(input: {
   baseline: UsageBaseline;
 }): ExtractedTurnUsage {
   const { provider, usageScopeKey, turnKey, usage, baseline } = input;
+  const ctxUsed =
+    typeof usage?.contextWindowUsedTokens === "number" &&
+    Number.isFinite(usage.contextWindowUsedTokens) &&
+    usage.contextWindowUsedTokens >= 0
+      ? usage.contextWindowUsedTokens
+      : null;
+  const ctxMax =
+    typeof usage?.contextWindowMaxTokens === "number" &&
+    Number.isFinite(usage.contextWindowMaxTokens) &&
+    usage.contextWindowMaxTokens > 0
+      ? usage.contextWindowMaxTokens
+      : null;
+
   const empty: ExtractedTurnUsage = {
     inputTokens: null,
     outputTokens: null,
     cachedInputTokens: null,
     costUsd: null,
     cacheHitPercent: null,
+    contextWindowUsedTokens: ctxUsed,
+    contextWindowMaxTokens: ctxMax,
     nextBaseline: baseline,
   };
   const scope = classifyProviderUsageScope(provider);
   if (scope === "unknown") return empty;
 
   if (!usage) {
-    // Missing usage payload on a cumulative provider breaks contiguity so the next turn cannot diff across a gap.
     if (scope === "cumulative" && baseline.lastTurnKey !== turnKey) {
       return {
         ...empty,
@@ -348,6 +342,8 @@ export function resolveTurnUsageDelta(input: {
       cachedInputTokens: cachedTok,
       costUsd: cost,
       cacheHitPercent,
+      contextWindowUsedTokens: ctxUsed,
+      contextWindowMaxTokens: ctxMax,
       nextBaseline: {
         provider,
         usageScopeKey,
@@ -360,7 +356,6 @@ export function resolveTurnUsageDelta(input: {
     };
   }
 
-  // Cumulative provider (pi / omp): never carry stale fields across scope changes OR missing-field turns!
   const sameScope =
     baseline.provider !== null &&
     baseline.provider === provider &&
@@ -381,11 +376,9 @@ export function resolveTurnUsageDelta(input: {
   };
 
   if (!sameScope) {
-    // Scope changed or first snapshot: establish fresh baseline with zero carryover from prior scope.
     return { ...empty, nextBaseline };
   }
 
-  // If primary counters dropped, treat entire snapshot as a re-baseline.
   if (
     (outTok !== null && baseline.outputTokens !== null && outTok < baseline.outputTokens) ||
     (inTok !== null && baseline.inputTokens !== null && inTok < baseline.inputTokens)
@@ -410,6 +403,8 @@ export function resolveTurnUsageDelta(input: {
     cachedInputTokens: dCached,
     costUsd: dCost,
     cacheHitPercent: computeCacheHitPercent(dIn, dCached),
+    contextWindowUsedTokens: ctxUsed,
+    contextWindowMaxTokens: ctxMax,
     nextBaseline,
   };
 }
@@ -459,6 +454,7 @@ export interface CountSignal {
   alias?: string;
   turnId?: string;
   toolName?: string;
+  toolAxis?: TimelineAxisId;
   toolStatus?: "running" | "completed" | "failed" | "canceled";
   compactionCompleted?: boolean;
 }
@@ -471,12 +467,110 @@ export function extractCountSignal(item: AgentTimelineItem, turnId?: string): Co
     return { type: "output", turnId };
   }
   if (item.type === "tool_call") {
-    return { type: "tool", id: item.callId, toolName: item.name, toolStatus: item.status, turnId };
+    return {
+      type: "tool",
+      id: item.callId,
+      toolName: item.name,
+      toolAxis: classifyToolAxis(item.name, item.detail),
+      toolStatus: item.status,
+      turnId,
+    };
   }
   if (item.type === "compaction" && item.status === "completed") {
     return { type: "compaction", compactionCompleted: true, turnId };
   }
   return null;
+}
+
+/**
+ * Privacy-safe zero-prose telemetry extracted per entry before dropping raw prose/args/paths.
+ */
+export interface SanitizedEntryTelemetry {
+  axis: TimelineAxisId;
+  callId?: string;
+  filePathHash?: string | null;
+  linesAdded: number;
+  linesRemoved: number;
+  checkKind?: CheckKind | null;
+  checkOk?: boolean | null;
+  compactionPreTokens?: number | null;
+  visibleTokens: {
+    user: number;
+    tool_output: number;
+    tool_input: number;
+    assistant: number;
+    reasoning: number;
+    injected: number;
+  };
+}
+
+function extractEntryTelemetry(item: AgentTimelineItem): SanitizedEntryTelemetry {
+  const axis = classifyTimelineItemAxis(item);
+  const footprint = measureItemTokenFootprint(item, estimateTokens);
+  const visibleTokens = {
+    user: 0,
+    tool_output: 0,
+    tool_input: 0,
+    assistant: 0,
+    reasoning: 0,
+    injected: 0,
+  };
+
+  if (item.type === "tool_call") {
+    if (footprint.isSkillInjection) {
+      visibleTokens.injected += footprint.inputTokens + footprint.outputTokens;
+    } else {
+      visibleTokens.tool_input += footprint.inputTokens;
+      visibleTokens.tool_output += footprint.outputTokens;
+    }
+    const detail = item.detail;
+    let filePathHash: string | null = null;
+    if (detail.type === "read" || detail.type === "edit" || detail.type === "write") {
+      filePathHash = hashPathIdentity(detail.filePath);
+    }
+    const { added, removed } = countToolDiffLines(detail);
+    let checkKind: CheckKind | null = null;
+    let checkOk: boolean | null = null;
+    if (detail.type === "shell") {
+      checkKind = detectCheckKind(detail.command);
+      if (checkKind) {
+        if (item.status === "failed" || (typeof detail.exitCode === "number" && detail.exitCode !== 0)) {
+          checkOk = false;
+        } else if (item.status === "completed") {
+          checkOk = true;
+        }
+      }
+    }
+    return {
+      axis,
+      callId: item.callId,
+      filePathHash,
+      linesAdded: added,
+      linesRemoved: removed,
+      checkKind,
+      checkOk,
+      visibleTokens,
+    };
+  }
+
+  visibleTokens[footprint.primaryCategory] += footprint.inputTokens + footprint.outputTokens;
+  let compactionPreTokens: number | null = null;
+  if (
+    item.type === "compaction" &&
+    item.status === "completed" &&
+    typeof item.preTokens === "number" &&
+    Number.isFinite(item.preTokens) &&
+    item.preTokens > 0
+  ) {
+    compactionPreTokens = item.preTokens;
+  }
+  return {
+    axis,
+    linesAdded: 0,
+    linesRemoved: 0,
+    compactionPreTokens,
+    visibleTokens,
+  };
 }
 
 /**
@@ -491,6 +585,7 @@ export interface SanitizedCanonicalEntry {
   seqEnd: number;
   signal: CountSignal | null;
   turnMetrics?: AgentMetric[];
+  telemetry?: SanitizedEntryTelemetry;
 }
 
 export function sanitizeCanonicalEntry(entry: {
@@ -502,6 +597,7 @@ export function sanitizeCanonicalEntry(entry: {
   seqEnd: number;
   turnMetrics?: AgentMetric[];
 }): SanitizedCanonicalEntry {
+  const cleanTurnMetrics = sanitizePersistedSessionMetrics(entry.turnMetrics);
   return {
     provider: entry.provider,
     turnId: entry.turnId,
@@ -509,7 +605,8 @@ export function sanitizeCanonicalEntry(entry: {
     seqStart: entry.seqStart,
     seqEnd: entry.seqEnd,
     signal: extractCountSignal(entry.item, entry.turnId),
-    ...(entry.turnMetrics && entry.turnMetrics.length > 0 ? { turnMetrics: entry.turnMetrics } : {}),
+    telemetry: extractEntryTelemetry(entry.item),
+    ...(cleanTurnMetrics.length > 0 ? { turnMetrics: cleanTurnMetrics } : {}),
   };
 }
 
@@ -524,14 +621,9 @@ function rememberBounded(set: Set<string>, id: string): void {
 export interface StructuralCounter {
   add(signal: CountSignal): void;
   get(): SessionCounts;
-  getToolStatuses(): Map<string, { name: string; status: "running" | "completed" | "failed" | "canceled" }>;
+  getToolStatuses(): Map<string, { name: string; axis: TimelineAxisId; status: "running" | "completed" | "failed" | "canceled" }>;
 }
 
-/**
- * Tracks structural counts cleanly. Separates cumulative totals from the bounded 4096 dedupe cache
- * so sessions exceeding 4096 tool calls never lose earlier totals or failure counts; full history
- * replay can pass `{ unbounded: true }` for exact whole-session identity tracking during projection.
- */
 export function createStructuralCounter(options?: { unbounded?: boolean }): StructuralCounter {
   const unbounded = options?.unbounded === true;
   let rounds = 0;
@@ -542,7 +634,7 @@ export function createStructuralCounter(options?: { unbounded?: boolean }): Stru
   let toolsFailed = 0;
   let toolsCanceled = 0;
   const users = new Set<string>();
-  const tools = new Map<string, { name: string; status: "running" | "completed" | "failed" | "canceled" }>();
+  const tools = new Map<string, { name: string; axis: TimelineAxisId; status: "running" | "completed" | "failed" | "canceled" }>();
   let phase: "none" | "model" | "tools" = "none";
   let currentTurn: string | undefined;
 
@@ -574,13 +666,14 @@ export function createStructuralCounter(options?: { unbounded?: boolean }): Stru
       } else if (signal.type === "tool" && signal.id) {
         const existing = tools.get(signal.id);
         const name = signal.toolName || existing?.name || "tool";
+        const axis = signal.toolAxis || existing?.axis || classifyToolAxis(name);
         const status = signal.toolStatus ?? existing?.status ?? "running";
         if (!existing) {
           if (!unbounded && tools.size >= MAX_IDENTITIES) {
             const oldest = tools.keys().next().value;
             if (oldest !== undefined) tools.delete(oldest);
           }
-          tools.set(signal.id, { name, status });
+          tools.set(signal.id, { name, axis, status });
           totalTools += 1;
           adjustStatus(status, 1);
           if (phase === "none") steps += 1;
@@ -590,7 +683,7 @@ export function createStructuralCounter(options?: { unbounded?: boolean }): Stru
             adjustStatus(existing.status, -1);
             adjustStatus(status, 1);
           }
-          tools.set(signal.id, { name, status });
+          tools.set(signal.id, { name, axis, status });
         }
       } else if (signal.type === "compaction" && signal.compactionCompleted) {
         compactions += 1;
@@ -633,15 +726,92 @@ export function isSeqRetired(seq: number, retirements: readonly TimelineRetireme
   return false;
 }
 
+export function isSpanRetired(seqStart: number, seqEnd: number, retirements: readonly TimelineRetirement[]): boolean {
+  const hi = Math.max(seqStart, seqEnd);
+  for (const r of retirements) {
+    if (r.seq > r.retireFromSeq && seqStart < r.seq && hi >= r.retireFromSeq) return true;
+  }
+  return false;
+}
+
+export interface ZeroProseExecutionSummary {
+  filesTouched: number;
+  linesAdded: number;
+  linesRemoved: number;
+  checksPassed: number;
+  checksFailed: number;
+  lastFailedCheck: CheckKind | null;
+  lastFailedCheckActionId?: string | null;
+  lastFailedCheckSeqStart?: number | null;
+  lastFailedCheckTurnKey?: string | null;
+  lastFailedCheckTurnIndex?: number | null;
+  maxFailStreak: number;
+  currentFailStreak: number;
+  repeatedFailTool: string | null;
+  lastFailedToolActionId?: string | null;
+  lastFailedToolSeqStart?: number | null;
+  lastFailedToolTurnKey?: string | null;
+  lastFailedToolTurnIndex?: number | null;
+}
+
+export interface ZeroProseContextSummary {
+  activeVisibleTokens: {
+    user: number;
+    tool_output: number;
+    tool_input: number;
+    assistant: number;
+    reasoning: number;
+    injected: number;
+  };
+}
+
 export interface CanonicalHistoryProjection {
   counts: SessionCounts;
   turns: PersistedTurnRecord[];
-  canonicalToolsByName: Map<string, { count: number; completed: number; failed: number; canceled: number }>;
+  canonicalToolsByName: Map<string, { count: number; completed: number; failed: number; canceled: number; axis?: TimelineAxisId }>;
+  executionSummary: ZeroProseExecutionSummary;
+  contextSummary: ZeroProseContextSummary;
+}
+
+export function emptyExecutionSummary(): ZeroProseExecutionSummary {
+  return {
+    filesTouched: 0,
+    linesAdded: 0,
+    linesRemoved: 0,
+    checksPassed: 0,
+    checksFailed: 0,
+    lastFailedCheck: null,
+    lastFailedCheckActionId: null,
+    lastFailedCheckSeqStart: null,
+    lastFailedCheckTurnKey: null,
+    lastFailedCheckTurnIndex: null,
+    maxFailStreak: 0,
+    currentFailStreak: 0,
+    repeatedFailTool: null,
+    lastFailedToolActionId: null,
+    lastFailedToolSeqStart: null,
+    lastFailedToolTurnKey: null,
+    lastFailedToolTurnIndex: null,
+  };
+}
+
+export function emptyContextSummary(): ZeroProseContextSummary {
+  return {
+    activeVisibleTokens: {
+      user: 0,
+      tool_output: 0,
+      tool_input: 0,
+      assistant: 0,
+      reasoning: 0,
+      injected: 0,
+    },
+  };
 }
 
 /**
  * Replays sanitized canonical entries oldest-first after applying half-open [retireFromSeq, seq)
- * retirements idempotently. Produces exact structural counts and native-turn descriptors anchored at turn start.
+ * retirements idempotently. Produces exact structural counts, native-turn descriptors, and zero-prose
+ * execution/context bucket summaries.
  */
 export function projectCanonicalHistory(
   epoch: string,
@@ -649,9 +819,10 @@ export function projectCanonicalHistory(
   retirements: readonly TimelineRetirement[] = [],
 ): CanonicalHistoryProjection {
   const counter = createStructuralCounter({ unbounded: true });
-  const activeEntries = entries.filter((entry) => !isSeqRetired(entry.seqStart, retirements));
+  const activeEntries = entries.filter((entry) => !isSpanRetired(entry.seqStart, entry.seqEnd, retirements));
 
   interface AccTurn {
+    turnOrd: number;
     provider: string;
     turnId: string | null;
     userMessageKey: string | null;
@@ -663,11 +834,35 @@ export function projectCanonicalHistory(
     phase: "none" | "model" | "tools";
     tools: Map<string, TurnToolEntry>;
     metrics: AgentMetric[] | undefined;
+    compactionPreTokens: number | null;
+    compactionSeq: number | null;
   }
 
   const accTurns: AccTurn[] = [];
   let current: AccTurn | null = null;
   const seenUsers = new Set<string>();
+
+  const touchedFileHashes = new Set<string>();
+  const toolTelemetryByCallId = new Map<
+    string,
+    {
+      name: string;
+      status: "running" | "completed" | "failed" | "canceled";
+      seqStart: number;
+      seqEnd: number;
+      turnOrd: number;
+      telemetry: SanitizedEntryTelemetry;
+      compacted: boolean;
+    }
+  >();
+  let activeNonToolTokens = {
+    user: 0,
+    tool_output: 0,
+    tool_input: 0,
+    assistant: 0,
+    reasoning: 0,
+    injected: 0,
+  };
 
   const parseIso = (iso: string): number | null => {
     const t = Date.parse(iso);
@@ -676,6 +871,7 @@ export function projectCanonicalHistory(
 
   for (const rawEntry of activeEntries) {
     const signal = "signal" in rawEntry ? rawEntry.signal : extractCountSignal(rawEntry.item, rawEntry.turnId);
+    const telemetry = "signal" in rawEntry ? (rawEntry.telemetry ?? null) : extractEntryTelemetry(rawEntry.item);
     if (signal) counter.add(signal);
 
     const ts = parseIso(rawEntry.timestamp);
@@ -701,6 +897,7 @@ export function projectCanonicalHistory(
 
     if (startsNewTurn || !current) {
       current = {
+        turnOrd: accTurns.length + 1,
         provider: rawEntry.provider,
         turnId: entryTurnId,
         userMessageKey,
@@ -712,6 +909,8 @@ export function projectCanonicalHistory(
         phase: "none",
         tools: new Map(),
         metrics: undefined,
+        compactionPreTokens: null,
+        compactionSeq: null,
       };
       accTurns.push(current);
     } else {
@@ -726,7 +925,57 @@ export function projectCanonicalHistory(
     }
 
     if (rawEntry.turnMetrics && rawEntry.turnMetrics.length > 0) {
-      current.metrics = rawEntry.turnMetrics;
+      const cleanMetrics = sanitizePersistedSessionMetrics(rawEntry.turnMetrics);
+      if (cleanMetrics.length > 0) current.metrics = cleanMetrics;
+    }
+
+    if (telemetry) {
+      if (telemetry.filePathHash) touchedFileHashes.add(telemetry.filePathHash);
+      if (telemetry.compactionPreTokens) {
+        current.compactionPreTokens = telemetry.compactionPreTokens;
+      }
+      if (signal?.type === "compaction" && signal.compactionCompleted) {
+        current.compactionSeq = rawEntry.seqEnd;
+        activeNonToolTokens = { user: 0, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 };
+        for (const t of toolTelemetryByCallId.values()) t.compacted = true;
+      } else if (telemetry.callId) {
+        const prev = toolTelemetryByCallId.get(telemetry.callId);
+        const crossedRetiredGap = prev
+          ? isSpanRetired(prev.seqStart, Math.max(prev.seqEnd, rawEntry.seqEnd), retirements)
+          : false;
+        const name = signal?.toolName || prev?.name || "tool";
+        const status = signal?.toolStatus ?? prev?.status ?? "running";
+        toolTelemetryByCallId.set(telemetry.callId, {
+          name,
+          status,
+          seqStart: !prev || crossedRetiredGap ? rawEntry.seqStart : prev.seqStart,
+          seqEnd: !prev || crossedRetiredGap ? rawEntry.seqEnd : Math.max(prev.seqEnd, rawEntry.seqEnd),
+          turnOrd: !prev || crossedRetiredGap ? current.turnOrd : prev.turnOrd,
+          telemetry: {
+            ...telemetry,
+            linesAdded: Math.max(prev?.telemetry.linesAdded ?? 0, telemetry.linesAdded),
+            linesRemoved: Math.max(prev?.telemetry.linesRemoved ?? 0, telemetry.linesRemoved),
+            checkKind: telemetry.checkKind ?? prev?.telemetry.checkKind ?? null,
+            checkOk: telemetry.checkOk ?? prev?.telemetry.checkOk ?? null,
+            visibleTokens: {
+              user: Math.max(prev?.telemetry.visibleTokens.user ?? 0, telemetry.visibleTokens.user),
+              tool_output: Math.max(prev?.telemetry.visibleTokens.tool_output ?? 0, telemetry.visibleTokens.tool_output),
+              tool_input: Math.max(prev?.telemetry.visibleTokens.tool_input ?? 0, telemetry.visibleTokens.tool_input),
+              assistant: Math.max(prev?.telemetry.visibleTokens.assistant ?? 0, telemetry.visibleTokens.assistant),
+              reasoning: Math.max(prev?.telemetry.visibleTokens.reasoning ?? 0, telemetry.visibleTokens.reasoning),
+              injected: Math.max(prev?.telemetry.visibleTokens.injected ?? 0, telemetry.visibleTokens.injected),
+            },
+          },
+          compacted: prev?.compacted ?? false,
+        });
+      } else {
+        activeNonToolTokens.user += telemetry.visibleTokens.user;
+        activeNonToolTokens.tool_output += telemetry.visibleTokens.tool_output;
+        activeNonToolTokens.tool_input += telemetry.visibleTokens.tool_input;
+        activeNonToolTokens.assistant += telemetry.visibleTokens.assistant;
+        activeNonToolTokens.reasoning += telemetry.visibleTokens.reasoning;
+        activeNonToolTokens.injected += telemetry.visibleTokens.injected;
+      }
     }
 
     if (signal?.type === "output") {
@@ -734,19 +983,27 @@ export function projectCanonicalHistory(
       current.phase = "model";
     } else if (signal?.type === "tool" && signal.id) {
       const existing = current.tools.get(signal.id);
+      const crossedRetiredGap =
+        existing && existing.seqStart !== null && existing.seqStart !== undefined
+          ? isSpanRetired(existing.seqStart, rawEntry.seqEnd, retirements)
+          : false;
       if (!existing && current.phase === "none") current.steps += 1;
       current.phase = "tools";
+      const name = signal.toolName || existing?.name || "tool";
       current.tools.set(signal.id, {
         callId: signal.id,
-        name: signal.toolName || existing?.name || "tool",
+        name,
+        axis: signal.toolAxis || existing?.axis || classifyToolAxis(name),
         status: signal.toolStatus ?? existing?.status ?? "running",
         durationMs: null,
         truncated: false,
+        seqStart: !existing || crossedRetiredGap ? rawEntry.seqStart : (existing.seqStart ?? rawEntry.seqStart),
       });
     }
   }
 
   const turns: PersistedTurnRecord[] = [];
+  const turnKeyByOrd = new Map<number, { turnKey: string; turnIndex: number }>();
   for (let idx = 0; idx < accTurns.length; idx += 1) {
     const acc = accTurns[idx];
     if (!acc) continue;
@@ -762,10 +1019,12 @@ export function projectCanonicalHistory(
       epoch,
       seqStart: acc.seqStart,
     });
+    const turnIndex = idx + 1;
+    turnKeyByOrd.set(acc.turnOrd, { turnKey, turnIndex });
 
     turns.push({
       turnKey,
-      turnIndex: idx + 1,
+      turnIndex,
       epoch,
       seqStart: acc.seqStart,
       seqEnd: acc.seqEnd,
@@ -781,6 +1040,7 @@ export function projectCanonicalHistory(
       modelMs: null,
       toolWallMs: null,
       toolCumulativeMs: null,
+      parallelSavedMs: null,
       permissionMs: null,
       ttftSumMs: 0,
       ttftCount: 0,
@@ -801,12 +1061,90 @@ export function projectCanonicalHistory(
       nativeOutputTokens: parsed.outputTokens,
       nativeCacheHitPercent: parsed.cacheHitPercent,
       nativeCostUsd: parsed.costUsd,
+      compactionPreTokens: acc.compactionPreTokens,
+      compactionSeq: acc.compactionSeq,
     });
   }
 
-  const canonicalToolsByName = new Map<string, { count: number; completed: number; failed: number; canceled: number }>();
+  let linesAdded = 0;
+  let linesRemoved = 0;
+  let checksPassed = 0;
+  let checksFailed = 0;
+  let lastFailedCheck: CheckKind | null = null;
+  let lastFailedCheckActionId: string | null = null;
+  let lastFailedCheckSeqStart: number | null = null;
+  let lastFailedCheckTurnKey: string | null = null;
+  let lastFailedCheckTurnIndex: number | null = null;
+  let maxFailStreak = 0;
+  let currentFailStreak = 0;
+  let repeatedFailTool: string | null = null;
+  let lastFailedToolActionId: string | null = null;
+  let lastFailedToolSeqStart: number | null = null;
+  let lastFailedToolTurnKey: string | null = null;
+  let lastFailedToolTurnIndex: number | null = null;
+  const failCountByTool = new Map<string, number>();
+
+  const activeVisibleTokens = { ...activeNonToolTokens };
+  for (const item of toolTelemetryByCallId.values()) {
+    const ownerTurn = turnKeyByOrd.get(item.turnOrd);
+    if (item.status === "completed") {
+      linesAdded += item.telemetry.linesAdded;
+      linesRemoved += item.telemetry.linesRemoved;
+    }
+    if (item.telemetry.checkKind) {
+      if (item.telemetry.checkOk === true) {
+        checksPassed += 1;
+        if (lastFailedCheck === item.telemetry.checkKind) {
+          lastFailedCheck = null;
+          lastFailedCheckActionId = null;
+          lastFailedCheckSeqStart = null;
+          lastFailedCheckTurnKey = null;
+          lastFailedCheckTurnIndex = null;
+        }
+      } else if (item.telemetry.checkOk === false) {
+        checksFailed += 1;
+        lastFailedCheck = item.telemetry.checkKind;
+        lastFailedCheckActionId = `${epoch}:${item.seqStart}`;
+        lastFailedCheckSeqStart = item.seqStart;
+        lastFailedCheckTurnKey = ownerTurn?.turnKey ?? null;
+        lastFailedCheckTurnIndex = ownerTurn?.turnIndex ?? null;
+      }
+    }
+    if (item.status === "failed") {
+      currentFailStreak += 1;
+      maxFailStreak = Math.max(maxFailStreak, currentFailStreak);
+      const count = (failCountByTool.get(item.name) ?? 0) + 1;
+      failCountByTool.set(item.name, count);
+      if (count >= 2) repeatedFailTool = item.name;
+      lastFailedToolActionId = `${epoch}:${item.seqStart}`;
+      lastFailedToolSeqStart = item.seqStart;
+      lastFailedToolTurnKey = ownerTurn?.turnKey ?? null;
+      lastFailedToolTurnIndex = ownerTurn?.turnIndex ?? null;
+    } else if (item.status === "completed") {
+      currentFailStreak = 0;
+    }
+    if (!item.compacted) {
+      activeVisibleTokens.user += item.telemetry.visibleTokens.user;
+      activeVisibleTokens.tool_output += item.telemetry.visibleTokens.tool_output;
+      activeVisibleTokens.tool_input += item.telemetry.visibleTokens.tool_input;
+      activeVisibleTokens.assistant += item.telemetry.visibleTokens.assistant;
+      activeVisibleTokens.reasoning += item.telemetry.visibleTokens.reasoning;
+      activeVisibleTokens.injected += item.telemetry.visibleTokens.injected;
+    }
+  }
+
+  const canonicalToolsByName = new Map<
+    string,
+    { count: number; completed: number; failed: number; canceled: number; axis?: TimelineAxisId }
+  >();
   for (const info of counter.getToolStatuses().values()) {
-    const entry = canonicalToolsByName.get(info.name) ?? { count: 0, completed: 0, failed: 0, canceled: 0 };
+    const entry = canonicalToolsByName.get(info.name) ?? {
+      count: 0,
+      completed: 0,
+      failed: 0,
+      canceled: 0,
+      axis: info.axis,
+    };
     entry.count += 1;
     if (info.status === "completed") entry.completed += 1;
     else if (info.status === "failed") entry.failed += 1;
@@ -818,6 +1156,26 @@ export function projectCanonicalHistory(
     counts: counter.get(),
     turns,
     canonicalToolsByName,
+    executionSummary: {
+      filesTouched: touchedFileHashes.size,
+      linesAdded,
+      linesRemoved,
+      checksPassed,
+      checksFailed,
+      lastFailedCheck,
+      lastFailedCheckActionId,
+      lastFailedCheckSeqStart,
+      lastFailedCheckTurnKey,
+      lastFailedCheckTurnIndex,
+      maxFailStreak,
+      currentFailStreak,
+      repeatedFailTool,
+      lastFailedToolActionId,
+      lastFailedToolSeqStart,
+      lastFailedToolTurnKey,
+      lastFailedToolTurnIndex,
+    },
+    contextSummary: { activeVisibleTokens },
   };
 }
 
@@ -830,21 +1188,20 @@ function mergeToolLists(baseTools: readonly TurnToolEntry[], overlayTools: reado
     if (status === "running" && prev && prev.status !== "running") {
       status = prev.status;
     }
+    const name = t.name || prev?.name || "tool";
     toolMap.set(t.callId, {
       callId: t.callId,
-      name: t.name || prev?.name || "tool",
+      name,
+      axis: t.axis ?? prev?.axis ?? classifyToolAxis(name),
       status,
       durationMs: t.durationMs ?? prev?.durationMs ?? null,
       truncated: t.truncated || Boolean(prev?.truncated),
+      seqStart: t.seqStart ?? prev?.seqStart ?? null,
     });
   }
   return [...toolMap.values()];
 }
 
-/**
- * Field-level idempotent fusion of an existing persisted turn (observed or fused) with incoming
- * native/canonical history turn data. Preserves observed live timings while filling native exact fields.
- */
 export function mergeTurnRecords(existing: PersistedTurnRecord, incoming: PersistedTurnRecord): PersistedTurnRecord {
   const existingObserved = existing.source === "observed" || existing.source === "fused";
   const incomingObserved = incoming.source === "observed" || incoming.source === "fused";
@@ -892,24 +1249,49 @@ export function mergeTurnRecords(existing: PersistedTurnRecord, incoming: Persis
     }
   }
 
+  const resolvedEpoch = incoming.epoch ?? existing.epoch;
+  const existingMatchesEpoch = !resolvedEpoch || !existing.epoch || existing.epoch === resolvedEpoch;
+  const incomingMatchesEpoch = !resolvedEpoch || !incoming.epoch || incoming.epoch === resolvedEpoch;
+  const existingUsedSeq = existingMatchesEpoch
+    ? (existing.contextWindowUsedSeq ?? null)
+    : existing.contextWindowUsedTokens !== null && existing.contextWindowUsedTokens !== undefined
+      ? -1
+      : null;
+  const incomingUsedSeq = incomingMatchesEpoch
+    ? (incoming.contextWindowUsedSeq ?? null)
+    : incoming.contextWindowUsedTokens !== null && incoming.contextWindowUsedTokens !== undefined
+      ? -1
+      : null;
+  const existingCompSeq = existingMatchesEpoch
+    ? (existing.compactionSeq ?? null)
+    : existing.compactionPreTokens !== null && existing.compactionPreTokens !== undefined
+      ? -1
+      : null;
+  const incomingCompSeq = incomingMatchesEpoch
+    ? (incoming.compactionSeq ?? null)
+    : incoming.compactionPreTokens !== null && incoming.compactionPreTokens !== undefined
+      ? -1
+      : null;
+
   return {
     turnKey: incoming.turnKey.startsWith("turn:") || !existing.turnKey.startsWith("turn:") ? incoming.turnKey : existing.turnKey,
     turnIndex: incoming.turnIndex > 0 ? incoming.turnIndex : existing.turnIndex,
-    epoch: incoming.epoch ?? existing.epoch,
-    seqStart: incoming.seqStart ?? existing.seqStart,
-    seqEnd: incoming.seqEnd ?? existing.seqEnd,
+    epoch: resolvedEpoch,
+    seqStart: incoming.seqStart ?? (existingMatchesEpoch ? existing.seqStart : null),
+    seqEnd: incoming.seqEnd ?? (existingMatchesEpoch ? existing.seqEnd : null),
     turnId: incoming.turnId ?? existing.turnId,
     userMessageKey: incoming.userMessageKey ?? existing.userMessageKey,
     provider: incoming.provider ?? existing.provider ?? null,
     outcome,
     source,
-    model: incoming.model ?? existing.model,
+    model: sanitizeModelIdentifier(incoming.model) ?? sanitizeModelIdentifier(existing.model),
     startedAt: base.startedAt ?? overlay.startedAt,
     endedAt: base.endedAt ?? overlay.endedAt,
     completeObserved: base.completeObserved || overlay.completeObserved,
     modelMs: base.modelMs ?? overlay.modelMs,
     toolWallMs: base.toolWallMs ?? overlay.toolWallMs,
     toolCumulativeMs: base.toolCumulativeMs ?? overlay.toolCumulativeMs,
+    parallelSavedMs: base.parallelSavedMs ?? overlay.parallelSavedMs ?? null,
     permissionMs: base.permissionMs ?? overlay.permissionMs,
     ttftSumMs: base.ttftCount > 0 ? base.ttftSumMs : overlay.ttftSumMs,
     ttftCount: base.ttftCount > 0 ? base.ttftCount : overlay.ttftCount,
@@ -927,9 +1309,18 @@ export function mergeTurnRecords(existing: PersistedTurnRecord, incoming: Persis
     nativeTtftMs: incoming.nativeTtftMs ?? existing.nativeTtftMs,
     nativeSteps,
     nativeInputTokens: incoming.nativeInputTokens ?? existing.nativeInputTokens,
+    nativeCachedInputTokens: incoming.nativeCachedInputTokens ?? existing.nativeCachedInputTokens ?? null,
     nativeOutputTokens: incoming.nativeOutputTokens ?? existing.nativeOutputTokens,
     nativeCacheHitPercent: incoming.nativeCacheHitPercent ?? existing.nativeCacheHitPercent,
     nativeCostUsd: incoming.nativeCostUsd ?? existing.nativeCostUsd,
+    contextWindowUsedTokens: incoming.contextWindowUsedTokens ?? existing.contextWindowUsedTokens ?? null,
+    contextWindowMaxTokens: incoming.contextWindowMaxTokens ?? existing.contextWindowMaxTokens ?? null,
+    contextWindowUsedSeq:
+      incoming.contextWindowUsedTokens !== null && incoming.contextWindowUsedTokens !== undefined
+        ? incomingUsedSeq
+        : existingUsedSeq,
+    compactionPreTokens: incoming.compactionPreTokens ?? existing.compactionPreTokens ?? null,
+    compactionSeq: incomingCompSeq ?? existingCompSeq,
   };
 }
 
@@ -952,6 +1343,7 @@ export interface LiveTurnSnapshot {
   modelMs: number | null;
   toolWallMs: number | null;
   toolCumulativeMs: number | null;
+  parallelSavedMs: number | null;
   permissionMs: number | null;
   ttftSumMs: number;
   ttftCount: number;
@@ -962,21 +1354,13 @@ export interface LiveTurnSnapshot {
   tools: TurnToolEntry[];
 }
 
-/**
- * Tracks a single in-flight turn on the daemon clock with:
- * - Mutually exclusive wall-clock attribution (permission > tool > model, non-negative, sums to wall time)
- * - First-chunk-excluded, dead-gap-isolated active decode accumulation
- * - Smooth EWMA rolling liveTps across 1s / 3s / 5s with 1500ms anti-sawtooth hold (never fakes 0.0 tok/s)
- * - Mid-turn & disconnect-gap degradation (never fabricates TTFT, wall time or calibration on incomplete turns)
- * - Unconditional hanging tool truncation when new model output arrives
- */
 export class LiveTurnTracker {
   private active = false;
   private turnKey = "";
   private turnId: string | null = null;
   private userMessageKey: string | null = null;
   private provider: string | null = null;
-  private epoch: string | null = null;
+  private epoch: string | null;
   private seqStart: number | null = null;
   private seqEnd: number | null = null;
   private model: string | null = null;
@@ -984,24 +1368,21 @@ export class LiveTurnTracker {
   private wallAnchorAt: number | null = null;
   private completeObserved = false;
 
-  // Mutually exclusive wall-clock accumulators (only active when completeObserved)
   private modelMs = 0;
   private toolWallMs = 0;
   private permissionMs = 0;
   private toolCumulativeMs = 0;
+  private parallelSavedMs = 0;
 
-  // Current live phase start timestamp (wall clock) for UI elapsed indicator
   private currentPhaseKind: LivePhase["kind"] = "idle";
   private currentPhaseStartedAt: number | null = null;
 
-  // Model segment & TTFT state
   private segmentOpen = false;
   private segmentStartedAt: number | null = null;
   private segmentFirstChunkAt: number | null = null;
   private ttftSumMs = 0;
   private ttftCount = 0;
 
-  // Active decode & live TPS state
   private activeKind: "assistant_message" | "reasoning" | null = null;
   private lastChunkAt: number | null = null;
   private pendingBurstTokens = 0;
@@ -1011,14 +1392,18 @@ export class LiveTurnTracker {
   private liveIntervals: LiveInterval[] = [];
   private ewmaTps: { w1: number | null; w3: number | null; w5: number | null } = { w1: null, w3: null, w5: null };
 
-  // Tools & permissions
-  private activeTools = new Map<string, { name: string; startedAt: number }>();
+  private activeTools = new Map<string, { name: string; axis: TimelineAxisId; startedAt: number; seqStart: number | null }>();
   private settledTools = new Map<string, TurnToolEntry>();
   private truncatedToolIds = new Set<string>();
   private activePermissions = new Set<string>();
   private stepPhase: "none" | "model" | "tools" = "none";
   private steps = 0;
+  private compactionPreTokens: number | null = null;
   private tempSeq = 0;
+
+  constructor() {
+    this.epoch = null;
+  }
 
   isActive(): boolean {
     return this.active;
@@ -1055,9 +1440,16 @@ export class LiveTurnTracker {
     const dt = Math.max(0, now - this.wallAnchorAt);
     this.wallAnchorAt = now;
     if (dt === 0) return;
-    if (this.activePermissions.size > 0) this.permissionMs += dt;
-    else if (this.activeTools.size > 0) this.toolWallMs += dt;
-    else this.modelMs += dt;
+    if (this.activePermissions.size > 0) {
+      this.permissionMs += dt;
+    } else if (this.activeTools.size > 0) {
+      this.toolWallMs += dt;
+      if (this.activeTools.size >= 2) {
+        this.parallelSavedMs += (this.activeTools.size - 1) * dt;
+      }
+    } else {
+      this.modelMs += dt;
+    }
   }
 
   private setPhase(kind: LivePhase["kind"], now: number): void {
@@ -1084,6 +1476,7 @@ export class LiveTurnTracker {
     this.toolWallMs = 0;
     this.permissionMs = 0;
     this.toolCumulativeMs = 0;
+    this.parallelSavedMs = 0;
     this.currentPhaseKind = "idle";
     this.currentPhaseStartedAt = null;
     this.segmentOpen = false;
@@ -1105,17 +1498,13 @@ export class LiveTurnTracker {
     this.activePermissions.clear();
     this.stepPhase = "none";
     this.steps = 0;
+    this.compactionPreTokens = null;
   }
 
   reset(): void {
     this.resetState();
   }
 
-  /**
-   * Degrades an in-flight turn when a disconnect/restore creates an observation gap:
-   * cuts the wall-clock anchor, active decode sub-run, unclosed tool timing continuity,
-   * and unverified pre-disconnect permissions so offline time is never fabricated.
-   */
   markObservationGap(): void {
     if (!this.active) return;
     this.completeObserved = false;
@@ -1126,6 +1515,7 @@ export class LiveTurnTracker {
       this.settledTools.set(callId, {
         callId,
         name: tool.name,
+        axis: tool.axis,
         status: "running",
         durationMs: null,
         truncated: true,
@@ -1135,9 +1525,6 @@ export class LiveTurnTracker {
     this.activePermissions.clear();
   }
 
-  /**
-   * Reconciles live permission state against an authoritative post-reconnect agent snapshot.
-   */
   reconcilePermissions(pendingPermissionIds: readonly string[], nowMs: number): void {
     if (!this.active) return;
     const now = Math.floor(nowMs);
@@ -1152,11 +1539,6 @@ export class LiveTurnTracker {
     }
   }
 
-  /**
-   * Starts a fresh turn when `turn_started` or `agent.turn.before` is observed.
-   * Coalesces dual start signals (hook + stream) when no independent turn evidence exists yet
-   * instead of closing a phantom empty turn.
-   */
   beginTurn(input: {
     turnId?: string | null;
     provider?: string | null;
@@ -1209,10 +1591,6 @@ export class LiveTurnTracker {
     return previous;
   }
 
-  /**
-   * Ensures a mid-turn tracker exists when attaching mid-stream (`activeTurn` or direct live chunks).
-   * Marks `completeObserved = false` so TTFT and full wall clock are never fabricated.
-   */
   attachMidTurn(input: {
     turnId?: string | null;
     provider?: string | null;
@@ -1273,9 +1651,11 @@ export class LiveTurnTracker {
       this.settledTools.set(callId, {
         callId,
         name: tool.name,
+        axis: tool.axis,
         status: "running",
         durationMs,
         truncated: true,
+        seqStart: tool.seqStart,
       });
     }
     this.activeTools.clear();
@@ -1374,6 +1754,13 @@ export class LiveTurnTracker {
     if (event.type !== "timeline") return null;
 
     const item = event.item;
+    if (item.type === "compaction" && item.status === "completed") {
+      if (typeof item.preTokens === "number" && Number.isFinite(item.preTokens) && item.preTokens > 0) {
+        this.compactionPreTokens = item.preTokens;
+      }
+      return null;
+    }
+
     if (item.type === "user_message") {
       if (this.active) {
         this.recordSeq(meta?.seq, meta?.epoch);
@@ -1400,11 +1787,12 @@ export class LiveTurnTracker {
         this.turnKey = buildStableTurnKey({ turnId: eventTurnId });
       }
       this.advanceWallClock(now);
+      const axis = classifyToolAxis(item.name, item.detail);
 
       if (item.status === "running") {
         if (!this.activeTools.has(item.callId) && !this.settledTools.has(item.callId) && !this.truncatedToolIds.has(item.callId)) {
           this.closeModelSegment();
-          this.activeTools.set(item.callId, { name: item.name, startedAt: now });
+          this.activeTools.set(item.callId, { name: item.name, axis, startedAt: now, seqStart: meta?.seq ?? null });
           if (this.stepPhase === "none") this.steps += 1;
           this.stepPhase = "tools";
           if (this.activePermissions.size === 0) this.setPhase("tool", now);
@@ -1418,9 +1806,11 @@ export class LiveTurnTracker {
           this.settledTools.set(item.callId, {
             callId: item.callId,
             name: running.name,
+            axis: running.axis,
             status: item.status,
             durationMs,
             truncated: false,
+            seqStart: running.seqStart ?? meta?.seq ?? null,
           });
           if (this.activeTools.size === 0 && this.activePermissions.size === 0) {
             this.openModelSegment(now, this.completeObserved);
@@ -1435,9 +1825,11 @@ export class LiveTurnTracker {
           this.settledTools.set(item.callId, {
             callId: item.callId,
             name: item.name,
+            axis,
             status: item.status,
             durationMs: null,
             truncated: false,
+            seqStart: meta?.seq ?? null,
           });
           if (this.stepPhase === "none") this.steps += 1;
           this.stepPhase = "tools";
@@ -1460,7 +1852,6 @@ export class LiveTurnTracker {
 
       this.advanceWallClock(now);
 
-      // Unconditional hanging tool truncation on new model output (even while permissions are pending!).
       if (this.activeTools.size > 0) {
         this.truncateHangingTools(now);
       }
@@ -1532,9 +1923,11 @@ export class LiveTurnTracker {
       this.settledTools.set(callId, {
         callId,
         name: tool.name,
+        axis: tool.axis,
         status: terminalStatus,
         durationMs,
         truncated: false,
+        seqStart: tool.seqStart,
       });
     }
     this.activeTools.clear();
@@ -1547,6 +1940,7 @@ export class LiveTurnTracker {
 
     const nativeOutputTokens = parsed.outputTokens ?? usage?.outputTokens ?? null;
     const nativeInputTokens = parsed.inputTokens ?? usage?.inputTokens ?? null;
+    const nativeCachedInputTokens = usage?.cachedInputTokens ?? null;
     const nativeCacheHitPercent = parsed.cacheHitPercent ?? usage?.cacheHitPercent ?? null;
     const nativeCostUsd = parsed.costUsd ?? usage?.costUsd ?? null;
     const hasNative =
@@ -1567,13 +1961,14 @@ export class LiveTurnTracker {
       provider: input.provider ?? this.provider,
       outcome: input.outcome,
       source: hasNative ? "fused" : "observed",
-      model: parsed.model ?? this.model,
+      model: parsed.model ?? sanitizeModelIdentifier(this.model),
       startedAt: this.startedAt,
       endedAt: now,
       completeObserved: this.completeObserved,
       modelMs: this.completeObserved ? this.modelMs : null,
       toolWallMs: this.completeObserved ? this.toolWallMs : null,
       toolCumulativeMs: this.completeObserved || this.toolCumulativeMs > 0 ? this.toolCumulativeMs : null,
+      parallelSavedMs: this.completeObserved ? this.parallelSavedMs : null,
       permissionMs: this.completeObserved ? this.permissionMs : null,
       ttftSumMs: this.ttftSumMs,
       ttftCount: this.ttftCount,
@@ -1591,9 +1986,15 @@ export class LiveTurnTracker {
       nativeTtftMs: parsed.ttftMs,
       nativeSteps: parsed.steps,
       nativeInputTokens,
+      nativeCachedInputTokens,
       nativeOutputTokens,
       nativeCacheHitPercent,
       nativeCostUsd,
+      contextWindowUsedTokens: usage?.contextWindowUsedTokens ?? null,
+      contextWindowMaxTokens: usage?.contextWindowMaxTokens ?? null,
+      contextWindowUsedSeq:
+        usage?.contextWindowUsedTokens !== null && usage?.contextWindowUsedTokens !== undefined ? this.seqEnd : null,
+      compactionPreTokens: this.compactionPreTokens,
     };
 
     this.resetState();
@@ -1606,11 +2007,16 @@ export class LiveTurnTracker {
     let currentModelMs = this.modelMs;
     let currentToolWallMs = this.toolWallMs;
     let currentPermissionMs = this.permissionMs;
+    let currentParallelSavedMs = this.parallelSavedMs;
     if (this.completeObserved && this.wallAnchorAt !== null) {
       const dt = Math.max(0, now - this.wallAnchorAt);
       if (this.activePermissions.size > 0) currentPermissionMs += dt;
-      else if (this.activeTools.size > 0) currentToolWallMs += dt;
-      else currentModelMs += dt;
+      else if (this.activeTools.size > 0) {
+        currentToolWallMs += dt;
+        if (this.activeTools.size >= 2) {
+          currentParallelSavedMs += (this.activeTools.size - 1) * dt;
+        }
+      } else currentModelMs += dt;
     }
 
     let currentToolCumulative = this.toolCumulativeMs;
@@ -1623,9 +2029,11 @@ export class LiveTurnTracker {
       tools.push({
         callId,
         name: tool.name,
+        axis: tool.axis,
         status: "running",
         durationMs: dur,
         truncated: false,
+        seqStart: tool.seqStart,
       });
     }
 
@@ -1684,6 +2092,7 @@ export class LiveTurnTracker {
       modelMs: this.completeObserved ? currentModelMs : null,
       toolWallMs: this.completeObserved ? currentToolWallMs : null,
       toolCumulativeMs: this.completeObserved || currentToolCumulative > 0 ? currentToolCumulative : null,
+      parallelSavedMs: this.completeObserved ? currentParallelSavedMs : null,
       permissionMs: this.completeObserved ? currentPermissionMs : null,
       ttftSumMs: this.ttftSumMs,
       ttftCount: this.ttftCount,
@@ -1701,10 +2110,6 @@ export interface CalibrationState {
   samples: number;
 }
 
-/**
- * Deterministically recomputes session tokenizer calibration factor from all surviving turns in order.
- * Only complete, zero-tool turns from known-scope providers with >= 20 exact & estimated tokens participate.
- */
 export function recomputeCalibration(
   turns: readonly PersistedTurnRecord[],
   fallbackProvider?: string | null,
@@ -1730,7 +2135,6 @@ function resolveTurnTps(
   turn: PersistedTurnRecord,
   calibration: CalibrationState,
 ): { tps: number | null; source: PrecisionSource | null; exactTokens: number; exactMs: number; decodeTokens: number; decodeMs: number } {
-  // Tier 1a: Direct provider-reported speed -> derive consistent weight from speed * duration
   if (turn.nativeSpeedTps !== null && turn.nativeSpeedTps > 0) {
     const exactMs = turn.nativeModelMs !== null && turn.nativeModelMs >= 100 ? turn.nativeModelMs : 1000;
     const exactTokens = (turn.nativeSpeedTps * exactMs) / 1000;
@@ -1743,7 +2147,6 @@ function resolveTurnTps(
       decodeMs: 0,
     };
   }
-  // Tier 1b: Whole-turn exact output / exact native model time (same whole-turn basis)
   if (turn.nativeOutputTokens !== null && turn.nativeOutputTokens > 0 && turn.nativeModelMs !== null && turn.nativeModelMs >= 100) {
     return {
       tps: (turn.nativeOutputTokens * 1000) / turn.nativeModelMs,
@@ -1754,7 +2157,6 @@ function resolveTurnTps(
       decodeMs: 0,
     };
   }
-  // Tier 2 / 3: Stream-observed active decode rate (first-chunk & dead-gap excluded)
   if (turn.decodeMs > 0 && turn.decodeTokens > 0) {
     const calibratedTokens = turn.decodeTokens * calibration.factor;
     return {
@@ -1802,8 +2204,15 @@ export interface SnapshotBuildInput {
   turns: readonly PersistedTurnRecord[];
   liveTurn: LiveTurnSnapshot | null;
   latestUsage: AgentUsage | null;
+  /** False when `latestUsage` came from an older turn superseded by a newer turn or unanchored compaction. */
+  latestUsageAligned?: boolean;
   sessionMetrics: readonly AgentMetric[];
-  canonicalToolsByName: ReadonlyMap<string, { count: number; completed: number; failed: number; canceled: number }>;
+  canonicalToolsByName: ReadonlyMap<
+    string,
+    { count: number; completed: number; failed: number; canceled: number; axis?: TimelineAxisId }
+  >;
+  executionSummary?: ZeroProseExecutionSummary | null;
+  contextSummary?: ZeroProseContextSummary | null;
   updatedAt: number;
 }
 
@@ -1811,7 +2220,6 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
   const orderedTurns = [...input.turns].sort((a, b) => a.turnIndex - b.turnIndex);
   const live = input.liveTurn;
 
-  // Deduplicate an in-flight turn that already exists as a partial canonical row in orderedTurns
   let matchedLiveTurn: PersistedTurnRecord | null = null;
   const completedTurns: PersistedTurnRecord[] = [];
   for (const turn of orderedTurns) {
@@ -1827,13 +2235,16 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
   let modelMsTotal = 0;
   let toolWallMsTotal = 0;
   let toolCumulativeMsTotal = 0;
+  let parallelSavedMsTotal = 0;
   let permissionMsTotal = 0;
   let anyTimeObserved = false;
   let anyToolCumulativeObserved = false;
+  let anyParallelSavedObserved = false;
 
   let ttftSum = 0;
   let ttftSamples = 0;
   let lastTurnTtftMs: number | null = null;
+  let maxTtftMs: number | null = null;
 
   let speedWeightTokens = 0;
   let speedWeightMs = 0;
@@ -1841,12 +2252,41 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
   let streamSpeedTurns = 0;
   let lastTurnTps: number | null = null;
   let lastTurnSource: PrecisionSource | null = null;
+  let peakTps: number | null = null;
 
+  let wallTurnSumMs = 0;
+  let wallTurnCount = 0;
+  let maxTurnWallMs: number | null = null;
+  let maxTurnIndex: number | null = null;
+
+  const cacheHistory: number[] = [];
   let latestTurnCachePercent: number | null = null;
+
+  let maxCostTurnIndex: number | null = null;
+  let maxCostTurnUsd: number | null = null;
+  let costTurnSum = 0;
+  let costTurnCount = 0;
+
+  let perTurnInputSum = 0;
+  let perTurnInputCount = 0;
+  let perTurnCachedSum = 0;
+  let perTurnCachedCount = 0;
+  let perTurnOutputSum = 0;
+  let perTurnOutputCount = 0;
+  let fallbackLastFailedToolActionId: string | null = null;
+  let fallbackLastFailedToolSeq: number | null = null;
+  let fallbackLastFailedToolTurnKey: string | null = null;
+  let fallbackLastFailedToolTurnIndex: number | null = null;
+
+  let prevDistinctModel: string | null = null;
+  let modelSwitches = 0;
+
+  const windowObservations: Array<{ turnIndex: number; used: number; hadCompaction: boolean; preTokens: number | null }> = [];
 
   const toolAgg = new Map<
     string,
     {
+      axis: TimelineAxisId;
       count: number;
       completed: number;
       failed: number;
@@ -1858,8 +2298,15 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     }
   >();
 
+  let fallbackMaxFailStreak = 0;
+  let fallbackCurrFailStreak = 0;
+  let fallbackRepeatedFailTool: string | null = null;
+  const fallbackFailByTool = new Map<string, number>();
+
   const addToolEntry = (entry: TurnToolEntry) => {
+    const axis = entry.axis ?? classifyToolAxis(entry.name);
     const agg = toolAgg.get(entry.name) ?? {
+      axis,
       count: 0,
       completed: 0,
       failed: 0,
@@ -1870,9 +2317,19 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       maxMs: null,
     };
     agg.count += 1;
-    if (entry.status === "completed") agg.completed += 1;
-    else if (entry.status === "failed") agg.failed += 1;
-    else if (entry.status === "canceled") agg.canceled += 1;
+    if (entry.status === "completed") {
+      agg.completed += 1;
+      fallbackCurrFailStreak = 0;
+    } else if (entry.status === "failed") {
+      agg.failed += 1;
+      fallbackCurrFailStreak += 1;
+      fallbackMaxFailStreak = Math.max(fallbackMaxFailStreak, fallbackCurrFailStreak);
+      const n = (fallbackFailByTool.get(entry.name) ?? 0) + 1;
+      fallbackFailByTool.set(entry.name, n);
+      if (n >= 2) fallbackRepeatedFailTool = entry.name;
+    } else if (entry.status === "canceled") {
+      agg.canceled += 1;
+    }
     if (entry.truncated) agg.truncated += 1;
     if (entry.durationMs !== null) {
       agg.totalMs += entry.durationMs;
@@ -1885,6 +2342,13 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
   const turnSummaries: TurnSummary[] = [];
 
   for (const turn of completedTurns) {
+    if (turn.model) {
+      if (prevDistinctModel !== null && prevDistinctModel !== turn.model) {
+        modelSwitches += 1;
+      }
+      prevDistinctModel = turn.model;
+    }
+
     const tModel = turn.modelMs ?? turn.nativeModelMs;
     const tToolWall = turn.toolWallMs ?? turn.nativeToolMs;
     const tPerm = turn.permissionMs;
@@ -1901,6 +2365,10 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       anyToolCumulativeObserved = true;
       toolCumulativeMsTotal += Math.max(0, turn.nativeToolMs);
     }
+    if (turn.parallelSavedMs !== null && turn.parallelSavedMs !== undefined) {
+      anyParallelSavedObserved = true;
+      parallelSavedMsTotal += Math.max(0, turn.parallelSavedMs);
+    }
 
     let turnTtft: number | null = null;
     if (turn.ttftCount > 0) {
@@ -1914,11 +2382,15 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       ttftSamples += 1;
       lastTurnTtftMs = turnTtft;
     }
+    if (turnTtft !== null) {
+      maxTtftMs = maxTtftMs === null ? turnTtft : Math.max(maxTtftMs, turnTtft);
+    }
 
     const resolvedTps = resolveTurnTps(turn, calibration);
     if (resolvedTps.tps !== null) {
       lastTurnTps = resolvedTps.tps;
       lastTurnSource = resolvedTps.source;
+      peakTps = peakTps === null ? resolvedTps.tps : Math.max(peakTps, resolvedTps.tps);
       if (resolvedTps.exactMs > 0) {
         speedWeightTokens += resolvedTps.exactTokens;
         speedWeightMs += resolvedTps.exactMs;
@@ -1932,6 +2404,81 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
 
     if (turn.nativeCacheHitPercent !== null) {
       latestTurnCachePercent = turn.nativeCacheHitPercent;
+      cacheHistory.push(turn.nativeCacheHitPercent);
+    }
+
+    if (turn.nativeCostUsd !== null) {
+      costTurnSum += turn.nativeCostUsd;
+      costTurnCount += 1;
+      if (maxCostTurnUsd === null || turn.nativeCostUsd > maxCostTurnUsd) {
+        maxCostTurnUsd = turn.nativeCostUsd;
+        maxCostTurnIndex = turn.turnIndex;
+      }
+    }
+    if (turn.nativeInputTokens !== null) {
+      perTurnInputSum += turn.nativeInputTokens;
+      perTurnInputCount += 1;
+    }
+    if (turn.nativeCachedInputTokens !== null && turn.nativeCachedInputTokens !== undefined) {
+      perTurnCachedSum += turn.nativeCachedInputTokens;
+      perTurnCachedCount += 1;
+    }
+    if (turn.nativeOutputTokens !== null) {
+      perTurnOutputSum += turn.nativeOutputTokens;
+      perTurnOutputCount += 1;
+    }
+    for (const t of turn.tools) {
+      if (t.status === "failed") {
+        const resolvedSeq = t.seqStart ?? turn.seqStart ?? null;
+        if (resolvedSeq !== null) {
+          fallbackLastFailedToolSeq = resolvedSeq;
+          fallbackLastFailedToolActionId = turn.epoch ? `${turn.epoch}:${resolvedSeq}` : null;
+        }
+        fallbackLastFailedToolTurnKey = turn.turnKey;
+        fallbackLastFailedToolTurnIndex = turn.turnIndex;
+      }
+    }
+
+    if (
+      typeof turn.contextWindowUsedTokens === "number" &&
+      Number.isFinite(turn.contextWindowUsedTokens) &&
+      turn.contextWindowUsedTokens >= 0
+    ) {
+      const compOccurredAfterTurnUsage =
+        turn.compactionSeq !== null &&
+        turn.compactionSeq !== undefined &&
+        (turn.contextWindowUsedSeq === null ||
+          turn.contextWindowUsedSeq === undefined ||
+          turn.compactionSeq >= turn.contextWindowUsedSeq);
+      if (compOccurredAfterTurnUsage) {
+        // Turn recorded occupancy BEFORE a subsequent same-turn manual compaction: emit occupancy FIRST, then unanchored compaction!
+        windowObservations.push({
+          turnIndex: turn.turnIndex,
+          used: turn.contextWindowUsedTokens,
+          hadCompaction: false,
+          preTokens: null,
+        });
+        windowObservations.push({
+          turnIndex: turn.turnIndex,
+          used: -1,
+          hadCompaction: true,
+          preTokens: turn.compactionPreTokens ?? null,
+        });
+      } else {
+        windowObservations.push({
+          turnIndex: turn.turnIndex,
+          used: turn.contextWindowUsedTokens,
+          hadCompaction: Boolean(turn.compactionPreTokens),
+          preTokens: turn.compactionPreTokens ?? null,
+        });
+      }
+    } else if (turn.compactionPreTokens) {
+      windowObservations.push({
+        turnIndex: turn.turnIndex,
+        used: -1,
+        hadCompaction: true,
+        preTokens: turn.compactionPreTokens,
+      });
     }
 
     for (const tool of turn.tools) addToolEntry(tool);
@@ -1940,6 +2487,15 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       tModel !== null || tToolWall !== null || tPerm !== null
         ? Math.max(0, (tModel ?? 0) + (tToolWall ?? 0) + (tPerm ?? 0))
         : null;
+
+    if (wallMs !== null && turn.turnIndex > 0) {
+      wallTurnSumMs += wallMs;
+      wallTurnCount += 1;
+      if (maxTurnWallMs === null || wallMs > maxTurnWallMs) {
+        maxTurnWallMs = wallMs;
+        maxTurnIndex = turn.turnIndex;
+      }
+    }
 
     turnSummaries.push({
       turnKey: turn.turnKey,
@@ -1961,12 +2517,16 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       outputTokens: turn.nativeOutputTokens,
       cacheHitPercent: turn.nativeCacheHitPercent,
       costUsd: turn.nativeCostUsd,
+      contextUsedTokens: turn.contextWindowUsedTokens ?? null,
       source: turn.source,
     });
   }
 
-  // Merge active in-flight turn (deduplicated against any partial canonical row of the same turn!)
   if (live) {
+    const liveModel = input.agentMeta.model ?? matchedLiveTurn?.model ?? null;
+    if (liveModel && prevDistinctModel !== null && prevDistinctModel !== liveModel) {
+      modelSwitches += 1;
+    }
     if (live.completeObserved) {
       anyTimeObserved = true;
       modelMsTotal += Math.max(0, live.modelMs ?? 0);
@@ -1977,11 +2537,16 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       anyToolCumulativeObserved = true;
       toolCumulativeMsTotal += Math.max(0, live.toolCumulativeMs);
     }
+    if (live.parallelSavedMs !== null && live.parallelSavedMs !== undefined) {
+      anyParallelSavedObserved = true;
+      parallelSavedMsTotal += Math.max(0, live.parallelSavedMs);
+    }
     if (live.ttftCount > 0) {
       const liveTtft = live.ttftSumMs / live.ttftCount;
       ttftSum += live.ttftSumMs;
       ttftSamples += live.ttftCount;
       lastTurnTtftMs = liveTtft;
+      maxTtftMs = maxTtftMs === null ? liveTtft : Math.max(maxTtftMs, liveTtft);
     }
     let liveSummaryTps: number | null = null;
     let liveSummarySource: PrecisionSource | null = null;
@@ -1994,10 +2559,25 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       liveSummarySource = calibration.samples > 0 ? "calibrated" : "estimated";
       lastTurnTps = liveSummaryTps;
       lastTurnSource = liveSummarySource;
+      peakTps = peakTps === null ? liveSummaryTps : Math.max(peakTps, liveSummaryTps);
     }
 
     const mergedLiveTools = matchedLiveTurn ? mergeToolLists(live.tools, matchedLiveTurn.tools) : live.tools;
-    for (const tool of mergedLiveTools) addToolEntry(tool);
+    for (const tool of mergedLiveTools) {
+      addToolEntry(tool);
+      if (tool.status === "failed") {
+        const resolvedSeq = tool.seqStart ?? live.seqStart ?? null;
+        if (resolvedSeq !== null) {
+          fallbackLastFailedToolSeq = resolvedSeq;
+          const ep = live.epoch ?? matchedLiveTurn?.epoch ?? null;
+          fallbackLastFailedToolActionId = ep ? `${ep}:${resolvedSeq}` : null;
+        }
+        fallbackLastFailedToolTurnKey = matchedLiveTurn ? matchedLiveTurn.turnKey : live.turnKey;
+        fallbackLastFailedToolTurnIndex = matchedLiveTurn
+          ? matchedLiveTurn.turnIndex
+          : (completedTurns.at(-1)?.turnIndex ?? 0) + 1;
+      }
+    }
 
     const liveWallMs = live.completeObserved
       ? Math.max(0, (live.modelMs ?? 0) + (live.toolWallMs ?? 0) + (live.permissionMs ?? 0))
@@ -2011,7 +2591,7 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       turnKey: matchedLiveTurn ? matchedLiveTurn.turnKey : live.turnKey,
       turnIndex: liveTurnIndex,
       outcome: "running",
-      model: input.agentMeta.model ?? matchedLiveTurn?.model ?? null,
+      model: liveModel,
       startedAt: live.startedAt ?? matchedLiveTurn?.startedAt ?? null,
       endedAt: null,
       wallMs: liveWallMs,
@@ -2027,14 +2607,15 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       outputTokens: null,
       cacheHitPercent: null,
       costUsd: null,
+      contextUsedTokens: null,
       source: "observed",
     });
   }
 
-  // Ensure canonical historical tool counts appear when no turn tool lists existed
   if (toolAgg.size === 0 && input.canonicalToolsByName.size > 0) {
     for (const [name, stat] of input.canonicalToolsByName.entries()) {
       toolAgg.set(name, {
+        axis: stat.axis ?? classifyToolAxis(name),
         count: stat.count,
         completed: stat.completed,
         failed: stat.failed,
@@ -2050,6 +2631,7 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
   const toolBreakdown: ToolStat[] = [...toolAgg.entries()]
     .map(([name, agg]) => ({
       name,
+      axis: agg.axis,
       count: agg.count,
       completed: agg.completed,
       failed: agg.failed,
@@ -2061,43 +2643,150 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     }))
     .sort((a, b) => b.totalMs - a.totalMs || b.count - a.count || a.name.localeCompare(b.name));
 
-  // Context & usage health from agent.lastUsage + sessionMetrics
   const parsedSessionNative = parseNativeMetrics(input.sessionMetrics);
   const usage = input.latestUsage;
-  const usedTokens =
-    typeof usage?.contextWindowUsedTokens === "number" && Number.isFinite(usage.contextWindowUsedTokens) && usage.contextWindowUsedTokens >= 0
+  const usageAligned = input.latestUsageAligned !== false;
+  const usageScope = classifyProviderUsageScope(input.agentMeta.provider);
+
+  const rawLatestUsed =
+    usageAligned &&
+    typeof usage?.contextWindowUsedTokens === "number" &&
+    Number.isFinite(usage.contextWindowUsedTokens) &&
+    usage.contextWindowUsedTokens >= 0
       ? usage.contextWindowUsedTokens
       : null;
+  const lastCompletedTurn = completedTurns.at(-1);
+  const lastTurnHadTrailingCompaction = Boolean(
+    lastCompletedTurn &&
+      lastCompletedTurn.compactionSeq !== null &&
+      lastCompletedTurn.compactionSeq !== undefined &&
+      (lastCompletedTurn.contextWindowUsedSeq === null ||
+        lastCompletedTurn.contextWindowUsedSeq === undefined ||
+        lastCompletedTurn.compactionSeq >= lastCompletedTurn.contextWindowUsedSeq),
+  );
+  const usedTokens =
+    rawLatestUsed ??
+    (!live &&
+    !lastTurnHadTrailingCompaction &&
+    lastCompletedTurn &&
+    typeof lastCompletedTurn.contextWindowUsedTokens === "number" &&
+    Number.isFinite(lastCompletedTurn.contextWindowUsedTokens) &&
+    lastCompletedTurn.contextWindowUsedTokens >= 0
+      ? lastCompletedTurn.contextWindowUsedTokens
+      : null);
   const maxTokens =
     typeof usage?.contextWindowMaxTokens === "number" && Number.isFinite(usage.contextWindowMaxTokens) && usage.contextWindowMaxTokens > 0
       ? usage.contextWindowMaxTokens
-      : null;
+      : lastCompletedTurn?.contextWindowMaxTokens ?? null;
+  const remainingTokens = usedTokens !== null && maxTokens !== null ? Math.max(0, maxTokens - usedTokens) : null;
   const contextPercent = usedTokens !== null && maxTokens !== null ? (usedTokens / maxTokens) * 100 : null;
   const ctxTone = contextHealthTone(contextPercent);
 
-  const inputTokens =
+  // Compute average positive turn-to-turn window growth & comparable compaction reclaimed tokens
+  let growthSum = 0;
+  let growthCount = 0;
+  let reclaimedSum = 0;
+  let reclaimedObserved = false;
+  let prevValidUsed: number | null = null;
+  let pendingCompactionAnchor: number | null = null;
+
+  for (const obs of windowObservations) {
+    if (obs.hadCompaction) {
+      pendingCompactionAnchor = obs.preTokens ?? prevValidUsed;
+    }
+    if (obs.used >= 0) {
+      if (pendingCompactionAnchor !== null) {
+        if (pendingCompactionAnchor > obs.used) {
+          reclaimedSum += pendingCompactionAnchor - obs.used;
+          reclaimedObserved = true;
+        }
+        pendingCompactionAnchor = null;
+      } else if (prevValidUsed !== null && obs.used >= prevValidUsed) {
+        growthSum += obs.used - prevValidUsed;
+        growthCount += 1;
+      }
+      prevValidUsed = obs.used;
+    }
+  }
+  if (pendingCompactionAnchor !== null && rawLatestUsed !== null && pendingCompactionAnchor > rawLatestUsed) {
+    reclaimedSum += pendingCompactionAnchor - rawLatestUsed;
+    reclaimedObserved = true;
+  }
+
+  const avgTurnGrowthTokens = growthCount > 0 ? Math.round(growthSum / growthCount) : null;
+  const estimatedTurnsRemaining =
+    remainingTokens !== null && avgTurnGrowthTokens !== null && avgTurnGrowthTokens >= 200
+      ? Math.max(0, Math.floor(remainingTokens / avgTurnGrowthTokens))
+      : null;
+
+  let topCategory: ContextCategoryId | null = null;
+  let topCategoryPercent: number | null = null;
+  if (input.contextSummary) {
+    const rawBuckets = input.contextSummary.activeVisibleTokens;
+    const entries: Array<[Exclude<ContextCategoryId, "baseline">, number]> = [
+      ["tool_output", rawBuckets.tool_output * calibration.factor],
+      ["tool_input", rawBuckets.tool_input * calibration.factor],
+      ["user", rawBuckets.user * calibration.factor],
+      ["assistant", rawBuckets.assistant * calibration.factor],
+      ["reasoning", rawBuckets.reasoning * calibration.factor],
+      ["injected", rawBuckets.injected * calibration.factor],
+    ];
+    const visibleSum = entries.reduce((acc, [, v]) => acc + v, 0);
+    if (visibleSum >= 10) {
+      entries.sort((a, b) => b[1] - a[1]);
+      const best = entries[0];
+      if (best && best[1] > 0) {
+        topCategory = best[0];
+        const denom = usedTokens !== null && usedTokens >= visibleSum ? usedTokens : visibleSum;
+        topCategoryPercent = denom > 0 ? Math.min(100, (best[1] / denom) * 100) : null;
+      }
+    }
+  }
+
+  const rawLatestIn =
     typeof usage?.inputTokens === "number" && Number.isFinite(usage.inputTokens)
       ? usage.inputTokens
       : parsedSessionNative.inputTokens;
-  const cachedInputTokens =
+  const rawLatestCached =
     typeof usage?.cachedInputTokens === "number" && Number.isFinite(usage.cachedInputTokens)
       ? usage.cachedInputTokens
       : null;
-  const outputTokens =
+  const rawLatestOut =
     typeof usage?.outputTokens === "number" && Number.isFinite(usage.outputTokens)
       ? usage.outputTokens
       : parsedSessionNative.outputTokens;
-  const totalCostUsd =
+  const rawLatestCost =
     typeof usage?.totalCostUsd === "number" && Number.isFinite(usage.totalCostUsd)
       ? usage.totalCostUsd
       : parsedSessionNative.costUsd;
 
+  // For single-turn providers (`claude`, `codex`, `acp`, `antigravity`), `latestUsage` holds only the latest turn;
+  // sum deduplicated per-turn records across the session instead of overwriting session totals with the last turn.
+  const inputTokens =
+    usageScope === "per_turn" && perTurnInputCount > 0 ? perTurnInputSum : rawLatestIn;
+  const cachedInputTokens =
+    usageScope === "per_turn" && (perTurnCachedCount > 0 || perTurnInputCount > 0)
+      ? perTurnCachedCount > 0
+        ? perTurnCachedSum
+        : null
+      : rawLatestCached;
+  const outputTokens =
+    usageScope === "per_turn" && perTurnOutputCount > 0 ? perTurnOutputSum : rawLatestOut;
+  const totalCostUsd =
+    usageScope === "per_turn" && costTurnCount > 0 ? costTurnSum : rawLatestCost;
+
   const context: ContextHealth = {
     usedTokens,
     maxTokens,
+    remainingTokens,
     percent: contextPercent,
     tone: ctxTone,
     compactions: input.counts.compactions,
+    reclaimedTokens: reclaimedObserved ? Math.round(reclaimedSum) : null,
+    avgTurnGrowthTokens,
+    estimatedTurnsRemaining,
+    topCategory,
+    topCategoryPercent,
     inputTokens,
     cachedInputTokens,
     outputTokens,
@@ -2125,6 +2814,66 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     scope: cacheScope,
   };
 
+  let cacheDropPercent: number | null = null;
+  if (cacheHistory.length >= 2) {
+    const prev = cacheHistory[cacheHistory.length - 2]!;
+    const curr = cacheHistory[cacheHistory.length - 1]!;
+    if (prev - curr > 0) {
+      cacheDropPercent = Math.round((prev - curr) * 10) / 10;
+    }
+  }
+
+  const hasAnyToken = inputTokens !== null || cachedInputTokens !== null || outputTokens !== null;
+  const totalPromptSide = (inputTokens ?? 0) + (cachedInputTokens ?? 0);
+  const totalBillableTokens = hasAnyToken ? totalPromptSide + (outputTokens ?? 0) : null;
+  const ioRatio =
+    outputTokens !== null && outputTokens > 0 && (inputTokens !== null || cachedInputTokens !== null)
+      ? totalPromptSide / outputTokens
+      : null;
+
+  let avgTurnCostUsd: number | null = null;
+  if (usageScope === "per_turn" && costTurnCount > 0) {
+    avgTurnCostUsd = costTurnSum / costTurnCount;
+  } else if (totalCostUsd !== null && input.counts.rounds > 0) {
+    avgTurnCostUsd = totalCostUsd / input.counts.rounds;
+  } else if (costTurnCount > 0) {
+    avgTurnCostUsd = costTurnSum / costTurnCount;
+  }
+
+  const usageStats: UsageStats = {
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    totalBillableTokens,
+    ioRatio,
+    totalCostUsd,
+    avgTurnCostUsd,
+    maxCostTurnIndex,
+    maxCostTurnUsd,
+    cacheDropPercent,
+    modelSwitches,
+  };
+
+  const settledToolTotal = input.counts.toolsCompleted + input.counts.toolsFailed + input.counts.toolsCanceled;
+  const toolSuccessPercent = settledToolTotal > 0 ? (input.counts.toolsCompleted / settledToolTotal) * 100 : null;
+  const toolsTruncated = toolBreakdown.reduce((sum, t) => sum + t.truncated, 0);
+  const execSummary = input.executionSummary ?? null;
+
+  const execution: ExecutionStats = {
+    avgStepsPerTurn: input.counts.rounds > 0 ? Math.round((input.counts.steps / input.counts.rounds) * 10) / 10 : null,
+    toolSuccessPercent,
+    toolsTruncated,
+    maxFailStreak: execSummary ? Math.max(execSummary.maxFailStreak, fallbackMaxFailStreak) : fallbackMaxFailStreak,
+    currentFailStreak: execSummary ? execSummary.currentFailStreak : fallbackCurrFailStreak,
+    repeatedFailTool: execSummary?.repeatedFailTool ?? fallbackRepeatedFailTool,
+    filesTouched: execSummary?.filesTouched ?? 0,
+    linesAdded: execSummary?.linesAdded ?? 0,
+    linesRemoved: execSummary?.linesRemoved ?? 0,
+    checksPassed: execSummary?.checksPassed ?? 0,
+    checksFailed: execSummary?.checksFailed ?? 0,
+    lastFailedCheck: execSummary?.lastFailedCheck ?? null,
+  };
+
   const averageTps = speedWeightMs > 0 ? (speedWeightTokens * 1000) / speedWeightMs : null;
   let averageSource: PrecisionSource | null = null;
   if (averageTps !== null) {
@@ -2133,50 +2882,295 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     else averageSource = "estimated";
   }
 
+  const speedTurnCount = exactSpeedTurns + streamSpeedTurns;
+  const tpsChangeRatio =
+    speedTurnCount >= 2 && lastTurnTps !== null && averageTps !== null && averageTps > 0
+      ? (lastTurnTps - averageTps) / averageTps
+      : null;
+
   const averageTtftMs = ttftSamples > 0 ? ttftSum / ttftSamples : null;
 
   const observedWallMs = anyTimeObserved ? modelMsTotal + toolWallMsTotal + permissionMsTotal : null;
+  const parallelSavedMs = anyParallelSavedObserved ? parallelSavedMsTotal : null;
   const timeSplit = {
     observedWallMs,
     modelMs: anyTimeObserved ? modelMsTotal : null,
     toolWallMs: anyTimeObserved ? toolWallMsTotal : null,
     toolCumulativeMs: anyToolCumulativeObserved ? toolCumulativeMsTotal : null,
+    parallelSavedMs,
     permissionMs: anyTimeObserved ? permissionMsTotal : null,
     modelShare: observedWallMs && observedWallMs > 0 ? modelMsTotal / observedWallMs : null,
     toolShare: observedWallMs && observedWallMs > 0 ? toolWallMsTotal / observedWallMs : null,
     permissionShare: observedWallMs && observedWallMs > 0 ? permissionMsTotal / observedWallMs : null,
+    avgTurnWallMs: wallTurnCount > 0 ? wallTurnSumMs / wallTurnCount : null,
+    maxTurnWallMs,
+    maxTurnIndex,
   };
 
   const alerts: HealthAlert[] = [];
+  const highlights: InsightHighlight[] = [];
+
+  const pushAlertAndHighlight = (item: {
+    id: string;
+    tone: "warning" | "danger";
+    category: InsightHighlight["category"];
+    title: string;
+    message: string;
+    badge: string | null;
+    targetTab: InsightHighlight["targetTab"];
+    turnKey?: string | null;
+    turnIndex?: number | null;
+    actionId?: string | null;
+    seqStart?: number | null;
+  }) => {
+    alerts.push({
+      id: item.id,
+      tone: item.tone,
+      message: item.message,
+      category: item.category,
+      targetTab: item.targetTab,
+      turnKey: item.turnKey ?? null,
+      turnIndex: item.turnIndex ?? null,
+      actionId: item.actionId ?? null,
+      seqStart: item.seqStart ?? null,
+    });
+    highlights.push({
+      id: item.id,
+      category: item.category,
+      tone: item.tone,
+      title: item.title,
+      detail: item.message,
+      badge: item.badge,
+      targetTab: item.targetTab,
+      turnKey: item.turnKey ?? null,
+      turnIndex: item.turnIndex ?? null,
+      actionId: item.actionId ?? null,
+      seqStart: item.seqStart ?? null,
+    });
+  };
+
   if (contextPercent !== null && contextPercent >= 90) {
-    alerts.push({ id: "context-critical", tone: "danger", message: `上下文占用已达 ${Math.round(contextPercent)}%，建议尽快压缩或新开会话` });
+    pushAlertAndHighlight({
+      id: "context-critical",
+      tone: "danger",
+      category: "context",
+      title: "上下文濒临满载",
+      message: `上下文占用已达 ${Math.round(contextPercent)}%，建议尽快压缩或新开会话`,
+      badge: `${Math.round(contextPercent)}%`,
+      targetTab: "context",
+    });
   } else if (contextPercent !== null && contextPercent >= 75) {
-    alerts.push({ id: "context-high", tone: "warning", message: `上下文占用 ${Math.round(contextPercent)}%，接近高水位` });
+    pushAlertAndHighlight({
+      id: "context-high",
+      tone: "warning",
+      category: "context",
+      title: "上下文接近高水位",
+      message: `上下文占用 ${Math.round(contextPercent)}%，接近高水位`,
+      badge: `${Math.round(contextPercent)}%`,
+      targetTab: "context",
+    });
+  } else if (estimatedTurnsRemaining !== null && estimatedTurnsRemaining <= 2 && (contextPercent ?? 0) >= 60) {
+    pushAlertAndHighlight({
+      id: "context-runway-low",
+      tone: "warning",
+      category: "context",
+      title: "上下文余量告急",
+      message: `按近期每轮净增 ${formatTokens(avgTurnGrowthTokens)} 推算，预计仅剩约 ${estimatedTurnsRemaining} 轮触顶`,
+      badge: `剩 ~${estimatedTurnsRemaining} 轮`,
+      targetTab: "context",
+    });
   }
+
   if (cacheHitPercent !== null && cacheHitPercent < 40) {
-    alerts.push({ id: "cache-low", tone: "danger", message: `Prompt 缓存命中率仅 ${Math.round(cacheHitPercent)}%，延迟与费用偏高` });
+    pushAlertAndHighlight({
+      id: "cache-low",
+      tone: "danger",
+      category: "usage",
+      title: "缓存命中率极低",
+      message: `Prompt 缓存命中率仅 ${Math.round(cacheHitPercent)}%，延迟与费用偏高`,
+      badge: `${Math.round(cacheHitPercent)}%`,
+      targetTab: "overview",
+    });
   } else if (cacheHitPercent !== null && cacheHitPercent < 70) {
-    alerts.push({ id: "cache-warn", tone: "warning", message: `Prompt 缓存命中率偏低（${Math.round(cacheHitPercent)}%）` });
+    pushAlertAndHighlight({
+      id: "cache-warn",
+      tone: "warning",
+      category: "usage",
+      title: "缓存命中率偏低",
+      message: `Prompt 缓存命中率偏低（${Math.round(cacheHitPercent)}%）`,
+      badge: `${Math.round(cacheHitPercent)}%`,
+      targetTab: "overview",
+    });
+  } else if (cacheDropPercent !== null && cacheDropPercent >= 35) {
+    pushAlertAndHighlight({
+      id: "cache-drop",
+      tone: "warning",
+      category: "usage",
+      title: "Prompt 缓存大幅失温",
+      message: `最近一轮缓存命中率较前轮骤降 ${Math.round(cacheDropPercent)} 个百分点`,
+      badge: `-${Math.round(cacheDropPercent)}%`,
+      targetTab: "overview",
+    });
   }
+
+  const latestFailedToolActionId = execSummary?.lastFailedToolActionId ?? fallbackLastFailedToolActionId;
+  const latestFailedToolSeq = execSummary?.lastFailedToolSeqStart ?? fallbackLastFailedToolSeq;
+  const latestFailedToolTurnKey = execSummary?.lastFailedToolTurnKey ?? fallbackLastFailedToolTurnKey;
+  const latestFailedToolTurnIndex = execSummary?.lastFailedToolTurnIndex ?? fallbackLastFailedToolTurnIndex;
+
   const latestSummary = turnSummaries.at(-1);
   if (latestSummary && latestSummary.toolFailedCount >= 2) {
-    alerts.push({
+    const matchesLatestTurn =
+      latestFailedToolTurnKey === latestSummary.turnKey || latestFailedToolTurnIndex === latestSummary.turnIndex;
+    pushAlertAndHighlight({
       id: "tool-failures-turn",
       tone: "danger",
+      category: "tools",
+      title: "单轮连续工具失败",
       message: `最近一轮出现 ${latestSummary.toolFailedCount} 次工具失败，请留意是否陷入重试循环`,
+      badge: `${latestSummary.toolFailedCount} 次失败`,
+      targetTab: "timeline",
+      turnKey: latestSummary.turnKey,
+      turnIndex: latestSummary.turnIndex,
+      actionId: matchesLatestTurn ? latestFailedToolActionId : null,
+      seqStart: matchesLatestTurn ? latestFailedToolSeq : null,
+    });
+  } else if (execution.lastFailedCheck !== null) {
+    const checkName = CHECK_KIND_LABELS[execution.lastFailedCheck];
+    pushAlertAndHighlight({
+      id: "check-unrepaired",
+      tone: "warning",
+      category: "tools",
+      title: `${checkName}命令尚未通过`,
+      message: `最近一次${checkName}执行失败且尚未出现通过记录`,
+      badge: `${checkName}失败`,
+      targetTab: "timeline",
+      turnKey: execSummary?.lastFailedCheckTurnKey ?? null,
+      turnIndex: execSummary?.lastFailedCheckTurnIndex ?? null,
+      actionId: execSummary?.lastFailedCheckActionId ?? null,
+      seqStart: execSummary?.lastFailedCheckSeqStart ?? null,
     });
   } else if (input.counts.toolsFailed >= 3) {
-    alerts.push({
+    pushAlertAndHighlight({
       id: "tool-failures-session",
       tone: "warning",
+      category: "tools",
+      title: "累计多次工具失败",
       message: `本会话累计 ${input.counts.toolsFailed} 次工具调用失败`,
+      badge: `${input.counts.toolsFailed} 失败`,
+      targetTab: "timeline",
+      turnKey: latestFailedToolTurnKey,
+      turnIndex: latestFailedToolTurnIndex,
+      actionId: latestFailedToolActionId,
+      seqStart: latestFailedToolSeq,
     });
   }
-  if (ttftSamples >= 3 && lastTurnTtftMs !== null && averageTtftMs !== null && lastTurnTtftMs >= 3000 && lastTurnTtftMs >= averageTtftMs * 2) {
-    alerts.push({
+
+  if (
+    ttftSamples >= 2 &&
+    lastTurnTtftMs !== null &&
+    averageTtftMs !== null &&
+    lastTurnTtftMs >= 3000 &&
+    lastTurnTtftMs >= averageTtftMs * 2
+  ) {
+    pushAlertAndHighlight({
       id: "ttft-degraded",
       tone: "warning",
-      message: "最近一轮首字延迟显著高于会话均值",
+      category: "speed",
+      title: "首字延迟明显攀升",
+      message: `最近一轮首字延迟（${formatDuration(lastTurnTtftMs)}）显著高于会话均值`,
+      badge: formatDuration(lastTurnTtftMs),
+      targetTab: "timeline",
+      turnKey: latestSummary?.turnKey ?? null,
+      turnIndex: latestSummary?.turnIndex ?? null,
+    });
+  } else if (tpsChangeRatio !== null && tpsChangeRatio <= -0.4) {
+    pushAlertAndHighlight({
+      id: "tps-degraded",
+      tone: "warning",
+      category: "speed",
+      title: "输出速度明显退化",
+      message: `最近一轮输出速率较会话均速下降 ${Math.round(Math.abs(tpsChangeRatio) * 100)}%`,
+      badge: `${Math.round(tpsChangeRatio * 100)}%`,
+      targetTab: "timeline",
+      turnKey: latestSummary?.turnKey ?? null,
+      turnIndex: latestSummary?.turnIndex ?? null,
+    });
+  }
+
+  // Non-alert informational highlights (never taint snapshot.alerts or idle pill warning colors!)
+  if (parallelSavedMs !== null && parallelSavedMs >= 1000) {
+    highlights.push({
+      id: "parallel-saved",
+      category: "speed",
+      tone: "ok",
+      title: "并发工具重叠提速",
+      detail: `多工具并行执行累计节省活跃等待 ${formatDuration(parallelSavedMs)}`,
+      badge: `省 ${formatDuration(parallelSavedMs)}`,
+      targetTab: "timeline",
+      turnKey: null,
+      turnIndex: null,
+      seqStart: null,
+    });
+  }
+  if (topCategory !== null && topCategoryPercent !== null && topCategoryPercent >= 25) {
+    const meta = CONTEXT_CATEGORY_META[topCategory];
+    highlights.push({
+      id: "context-top-hog",
+      category: "context",
+      tone: "default",
+      title: `头号上下文载荷：${meta.shortLabel}`,
+      detail: `${meta.label}约占当前估算上下文的 ${formatPercent(topCategoryPercent, 0)}`,
+      badge: formatPercent(topCategoryPercent, 0),
+      targetTab: "context",
+      turnKey: null,
+      turnIndex: null,
+      seqStart: null,
+    });
+  }
+  if (ioRatio !== null && ioRatio >= 50) {
+    highlights.push({
+      id: "high-io-ratio",
+      category: "usage",
+      tone: "default",
+      title: "高读写放大比",
+      detail: `累计输入与输出比达 ${formatRatio(ioRatio)}，历史上下文重放占比较重`,
+      badge: formatRatio(ioRatio),
+      targetTab: "context",
+      turnKey: null,
+      turnIndex: null,
+      seqStart: null,
+    });
+  }
+  if (maxCostTurnUsd !== null && totalCostUsd !== null && totalCostUsd > 0 && completedTurns.length >= 2) {
+    const share = maxCostTurnUsd / totalCostUsd;
+    if (share >= 0.45 && maxCostTurnIndex !== null) {
+      highlights.push({
+        id: "cost-heavy-turn",
+        category: "usage",
+        tone: "default",
+        title: `第 #${maxCostTurnIndex} 轮消耗集中`,
+        detail: `单轮花费 ${formatCost(maxCostTurnUsd)}（占总费用 ${Math.round(share * 100)}%）`,
+        badge: formatCost(maxCostTurnUsd),
+        targetTab: "timeline",
+        turnKey: null,
+        turnIndex: maxCostTurnIndex,
+        seqStart: null,
+      });
+    }
+  }
+  if (execution.checksPassed > 0 && execution.checksFailed === 0) {
+    highlights.push({
+      id: "checks-clean",
+      category: "tools",
+      tone: "ok",
+      title: "验证检查全部通过",
+      detail: `共执行 ${execution.checksPassed} 次测试/类型检查/构建命令且全部通过`,
+      badge: `${execution.checksPassed}/${execution.checksPassed}`,
+      targetTab: "timeline",
+      turnKey: null,
+      turnIndex: null,
+      seqStart: null,
     });
   }
 
@@ -2189,7 +3183,7 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
 
   const liveTpsByWindow: LiveTpsByWindow = live ? live.liveTpsByWindow : { w1: null, w3: null, w5: null };
 
-  const nativeMetrics: NativeMetric[] = input.sessionMetrics.map((m) => ({
+  const nativeMetrics: NativeMetric[] = sanitizePersistedSessionMetrics(input.sessionMetrics).map((m) => ({
     label: m.label,
     value: m.value,
     ...(m.tone ? { tone: m.tone } : {}),
@@ -2207,6 +3201,8 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     counts: input.counts,
     context,
     cache,
+    usage: usageStats,
+    execution,
     speed: {
       liveTps: liveTpsByWindow.w3,
       liveTpsByWindow,
@@ -2214,10 +3210,13 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       lastTurnSource,
       averageTps,
       averageSource,
+      peakTps,
+      tpsChangeRatio,
     },
     latency: {
       lastTurnTtftMs,
       averageTtftMs,
+      maxTtftMs,
       ttftSamples,
     },
     timeSplit,
@@ -2225,6 +3224,7 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     recentTurns,
     nativeMetrics,
     alerts,
+    highlights,
     calibration,
     updatedAt: input.updatedAt,
   };

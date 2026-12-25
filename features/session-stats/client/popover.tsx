@@ -2,15 +2,13 @@ import { useCallback } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useWorkspaceLayout, type PluginComposerPillPopoverProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import type { PanelTabId } from "../shared/contracts";
 import {
-  ContextAndCacheSection,
-  HealthAlertsSection,
   LivePhaseStrip,
-  NativeMetricsSection,
-  SpeedAndLatencySection,
-  TimeDistributionSection,
-  ToolHealthSection,
+  PinnedHighlightsSection,
+  PopoverCategoriesSummary,
   toneColor,
+  type DeepLinkJumpTarget,
 } from "./insights-view";
 import { openSessionStatsPanel, SESSION_STATS_PANEL_ID } from "./panel";
 import { useAgentStats, useSessionStatsPreferences } from "./use-agent-stats";
@@ -28,14 +26,24 @@ export function SessionStatsPopover({
   const prefs = useSessionStatsPreferences();
   const workspaceLayout = useWorkspaceLayout(workspaceId);
 
-  const openSidePanel = useCallback(() => {
-    openSessionStatsPanel(workspaceLayout, agentId);
-    close();
-  }, [agentId, close, workspaceLayout]);
+  const jumpToPanel = useCallback(
+    (target?: DeepLinkJumpTarget) => {
+      openSessionStatsPanel(workspaceLayout, agentId, target);
+      close();
+    },
+    [agentId, close, workspaceLayout],
+  );
+
+  const jumpToTab = useCallback(
+    (tab: PanelTabId) => {
+      jumpToPanel({ tab });
+    },
+    [jumpToPanel],
+  );
 
   const colors = theme.colors;
   const padX = layout.compact ? 16 : 14;
-  const sections = prefs.values.visibleSections;
+  const categories = prefs.values.visibleCategories;
   const countsText =
     snapshot.status === "loading"
       ? "加载中…"
@@ -49,13 +57,14 @@ export function SessionStatsPopover({
     headerIconColor = toneColor(theme, "ok");
   }
 
-  const hasSectionData =
-    sections.length > 0 &&
+  const hasCategoryData =
+    categories.length > 0 &&
     (snapshot.context.percent !== null ||
-      snapshot.context.inputTokens !== null ||
-      snapshot.context.outputTokens !== null ||
+      snapshot.usage.inputTokens !== null ||
+      snapshot.usage.outputTokens !== null ||
       snapshot.cache.hitPercent !== null ||
       snapshot.speed.averageTps !== null ||
+      snapshot.speed.lastTurnTps !== null ||
       snapshot.speed.liveTps !== null ||
       snapshot.latency.averageTtftMs !== null ||
       snapshot.timeSplit.observedWallMs !== null ||
@@ -63,12 +72,12 @@ export function SessionStatsPopover({
       snapshot.nativeMetrics.length > 0 ||
       prefs.values.missingValues === "label");
 
-  let emptyMessage = "未选择显示分区";
+  let emptyMessage = "未选择显示类别";
   if (snapshot.status === "loading") emptyMessage = "正在读取会话洞察…";
-  else if (sections.length > 0) emptyMessage = "等待采集";
+  else if (categories.length > 0) emptyMessage = "等待采集";
 
   return (
-    <View style={{ flex: 1, minHeight: 0, width: layout.compact ? undefined : 340, maxWidth: "100%", minWidth: 0 }}>
+    <View style={{ flex: 1, minHeight: 0, width: layout.compact ? undefined : 360, maxWidth: "100%", minWidth: 0 }}>
       <View
         style={{
           flexDirection: "row",
@@ -107,7 +116,7 @@ export function SessionStatsPopover({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="在侧栏打开会话洞察"
-            onPress={openSidePanel}
+            onPress={() => jumpToPanel({ tab: "overview" })}
             style={{
               width: 28,
               height: 28,
@@ -124,32 +133,22 @@ export function SessionStatsPopover({
 
       <ScrollView
         style={{ flex: 1, minHeight: 0 }}
-        contentContainerStyle={{ paddingHorizontal: padX, paddingVertical: 12, gap: 12 }}
+        contentContainerStyle={{ paddingHorizontal: padX, paddingVertical: 11, gap: 10 }}
       >
         <LivePhaseStrip snapshot={snapshot} preferences={prefs.values} localDeltaMs={localDeltaMs} theme={theme} />
-        <HealthAlertsSection snapshot={snapshot} theme={theme} />
 
-        {sections.includes("context") ? (
-          <ContextAndCacheSection snapshot={snapshot} preferences={prefs.values} theme={theme} />
+        <PinnedHighlightsSection
+          snapshot={snapshot}
+          theme={theme}
+          maxItems={3}
+          onSelectJump={(target) => jumpToPanel(target)}
+        />
+
+        {categories.length > 0 ? (
+          <PopoverCategoriesSummary snapshot={snapshot} preferences={prefs.values} theme={theme} />
         ) : null}
 
-        {sections.includes("speed") ? (
-          <SpeedAndLatencySection snapshot={snapshot} preferences={prefs.values} theme={theme} />
-        ) : null}
-
-        {sections.includes("time") ? (
-          <TimeDistributionSection snapshot={snapshot} preferences={prefs.values} theme={theme} />
-        ) : null}
-
-        {sections.includes("tools") ? (
-          <ToolHealthSection snapshot={snapshot} preferences={prefs.values} theme={theme} limit={3} />
-        ) : null}
-
-        {sections.includes("native") ? (
-          <NativeMetricsSection snapshot={snapshot} theme={theme} />
-        ) : null}
-
-        {!hasSectionData && snapshot.status !== "error" ? (
+        {!hasCategoryData && snapshot.status !== "error" ? (
           <Text style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 }}>{emptyMessage}</Text>
         ) : null}
 
@@ -191,6 +190,7 @@ export function SessionStatsPopover({
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
+          gap: 8,
           paddingHorizontal: padX,
           paddingVertical: 8,
           borderTopWidth: 1,
@@ -204,7 +204,7 @@ export function SessionStatsPopover({
           onPress={() => {
             void refresh();
           }}
-          style={{ minHeight: 32, flexDirection: "row", alignItems: "center", gap: 5, opacity: busy ? 0.5 : 1 }}
+          style={{ minHeight: 30, flexDirection: "row", alignItems: "center", gap: 4, opacity: busy ? 0.5 : 1 }}
         >
           <Icon name="RefreshCw" size={12} color={colors.foregroundMuted} />
           <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16 }}>
@@ -212,17 +212,38 @@ export function SessionStatsPopover({
           </Text>
         </Pressable>
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="在侧栏查看完整明细"
-          onPress={openSidePanel}
-          style={{ minHeight: 32, flexDirection: "row", alignItems: "center", gap: 5 }}
-        >
-          <Text style={{ color: colors.accent, fontSize: 12, lineHeight: 16, fontWeight: "500" }}>
-            侧栏完整明细
-          </Text>
-          <Icon name="ArrowUpRight" size={12} color={colors.accent} />
-        </Pressable>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+          {(
+            [
+              { id: "overview", label: "总览" },
+              { id: "timeline", label: "时间轴" },
+              { id: "context", label: "上下文" },
+            ] as const
+          ).map((item) => (
+            <Pressable
+              key={item.id}
+              accessibilityRole="button"
+              accessibilityLabel={`在侧栏打开${item.label}`}
+              onPress={() => jumpToTab(item.id)}
+              style={{
+                minHeight: 28,
+                paddingHorizontal: 8,
+                borderRadius: 5,
+                backgroundColor: colors.surface1,
+                borderWidth: 1,
+                borderColor: colors.border,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 3,
+              }}
+            >
+              <Text style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, fontWeight: "500" }}>
+                {item.label}
+              </Text>
+              <Icon name="ArrowUpRight" size={11} color={colors.accent} />
+            </Pressable>
+          ))}
+        </View>
       </View>
     </View>
   );

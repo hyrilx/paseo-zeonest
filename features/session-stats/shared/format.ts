@@ -1,5 +1,48 @@
-import type { AgentStatsSnapshot, HealthTone, PrecisionSource } from "./contracts";
-import type { InstantWindowSeconds, Preferences } from "./settings";
+import type {
+  AgentStatsSnapshot,
+  CheckKind,
+  ContextCategoryId,
+  HealthTone,
+  PrecisionSource,
+  TimelineAxisId,
+} from "./contracts";
+import type { InsightCategoryId, InstantWindowSeconds, Preferences } from "./settings";
+
+export const CATEGORY_META: Record<InsightCategoryId, { label: string; shortLabel: string; icon: string }> = {
+  speed: { label: "速度与耗时", shortLabel: "速度耗时", icon: "Zap" },
+  context: { label: "上下文与记忆", shortLabel: "上下文", icon: "Layers" },
+  usage: { label: "用量与缓存", shortLabel: "用量缓存", icon: "Coins" },
+  tools: { label: "工具与执行", shortLabel: "工具执行", icon: "Wrench" },
+};
+
+export const TIMELINE_AXIS_META: Record<TimelineAxisId, { label: string; shortLabel: string; icon: string }> = {
+  thinking: { label: "思考与回复", shortLabel: "思考", icon: "Brain" },
+  read: { label: "读文件", shortLabel: "读文件", icon: "FileText" },
+  write: { label: "写改文件", shortLabel: "写文件", icon: "FilePen" },
+  search: { label: "搜索检索", shortLabel: "搜索", icon: "Search" },
+  shell: { label: "命令执行", shortLabel: "命令", icon: "SquareTerminal" },
+  web: { label: "联网请求", shortLabel: "联网", icon: "Globe" },
+  agent: { label: "子 Agent 与规划", shortLabel: "子任务", icon: "Bot" },
+  system: { label: "等待与系统", shortLabel: "系统", icon: "ShieldAlert" },
+  other: { label: "其他工具", shortLabel: "其他", icon: "Puzzle" },
+};
+
+export const CONTEXT_CATEGORY_META: Record<ContextCategoryId, { label: string; shortLabel: string; icon: string }> = {
+  baseline: { label: "系统与工具基座", shortLabel: "系统基座", icon: "Cpu" },
+  user: { label: "用户消息与附件", shortLabel: "用户输入", icon: "User" },
+  tool_output: { label: "工具返回结果", shortLabel: "工具结果", icon: "Terminal" },
+  tool_input: { label: "工具调用参数", shortLabel: "工具参数", icon: "Code" },
+  assistant: { label: "助手回复", shortLabel: "助手回复", icon: "MessageSquare" },
+  reasoning: { label: "思考推理", shortLabel: "思考推理", icon: "Brain" },
+  injected: { label: "注入与结构事件", shortLabel: "技能与事件", icon: "Sparkles" },
+};
+
+export const CHECK_KIND_LABELS: Record<CheckKind, string> = {
+  test: "测试",
+  typecheck: "类型检查",
+  lint: "Lint",
+  build: "构建",
+};
 
 export function pickLiveTps(snapshot: AgentStatsSnapshot, windowSeconds: InstantWindowSeconds): number | null {
   if (windowSeconds === 1) return snapshot.speed.liveTpsByWindow.w1;
@@ -39,10 +82,19 @@ export function formatShortDuration(ms: number): string {
 
 export function formatTokens(count: number | null): string {
   if (count === null || !Number.isFinite(count)) return "未采集";
-  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`;
-  if (count >= 10_000) return `${(count / 1000).toFixed(1)}K`;
-  if (count >= 1_000) return `${(count / 1000).toFixed(2)}K`;
-  return Math.round(count).toLocaleString("en-US");
+  const abs = Math.abs(count);
+  const sign = count < 0 ? "-" : "";
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 10_000) return `${sign}${(abs / 1000).toFixed(1)}K`;
+  if (abs >= 1_000) return `${sign}${(abs / 1000).toFixed(2)}K`;
+  return `${sign}${Math.round(abs).toLocaleString("en-US")}`;
+}
+
+export function formatSignedTokens(delta: number | null): string {
+  if (delta === null || !Number.isFinite(delta)) return "—";
+  if (Math.round(delta) === 0) return "±0";
+  const prefix = delta > 0 ? "+" : "";
+  return `${prefix}${formatTokens(delta)}`;
 }
 
 export function formatPercent(value: number | null, digits = 0): string {
@@ -50,11 +102,34 @@ export function formatPercent(value: number | null, digits = 0): string {
   return `${value.toFixed(digits)}%`;
 }
 
+export function formatSignedPercent(ratio: number | null): string | null {
+  if (ratio === null || !Number.isFinite(ratio)) return null;
+  const pct = Math.round(ratio * 100);
+  if (pct === 0) return "0%";
+  return pct > 0 ? `+${pct}%` : `${pct}%`;
+}
+
+export function formatRatio(ratio: number | null): string {
+  if (ratio === null || !Number.isFinite(ratio)) return "未采集";
+  if (ratio >= 100) return `${Math.round(ratio)}:1`;
+  return `${ratio.toFixed(1)}:1`;
+}
+
 export function formatCost(usd: number | null): string {
   if (usd === null || !Number.isFinite(usd)) return "未采集";
   if (usd === 0) return "$0.00";
   if (usd < 0.01) return `$${usd.toFixed(4)}`;
   return `$${usd.toFixed(2)}`;
+}
+
+export function formatClockTime(timestampMs: number | null, withSeconds = false): string {
+  if (timestampMs === null || !Number.isFinite(timestampMs) || timestampMs <= 0) return "—";
+  const d = new Date(timestampMs);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  if (!withSeconds) return `${hh}:${mm}`;
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
 }
 
 export function precisionLabel(source: PrecisionSource | null): string {

@@ -1,0 +1,952 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Text, View, type FlatList as NativeFlatList } from "react-native";
+import type { PluginTheme } from "@getpaseo/plugin";
+import { FlatList, Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import {
+  TIMELINE_AXES,
+  type SessionInspectionFull,
+  type TimelineActionNode,
+  type TimelineHighlight,
+  type TimelineTurnPartition,
+} from "../shared/contracts";
+import { buildSwimlaneLayout } from "../shared/context-model";
+import {
+  CHECK_KIND_LABELS,
+  formatCost,
+  formatDuration,
+  formatShortDuration,
+  formatTokens,
+  TIMELINE_AXIS_META,
+} from "../shared/format";
+import { ActionDetailInspector } from "./action-inspector";
+import { axisColor, SectionHeader, toneColor, type DeepLinkJumpTarget } from "./insights-view";
+import type { SessionPanelIntent } from "./panel-intent";
+import type { ActionDetailRequest, ActionDetailState } from "./use-session-inspection";
+
+type LedgerRow =
+  | { key: string; type: "turn"; turn: TimelineTurnPartition }
+  | { key: string; type: "action"; action: TimelineActionNode };
+
+export function TimelineTab({
+  inspection,
+  loading,
+  pendingRefresh = false,
+  error,
+  detailState,
+  activeIntent,
+  compact,
+  theme,
+  pad,
+  onReload,
+  onLoadActionDetail,
+  onClearActionDetail,
+  onCrossJump,
+}: {
+  inspection: SessionInspectionFull | null;
+  loading: boolean;
+  pendingRefresh?: boolean;
+  error: string | null;
+  detailState: ActionDetailState;
+  activeIntent: SessionPanelIntent | null;
+  compact: boolean;
+  theme: PluginTheme;
+  pad: number;
+  onReload: () => void;
+  onLoadActionDetail: (req: ActionDetailRequest) => Promise<unknown>;
+  onClearActionDetail: () => void;
+  onCrossJump: (target: DeepLinkJumpTarget) => void;
+}) {
+  const colors = theme.colors;
+  const [turnFilter, setTurnFilter] = useState<string>("all");
+  const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
+  const [unavailableWarning, setUnavailableWarning] = useState<string | null>(null);
+  const [pendingScrollActionId, setPendingScrollActionId] = useState<string | null>(null);
+
+  const ledgerListRef = useRef<NativeFlatList<LedgerRow> | null>(null);
+  const resolvedIntentSeqRef = useRef<number>(-1);
+  const lastAttemptedIntentRevRef = useRef<string | null>(null);
+
+  const timeline = inspection?.timeline ?? null;
+
+  useEffect(() => {
+    if (!timeline || turnFilter === "all") return;
+    if (!timeline.turns.some((t) => t.turnKey === turnFilter)) {
+      setTurnFilter("all");
+    }
+  }, [timeline, turnFilter]);
+
+  const filteredActions = useMemo(() => {
+    if (!timeline) return [];
+    if (turnFilter === "all") return timeline.actions;
+    return timeline.actions.filter((a) => a.turnKey === turnFilter);
+  }, [timeline, turnFilter]);
+
+  const filteredTurns = useMemo(() => {
+    if (!timeline) return [];
+    if (turnFilter === "all") return timeline.turns;
+    return timeline.turns.filter((t) => t.turnKey === turnFilter);
+  }, [timeline, turnFilter]);
+
+  const ledgerRows = useMemo<LedgerRow[]>(() => {
+    if (!timeline) return [];
+    const actionsByTurn = new Map<string, TimelineActionNode[]>();
+    for (const action of filteredActions) {
+      const list = actionsByTurn.get(action.turnKey);
+      if (list) list.push(action);
+      else actionsByTurn.set(action.turnKey, [action]);
+    }
+    const rows: LedgerRow[] = [];
+    for (const turn of filteredTurns) {
+      rows.push({ key: `turn:${turn.turnKey}`, type: "turn", turn });
+      for (const action of actionsByTurn.get(turn.turnKey) ?? []) {
+        rows.push({ key: `action:${action.actionId}`, type: "action", action });
+      }
+    }
+    return rows;
+  }, [filteredActions, filteredTurns, timeline]);
+
+  const selectedAction = useMemo(
+    () => timeline?.actions.find((a) => a.actionId === selectedActionId) ?? null,
+    [selectedActionId, timeline],
+  );
+
+  const selectAndLocateAction = useCallback(
+    (action: TimelineActionNode, shouldScroll = true) => {
+      setSelectedActionId(action.actionId);
+      if (turnFilter !== "all" && turnFilter !== action.turnKey) {
+        setTurnFilter("all");
+      }
+      if (shouldScroll) {
+        setPendingScrollActionId(action.actionId);
+      }
+      if (action.hasDetail) {
+        void onLoadActionDetail({
+          actionId: action.actionId,
+          seqStart: action.seqStart,
+          seqEnd: action.seqEnd,
+          callId: action.callId,
+          status: action.status,
+          expandFull: false,
+        });
+      }
+    },
+    [onLoadActionDetail, turnFilter],
+  );
+
+  useEffect(() => {
+    if (!pendingScrollActionId) return;
+    const idx = ledgerRows.findIndex(
+      (row) => row.type === "action" && row.action.actionId === pendingScrollActionId,
+    );
+    if (idx >= 0) {
+      setPendingScrollActionId(null);
+      try {
+        ledgerListRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.15 });
+      } catch {
+        // Fallback when virtualized layout metrics are not ready yet
+      }
+    }
+  }, [ledgerRows, pendingScrollActionId]);
+
+  useEffect(() => {
+    if (!activeIntent || activeIntent.tab !== "timeline" || !inspection) return;
+    if (resolvedIntentSeqRef.current === activeIntent.intentSeq) return;
+    // Wait while an authoritative inspection refresh is pending so retained stale snapshots
+    // cannot prematurely consume targets that a pending rewind or append just mutated!
+    if (pendingRefresh) return;
+    const attemptKey = `${activeIntent.intentSeq}:${inspection.revision}:settled`;
+    if (lastAttemptedIntentRevRef.current === attemptKey) return;
+    lastAttemptedIntentRevRef.current = attemptKey;
+
+    const actions = inspection.timeline.actions;
+    const hasActionId = Boolean(activeIntent.actionId);
+    const hasSeqStart = activeIntent.seqStart !== null && activeIntent.seqStart !== undefined;
+    const hasActionOrder = activeIntent.actionOrder !== null && activeIntent.actionOrder !== undefined;
+
+    if (hasActionId || hasSeqStart || hasActionOrder) {
+      let matched: TimelineActionNode | undefined;
+      // Resolve strictly by exact stable identity (`actionId` -> exact `seqStart` -> `actionOrder`).
+      // Never substitute a different overlapping parallel action when an exact `seqStart` target is missing!
+      if (hasActionId) {
+        matched = actions.find((a) => a.actionId === activeIntent.actionId);
+      } else if (hasSeqStart) {
+        matched = actions.find((a) => a.seqStart === activeIntent.seqStart);
+      } else if (hasActionOrder) {
+        matched = actions.find((a) => a.actionOrder === activeIntent.actionOrder);
+      }
+
+      if (matched) {
+        resolvedIntentSeqRef.current = activeIntent.intentSeq;
+        setUnavailableWarning(null);
+        selectAndLocateAction(matched, true);
+      } else if (!pendingRefresh) {
+        resolvedIntentSeqRef.current = activeIntent.intentSeq;
+        setUnavailableWarning("目标动作已被撤回或超出当前加载窗口，已定位到最新可用记录。");
+        setTurnFilter("all");
+        const fallback =
+          (activeIntent.turnKey ? actions.filter((a) => a.turnKey === activeIntent.turnKey).at(-1) : undefined) ??
+          actions.at(-1);
+        if (fallback) {
+          selectAndLocateAction(fallback, false);
+        }
+      }
+      return;
+    }
+
+    if (activeIntent.turnKey) {
+      const matchedTurn = inspection.timeline.turns.find((t) => t.turnKey === activeIntent.turnKey);
+      if (matchedTurn) {
+        resolvedIntentSeqRef.current = activeIntent.intentSeq;
+        setUnavailableWarning(null);
+        setTurnFilter(matchedTurn.turnKey);
+      } else if (!pendingRefresh) {
+        resolvedIntentSeqRef.current = activeIntent.intentSeq;
+        setUnavailableWarning("目标轮次已被撤回或超出当前加载窗口，已展示全部可用轮次。");
+        setTurnFilter("all");
+      }
+      return;
+    }
+    if (activeIntent.turnIndex !== null && activeIntent.turnIndex !== undefined) {
+      const matchedTurn = inspection.timeline.turns.find((t) => t.turnIndex === activeIntent.turnIndex);
+      if (matchedTurn) {
+        resolvedIntentSeqRef.current = activeIntent.intentSeq;
+        setUnavailableWarning(null);
+        setTurnFilter(matchedTurn.turnKey);
+      } else if (!pendingRefresh) {
+        resolvedIntentSeqRef.current = activeIntent.intentSeq;
+        setUnavailableWarning("目标轮次已被撤回或超出当前加载窗口，已展示全部可用轮次。");
+        setTurnFilter("all");
+      }
+      return;
+    }
+    resolvedIntentSeqRef.current = activeIntent.intentSeq;
+    setUnavailableWarning(null);
+  }, [activeIntent, inspection, pendingRefresh, selectAndLocateAction]);
+
+  const activeAxes = useMemo(() => {
+    if (!timeline) return [];
+    if (turnFilter === "all") return timeline.activeAxes;
+    const set = new Set(filteredActions.map((a) => a.axis));
+    return TIMELINE_AXES.filter((axis) => set.has(axis));
+  }, [filteredActions, timeline, turnFilter]);
+
+  const collapsedEmptyAxes = Math.max(0, TIMELINE_AXES.length - activeAxes.length);
+
+  const labelColumnWidth = compact ? 64 : 80;
+  const [measuredViewportWidth, setMeasuredViewportWidth] = useState<number>(0);
+  const effectiveViewportWidth = measuredViewportWidth > 40 ? measuredViewportWidth : compact ? 250 : 340;
+
+  const swimlaneLayout = useMemo(() => {
+    const fallbackNow = inspection?.generatedAt ?? Date.now();
+    return buildSwimlaneLayout(filteredTurns, filteredActions, effectiveViewportWidth, {
+      minStageWidth: compact ? 16 : 20,
+      now: fallbackNow,
+    });
+  }, [compact, effectiveViewportWidth, filteredActions, filteredTurns, inspection?.generatedAt]);
+
+  if (loading && !timeline) {
+    return (
+      <View style={{ flex: 1, padding: pad, justifyContent: "center", alignItems: "center" }}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 }}>
+          正在从时间线构建多轴执行泳道…
+        </Text>
+      </View>
+    );
+  }
+
+  if (error && !timeline) {
+    return (
+      <View style={{ flex: 1, padding: pad, gap: 10 }}>
+        <Text style={{ color: colors.statusDanger, fontSize: 13, lineHeight: 19 }}>{error}</Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="重试读取执行时间轴"
+          onPress={onReload}
+          style={{
+            minHeight: 38,
+            paddingHorizontal: 12,
+            borderRadius: 6,
+            backgroundColor: colors.surface1,
+            borderWidth: 1,
+            borderColor: colors.border,
+            alignSelf: "flex-start",
+            justifyContent: "center",
+          }}
+        >
+          <Text style={{ color: colors.accent, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>重新加载时间轴</Text>
+        </Pressable>
+      </View>
+    );
+  }
+
+  if (!timeline || timeline.actions.length === 0) {
+    return (
+      <View style={{ flex: 1, padding: pad }}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 13, lineHeight: 19 }}>
+          当前会话暂无可视化执行动作记录。
+        </Text>
+      </View>
+    );
+  }
+
+  const failedActionsCount = timeline.actions.filter((a) => a.status === "failed").length;
+
+  const handleHighlightPress = (hl: TimelineHighlight) => {
+    const target =
+      (hl.actionId ? timeline.actions.find((a) => a.actionId === hl.actionId) : undefined) ??
+      (hl.seqStart !== null ? timeline.actions.find((a) => a.seqStart === hl.seqStart) : undefined) ??
+      (hl.actionId === null && hl.seqStart === null
+        ? timeline.actions.find((a) => a.turnIndex === hl.turnIndex)
+        : undefined);
+    if (target) {
+      setUnavailableWarning(null);
+      selectAndLocateAction(target, true);
+    } else {
+      setUnavailableWarning("目标动作已被撤回或超出当前加载窗口，已定位到最新可用记录。");
+    }
+  };
+
+  const headerElement = (
+    <View style={{ gap: 14, paddingBottom: 12 }}>
+      {unavailableWarning ? (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            borderRadius: 6,
+            backgroundColor: colors.surface1,
+            borderLeftWidth: 3,
+            borderLeftColor: colors.statusWarning,
+          }}
+        >
+          <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, flex: 1 }}>
+            {unavailableWarning}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭定位提示"
+            onPress={() => setUnavailableWarning(null)}
+          >
+            <Icon name="X" size={13} color={colors.foregroundMuted} />
+          </Pressable>
+        </View>
+      ) : null}
+
+      {inspection?.truncated ? (
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
+          {`长会话保护：当前仅投影最近 ${inspection.loadedEntries} 条时间线事件。`}
+        </Text>
+      ) : null}
+
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          gap: 8,
+          padding: 10,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: colors.surface1,
+        }}
+      >
+        <KpiPill label="逻辑动作" value={`${timeline.actions.length} 步 / ${timeline.turns.length} 轮`} theme={theme} />
+        <KpiPill label="活跃总时长" value={formatDuration(timeline.totalActiveMs)} theme={theme} />
+        <KpiPill
+          label="并发节省"
+          value={
+            timeline.parallelSavedMs === null
+              ? "未采集"
+              : timeline.parallelSavedMs > 0
+                ? formatDuration(timeline.parallelSavedMs)
+                : "0ms"
+          }
+          tone={timeline.parallelSavedMs !== null && timeline.parallelSavedMs > 100 ? "ok" : "default"}
+          theme={theme}
+        />
+        <KpiPill
+          label="失败动作"
+          value={`${failedActionsCount} 步`}
+          tone={failedActionsCount > 0 ? "danger" : "default"}
+          theme={theme}
+        />
+      </View>
+
+      {timeline.highlights.length > 0 ? (
+        <View style={{ gap: 6 }}>
+          {timeline.highlights.map((hl) => {
+            const accent = toneColor(theme, hl.tone);
+            return (
+              <Pressable
+                key={hl.id}
+                accessibilityRole="button"
+                accessibilityLabel={`时间轴重点：${hl.title}`}
+                onPress={() => handleHighlightPress(hl)}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  paddingHorizontal: 10,
+                  paddingVertical: 7,
+                  borderRadius: 6,
+                  backgroundColor: colors.surface1,
+                  borderLeftWidth: 3,
+                  borderLeftColor: accent,
+                }}
+              >
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                    <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "600" }}>
+                      {hl.title}
+                    </Text>
+                    {hl.badge ? (
+                      <Text style={{ color: accent, fontSize: 10, lineHeight: 14, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                        {hl.badge}
+                      </Text>
+                    ) : null}
+                  </View>
+                  <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
+                    {hl.detail}
+                  </Text>
+                </View>
+                <Icon name="LocateFixed" size={13} color={colors.foregroundMuted} />
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="筛选轮次：全部"
+          onPress={() => setTurnFilter("all")}
+          style={{
+            minHeight: 28,
+            paddingHorizontal: 10,
+            borderRadius: 14,
+            backgroundColor: turnFilter === "all" ? colors.foreground : colors.surface1,
+            borderWidth: 1,
+            borderColor: turnFilter === "all" ? colors.foreground : colors.border,
+            justifyContent: "center",
+          }}
+        >
+          <Text
+            style={{
+              color: turnFilter === "all" ? colors.surface0 : colors.foreground,
+              fontSize: 11,
+              lineHeight: 15,
+              fontWeight: "600",
+            }}
+          >
+            {`全部轮次 (${timeline.turns.length})`}
+          </Text>
+        </Pressable>
+        {timeline.turns.map((turn) => {
+          const active = turnFilter === turn.turnKey;
+          return (
+            <Pressable
+              key={turn.turnKey}
+              accessibilityRole="button"
+              accessibilityLabel={`筛选轮次：第 ${turn.turnIndex} 轮`}
+              onPress={() => setTurnFilter(active ? "all" : turn.turnKey)}
+              style={{
+                minHeight: 28,
+                paddingHorizontal: 10,
+                borderRadius: 14,
+                backgroundColor: active ? colors.foreground : colors.surface1,
+                borderWidth: 1,
+                borderColor: turn.failedCount > 0 && !active ? colors.statusDanger : active ? colors.foreground : colors.border,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+              }}
+            >
+              <Text
+                style={{
+                  color: active ? colors.surface0 : colors.foreground,
+                  fontSize: 11,
+                  lineHeight: 15,
+                  fontWeight: "600",
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {`#${turn.turnIndex}`}
+              </Text>
+              {turn.durationMs !== null ? (
+                <Text
+                  style={{
+                    color: active ? colors.surface0 : colors.foregroundMuted,
+                    fontSize: 10,
+                    lineHeight: 14,
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {formatShortDuration(turn.durationMs)}
+                </Text>
+              ) : null}
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+
+      <View
+        style={{
+          padding: 10,
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: colors.surface1,
+          gap: 8,
+        }}
+      >
+        <SectionHeader
+          title="执行泳道"
+          icon="GanttChart"
+          trailing={
+            collapsedEmptyAxes > 0
+              ? `一步一块 · 已自动折叠 ${collapsedEmptyAxes} 条空轴`
+              : "一步一块 · 9 轴全活跃"
+          }
+          theme={theme}
+        />
+
+        <View style={{ flexDirection: "row", alignItems: "flex-start" }}>
+          <View style={{ width: labelColumnWidth, gap: 6, paddingRight: 8 }}>
+            <View style={{ height: 18 }} />
+            {activeAxes.map((axis) => {
+              const meta = TIMELINE_AXIS_META[axis];
+              const count = filteredActions.filter((a) => a.axis === axis).length;
+              const rowHeight = swimlaneLayout.laneHeightByAxis[axis] ?? 24;
+              return (
+                <View
+                  key={axis}
+                  style={{
+                    height: rowHeight,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 4,
+                  }}
+                >
+                  <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, fontWeight: "500" }}>
+                    {meta.shortLabel}
+                  </Text>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                    {count}
+                  </Text>
+                </View>
+              );
+            })}
+          </View>
+
+          <View
+            style={{ flex: 1, minWidth: 0 }}
+            onLayout={(e) => {
+              const nextW = Math.floor(e.nativeEvent.layout.width);
+              if (nextW > 0 && Math.abs(nextW - measuredViewportWidth) >= 2) {
+                setMeasuredViewportWidth(nextW);
+              }
+            }}
+          >
+            <ScrollView horizontal showsHorizontalScrollIndicator style={{ width: "100%" }}>
+              <View style={{ width: swimlaneLayout.trackWidth, gap: 6 }}>
+                <View
+                  style={{
+                    height: 18,
+                    position: "relative",
+                    backgroundColor: colors.surface2,
+                    borderRadius: 4,
+                    overflow: "hidden",
+                  }}
+                >
+                  {swimlaneLayout.turns.map((turnSpan, idx) => (
+                    <View
+                      key={turnSpan.turnKey}
+                      style={{
+                        position: "absolute",
+                        left: turnSpan.left,
+                        top: 0,
+                        bottom: 0,
+                        width: turnSpan.width,
+                        paddingHorizontal: 5,
+                        justifyContent: "center",
+                        borderLeftWidth: idx > 0 ? 1 : 0,
+                        borderLeftColor: colors.border,
+                      }}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: turnSpan.failedCount > 0 ? colors.statusDanger : colors.foregroundMuted,
+                          fontSize: 10,
+                          lineHeight: 14,
+                          fontWeight: "600",
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {`#${turnSpan.turnIndex}`}
+                      </Text>
+                    </View>
+                  ))}
+                  {swimlaneLayout.breaks.map((brk, idx) => (
+                    <View
+                      key={`brk:${idx}`}
+                      style={{
+                        position: "absolute",
+                        left: brk.x,
+                        top: 0,
+                        bottom: 0,
+                        width: brk.width,
+                        backgroundColor: colors.surface0,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 9, lineHeight: 12 }}>‖</Text>
+                    </View>
+                  ))}
+                </View>
+
+                {activeAxes.map((axis) => {
+                  const laneActions = filteredActions.filter((a) => a.axis === axis);
+                  const tint = axisColor(axis, theme);
+                  const rowHeight = swimlaneLayout.laneHeightByAxis[axis] ?? 24;
+                  return (
+                    <View
+                      key={axis}
+                      style={{
+                        height: rowHeight,
+                        position: "relative",
+                        borderRadius: 4,
+                        backgroundColor: colors.surface0,
+                        overflow: "hidden",
+                      }}
+                    >
+                      {swimlaneLayout.turns.map((turnSpan, idx) =>
+                        idx > 0 ? (
+                          <View
+                            key={`guide:${turnSpan.turnKey}`}
+                            pointerEvents="none"
+                            style={{
+                              position: "absolute",
+                              left: turnSpan.left,
+                              top: 0,
+                              bottom: 0,
+                              width: 1,
+                              backgroundColor: colors.border,
+                              opacity: 0.65,
+                            }}
+                          />
+                        ) : null,
+                      )}
+                      {swimlaneLayout.breaks.map((brk, idx) => (
+                        <View
+                          key={`lanebrk:${idx}`}
+                          pointerEvents="none"
+                          style={{
+                            position: "absolute",
+                            left: brk.x,
+                            top: 0,
+                            bottom: 0,
+                            width: brk.width,
+                            backgroundColor: colors.surface1,
+                            opacity: 0.7,
+                          }}
+                        />
+                      ))}
+
+                      {laneActions.map((action) => {
+                        const blk = swimlaneLayout.blocksByActionId[action.actionId];
+                        if (!blk) return null;
+                        const isSelected = selectedActionId === action.actionId;
+                        const blockColor =
+                          action.status === "failed"
+                            ? colors.statusDanger
+                            : action.status === "canceled"
+                              ? colors.statusWarning
+                              : tint;
+                        const topOffset = 3 + blk.subRow * 20;
+
+                        return (
+                          <Pressable
+                            key={action.actionId}
+                            accessibilityRole="button"
+                            accessibilityLabel={`时间轴块 #${action.turnIndex}.${action.turnActionIndex} ${action.name}`}
+                            onPress={() => selectAndLocateAction(action, true)}
+                            style={{
+                              position: "absolute",
+                              left: blk.left,
+                              top: topOffset,
+                              height: 18,
+                              width: blk.width,
+                              borderTopLeftRadius: blk.touchesPrevSameAxis ? 1 : 4,
+                              borderBottomLeftRadius: blk.touchesPrevSameAxis ? 1 : 4,
+                              borderTopRightRadius: blk.touchesNextSameAxis ? 1 : 4,
+                              borderBottomRightRadius: blk.touchesNextSameAxis ? 1 : 4,
+                              backgroundColor: blockColor,
+                              opacity: action.status === "running" ? 0.82 : 1,
+                              borderWidth: isSelected ? 2 : 0,
+                              borderColor: isSelected ? colors.foreground : undefined,
+                              justifyContent: "center",
+                              paddingHorizontal: 4,
+                            }}
+                          >
+                            {blk.width >= 42 ? (
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  color: colors.surface0,
+                                  fontSize: 9,
+                                  lineHeight: 12,
+                                  fontWeight: "700",
+                                }}
+                              >
+                                {action.name}
+                              </Text>
+                            ) : null}
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  );
+                })}
+              </View>
+            </ScrollView>
+          </View>
+        </View>
+      </View>
+
+      <SectionHeader
+        title="按轮动作记录"
+        icon="ListTree"
+        trailing={`点击泳道块或动作行展开 6 维检查器（共 ${filteredActions.length} 步）`}
+        theme={theme}
+      />
+    </View>
+  );
+
+  return (
+    <View style={{ flex: 1, minHeight: 0 }}>
+      <FlatList
+        ref={ledgerListRef}
+        style={{ flex: 1, minHeight: 0 }}
+        contentContainerStyle={{ padding: pad, gap: 6 }}
+        data={ledgerRows}
+        keyExtractor={(item) => item.key}
+        ListHeaderComponent={headerElement}
+        onScrollToIndexFailed={(info) => {
+          ledgerListRef.current?.scrollToOffset({
+            offset: Math.max(0, info.averageItemLength * info.index),
+            animated: true,
+          });
+        }}
+        renderItem={({ item }) => {
+          if (item.type === "turn") {
+            const turn = item.turn;
+            return (
+              <View
+                style={{
+                  paddingTop: 6,
+                  paddingBottom: 3,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: colors.foreground,
+                      fontSize: 12,
+                      lineHeight: 16,
+                      fontWeight: "700",
+                      fontVariant: ["tabular-nums"],
+                      flexShrink: 0,
+                    }}
+                  >
+                    {`第 ${turn.turnIndex} 轮`}
+                  </Text>
+                  {turn.promptExcerpt ? (
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, flex: 1, minWidth: 0 }}
+                    >
+                      {turn.promptExcerpt}
+                    </Text>
+                  ) : null}
+                </View>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: colors.foregroundMuted,
+                    fontSize: 11,
+                    lineHeight: 15,
+                    fontVariant: ["tabular-nums"],
+                    flexShrink: 0,
+                  }}
+                >
+                  {[
+                    turn.durationMs !== null ? formatDuration(turn.durationMs) : "运行中",
+                    turn.costUsd !== null ? formatCost(turn.costUsd) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </Text>
+              </View>
+            );
+          }
+
+        const action = item.action;
+        const selected = selectedActionId === action.actionId;
+        const laneTint = axisColor(action.axis, theme);
+        const laneMeta = TIMELINE_AXIS_META[action.axis];
+
+        let trailingStatus = action.durationMs !== null ? formatDuration(action.durationMs) : "运行中";
+        let trailingColor = action.status === "running" ? colors.accent : colors.foregroundMuted;
+        if (action.status === "failed") {
+          trailingColor = colors.statusDanger;
+          trailingStatus =
+            action.exitCode !== null
+              ? `exit ${action.exitCode} · ${formatDuration(action.durationMs)}`
+              : `失败 · ${formatDuration(action.durationMs)}`;
+        }
+
+        return (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`动作行 #${action.turnIndex}.${action.turnActionIndex} ${action.name}`}
+            onPress={() => selectAndLocateAction(action, false)}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 8,
+              borderRadius: 6,
+              backgroundColor: selected ? colors.surface2 : colors.surface1,
+              borderWidth: 1,
+              borderColor: selected ? colors.accent : action.status === "failed" ? colors.statusDanger : colors.border,
+              gap: 3,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
+                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: laneTint }} />
+                <Text
+                  style={{
+                    color: colors.foregroundMuted,
+                    fontSize: 11,
+                    lineHeight: 15,
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {`#${action.turnIndex}.${action.turnActionIndex}`}
+                </Text>
+                <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
+                  {action.name}
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>{laneMeta.shortLabel}</Text>
+                {action.checkKind ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>
+                    {CHECK_KIND_LABELS[action.checkKind]}
+                  </Text>
+                ) : null}
+              </View>
+              <Text style={{ color: trailingColor, fontSize: 11, lineHeight: 15, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                {trailingStatus}
+              </Text>
+            </View>
+
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, flex: 1 }}>
+                {action.target ? `${action.target} — ${action.summary}` : action.summary}
+              </Text>
+              {action.linesAdded > 0 || action.linesRemoved > 0 ? (
+                <Text style={{ color: colors.foreground, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                  {`+${action.linesAdded} / -${action.linesRemoved}`}
+                </Text>
+              ) : (
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                  {`~${formatTokens(action.estimatedTokens)}`}
+                </Text>
+              )}
+            </View>
+          </Pressable>
+        );
+      }}
+    />
+
+      {selectedAction ? (
+        <View
+          style={{
+            maxHeight: "48%",
+            borderTopWidth: 1,
+            borderTopColor: colors.border,
+            backgroundColor: colors.surface0,
+          }}
+        >
+          <ScrollView contentContainerStyle={{ padding: pad }}>
+            <ActionDetailInspector
+              action={selectedAction}
+              detailState={detailState}
+              theme={theme}
+              defaultTab="overview"
+              crossJumpLabel="在上下文查看此步"
+              crossJumpAccessibilityLabel="在上下文查看此步"
+              onCrossJump={() =>
+                onCrossJump({
+                  tab: "context",
+                  turnKey: selectedAction.turnKey,
+                  turnIndex: selectedAction.turnIndex,
+                  actionId: selectedAction.actionId,
+                  seqStart: selectedAction.seqStart,
+                })
+              }
+              onExpandFull={() => {
+                void onLoadActionDetail({
+                  actionId: selectedAction.actionId,
+                  seqStart: selectedAction.seqStart,
+                  seqEnd: selectedAction.seqEnd,
+                  callId: selectedAction.callId,
+                  status: selectedAction.status,
+                  expandFull: true,
+                });
+              }}
+              onClose={() => {
+                setSelectedActionId(null);
+                onClearActionDetail();
+              }}
+            />
+          </ScrollView>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function KpiPill({
+  label,
+  value,
+  tone = "default",
+  theme,
+}: {
+  label: string;
+  value: string;
+  tone?: "default" | "ok" | "warning" | "danger";
+  theme: PluginTheme;
+}) {
+  const color = tone === "default" ? theme.colors.foreground : toneColor(theme, tone);
+  return (
+    <View style={{ flex: 1, minWidth: 96, gap: 2 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>{label}</Text>
+      <Text style={{ color, fontSize: 13, lineHeight: 18, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+        {value}
+      </Text>
+    </View>
+  );
+}

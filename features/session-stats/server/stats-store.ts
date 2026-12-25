@@ -8,6 +8,8 @@ import type { AgentMeta, SessionCounts } from "../shared/contracts";
 import {
   emptyUsageBaseline,
   mergeTurnRecords,
+  sanitizeModelIdentifier,
+  sanitizePersistedSessionMetrics,
   type PersistedTurnRecord,
   type TimelineRetirement,
   type UsageBaseline,
@@ -205,16 +207,17 @@ export class StatsStore {
       ? {
           agentId: String(row.agent_id),
           agentMeta: {
-            provider: typeof row.provider === "string" ? row.provider : null,
-            model: typeof row.model === "string" ? row.model : null,
-            thinkingOptionId: typeof row.thinking_option_id === "string" ? row.thinking_option_id : null,
-            status: typeof row.status === "string" ? row.status : null,
+            provider: typeof row.provider === "string" ? sanitizeModelIdentifier(row.provider) : null,
+            model: typeof row.model === "string" ? sanitizeModelIdentifier(row.model) : null,
+            thinkingOptionId:
+              typeof row.thinking_option_id === "string" ? sanitizeModelIdentifier(row.thinking_option_id) : null,
+            status: typeof row.status === "string" ? sanitizeModelIdentifier(row.status) : null,
           },
           lastEpoch: typeof row.last_epoch === "string" ? row.last_epoch : null,
           counts: parseJsonOr<SessionCounts>(row.counts_json, { ...DEFAULT_COUNTS }),
           latestUsage: parseJsonOr<AgentUsage | null>(row.latest_usage_json, null),
           usageBaseline: parseJsonOr<UsageBaseline>(row.usage_baseline_json, emptyUsageBaseline()),
-          sessionMetrics: parseJsonOr<AgentMetric[]>(row.session_metrics_json, []),
+          sessionMetrics: sanitizePersistedSessionMetrics(parseJsonOr<AgentMetric[]>(row.session_metrics_json, [])),
           canonicalToolsByName: parseJsonOr<Record<string, { count: number; completed: number; failed: number; canceled: number }>>(
             row.canonical_tools_json,
             {},
@@ -245,7 +248,13 @@ export class StatsStore {
     const turns: PersistedTurnRecord[] = [];
     for (const row of rows) {
       const parsed = parseJsonOr<PersistedTurnRecord | null>(row.payload_json, null);
-      if (parsed && typeof parsed.turnKey === "string") turns.push(parsed);
+      if (parsed && typeof parsed.turnKey === "string") {
+        turns.push({
+          ...parsed,
+          model: sanitizeModelIdentifier(parsed.model),
+          provider: parsed.provider ? sanitizeModelIdentifier(parsed.provider) : null,
+        });
+      }
     }
     return turns;
   }
@@ -275,15 +284,15 @@ export class StatsStore {
       )
       .run(
         record.agentId,
-        record.agentMeta.provider,
-        record.agentMeta.model,
-        record.agentMeta.thinkingOptionId,
-        record.agentMeta.status,
+        sanitizeModelIdentifier(record.agentMeta.provider),
+        sanitizeModelIdentifier(record.agentMeta.model),
+        sanitizeModelIdentifier(record.agentMeta.thinkingOptionId),
+        sanitizeModelIdentifier(record.agentMeta.status),
         record.lastEpoch,
         JSON.stringify(record.counts),
         record.latestUsage ? JSON.stringify(record.latestUsage) : null,
         JSON.stringify(record.usageBaseline),
-        JSON.stringify(record.sessionMetrics),
+        JSON.stringify(sanitizePersistedSessionMetrics(record.sessionMetrics)),
         JSON.stringify(record.canonicalToolsByName),
         record.partial ? 1 : 0,
         record.updatedAt,
@@ -291,6 +300,11 @@ export class StatsStore {
   }
 
   private writeTurnRow(agentId: string, turn: PersistedTurnRecord): void {
+    const cleanTurn: PersistedTurnRecord = {
+      ...turn,
+      model: sanitizeModelIdentifier(turn.model),
+      provider: turn.provider ? sanitizeModelIdentifier(turn.provider) : null,
+    };
     this.db
       .prepare(
         `INSERT INTO turn_records (
@@ -307,14 +321,14 @@ export class StatsStore {
       )
       .run(
         agentId,
-        turn.turnKey,
-        turn.turnIndex,
-        turn.epoch,
-        turn.seqStart,
-        turn.seqEnd,
-        turn.turnId,
-        turn.userMessageKey,
-        JSON.stringify(turn),
+        cleanTurn.turnKey,
+        cleanTurn.turnIndex,
+        cleanTurn.epoch,
+        cleanTurn.seqStart,
+        cleanTurn.seqEnd,
+        cleanTurn.turnId,
+        cleanTurn.userMessageKey,
+        JSON.stringify(cleanTurn),
       );
   }
 
@@ -394,9 +408,9 @@ export class StatsStore {
         this.db
           .prepare(
             `DELETE FROM turn_records
-             WHERE agent_id = ? AND epoch = ? AND seq_start IS NOT NULL AND seq_start >= ? AND seq_start < ?`,
+             WHERE agent_id = ? AND epoch = ? AND seq_start IS NOT NULL AND seq_start < ? AND COALESCE(seq_end, seq_start) >= ?`,
           )
-          .run(agentId, epoch, r.retireFromSeq, r.seq);
+          .run(agentId, epoch, r.seq, r.retireFromSeq);
       }
       return this.listTurns(agentId);
     });
@@ -421,9 +435,9 @@ export class StatsStore {
         this.db
           .prepare(
             `DELETE FROM turn_records
-             WHERE agent_id = ? AND epoch = ? AND seq_start IS NOT NULL AND seq_start >= ? AND seq_start < ?`,
+             WHERE agent_id = ? AND epoch = ? AND seq_start IS NOT NULL AND seq_start < ? AND COALESCE(seq_end, seq_start) >= ?`,
           )
-          .run(agentId, epoch, r.retireFromSeq, r.seq);
+          .run(agentId, epoch, r.seq, r.retireFromSeq);
       }
 
       const existing = this.listTurns(agentId);
