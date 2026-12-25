@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Text, View, type ScrollView as NativeScrollView } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import {
@@ -51,6 +51,16 @@ function baselineReasonNote(reason: SessionInspectionFull["context"]["baselineRe
   if (reason === "first_turn_prompt") return "系统基座按首轮单请求输入差值估算";
   if (reason === "truncated_history") return "长会话分页已截断早期历史，不推算系统基座";
   return "宿主未上报时点窗口占用，仅统计可见上下文体积";
+}
+
+function matchesBrowserSearch(item: ContextBrowserItem, rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  return (
+    item.title.toLowerCase().includes(q) ||
+    item.subtitle.toLowerCase().includes(q) ||
+    item.excerpt.toLowerCase().includes(q)
+  );
 }
 
 function buildFallbackActionNode(item: ContextBrowserItem): TimelineActionNode {
@@ -125,17 +135,95 @@ export function ContextTab({
   const [searchQuery, setSearchQuery] = useState("");
   const [collapsedCategories, setCollapsedCategories] = useState<Record<string, boolean>>({});
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
+  const [pendingScrollItemId, setPendingScrollItemId] = useState<string | null>(null);
+  const [locateSeq, setLocateSeq] = useState<number>(0);
+  const [layoutVersion, setLayoutVersion] = useState<number>(0);
   const [unavailableWarning, setUnavailableWarning] = useState<string | null>(null);
 
+  const mainScrollRef = useRef<NativeScrollView | null>(null);
+  const timelineScrollRef = useRef<NativeScrollView | null>(null);
+  const browserSectionYRef = useRef<number | null>(null);
+  const browserBodyYRef = useRef<number | null>(null);
+  const categoryCardYRef = useRef<Record<string, number>>({});
+  const categoryItemsWrapYRef = useRef<Record<string, number>>({});
+  const dnaItemsWrapYRef = useRef<number | null>(null);
+  const itemLocalYRef = useRef<Record<string, { y: number; category: string }>>({});
+  const scrollSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAgentIdRef = useRef<string | null>(inspection?.agentId ?? null);
   const resolvedIntentSeqRef = useRef<number>(-1);
   const lastAttemptedIntentRevRef = useRef<string | null>(null);
+
+  const cancelPendingScroll = useCallback(() => {
+    if (scrollSettleTimerRef.current !== null) {
+      clearTimeout(scrollSettleTimerRef.current);
+      scrollSettleTimerRef.current = null;
+    }
+    setPendingScrollItemId(null);
+  }, []);
+
+  const resetBrowserBodyMeasurements = useCallback(() => {
+    browserBodyYRef.current = null;
+    dnaItemsWrapYRef.current = null;
+    categoryCardYRef.current = {};
+    categoryItemsWrapYRef.current = {};
+    itemLocalYRef.current = {};
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (scrollSettleTimerRef.current !== null) {
+        clearTimeout(scrollSettleTimerRef.current);
+        scrollSettleTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const nextAgentId = inspection?.agentId ?? null;
+    if (lastAgentIdRef.current === null) {
+      lastAgentIdRef.current = nextAgentId;
+      return;
+    }
+    if (nextAgentId === null || lastAgentIdRef.current === nextAgentId) {
+      return;
+    }
+    lastAgentIdRef.current = nextAgentId;
+    cancelPendingScroll();
+    browserSectionYRef.current = null;
+    resetBrowserBodyMeasurements();
+    setSelectedItemId(null);
+    setSelectedPointId(null);
+    setPinnedOrder(null);
+    setSearchQuery("");
+    setShowArchived(false);
+    setCollapsedCategories({});
+    setUnavailableWarning(null);
+  }, [cancelPendingScroll, inspection?.agentId, resetBrowserBodyMeasurements]);
+
+  const bumpLayoutVersion = useCallback(() => {
+    setLayoutVersion((v) => v + 1);
+  }, []);
+
+  const switchBrowserMode = useCallback(
+    (nextMode: "grouped" | "dna") => {
+      cancelPendingScroll();
+      setBrowserMode((prev) => {
+        if (prev !== nextMode) {
+          resetBrowserBodyMeasurements();
+        }
+        return nextMode;
+      });
+    },
+    [cancelPendingScroll, resetBrowserBodyMeasurements],
+  );
 
   const context = inspection?.context ?? null;
   const maxActionOrder = useMemo(() => {
     if (!inspection) return 0;
     const maxItemOrder = inspection.context.items.reduce((m, item) => Math.max(m, item.actionOrder), 0);
     const maxTimelineOrder = inspection.timeline.actions.reduce((m, act) => Math.max(m, act.actionOrder), 0);
-    return Math.max(maxItemOrder, maxTimelineOrder);
+    const maxStepOrder = inspection.context.stepPoints.reduce((m, pt) => Math.max(m, pt.actionOrder), 0);
+    return Math.max(maxItemOrder, maxTimelineOrder, maxStepOrder);
   }, [inspection]);
 
   const reconstructed = useMemo(() => {
@@ -146,6 +234,7 @@ export function ContextTab({
   useEffect(() => {
     if (!context) return;
     if (selectedItemId && !context.items.some((item) => item.itemId === selectedItemId)) {
+      cancelPendingScroll();
       setSelectedItemId(null);
       onClearActionDetail();
     }
@@ -162,7 +251,66 @@ export function ContextTab({
         setPinnedOrder(null);
       }
     }
-  }, [context, maxActionOrder, onClearActionDetail, pinnedOrder, selectedItemId, selectedPointId]);
+  }, [cancelPendingScroll, context, maxActionOrder, onClearActionDetail, pinnedOrder, selectedItemId, selectedPointId]);
+
+  const selectBrowserItem = useCallback(
+    (
+      item: ContextBrowserItem,
+      options: { toggle?: boolean; shouldScroll?: boolean; targetOrder?: number | null } = {},
+    ) => {
+      const { toggle = true, shouldScroll = false, targetOrder } = options;
+      if (toggle && selectedItemId === item.itemId && !shouldScroll) {
+        cancelPendingScroll();
+        setSelectedItemId(null);
+        onClearActionDetail();
+        return;
+      }
+      setSelectedItemId(item.itemId);
+      if (shouldScroll) {
+        if (scrollSettleTimerRef.current !== null) {
+          clearTimeout(scrollSettleTimerRef.current);
+          scrollSettleTimerRef.current = null;
+        }
+        setCollapsedCategories((prev) => ({ ...prev, [item.category]: false }));
+        if (!matchesBrowserSearch(item, searchQuery)) {
+          setSearchQuery("");
+        }
+        const effectiveOrder =
+          targetOrder !== undefined ? (targetOrder ?? maxActionOrder) : (pinnedOrder ?? maxActionOrder);
+        if (
+          !showArchived &&
+          item.estimatedCompactedAtOrder !== null &&
+          item.estimatedCompactedAtOrder <= effectiveOrder
+        ) {
+          setShowArchived(true);
+        }
+        setPendingScrollItemId(item.itemId);
+        setLocateSeq((s) => s + 1);
+      } else {
+        cancelPendingScroll();
+      }
+      const matchedAction = inspection?.timeline.actions.find((a) => a.actionId === item.actionId);
+      void onLoadActionDetail({
+        actionId: item.actionId,
+        seqStart: matchedAction ? matchedAction.seqStart : item.seqStart,
+        seqEnd: matchedAction ? matchedAction.seqEnd : item.seqEnd,
+        callId: matchedAction?.callId ?? null,
+        status: matchedAction?.status ?? null,
+        expandFull: false,
+      });
+    },
+    [
+      cancelPendingScroll,
+      inspection?.timeline.actions,
+      maxActionOrder,
+      onClearActionDetail,
+      onLoadActionDetail,
+      pinnedOrder,
+      searchQuery,
+      selectedItemId,
+      showArchived,
+    ],
+  );
 
   useEffect(() => {
     if (!activeIntent || activeIntent.tab !== "context" || !inspection) return;
@@ -211,6 +359,7 @@ export function ContextTab({
       if (!matchedItem && resolvedOrder === null) {
         if (!pendingRefresh) {
           resolvedIntentSeqRef.current = activeIntent.intentSeq;
+          cancelPendingScroll();
           setUnavailableWarning("目标动作已被撤回或超出当前加载窗口，已展示最新上下文快照。");
           setPinnedOrder(null);
           setSelectedPointId(null);
@@ -224,7 +373,9 @@ export function ContextTab({
       setUnavailableWarning(null);
       if (resolvedOrder !== null) {
         setGranularity("step");
-        const stepPt = stepPts.find((p) => p.actionOrder === resolvedOrder);
+        const stepPt =
+          stepPts.find((p) => p.actionOrder === resolvedOrder) ??
+          stepPts.find((p) => p.actionOrder >= resolvedOrder);
         setSelectedPointId(stepPt?.pointId ?? null);
         setPinnedOrder(resolvedOrder);
       } else {
@@ -232,19 +383,15 @@ export function ContextTab({
         setPinnedOrder(null);
       }
       if (matchedItem) {
-        setSelectedItemId(matchedItem.itemId);
-        setCollapsedCategories((prev) => ({ ...prev, [matchedItem!.category]: false }));
-        const matchedAct = timelineActions.find((a) => a.actionId === matchedItem!.actionId);
-        void onLoadActionDetail({
-          actionId: matchedItem.actionId,
-          seqStart: matchedAct ? matchedAct.seqStart : matchedItem.seqStart,
-          seqEnd: matchedAct ? matchedAct.seqEnd : matchedItem.seqEnd,
-          callId: matchedAct?.callId ?? null,
-          status: matchedAct?.status ?? null,
-          expandFull: false,
+        selectBrowserItem(matchedItem, {
+          toggle: false,
+          shouldScroll: true,
+          targetOrder: resolvedOrder ?? maxActionOrder,
         });
       } else {
+        cancelPendingScroll();
         setSelectedItemId(null);
+        setLocateSeq((s) => s + 1);
         onClearActionDetail();
       }
       return;
@@ -254,14 +401,17 @@ export function ContextTab({
       const tp = inspection.context.turnPoints.find((p) => p.turnKey === activeIntent.turnKey);
       if (tp) {
         resolvedIntentSeqRef.current = activeIntent.intentSeq;
+        cancelPendingScroll();
         setUnavailableWarning(null);
         setGranularity("turn");
         setSelectedPointId(tp.pointId);
         setPinnedOrder(tp.actionOrder);
         setSelectedItemId(null);
+        setLocateSeq((s) => s + 1);
         onClearActionDetail();
       } else if (!pendingRefresh) {
         resolvedIntentSeqRef.current = activeIntent.intentSeq;
+        cancelPendingScroll();
         setUnavailableWarning("目标轮次已被撤回或超出当前加载窗口，已展示最新上下文快照。");
         setPinnedOrder(null);
         setSelectedPointId(null);
@@ -275,14 +425,17 @@ export function ContextTab({
       const tp = inspection.context.turnPoints.find((p) => p.turnIndex === activeIntent.turnIndex);
       if (tp) {
         resolvedIntentSeqRef.current = activeIntent.intentSeq;
+        cancelPendingScroll();
         setUnavailableWarning(null);
         setGranularity("turn");
         setSelectedPointId(tp.pointId);
         setPinnedOrder(tp.actionOrder);
         setSelectedItemId(null);
+        setLocateSeq((s) => s + 1);
         onClearActionDetail();
       } else if (!pendingRefresh) {
         resolvedIntentSeqRef.current = activeIntent.intentSeq;
+        cancelPendingScroll();
         setUnavailableWarning("目标轮次已被撤回或超出当前加载窗口，已展示最新上下文快照。");
         setPinnedOrder(null);
         setSelectedPointId(null);
@@ -293,13 +446,14 @@ export function ContextTab({
     }
 
     resolvedIntentSeqRef.current = activeIntent.intentSeq;
+    cancelPendingScroll();
     setUnavailableWarning(null);
     setSelectedItemId(null);
     onClearActionDetail();
     if (activeIntent.contextCategory) {
       setCollapsedCategories((prev) => ({ ...prev, [activeIntent.contextCategory!]: false }));
     }
-  }, [activeIntent, inspection, maxActionOrder, onClearActionDetail, onLoadActionDetail, pendingRefresh]);
+  }, [activeIntent, cancelPendingScroll, inspection, maxActionOrder, onClearActionDetail, pendingRefresh, selectBrowserItem]);
 
   const timelinePoints = useMemo(() => {
     if (!context) return [];
@@ -321,6 +475,18 @@ export function ContextTab({
     return timelinePoints.at(-1) ?? null;
   }, [pinnedOrder, selectedPointId, timelinePoints]);
 
+  const isPinnedHistorical = pinnedOrder !== null && pinnedOrder < maxActionOrder;
+  const hasExplicitPointSelection = selectedPointId !== null || pinnedOrder !== null;
+
+  // Auto-scroll horizontal Context Timeline bar using the actual 62px stride (54px card + 8px gap),
+  // resolving activePoint across granularity switches and repeated deep-link jumps.
+  useEffect(() => {
+    if (!hasExplicitPointSelection || !activePoint || timelinePoints.length === 0) return;
+    const idx = timelinePoints.findIndex((p) => p.pointId === activePoint.pointId);
+    if (idx < 0) return;
+    timelineScrollRef.current?.scrollTo({ x: Math.max(0, idx * 62 - 96), animated: true });
+  }, [activePoint, hasExplicitPointSelection, locateSeq, timelinePoints]);
+
   const filteredEvents = useMemo(() => {
     if (!context) return [];
     if (eventFilter === "all") return context.events;
@@ -332,15 +498,95 @@ export function ContextTab({
     const pool = showArchived
       ? [...reconstructed.activeItems, ...reconstructed.archivedItems]
       : reconstructed.activeItems;
-    const q = searchQuery.trim().toLowerCase();
-    if (!q) return pool;
-    return pool.filter(
-      (item) =>
-        item.title.toLowerCase().includes(q) ||
-        item.subtitle.toLowerCase().includes(q) ||
-        item.excerpt.toLowerCase().includes(q),
-    );
+    return pool.filter((item) => matchesBrowserSearch(item, searchQuery));
   }, [reconstructed, searchQuery, showArchived]);
+
+  const visibleBrowserItemIds = useMemo(
+    () => new Set(visibleBrowserItems.map((item) => item.itemId)),
+    [visibleBrowserItems],
+  );
+
+  // Prune cached layout offsets for filtered-out, collapsed, or mode-switched browser targets
+  useEffect(() => {
+    for (const id of Object.keys(itemLocalYRef.current)) {
+      const rec = itemLocalYRef.current[id];
+      const expectedCat = browserMode === "dna" ? "__dna__" : rec?.category;
+      if (
+        !visibleBrowserItemIds.has(id) ||
+        (browserMode === "dna" && rec?.category !== "__dna__") ||
+        (browserMode === "grouped" &&
+          (rec?.category === "__dna__" || Boolean(expectedCat && collapsedCategories[expectedCat])))
+      ) {
+        delete itemLocalYRef.current[id];
+      }
+    }
+    if (browserMode === "grouped") {
+      const activeCats = new Set(visibleBrowserItems.map((it) => it.category));
+      for (const cat of Object.keys(categoryCardYRef.current)) {
+        if (!activeCats.has(cat as ContextCategoryId)) {
+          delete categoryCardYRef.current[cat];
+          delete categoryItemsWrapYRef.current[cat];
+        }
+      }
+      for (const cat of Object.keys(categoryItemsWrapYRef.current)) {
+        if (Boolean(collapsedCategories[cat])) {
+          delete categoryItemsWrapYRef.current[cat];
+        }
+      }
+    }
+  }, [browserMode, collapsedCategories, visibleBrowserItemIds, visibleBrowserItems]);
+
+  // Auto-scroll main vertical ScrollView to bring jumped/located Context Browser item card directly into view
+  useEffect(() => {
+    if (!pendingScrollItemId) return;
+    const targetItemId = pendingScrollItemId;
+    const targetItem = context?.items.find((it) => it.itemId === targetItemId) ?? null;
+    if (
+      !targetItem ||
+      !visibleBrowserItemIds.has(targetItemId) ||
+      (browserMode === "grouped" && Boolean(collapsedCategories[targetItem.category]))
+    ) {
+      cancelPendingScroll();
+      return;
+    }
+
+    const computeTargetY = (itemId: string): number | null => {
+      if (!visibleBrowserItemIds.has(itemId)) return null;
+      if (browserSectionYRef.current === null || browserBodyYRef.current === null) return null;
+      const currentRec = itemLocalYRef.current[itemId];
+      if (!currentRec) return null;
+      const base = browserSectionYRef.current + browserBodyYRef.current;
+      if (browserMode === "grouped") {
+        if (currentRec.category === "__dna__") return null;
+        if (Boolean(collapsedCategories[currentRec.category])) return null;
+        const catY = categoryCardYRef.current[currentRec.category];
+        const wrapY = categoryItemsWrapYRef.current[currentRec.category];
+        if (catY === undefined || wrapY === undefined) return null;
+        return Math.max(0, base + catY + wrapY + currentRec.y - 56);
+      }
+      if (currentRec.category !== "__dna__" || dnaItemsWrapYRef.current === null) return null;
+      return Math.max(0, base + dnaItemsWrapYRef.current + currentRec.y - 56);
+    };
+
+    const targetY = computeTargetY(targetItemId);
+    if (targetY !== null) {
+      setPendingScrollItemId(null);
+      mainScrollRef.current?.scrollTo({ y: targetY, animated: true });
+      if (scrollSettleTimerRef.current !== null) {
+        clearTimeout(scrollSettleTimerRef.current);
+      }
+      scrollSettleTimerRef.current = setTimeout(() => {
+        scrollSettleTimerRef.current = null;
+        const settledY = computeTargetY(targetItemId);
+        if (settledY !== null) {
+          mainScrollRef.current?.scrollTo({ y: settledY, animated: true });
+        }
+      }, 85);
+    } else if (browserSectionYRef.current !== null) {
+      // Scroll toward the Context Browser section while layout of a newly expanded category settles
+      mainScrollRef.current?.scrollTo({ y: Math.max(0, browserSectionYRef.current - 24), animated: true });
+    }
+  }, [browserMode, cancelPendingScroll, collapsedCategories, context?.items, layoutVersion, locateSeq, pendingScrollItemId, visibleBrowserItemIds]);
 
   const selectedBrowserItem = useMemo(
     () => context?.items.find((item) => item.itemId === selectedItemId) ?? null,
@@ -400,8 +646,6 @@ export function ContextTab({
     );
   }
 
-  const isPinnedHistorical = pinnedOrder !== null && pinnedOrder < maxActionOrder;
-
   const pinToActionStep = (order: number | null) => {
     if (order === null) {
       setPinnedOrder(null);
@@ -409,31 +653,16 @@ export function ContextTab({
       return;
     }
     setGranularity("step");
-    const stepPt = context.stepPoints.find((p) => p.actionOrder === order);
+    const stepPt =
+      context.stepPoints.find((p) => p.actionOrder === order) ??
+      context.stepPoints.find((p) => p.actionOrder >= order);
     setSelectedPointId(stepPt?.pointId ?? null);
     setPinnedOrder(order);
+    setLocateSeq((s) => s + 1);
   };
 
-  const selectBrowserItem = (item: ContextBrowserItem, toggle = true) => {
-    if (toggle && selectedItemId === item.itemId) {
-      setSelectedItemId(null);
-      onClearActionDetail();
-      return;
-    }
-    setSelectedItemId(item.itemId);
-    const matchedAction = inspection?.timeline.actions.find((a) => a.actionId === item.actionId);
-    void onLoadActionDetail({
-      actionId: item.actionId,
-      seqStart: matchedAction ? matchedAction.seqStart : item.seqStart,
-      seqEnd: matchedAction ? matchedAction.seqEnd : item.seqEnd,
-      callId: matchedAction?.callId ?? null,
-      status: matchedAction?.status ?? null,
-      expandFull: false,
-    });
-  };
-
-  const handleInspectBrowserItem = (item: ContextBrowserItem) => {
-    selectBrowserItem(item, true);
+  const handleInspectBrowserItem = (item: ContextBrowserItem, shouldScroll = false) => {
+    selectBrowserItem(item, { toggle: !shouldScroll, shouldScroll });
   };
 
   const handleContextHighlightPress = (hl: ContextHighlight) => {
@@ -444,14 +673,23 @@ export function ContextTab({
     if (hl.targetItemId) {
       const targetItem = context.items.find((item) => item.itemId === hl.targetItemId);
       if (targetItem) {
-        selectBrowserItem(targetItem, false);
+        selectBrowserItem(targetItem, {
+          toggle: false,
+          shouldScroll: true,
+          targetOrder: hl.targetActionOrder ?? maxActionOrder,
+        });
         return;
       }
     }
+    cancelPendingScroll();
     setSelectedItemId(null);
     onClearActionDetail();
   };
 
+  const hasSelectedBrowserItem =
+    selectedBrowserItem !== null &&
+    visibleBrowserItemIds.has(selectedBrowserItem.itemId) &&
+    (browserMode === "dna" || !collapsedCategories[selectedBrowserItem.category]);
   const maxTotalBar = Math.max(
     1,
     ...timelinePoints.map((pt) => pt.totalEstimatedWindowTokens ?? pt.totalVisibleTokens),
@@ -460,7 +698,7 @@ export function ContextTab({
 
   return (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: pad, gap: 14 }}>
+      <ScrollView ref={mainScrollRef} style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: pad, gap: 14 }}>
       {unavailableWarning ? (
         <View
           style={{
@@ -607,6 +845,7 @@ export function ContextTab({
             accessibilityRole="button"
             accessibilityLabel="回到最新上下文状态"
             onPress={() => {
+              cancelPendingScroll();
               setPinnedOrder(null);
               setSelectedPointId(null);
             }}
@@ -680,7 +919,7 @@ export function ContextTab({
                   accessibilityRole="button"
                   accessibilityLabel={`聚焦上下文类别：${meta.label}`}
                   onPress={() => {
-                    setBrowserMode("grouped");
+                    switchBrowserMode("grouped");
                     setCollapsedCategories((prev) => ({ ...prev, [row.category]: false }));
                   }}
                   style={{
@@ -784,7 +1023,12 @@ export function ContextTab({
           </View>
         </View>
 
-        <ScrollView horizontal showsHorizontalScrollIndicator contentContainerStyle={{ gap: 8, paddingVertical: 4 }}>
+        <ScrollView
+          ref={timelineScrollRef}
+          horizontal
+          showsHorizontalScrollIndicator
+          contentContainerStyle={{ gap: 8, paddingVertical: 4 }}
+        >
           {timelinePoints.map((pt) => {
             const isSelected = activePoint?.pointId === pt.pointId;
             const totalValue = pt.totalEstimatedWindowTokens ?? pt.totalVisibleTokens;
@@ -798,7 +1042,9 @@ export function ContextTab({
                 key={pt.pointId}
                 accessibilityRole="button"
                 accessibilityLabel={`上下文时间线节点 ${pt.label}`}
+                accessibilityState={{ selected: isSelected }}
                 onPress={() => {
+                  cancelPendingScroll();
                   if (selectedPointId === pt.pointId) {
                     setSelectedPointId(null);
                     setPinnedOrder(null);
@@ -808,13 +1054,14 @@ export function ContextTab({
                   }
                 }}
                 style={{
-                  width: 52,
+                  width: 54,
                   paddingVertical: 6,
                   paddingHorizontal: 4,
                   borderRadius: 6,
                   backgroundColor: isSelected ? colors.surface2 : colors.surface0,
-                  borderWidth: 1,
+                  borderWidth: isSelected ? 2 : 1,
                   borderColor: isSelected ? colors.accent : colors.border,
+                  opacity: hasExplicitPointSelection && !isSelected ? 0.42 : 1,
                   alignItems: "center",
                   gap: 4,
                 }}
@@ -822,14 +1069,16 @@ export function ContextTab({
                 <Text
                   numberOfLines={1}
                   style={{
-                    color:
-                      trendMode === "delta"
+                    color: isSelected
+                      ? colors.accent
+                      : trendMode === "delta"
                         ? pt.netDeltaTokens < 0
                           ? colors.statusSuccess
                           : colors.foregroundMuted
                         : colors.foregroundMuted,
                     fontSize: 9,
                     lineHeight: 12,
+                    fontWeight: isSelected ? "700" : "400",
                     fontVariant: ["tabular-nums"],
                   }}
                 >
@@ -862,17 +1111,30 @@ export function ContextTab({
                   )}
                 </View>
 
-                <Text
-                  style={{
-                    color: colors.foreground,
-                    fontSize: 10,
-                    lineHeight: 14,
-                    fontWeight: isSelected ? "700" : "500",
-                    fontVariant: ["tabular-nums"],
-                  }}
+                <View
+                  style={
+                    isSelected
+                      ? {
+                          paddingHorizontal: 5,
+                          paddingVertical: 1,
+                          borderRadius: 4,
+                          backgroundColor: colors.accent,
+                        }
+                      : undefined
+                  }
                 >
-                  {pt.label}
-                </Text>
+                  <Text
+                    style={{
+                      color: isSelected ? colors.surface0 : colors.foreground,
+                      fontSize: 10,
+                      lineHeight: 13,
+                      fontWeight: isSelected ? "700" : "500",
+                      fontVariant: ["tabular-nums"],
+                    }}
+                  >
+                    {pt.label}
+                  </Text>
+                </View>
 
                 {pt.flags[0] ? (
                   <Text numberOfLines={1} style={{ color: colors.accent, fontSize: 9, lineHeight: 12 }}>
@@ -950,65 +1212,114 @@ export function ContextTab({
           <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>当前筛选下无变化事件。</Text>
         ) : (
           <View style={{ gap: 6 }}>
-            {filteredEvents.map((ev) => (
-              <Pressable
-                key={ev.eventId}
-                accessibilityRole="button"
-                accessibilityLabel={`变化事件：${ev.title}`}
-                onPress={() => {
-                  pinToActionStep(ev.actionOrder);
-                  if (ev.itemId) {
-                    const matched = context.items.find((it) => it.itemId === ev.itemId);
-                    if (matched) {
-                      selectBrowserItem(matched, false);
-                      return;
+            {filteredEvents.map((ev) => {
+              const isEvSelected =
+                (ev.itemId !== null && ev.itemId === selectedItemId) ||
+                (ev.itemId === null && selectedItemId === null && pinnedOrder !== null && pinnedOrder === ev.actionOrder);
+              return (
+                <Pressable
+                  key={ev.eventId}
+                  accessibilityRole="button"
+                  accessibilityLabel={`变化事件：${ev.title}`}
+                  accessibilityState={{ selected: isEvSelected }}
+                  onPress={() => {
+                    pinToActionStep(ev.actionOrder);
+                    if (ev.itemId) {
+                      const matched = context.items.find((it) => it.itemId === ev.itemId);
+                      if (matched) {
+                        selectBrowserItem(matched, {
+                          toggle: false,
+                          shouldScroll: true,
+                          targetOrder: ev.actionOrder,
+                        });
+                        return;
+                      }
                     }
-                  }
-                  setSelectedItemId(null);
-                  onClearActionDetail();
-                }}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  paddingHorizontal: 9,
-                  paddingVertical: 7,
-                  borderRadius: 6,
-                  backgroundColor: colors.surface0,
-                }}
-              >
-                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                  <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "500" }}>
-                    {`#${ev.turnIndex} · ${ev.title}`}
-                  </Text>
-                  <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-                    {ev.source}
-                  </Text>
-                </View>
-                <Text
+                    cancelPendingScroll();
+                    setSelectedItemId(null);
+                    onClearActionDetail();
+                  }}
                   style={{
-                    color:
-                      ev.deltaTokens === null
-                        ? colors.foregroundMuted
-                        : ev.deltaTokens < 0
-                          ? colors.statusSuccess
-                          : colors.statusWarning,
-                    fontSize: 11,
-                    lineHeight: 15,
-                    fontWeight: "600",
-                    fontVariant: ["tabular-nums"],
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    paddingHorizontal: 9,
+                    paddingVertical: 7,
+                    borderRadius: 6,
+                    backgroundColor: isEvSelected ? colors.surface2 : colors.surface0,
+                    borderTopWidth: isEvSelected ? 1.5 : 1,
+                    borderRightWidth: isEvSelected ? 1.5 : 1,
+                    borderBottomWidth: isEvSelected ? 1.5 : 1,
+                    borderLeftWidth: isEvSelected ? 4 : 1,
+                    borderColor: isEvSelected ? colors.accent : colors.border,
                   }}
                 >
-                  {ev.deltaTokens === null ? "未上报后置窗口锚点" : formatSignedTokens(ev.deltaTokens)}
-                </Text>
-              </Pressable>
-            ))}
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      {isEvSelected ? (
+                        <View
+                          style={{
+                            paddingHorizontal: 5,
+                            paddingVertical: 1,
+                            borderRadius: 4,
+                            backgroundColor: colors.accent,
+                            flexShrink: 0,
+                          }}
+                        >
+                          <Text style={{ color: colors.surface0, fontSize: 9, lineHeight: 13, fontWeight: "700" }}>
+                            当前选中
+                          </Text>
+                        </View>
+                      ) : null}
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: isEvSelected ? colors.accent : colors.foreground,
+                          fontSize: 12,
+                          lineHeight: 16,
+                          fontWeight: isEvSelected ? "700" : "500",
+                          flexShrink: 1,
+                        }}
+                      >
+                        {`#${ev.turnIndex} · ${ev.title}`}
+                      </Text>
+                    </View>
+                    <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+                      {ev.source}
+                    </Text>
+                  </View>
+                  <Text
+                    style={{
+                      color:
+                        ev.deltaTokens === null
+                          ? colors.foregroundMuted
+                          : ev.deltaTokens < 0
+                            ? colors.statusSuccess
+                            : colors.statusWarning,
+                      fontSize: 11,
+                      lineHeight: 15,
+                      fontWeight: "600",
+                      fontVariant: ["tabular-nums"],
+                    }}
+                  >
+                    {ev.deltaTokens === null ? "未上报后置窗口锚点" : formatSignedTokens(ev.deltaTokens)}
+                  </Text>
+                </Pressable>
+              );
+            })}
           </View>
         )}
       </View>
 
       <View
+        onLayout={(e) => {
+          const nextY = Math.round(e.nativeEvent.layout.y);
+          if (browserSectionYRef.current === null || Math.abs(nextY - browserSectionYRef.current) >= 1) {
+            browserSectionYRef.current = nextY;
+            bumpLayoutVersion();
+          }
+        }}
         style={{
           padding: 11,
           borderRadius: 8,
@@ -1030,14 +1341,14 @@ export function ContextTab({
               label="按类别分组"
               accessibilityLabel="上下文浏览器视图：按类别分组"
               active={browserMode === "grouped"}
-              onPress={() => setBrowserMode("grouped")}
+              onPress={() => switchBrowserMode("grouped")}
               theme={theme}
             />
             <SegmentButton
               label="DNA 平铺"
               accessibilityLabel="上下文浏览器视图：DNA 平铺"
               active={browserMode === "dna"}
-              onPress={() => setBrowserMode("dna")}
+              onPress={() => switchBrowserMode("dna")}
               theme={theme}
             />
           </View>
@@ -1063,7 +1374,10 @@ export function ContextTab({
             <TextInput
               accessibilityLabel="搜索上下文条目"
               value={searchQuery}
-              onChangeText={setSearchQuery}
+              onChangeText={(nextQuery) => {
+                cancelPendingScroll();
+                setSearchQuery(nextQuery);
+              }}
               placeholder="搜索标题、文件或摘要…"
               placeholderTextColor={colors.foregroundMuted}
               style={{ flex: 1, color: colors.foreground, fontSize: 12, paddingVertical: 4 }}
@@ -1074,7 +1388,10 @@ export function ContextTab({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="切换显示估算已压缩归档"
-              onPress={() => setShowArchived((prev) => !prev)}
+              onPress={() => {
+                cancelPendingScroll();
+                setShowArchived((prev) => !prev);
+              }}
               style={{
                 minHeight: 32,
                 paddingHorizontal: 9,
@@ -1093,15 +1410,25 @@ export function ContextTab({
         </View>
 
         {browserMode === "grouped" ? (
-          <View style={{ gap: 8 }}>
+          <View
+            onLayout={(e) => {
+              const nextY = Math.round(e.nativeEvent.layout.y);
+              if (browserBodyYRef.current === null || Math.abs(nextY - browserBodyYRef.current) >= 1) {
+                browserBodyYRef.current = nextY;
+                bumpLayoutVersion();
+              }
+            }}
+            style={{ gap: 8 }}
+          >
             {!isPinnedHistorical && (context.baselineTokens !== null || context.observedTools.length > 0) ? (
               <View style={{ borderRadius: 6, backgroundColor: colors.surface0, padding: 9, gap: 6 }}>
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="折叠或展开类别：系统与工具基座"
-                  onPress={() =>
-                    setCollapsedCategories((prev) => ({ ...prev, baseline: !prev.baseline }))
-                  }
+                  onPress={() => {
+                    cancelPendingScroll();
+                    setCollapsedCategories((prev) => ({ ...prev, baseline: !prev.baseline }));
+                  }}
                   style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
                 >
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -1149,20 +1476,47 @@ export function ContextTab({
               const meta = CONTEXT_CATEGORY_META[category];
               const catTokens = catItems.reduce((sum, it) => sum + it.tokens, 0);
               const isCollapsed = Boolean(collapsedCategories[category]);
+              const categoryHasSelected = catItems.some((it) => it.itemId === selectedItemId);
 
               return (
-                <View key={category} style={{ borderRadius: 6, backgroundColor: colors.surface0, padding: 9, gap: 6 }}>
+                <View
+                  key={category}
+                  onLayout={(e) => {
+                    const nextY = Math.round(e.nativeEvent.layout.y);
+                    const prev = categoryCardYRef.current[category];
+                    if (prev === undefined || Math.abs(nextY - prev) >= 1) {
+                      categoryCardYRef.current[category] = nextY;
+                      bumpLayoutVersion();
+                    }
+                  }}
+                  style={{
+                    borderRadius: 6,
+                    backgroundColor: colors.surface0,
+                    borderWidth: categoryHasSelected ? 1 : 0,
+                    borderColor: categoryHasSelected ? colors.accent : undefined,
+                    padding: 9,
+                    gap: 6,
+                  }}
+                >
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`折叠或展开类别：${meta.label}`}
-                    onPress={() =>
-                      setCollapsedCategories((prev) => ({ ...prev, [category]: !prev[category] }))
-                    }
+                    onPress={() => {
+                      cancelPendingScroll();
+                      setCollapsedCategories((prev) => ({ ...prev, [category]: !prev[category] }));
+                    }}
                     style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
                   >
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                       <View style={{ width: 8, height: 8, borderRadius: 2, backgroundColor: contextCategoryColor(category, theme) }} />
-                      <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
+                      <Text
+                        style={{
+                          color: categoryHasSelected ? colors.accent : colors.foreground,
+                          fontSize: 12,
+                          lineHeight: 16,
+                          fontWeight: categoryHasSelected ? "700" : "600",
+                        }}
+                      >
                         {`${meta.label} (${catItems.length})`}
                       </Text>
                     </View>
@@ -1172,16 +1526,38 @@ export function ContextTab({
                   </Pressable>
 
                   {!isCollapsed ? (
-                    <View style={{ gap: 5 }}>
+                    <View
+                      onLayout={(e) => {
+                        const nextY = Math.round(e.nativeEvent.layout.y);
+                        const prev = categoryItemsWrapYRef.current[category];
+                        if (prev === undefined || Math.abs(nextY - prev) >= 1) {
+                          categoryItemsWrapYRef.current[category] = nextY;
+                          bumpLayoutVersion();
+                        }
+                      }}
+                      style={{ gap: 5 }}
+                    >
                       {catItems.map((item) => (
-                        <BrowserItemCard
+                        <View
                           key={item.itemId}
-                          item={item}
-                          selected={selectedItemId === item.itemId}
-                          effectiveOrder={reconstructed.targetOrder}
-                          theme={theme}
-                          onPress={() => handleInspectBrowserItem(item)}
-                        />
+                          onLayout={(e) => {
+                            const nextY = Math.round(e.nativeEvent.layout.y);
+                            const prev = itemLocalYRef.current[item.itemId];
+                            if (!prev || prev.category !== category || Math.abs(nextY - prev.y) >= 1) {
+                              itemLocalYRef.current[item.itemId] = { y: nextY, category };
+                              if (pendingScrollItemId === item.itemId) bumpLayoutVersion();
+                            }
+                          }}
+                        >
+                          <BrowserItemCard
+                            item={item}
+                            selected={selectedItemId === item.itemId}
+                            hasAnySelection={hasSelectedBrowserItem}
+                            effectiveOrder={reconstructed.targetOrder}
+                            theme={theme}
+                            onPress={() => handleInspectBrowserItem(item, false)}
+                          />
+                        </View>
                       ))}
                     </View>
                   ) : null}
@@ -1190,49 +1566,93 @@ export function ContextTab({
             })}
           </View>
         ) : (
-          <View style={{ gap: 8 }}>
+          <View
+            onLayout={(e) => {
+              const nextY = Math.round(e.nativeEvent.layout.y);
+              if (browserBodyYRef.current === null || Math.abs(nextY - browserBodyYRef.current) >= 1) {
+                browserBodyYRef.current = nextY;
+                bumpLayoutVersion();
+              }
+            }}
+            style={{ gap: 8 }}
+          >
             {visibleBrowserItems.length > 0 ? (
               <View
                 style={{
                   flexDirection: "row",
-                  height: 12,
+                  height: 18,
+                  alignItems: "center",
                   borderRadius: 4,
-                  overflow: "hidden",
+                  paddingHorizontal: 2,
                   backgroundColor: colors.surface0,
                   gap: 1,
                 }}
               >
-                {visibleBrowserItems.map((item) => (
-                  <Pressable
-                    key={`dna:${item.itemId}`}
-                    accessibilityRole="button"
-                    accessibilityLabel={`DNA 片段：${item.title}`}
-                    onPress={() => handleInspectBrowserItem(item)}
-                    style={{
-                      flex: Math.max(1, item.tokens),
-                      backgroundColor: contextCategoryColor(item.category, theme),
-                      opacity:
-                        item.estimatedCompactedAtOrder !== null &&
-                        item.estimatedCompactedAtOrder <= reconstructed.targetOrder
-                          ? 0.38
-                          : 1,
-                    }}
-                  />
-                ))}
+                {visibleBrowserItems.map((item) => {
+                  const isDnaSelected = selectedItemId === item.itemId;
+                  const isCompacted =
+                    item.estimatedCompactedAtOrder !== null &&
+                    item.estimatedCompactedAtOrder <= reconstructed.targetOrder;
+                  return (
+                    <Pressable
+                      key={`dna:${item.itemId}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`DNA 片段：${item.title}`}
+                      accessibilityState={{ selected: isDnaSelected }}
+                      onPress={() => handleInspectBrowserItem(item, true)}
+                      style={{
+                        flex: Math.max(1, item.tokens),
+                        height: isDnaSelected ? 16 : 10,
+                        borderRadius: isDnaSelected ? 3 : 1,
+                        backgroundColor: contextCategoryColor(item.category, theme),
+                        borderWidth: isDnaSelected ? 2 : 0,
+                        borderColor: isDnaSelected ? colors.foreground : undefined,
+                        opacity: isDnaSelected
+                          ? 1
+                          : hasSelectedBrowserItem
+                            ? 0.28
+                            : isCompacted
+                              ? 0.38
+                              : 1,
+                      }}
+                    />
+                  );
+                })}
               </View>
             ) : null}
 
-            <View style={{ gap: 5 }}>
+            <View
+              onLayout={(e) => {
+                const nextY = Math.round(e.nativeEvent.layout.y);
+                if (dnaItemsWrapYRef.current === null || Math.abs(nextY - dnaItemsWrapYRef.current) >= 1) {
+                  dnaItemsWrapYRef.current = nextY;
+                  bumpLayoutVersion();
+                }
+              }}
+              style={{ gap: 5 }}
+            >
               {[...visibleBrowserItems].reverse().map((item) => (
-                <BrowserItemCard
+                <View
                   key={item.itemId}
-                  item={item}
-                  selected={selectedItemId === item.itemId}
-                  effectiveOrder={reconstructed.targetOrder}
-                  showCategoryBadge
-                  theme={theme}
-                  onPress={() => handleInspectBrowserItem(item)}
-                />
+                  onLayout={(e) => {
+                    const nextY = Math.round(e.nativeEvent.layout.y);
+                    const prev = itemLocalYRef.current[item.itemId];
+                    if (!prev || prev.category !== "__dna__" || Math.abs(nextY - prev.y) >= 1) {
+                      itemLocalYRef.current[item.itemId] = { y: nextY, category: "__dna__" };
+                      if (pendingScrollItemId === item.itemId) bumpLayoutVersion();
+                    }
+                  }}
+                >
+                  <BrowserItemCard
+                    item={item}
+                    selected={selectedItemId === item.itemId}
+                    hasAnySelection={hasSelectedBrowserItem}
+                    effectiveOrder={reconstructed.targetOrder}
+                    showCategoryBadge
+                    theme={theme}
+                    onPress={() => handleInspectBrowserItem(item, false)}
+                  />
+                </View>
               ))}
             </View>
           </View>
@@ -1280,6 +1700,7 @@ export function ContextTab({
                 });
               }}
               onClose={() => {
+                cancelPendingScroll();
                 setSelectedItemId(null);
                 onClearActionDetail();
               }}
@@ -1294,6 +1715,7 @@ export function ContextTab({
 function BrowserItemCard({
   item,
   selected,
+  hasAnySelection = false,
   effectiveOrder,
   showCategoryBadge = false,
   theme,
@@ -1301,6 +1723,7 @@ function BrowserItemCard({
 }: {
   item: ContextBrowserItem;
   selected: boolean;
+  hasAnySelection?: boolean;
   effectiveOrder: number;
   showCategoryBadge?: boolean;
   theme: PluginTheme;
@@ -1315,34 +1738,81 @@ function BrowserItemCard({
     <Pressable
       accessibilityRole="button"
       accessibilityLabel={`上下文条目：${item.title}`}
+      accessibilityState={{ selected }}
       onPress={onPress}
       style={{
         paddingHorizontal: 9,
-        paddingVertical: 7,
-        borderRadius: 5,
+        paddingVertical: 8,
+        borderRadius: 6,
         backgroundColor: selected ? colors.surface2 : colors.surface1,
-        borderWidth: 1,
+        borderTopWidth: selected ? 1.5 : 1,
+        borderRightWidth: selected ? 1.5 : 1,
+        borderBottomWidth: selected ? 1.5 : 1,
+        borderLeftWidth: selected ? 4 : 1,
         borderColor: selected ? colors.accent : colors.border,
-        opacity: archived ? 0.72 : 1,
+        opacity: selected ? 1 : hasAnySelection ? (archived ? 0.45 : 0.62) : archived ? 0.72 : 1,
         gap: 3,
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
-          {showCategoryBadge ? (
-            <View style={{ width: 7, height: 7, borderRadius: 2, backgroundColor: catColor }} />
+          {selected ? (
+            <View
+              style={{
+                paddingHorizontal: 5,
+                paddingVertical: 1,
+                borderRadius: 4,
+                backgroundColor: colors.accent,
+                flexShrink: 0,
+              }}
+            >
+              <Text style={{ color: colors.surface0, fontSize: 9, lineHeight: 13, fontWeight: "700" }}>
+                当前选中
+              </Text>
+            </View>
+          ) : showCategoryBadge ? (
+            <View style={{ width: 7, height: 7, borderRadius: 2, backgroundColor: catColor, flexShrink: 0 }} />
           ) : null}
-          <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+          <Text
+            style={{
+              color: selected ? colors.accent : colors.foregroundMuted,
+              fontSize: 10,
+              lineHeight: 14,
+              fontWeight: selected ? "700" : "400",
+              fontVariant: ["tabular-nums"],
+              flexShrink: 0,
+            }}
+          >
             {`#${item.turnIndex}·S${item.actionOrder}`}
           </Text>
-          <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600", flexShrink: 1 }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: colors.foreground,
+              fontSize: 12,
+              lineHeight: 16,
+              fontWeight: selected ? "700" : "600",
+              flexShrink: 1,
+            }}
+          >
             {item.title}
           </Text>
           {archived ? (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>估算已归档</Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, flexShrink: 0 }}>
+              估算已归档
+            </Text>
           ) : null}
         </View>
-        <Text style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+        <Text
+          style={{
+            color: selected ? colors.accent : colors.foreground,
+            fontSize: 11,
+            lineHeight: 15,
+            fontWeight: "700",
+            fontVariant: ["tabular-nums"],
+            flexShrink: 0,
+          }}
+        >
           {formatTokens(item.tokens)}
         </Text>
       </View>

@@ -63,7 +63,13 @@ const compiled = await build({
             export const Text = component('Text');
             export const View = component('View');
             export const Pressable = component('Pressable');
-            export const ScrollView = component('ScrollView');
+            export const ScrollView = React.forwardRef((props, ref) => {
+              React.useImperativeHandle(ref, () => ({
+                scrollTo(params) { scrollCalls.push({ kind: 'scrollView', ...params }); },
+                scrollToEnd(params) { scrollCalls.push({ kind: 'scrollViewEnd', ...(params ?? {}) }); },
+              }));
+              return React.createElement('ScrollView', props, props.children);
+            });
             export const TextInput = component('TextInput');
             export const Icon = component('Icon');
             export const Markdown = component('Markdown');

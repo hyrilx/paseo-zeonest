@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View, type FlatList as NativeFlatList } from "react-native";
+import {
+  Pressable,
+  Text,
+  View,
+  type FlatList as NativeFlatList,
+  type ScrollView as NativeScrollView,
+} from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { FlatList, Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import {
@@ -61,10 +67,51 @@ export function TimelineTab({
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
   const [unavailableWarning, setUnavailableWarning] = useState<string | null>(null);
   const [pendingScrollActionId, setPendingScrollActionId] = useState<string | null>(null);
+  const [locateSeq, setLocateSeq] = useState<number>(0);
+  const [headerHeight, setHeaderHeight] = useState<number>(0);
 
   const ledgerListRef = useRef<NativeFlatList<LedgerRow> | null>(null);
+  const swimlaneScrollRef = useRef<NativeScrollView | null>(null);
+  const headerHeightRef = useRef<number>(0);
+  const coldMountTargetIdRef = useRef<string | null>(null);
+  const settleScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAgentIdRef = useRef<string | null>(inspection?.agentId ?? null);
   const resolvedIntentSeqRef = useRef<number>(-1);
   const lastAttemptedIntentRevRef = useRef<string | null>(null);
+
+  const cancelPendingScroll = useCallback(() => {
+    if (settleScrollTimerRef.current !== null) {
+      clearTimeout(settleScrollTimerRef.current);
+      settleScrollTimerRef.current = null;
+    }
+    coldMountTargetIdRef.current = null;
+    setPendingScrollActionId(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (settleScrollTimerRef.current !== null) {
+        clearTimeout(settleScrollTimerRef.current);
+        settleScrollTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const nextAgentId = inspection?.agentId ?? null;
+    if (lastAgentIdRef.current === null) {
+      lastAgentIdRef.current = nextAgentId;
+      return;
+    }
+    if (nextAgentId === null || lastAgentIdRef.current === nextAgentId) {
+      return;
+    }
+    lastAgentIdRef.current = nextAgentId;
+    cancelPendingScroll();
+    setSelectedActionId(null);
+    setTurnFilter("all");
+    setUnavailableWarning(null);
+  }, [cancelPendingScroll, inspection?.agentId]);
 
   const timeline = inspection?.timeline ?? null;
 
@@ -110,6 +157,23 @@ export function TimelineTab({
     [selectedActionId, timeline],
   );
 
+  const visibleSelectedAction = useMemo(
+    () => filteredActions.find((a) => a.actionId === selectedActionId) ?? null,
+    [filteredActions, selectedActionId],
+  );
+
+  const applyTurnFilter = useCallback(
+    (nextTurnKey: string) => {
+      cancelPendingScroll();
+      setTurnFilter(nextTurnKey);
+      if (nextTurnKey !== "all" && selectedAction && selectedAction.turnKey !== nextTurnKey) {
+        setSelectedActionId(null);
+        onClearActionDetail();
+      }
+    },
+    [cancelPendingScroll, onClearActionDetail, selectedAction],
+  );
+
   const selectAndLocateAction = useCallback(
     (action: TimelineActionNode, shouldScroll = true) => {
       setSelectedActionId(action.actionId);
@@ -117,7 +181,15 @@ export function TimelineTab({
         setTurnFilter("all");
       }
       if (shouldScroll) {
+        if (settleScrollTimerRef.current !== null) {
+          clearTimeout(settleScrollTimerRef.current);
+          settleScrollTimerRef.current = null;
+        }
+        coldMountTargetIdRef.current = headerHeightRef.current <= 0 ? action.actionId : null;
         setPendingScrollActionId(action.actionId);
+        setLocateSeq((s) => s + 1);
+      } else {
+        cancelPendingScroll();
       }
       if (action.hasDetail) {
         void onLoadActionDetail({
@@ -128,25 +200,59 @@ export function TimelineTab({
           status: action.status,
           expandFull: false,
         });
+      } else {
+        onClearActionDetail();
       }
     },
-    [onLoadActionDetail, turnFilter],
+    [cancelPendingScroll, onClearActionDetail, onLoadActionDetail, turnFilter],
   );
+
+  const scrollLedgerToActionId = useCallback(
+    (targetActionId: string): boolean => {
+      const idx = ledgerRows.findIndex(
+        (row) => row.type === "action" && row.action.actionId === targetActionId,
+      );
+      if (idx < 0) return false;
+      try {
+        ledgerListRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.28 });
+      } catch {
+        if (headerHeightRef.current > 0) {
+          ledgerListRef.current?.scrollToOffset({
+            offset: Math.max(0, headerHeightRef.current + idx * 56 - 48),
+            animated: true,
+          });
+        }
+      }
+      return true;
+    },
+    [ledgerRows],
+  );
+
+  const scrollLedgerToActionIdRef = useRef(scrollLedgerToActionId);
+  scrollLedgerToActionIdRef.current = scrollLedgerToActionId;
 
   useEffect(() => {
     if (!pendingScrollActionId) return;
-    const idx = ledgerRows.findIndex(
-      (row) => row.type === "action" && row.action.actionId === pendingScrollActionId,
-    );
-    if (idx >= 0) {
-      setPendingScrollActionId(null);
-      try {
-        ledgerListRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.15 });
-      } catch {
-        // Fallback when virtualized layout metrics are not ready yet
-      }
+    const targetActionId = pendingScrollActionId;
+    if (!scrollLedgerToActionId(targetActionId)) return;
+
+    setPendingScrollActionId(null);
+    if (settleScrollTimerRef.current !== null) {
+      clearTimeout(settleScrollTimerRef.current);
     }
-  }, [ledgerRows, pendingScrollActionId]);
+    // Re-center after ListHeaderComponent & docked 48% inspector finish layout on cold tab mount
+    settleScrollTimerRef.current = setTimeout(() => {
+      settleScrollTimerRef.current = null;
+      scrollLedgerToActionIdRef.current(targetActionId);
+    }, 90);
+  }, [locateSeq, pendingScrollActionId, scrollLedgerToActionId]);
+
+  useEffect(() => {
+    if (headerHeight <= 0 || !coldMountTargetIdRef.current) return;
+    const targetId = coldMountTargetIdRef.current;
+    coldMountTargetIdRef.current = null;
+    scrollLedgerToActionId(targetId);
+  }, [headerHeight, scrollLedgerToActionId]);
 
   useEffect(() => {
     if (!activeIntent || activeIntent.tab !== "timeline" || !inspection) return;
@@ -198,11 +304,11 @@ export function TimelineTab({
       if (matchedTurn) {
         resolvedIntentSeqRef.current = activeIntent.intentSeq;
         setUnavailableWarning(null);
-        setTurnFilter(matchedTurn.turnKey);
+        applyTurnFilter(matchedTurn.turnKey);
       } else if (!pendingRefresh) {
         resolvedIntentSeqRef.current = activeIntent.intentSeq;
         setUnavailableWarning("目标轮次已被撤回或超出当前加载窗口，已展示全部可用轮次。");
-        setTurnFilter("all");
+        applyTurnFilter("all");
       }
       return;
     }
@@ -211,17 +317,17 @@ export function TimelineTab({
       if (matchedTurn) {
         resolvedIntentSeqRef.current = activeIntent.intentSeq;
         setUnavailableWarning(null);
-        setTurnFilter(matchedTurn.turnKey);
+        applyTurnFilter(matchedTurn.turnKey);
       } else if (!pendingRefresh) {
         resolvedIntentSeqRef.current = activeIntent.intentSeq;
         setUnavailableWarning("目标轮次已被撤回或超出当前加载窗口，已展示全部可用轮次。");
-        setTurnFilter("all");
+        applyTurnFilter("all");
       }
       return;
     }
     resolvedIntentSeqRef.current = activeIntent.intentSeq;
     setUnavailableWarning(null);
-  }, [activeIntent, inspection, pendingRefresh, selectAndLocateAction]);
+  }, [activeIntent, applyTurnFilter, inspection, pendingRefresh, selectAndLocateAction]);
 
   const activeAxes = useMemo(() => {
     if (!timeline) return [];
@@ -243,6 +349,21 @@ export function TimelineTab({
       now: fallbackNow,
     });
   }, [compact, effectiveViewportWidth, filteredActions, filteredTurns, inspection?.generatedAt]);
+
+  // Keep selected block centered horizontally inside wide multi-step swimlanes (including repeated deep links)
+  useEffect(() => {
+    if (!visibleSelectedAction) return;
+    const blk = swimlaneLayout.blocksByActionId[visibleSelectedAction.actionId];
+    if (!blk || swimlaneLayout.trackWidth <= effectiveViewportWidth) return;
+    const targetX = Math.max(
+      0,
+      Math.min(
+        swimlaneLayout.trackWidth - effectiveViewportWidth,
+        Math.round(blk.left + blk.width / 2 - effectiveViewportWidth / 2),
+      ),
+    );
+    swimlaneScrollRef.current?.scrollTo({ x: targetX, animated: true });
+  }, [effectiveViewportWidth, locateSeq, swimlaneLayout, visibleSelectedAction]);
 
   if (loading && !timeline) {
     return (
@@ -306,8 +427,20 @@ export function TimelineTab({
     }
   };
 
+  const hasSelection = visibleSelectedAction !== null;
+  const selectedAxis = visibleSelectedAction?.axis ?? null;
+
   const headerElement = (
-    <View style={{ gap: 14, paddingBottom: 12 }}>
+    <View
+      style={{ gap: 14, paddingBottom: 12 }}
+      onLayout={(e) => {
+        const nextH = Math.round(e.nativeEvent.layout.height);
+        if (nextH > 0 && Math.abs(nextH - headerHeightRef.current) >= 4) {
+          headerHeightRef.current = nextH;
+          setHeaderHeight(nextH);
+        }
+      }}
+    >
       {unavailableWarning ? (
         <View
           style={{
@@ -425,7 +558,7 @@ export function TimelineTab({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="筛选轮次：全部"
-          onPress={() => setTurnFilter("all")}
+          onPress={() => applyTurnFilter("all")}
           style={{
             minHeight: 28,
             paddingHorizontal: 10,
@@ -454,7 +587,7 @@ export function TimelineTab({
               key={turn.turnKey}
               accessibilityRole="button"
               accessibilityLabel={`筛选轮次：第 ${turn.turnIndex} 轮`}
-              onPress={() => setTurnFilter(active ? "all" : turn.turnKey)}
+              onPress={() => applyTurnFilter(active ? "all" : turn.turnKey)}
               style={{
                 minHeight: 28,
                 paddingHorizontal: 10,
@@ -522,7 +655,8 @@ export function TimelineTab({
             {activeAxes.map((axis) => {
               const meta = TIMELINE_AXIS_META[axis];
               const count = filteredActions.filter((a) => a.axis === axis).length;
-              const rowHeight = swimlaneLayout.laneHeightByAxis[axis] ?? 24;
+              const rowHeight = (swimlaneLayout.laneHeightByAxis[axis] ?? 24) + 2;
+              const isAxisSelected = selectedAxis === axis;
               return (
                 <View
                   key={axis}
@@ -532,12 +666,34 @@ export function TimelineTab({
                     alignItems: "center",
                     justifyContent: "space-between",
                     gap: 4,
+                    paddingHorizontal: isAxisSelected ? 5 : 0,
+                    borderRadius: 4,
+                    backgroundColor: isAxisSelected ? colors.surface2 : undefined,
+                    borderLeftWidth: isAxisSelected ? 2 : 0,
+                    borderLeftColor: isAxisSelected ? colors.accent : undefined,
+                    opacity: hasSelection && !isAxisSelected ? 0.55 : 1,
                   }}
                 >
-                  <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, fontWeight: "500" }}>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: isAxisSelected ? colors.accent : colors.foreground,
+                      fontSize: 11,
+                      lineHeight: 15,
+                      fontWeight: isAxisSelected ? "700" : "500",
+                    }}
+                  >
                     {meta.shortLabel}
                   </Text>
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                  <Text
+                    style={{
+                      color: isAxisSelected ? colors.accent : colors.foregroundMuted,
+                      fontSize: 10,
+                      lineHeight: 14,
+                      fontWeight: isAxisSelected ? "700" : "400",
+                      fontVariant: ["tabular-nums"],
+                    }}
+                  >
                     {count}
                   </Text>
                 </View>
@@ -554,7 +710,7 @@ export function TimelineTab({
               }
             }}
           >
-            <ScrollView horizontal showsHorizontalScrollIndicator style={{ width: "100%" }}>
+            <ScrollView ref={swimlaneScrollRef} horizontal showsHorizontalScrollIndicator style={{ width: "100%" }}>
               <View style={{ width: swimlaneLayout.trackWidth, gap: 6 }}>
                 <View
                   style={{
@@ -616,7 +772,8 @@ export function TimelineTab({
                 {activeAxes.map((axis) => {
                   const laneActions = filteredActions.filter((a) => a.axis === axis);
                   const tint = axisColor(axis, theme);
-                  const rowHeight = swimlaneLayout.laneHeightByAxis[axis] ?? 24;
+                  const rowHeight = (swimlaneLayout.laneHeightByAxis[axis] ?? 24) + 2;
+                  const isAxisSelected = selectedAxis === axis;
                   return (
                     <View
                       key={axis}
@@ -624,7 +781,9 @@ export function TimelineTab({
                         height: rowHeight,
                         position: "relative",
                         borderRadius: 4,
-                        backgroundColor: colors.surface0,
+                        backgroundColor: isAxisSelected ? colors.surface2 : colors.surface0,
+                        borderWidth: isAxisSelected ? 1 : 0,
+                        borderColor: isAxisSelected ? colors.accent : undefined,
                         overflow: "hidden",
                       }}
                     >
@@ -671,33 +830,91 @@ export function TimelineTab({
                             : action.status === "canceled"
                               ? colors.statusWarning
                               : tint;
-                        const topOffset = 3 + blk.subRow * 20;
+                        const baseTop = 4 + blk.subRow * 20;
+                        const blockOpacity = isSelected
+                          ? 1
+                          : hasSelection
+                            ? 0.28
+                            : action.status === "running"
+                              ? 0.82
+                              : 1;
 
                         return (
                           <Pressable
                             key={action.actionId}
                             accessibilityRole="button"
                             accessibilityLabel={`时间轴块 #${action.turnIndex}.${action.turnActionIndex} ${action.name}`}
+                            accessibilityState={{ selected: isSelected }}
                             onPress={() => selectAndLocateAction(action, true)}
-                            style={{
-                              position: "absolute",
-                              left: blk.left,
-                              top: topOffset,
-                              height: 18,
-                              width: blk.width,
-                              borderTopLeftRadius: blk.touchesPrevSameAxis ? 1 : 4,
-                              borderBottomLeftRadius: blk.touchesPrevSameAxis ? 1 : 4,
-                              borderTopRightRadius: blk.touchesNextSameAxis ? 1 : 4,
-                              borderBottomRightRadius: blk.touchesNextSameAxis ? 1 : 4,
-                              backgroundColor: blockColor,
-                              opacity: action.status === "running" ? 0.82 : 1,
-                              borderWidth: isSelected ? 2 : 0,
-                              borderColor: isSelected ? colors.foreground : undefined,
-                              justifyContent: "center",
-                              paddingHorizontal: 4,
-                            }}
+                            style={
+                              isSelected
+                                ? {
+                                    position: "absolute",
+                                    left: blk.left,
+                                    top: Math.max(1, baseTop - 3),
+                                    height: 24,
+                                    width: blk.width,
+                                    zIndex: 10,
+                                    borderRadius: 5,
+                                    borderWidth: 2,
+                                    borderColor: colors.foreground,
+                                    backgroundColor: colors.surface0,
+                                    padding: 1,
+                                  }
+                                : {
+                                    position: "absolute",
+                                    left: blk.left,
+                                    top: baseTop,
+                                    height: 18,
+                                    width: blk.width,
+                                    borderTopLeftRadius: blk.touchesPrevSameAxis ? 1 : 4,
+                                    borderBottomLeftRadius: blk.touchesPrevSameAxis ? 1 : 4,
+                                    borderTopRightRadius: blk.touchesNextSameAxis ? 1 : 4,
+                                    borderBottomRightRadius: blk.touchesNextSameAxis ? 1 : 4,
+                                    backgroundColor: blockColor,
+                                    opacity: blockOpacity,
+                                    justifyContent: "center",
+                                    paddingHorizontal: 4,
+                                  }
+                            }
                           >
-                            {blk.width >= 42 ? (
+                            {isSelected ? (
+                              <View
+                                style={{
+                                  flex: 1,
+                                  borderRadius: 3,
+                                  backgroundColor: blockColor,
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  paddingHorizontal: 4,
+                                  gap: 3,
+                                }}
+                              >
+                                <View
+                                  style={{
+                                    width: 5,
+                                    height: 5,
+                                    borderRadius: 2.5,
+                                    backgroundColor: colors.surface0,
+                                    flexShrink: 0,
+                                  }}
+                                />
+                                {blk.width >= 38 ? (
+                                  <Text
+                                    numberOfLines={1}
+                                    style={{
+                                      color: colors.surface0,
+                                      fontSize: 9,
+                                      lineHeight: 12,
+                                      fontWeight: "800",
+                                    }}
+                                  >
+                                    {action.name}
+                                  </Text>
+                                ) : null}
+                              </View>
+                            ) : blk.width >= 42 ? (
                               <Text
                                 numberOfLines={1}
                                 style={{
@@ -741,8 +958,9 @@ export function TimelineTab({
         keyExtractor={(item) => item.key}
         ListHeaderComponent={headerElement}
         onScrollToIndexFailed={(info) => {
+          const rowLen = Math.max(54, info.averageItemLength || 58);
           ledgerListRef.current?.scrollToOffset({
-            offset: Math.max(0, info.averageItemLength * info.index),
+            offset: Math.max(0, headerHeightRef.current + rowLen * info.index - 48),
             animated: true,
           });
         }}
@@ -823,41 +1041,83 @@ export function TimelineTab({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`动作行 #${action.turnIndex}.${action.turnActionIndex} ${action.name}`}
+            accessibilityState={{ selected }}
             onPress={() => selectAndLocateAction(action, false)}
             style={{
               paddingHorizontal: 10,
               paddingVertical: 8,
               borderRadius: 6,
               backgroundColor: selected ? colors.surface2 : colors.surface1,
-              borderWidth: 1,
+              borderTopWidth: selected ? 1.5 : 1,
+              borderRightWidth: selected ? 1.5 : 1,
+              borderBottomWidth: selected ? 1.5 : 1,
+              borderLeftWidth: selected ? 4 : 1,
               borderColor: selected ? colors.accent : action.status === "failed" ? colors.statusDanger : colors.border,
+              opacity: hasSelection && !selected ? 0.62 : 1,
               gap: 3,
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
-                <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: laneTint }} />
+                {selected ? (
+                  <View
+                    style={{
+                      paddingHorizontal: 5,
+                      paddingVertical: 1,
+                      borderRadius: 4,
+                      backgroundColor: colors.accent,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Text style={{ color: colors.surface0, fontSize: 9, lineHeight: 13, fontWeight: "700" }}>
+                      当前选中
+                    </Text>
+                  </View>
+                ) : (
+                  <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: laneTint, flexShrink: 0 }} />
+                )}
                 <Text
                   style={{
-                    color: colors.foregroundMuted,
+                    color: selected ? colors.accent : colors.foregroundMuted,
                     fontSize: 11,
                     lineHeight: 15,
+                    fontWeight: selected ? "700" : "400",
                     fontVariant: ["tabular-nums"],
                   }}
                 >
                   {`#${action.turnIndex}.${action.turnActionIndex}`}
                 </Text>
-                <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: colors.foreground,
+                    fontSize: 12,
+                    lineHeight: 16,
+                    fontWeight: selected ? "700" : "600",
+                    flexShrink: 1,
+                  }}
+                >
                   {action.name}
                 </Text>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>{laneMeta.shortLabel}</Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, flexShrink: 0 }}>
+                  {laneMeta.shortLabel}
+                </Text>
                 {action.checkKind ? (
-                  <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, flexShrink: 0 }}>
                     {CHECK_KIND_LABELS[action.checkKind]}
                   </Text>
                 ) : null}
               </View>
-              <Text style={{ color: trailingColor, fontSize: 11, lineHeight: 15, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+              <Text
+                style={{
+                  color: selected && action.status !== "failed" ? colors.accent : trailingColor,
+                  fontSize: 11,
+                  lineHeight: 15,
+                  fontWeight: "600",
+                  fontVariant: ["tabular-nums"],
+                  flexShrink: 0,
+                }}
+              >
                 {trailingStatus}
               </Text>
             </View>
@@ -881,7 +1141,7 @@ export function TimelineTab({
       }}
     />
 
-      {selectedAction ? (
+      {visibleSelectedAction ? (
         <View
           style={{
             maxHeight: "48%",
@@ -892,7 +1152,7 @@ export function TimelineTab({
         >
           <ScrollView contentContainerStyle={{ padding: pad }}>
             <ActionDetailInspector
-              action={selectedAction}
+              action={visibleSelectedAction}
               detailState={detailState}
               theme={theme}
               defaultTab="overview"
@@ -901,23 +1161,24 @@ export function TimelineTab({
               onCrossJump={() =>
                 onCrossJump({
                   tab: "context",
-                  turnKey: selectedAction.turnKey,
-                  turnIndex: selectedAction.turnIndex,
-                  actionId: selectedAction.actionId,
-                  seqStart: selectedAction.seqStart,
+                  turnKey: visibleSelectedAction.turnKey,
+                  turnIndex: visibleSelectedAction.turnIndex,
+                  actionId: visibleSelectedAction.actionId,
+                  seqStart: visibleSelectedAction.seqStart,
                 })
               }
               onExpandFull={() => {
                 void onLoadActionDetail({
-                  actionId: selectedAction.actionId,
-                  seqStart: selectedAction.seqStart,
-                  seqEnd: selectedAction.seqEnd,
-                  callId: selectedAction.callId,
-                  status: selectedAction.status,
+                  actionId: visibleSelectedAction.actionId,
+                  seqStart: visibleSelectedAction.seqStart,
+                  seqEnd: visibleSelectedAction.seqEnd,
+                  callId: visibleSelectedAction.callId,
+                  status: visibleSelectedAction.status,
                   expandFull: true,
                 });
               }}
               onClose={() => {
+                cancelPendingScroll();
                 setSelectedActionId(null);
                 onClearActionDetail();
               }}
