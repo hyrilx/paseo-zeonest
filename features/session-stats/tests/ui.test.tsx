@@ -1406,13 +1406,25 @@ test("timeline tab renders auto-collapsed 9-axis swimlane, scrolls ledger on blo
     assert.ok(timelineText.includes(expected), `missing ${expected} in timeline tab`);
   }
 
-  // Click swimlane block for #4.2 bash -> scrolls FlatList ledger and opens 6-tab Action Inspector
+  // Click swimlane block for #4.2 bash -> scrolls FlatList ledger, spotlights selected block/row, and opens 6-tab Action Inspector
   await act(async () => {
     findButton(root, "时间轴块 #4.2 bash").props.onPress();
   });
   assert.ok(getScrollCalls().length >= 1, "clicking swimlane block must scroll FlatList to corresponding action row");
   assert.equal(detailCalls.length, 1);
   assert.equal(detailCalls[0]!.actionId, "ep1:12");
+
+  const selectedSwimBlock = findButton(root, "时间轴块 #4.2 bash");
+  const unselectedSwimBlock = findButton(root, "时间轴块 #1.1 read_file");
+  assert.equal(selectedSwimBlock.props.style.height, 24, "selected swimlane block expands vertically");
+  assert.equal(selectedSwimBlock.props.style.borderWidth, 2, "selected swimlane block renders high-contrast dual frame");
+  assert.equal(unselectedSwimBlock.props.style.opacity, 0.28, "unselected swimlane blocks dim during spotlight");
+
+  const selectedLedgerRow = findButton(root, "动作行 #4.2 bash");
+  const unselectedLedgerRow = findButton(root, "动作行 #1.1 read_file");
+  assert.equal(selectedLedgerRow.props.style.borderLeftWidth, 4, "selected ledger row renders 4px left accent bar");
+  assert.equal(unselectedLedgerRow.props.style.opacity, 0.62, "unselected ledger rows dim while an action is inspected");
+  assert.ok(strings(root).includes("当前选中"), "selected ledger row displays explicit 当前选中 badge");
 
   // Dimension 1: 概述 (default active inspector tab)
   assert.ok(strings(root).includes("Command exited with code 1"));
@@ -1577,14 +1589,62 @@ test("context tab renders 7-category composition, Total/Delta step & turn timeli
     "Context Browser inspector MUST be docked outside the main scrollable list (substring check)",
   );
 
-  // Switch directly to another Context Browser item (`ep1:10`) -> replaces old bash preview in place!
+  // Switch directly to another Context Browser item (`ep1:10`) -> replaces old bash preview in place,
+  // displays high-contrast "当前选中" badge + 4px left accent bar, dims unselected items & DNA segments,
+  // and scrolls main ScrollView to target item when jumping via DNA ribbon or Context highlight!
   await act(async () => {
     findButton(root, "上下文条目：用户消息 #4").props.onPress();
   });
   assert.ok(strings(root).includes("USER_MESSAGE_4_DISTINCT_PREVIEW"), "switching browser items loads new item payload in fixed bottom dock");
+  assert.ok(strings(root).includes("当前选中"), "selected Context Browser item must display explicit 当前选中 badge");
   assert.equal(strings(root).includes("TRUNCATED_SHELL_PREVIEW"), false, "old item payload must be replaced");
 
-  // Re-open item, then click a compaction event without a browser item (`itemId: null`) -> clears unrelated docked detail!
+  const selectedContextCard = findButton(root, "上下文条目：用户消息 #4");
+  assert.equal(selectedContextCard.props.style.borderLeftWidth, 4);
+  assert.equal(selectedContextCard.props.style.opacity, 1);
+  const unselectedContextCard = findButton(root, "上下文条目：bash 返回结果");
+  assert.equal(unselectedContextCard.props.style.opacity, 0.62, "unselected Context Browser cards dim while an item is selected");
+
+  const selectedDnaSeg = findButton(root, "DNA 片段：用户消息 #4");
+  const unselectedDnaSeg = findButton(root, "DNA 片段：bash 返回结果");
+  assert.equal(selectedDnaSeg.props.style.height, 16);
+  assert.equal(selectedDnaSeg.props.style.borderWidth, 2);
+  assert.equal(unselectedDnaSeg.props.style.opacity, 0.28, "unselected DNA segments dim to highlight active slice");
+
+  // Simulate distinct layout offsets in DNA mode (browserSection=400, dnaBody=84, dnaItemsWrap=26, bashItem=130 -> y=400+84+26+130-56=584)
+  for (const viewNode of root.root.findAll((n) => String(n.type) === "View" && typeof n.props.onLayout === "function")) {
+    const hasSectionTitle =
+      viewNode.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "上下文浏览器")).length > 0;
+    const hasDnaRibbon =
+      viewNode.findAll((c) => String(c.type) === "Pressable" && String(c.props.accessibilityLabel ?? "").startsWith("DNA 片段：")).length > 0;
+    const cardButtons = viewNode.findAll(
+      (c) => String(c.type) === "Pressable" && String(c.props.accessibilityLabel ?? "").startsWith("上下文条目："),
+    );
+    let y = 0;
+    if (hasSectionTitle) y = 400;
+    else if (hasDnaRibbon) y = 84;
+    else if (cardButtons.length > 1) y = 26;
+    else if (cardButtons[0]?.props.accessibilityLabel === "上下文条目：bash 返回结果") y = 130;
+    else y = 12;
+    await act(async () => {
+      viewNode.props.onLayout({ nativeEvent: { layout: { x: 0, y, width: 360, height: 60 } } });
+    });
+  }
+  const scrollCountBeforeDna = getScrollCalls().length;
+  await act(async () => {
+    unselectedDnaSeg.props.onPress();
+  });
+  const newScrolls = getScrollCalls().slice(scrollCountBeforeDna) as Array<{ kind?: string; y?: number }>;
+  assert.ok(
+    newScrolls.some((s) => s.kind === "scrollView" && s.y === 584),
+    `clicking a DNA segment must scroll main ScrollView to exact DNA coordinate 584, got ${JSON.stringify(newScrolls)}`,
+  );
+  await act(async () => {
+    findButton(root, "收起动作详情").props.onPress();
+  });
+
+  // Re-open item, then click a compaction event without a browser item (`itemId: null`) -> clears unrelated docked detail
+  // while rendering the inverted "当前选中" badge on the selected Change Reason row itself!
   const inspWithNullCompItem = makeRichInspection();
   inspWithNullCompItem.context.events[0]!.itemId = null;
   setRpcHandlers({
@@ -1605,6 +1665,12 @@ test("context tab renders 7-category composition, Total/Delta step & turn timeli
     strings(root).includes("TRUNCATED_SHELL_PREVIEW"),
     false,
     "navigating to a compaction event without a browser item must clear stale docked inspector",
+  );
+  const selectedCompactionEventRow = findButton(root, "变化事件：上下文自动压缩");
+  assert.equal(selectedCompactionEventRow.props.accessibilityState?.selected, true);
+  assert.ok(
+    selectedCompactionEventRow.findAll((c) => c.children.includes("当前选中")).length > 0,
+    "selected Change Reason row must render its own inverted 当前选中 badge even when no browser card is selected",
   );
   await act(async () => {
     findButton(root, "回到最新上下文状态").props.onPress();
@@ -2296,4 +2362,384 @@ test("chat footer waits for resolved settings before subscribing and hides stale
     for (const l of liveListeners) l(streamingB);
   });
   assert.ok(strings(pair).includes("62.4 t/s"));
+});
+
+test("selection spotlight and jump scrolling handle zero-offset grouped layout, 62px step timeline stride, mounted-tab repeated deep links, search auto-clear, turn filter scoping, and settle timer cancellation", async (t) => {
+  resetHostStubs();
+  const listeners = new Set<(event: AgentStatsSnapshot) => void>();
+  const snap = makeRichSnapshot({
+    highlights: [
+      {
+        id: "hl-repeat-timeline",
+        category: "tools",
+        tone: "danger",
+        title: "重复定位命令失败",
+        detail: "点击定位时间轴 bash",
+        badge: "exit 1",
+        targetTab: "timeline",
+        turnKey: "turn:t4",
+        turnIndex: 4,
+        seqStart: 12,
+      },
+      {
+        id: "hl-repeat-context",
+        category: "context",
+        tone: "warning",
+        title: "重复定位上下文大输出",
+        detail: "点击定位上下文 bash 返回结果",
+        badge: "4.2K",
+        targetTab: "context",
+        turnKey: "turn:t4",
+        turnIndex: 4,
+        seqStart: 12,
+      },
+    ],
+  });
+  setSubscriptionControl({ initialEvent: snap, listeners });
+  setSettingsState(readySettings());
+
+  // Build an inspection with 125 step points to verify the exact 62px stride (index 120 -> 120 * 62 - 96 = 7344)
+  let currentInsp = makeRichInspection();
+  const baseStep = currentInsp.context.stepPoints[0]!;
+  const manyStepPoints = Array.from({ length: 125 }, (_, idx) => {
+    const order = idx + 1;
+    return {
+      ...baseStep,
+      pointId: `step:${order}`,
+      label: `S${order}`,
+      turnKey: order <= 2 ? "turn:t1" : "turn:t4",
+      turnIndex: order <= 2 ? 1 : 4,
+      actionOrder: order,
+    };
+  });
+  currentInsp.context.stepPoints = manyStepPoints;
+  currentInsp.context.turnPoints = [
+    {
+      ...currentInsp.context.turnPoints[0]!,
+      pointId: "turn:turn:t1",
+      label: "#1",
+      turnKey: "turn:t1",
+      turnIndex: 1,
+      actionOrder: 2,
+    },
+    {
+      ...currentInsp.context.turnPoints.at(-1)!,
+      pointId: "turn:turn:t4",
+      label: "#4",
+      turnKey: "turn:t4",
+      turnIndex: 4,
+      actionOrder: 125,
+    },
+  ];
+  // Put bash action & item at actionOrder 121 (index 120 in stepPoints!) and trailing edit_file at 125
+  const bashAct = currentInsp.timeline.actions.find((a) => a.actionId === "ep1:12")!;
+  bashAct.actionOrder = 121;
+  const trailingEditAct = currentInsp.timeline.actions.find((a) => a.actionId === "ep1:14")!;
+  trailingEditAct.actionOrder = 125;
+  const bashItem = currentInsp.context.items.find((it) => it.actionId === "ep1:12")!;
+  bashItem.actionOrder = 121;
+  // Ensure a Change Reason event explicitly points to bashItem at actionOrder 121
+  currentInsp.context.events.push({
+    eventId: "ev-heavy-bash",
+    kind: "heavy_output",
+    turnKey: "turn:t4",
+    turnIndex: 4,
+    actionOrder: 121,
+    actionId: "ep1:12",
+    itemId: bashItem.itemId,
+    timestamp: 1_204_900,
+    title: "bash 大体积返回",
+    source: "tool_output · bash",
+    deltaTokens: 4200,
+    estimated: true,
+  });
+
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => currentInsp,
+    [getAgentActionDetailRpc.name]: async () => makeBashActionDetail(false),
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(
+      React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(SessionStatsPopover, popoverProps),
+        React.createElement(SessionStatsPanel, panelProps),
+      ),
+    );
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  // 1. Jump from Popover into Timeline tab; measure header height (>0 warm state) and narrow swimlane viewport (100px < trackWidth)
+  await act(async () => {
+    findButton(root, "查看重点：重复定位命令失败").props.onPress();
+  });
+  for (const viewNode of root.root.findAll((n) => String(n.type) === "View" && typeof n.props.onLayout === "function")) {
+    const hasSwimlaneHeader =
+      viewNode.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "执行泳道")).length > 0;
+    await act(async () => {
+      viewNode.props.onLayout({
+        nativeEvent: { layout: { x: 0, y: 0, width: hasSwimlaneHeader ? 360 : 100, height: hasSwimlaneHeader ? 260 : 120 } },
+      });
+    });
+  }
+
+  // Repeat the EXACT SAME Popover highlight click WITHOUT leaving the already-mounted Timeline tab:
+  // MUST re-trigger BOTH FlatList vertical scroll AND horizontal swimlane scroll!
+  const beforeRepeatTimeline = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "查看重点：重复定位命令失败").props.onPress();
+  });
+  const repeatTimelineScrolls = getScrollCalls().slice(beforeRepeatTimeline) as Array<{
+    kind?: string;
+    x?: number;
+    index?: number;
+  }>;
+  assert.ok(
+    repeatTimelineScrolls.some((s) => typeof s.index === "number"),
+    `repeated deep link on mounted Timeline tab must recenter vertical FlatList, got ${JSON.stringify(repeatTimelineScrolls)}`,
+  );
+  assert.ok(
+    repeatTimelineScrolls.some((s) => s.kind === "scrollView" && typeof s.x === "number" && s.x > 0),
+    `repeated deep link on mounted Timeline tab must recenter horizontal swimlane, got ${JSON.stringify(repeatTimelineScrolls)}`,
+  );
+
+  // Immediately close inspector BEFORE 90ms settle timer elapses -> timer must be cancelled (no late scroll)!
+  await act(async () => {
+    findButton(root, "收起动作详情").props.onPress();
+  });
+  const countAfterTimelineClose = getScrollCalls().length;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(
+    getScrollCalls().length,
+    countAfterTimelineClose,
+    "closing Timeline inspector within 90ms settle window must cancel pending settle scroll",
+  );
+
+  // Warm inspection refresh after previous warm jump must NOT unexpectedly recenter old coldMountTargetIdRef!
+  const refreshedInsp = { ...currentInsp, revision: "rev-warm-refresh" };
+  currentInsp = refreshedInsp;
+  const countBeforeRefresh = getScrollCalls().length;
+  await act(async () => {
+    for (const l of listeners) l({ ...snap, updatedAt: 55_000 });
+  });
+  assert.equal(
+    getScrollCalls().length,
+    countBeforeRefresh,
+    "warm Timeline jump must not arm coldMountTargetIdRef to fire on subsequent inspection refresh",
+  );
+
+  // 2. Select an action in Turn #1, then filter to Turn #4 -> visible Turn #4 blocks and rows must NOT stay dimmed!
+  //    Also verify filtering to the SAME turn (#4) within 90ms after locating #4.2 cancels pre-filter settle indices!
+  await act(async () => {
+    findButton(root, "时间轴块 #4.2 bash").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "筛选轮次：第 4 轮").props.onPress();
+  });
+  const countAfterSameTurnFilter = getScrollCalls().length;
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  assert.equal(
+    getScrollCalls().length,
+    countAfterSameTurnFilter,
+    "changing turn filter within 90ms settle window must cancel stale pre-filter settle timer",
+  );
+  await act(async () => {
+    findButton(root, "筛选轮次：全部").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "时间轴块 #1.1 read_file").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "筛选轮次：第 4 轮").props.onPress();
+  });
+  assert.equal(
+    findButton(root, "时间轴块 #4.2 bash").props.style.opacity,
+    1,
+    "filtering to Turn #4 after selecting Turn #1 must not dim Turn #4 swimlane blocks",
+  );
+  assert.equal(
+    findButton(root, "动作行 #4.2 bash").props.style.opacity,
+    1,
+    "filtering to Turn #4 after selecting Turn #1 must not dim Turn #4 ledger rows",
+  );
+
+  // 3. Jump from Popover into Context tab at index 120 (`actionOrder: 121`, historical since max is 125 -> hides baseline card!)
+  await act(async () => {
+    findButton(root, "查看重点：重复定位上下文大输出").props.onPress();
+  });
+  // Verify horizontal Context Timeline used exact 62px stride: 120 * 62 - 96 = 7344
+  assert.ok(
+    (getScrollCalls() as Array<{ kind?: string; x?: number }>).some((s) => s.kind === "scrollView" && s.x === 7344),
+    `Context Timeline must scroll horizontally using 62px stride (expected x=7344), got ${JSON.stringify(getScrollCalls().slice(-6))}`,
+  );
+
+  // Repeat the EXACT SAME Popover highlight click while Context tab is already mounted -> must recenter x=7344 again!
+  const beforeRepeatContext = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "查看重点：重复定位上下文大输出").props.onPress();
+  });
+  const repeatContextScrolls = getScrollCalls().slice(beforeRepeatContext) as Array<{ kind?: string; x?: number }>;
+  assert.ok(
+    repeatContextScrolls.some((s) => s.kind === "scrollView" && s.x === 7344),
+    "repeated deep link on mounted Context tab must recenter horizontal Context Timeline",
+  );
+
+  // Switching Context Timeline granularity from Step to Turn resolves activePoint (`turn:turn:t4`, index 1 -> max(0, 1*62-96)=0)
+  const beforeGranularitySwitch = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "上下文粒度：按轮").props.onPress();
+  });
+  const granularityScrolls = getScrollCalls().slice(beforeGranularitySwitch) as Array<{ kind?: string; x?: number }>;
+  assert.ok(
+    granularityScrolls.some((s) => s.kind === "scrollView" && s.x === 0),
+    "switching granularity while pinned must scroll horizontal timeline to resolved activePoint",
+  );
+
+  // 4. Grouped Context Browser layout with zero-offset first category (`y = 0` when historical pin hides baseline!)
+  //    PLUS incompatible search query auto-clear on Change Reason jump!
+  const searchInput = root.root.findAll(
+    (n) => String(n.type) === "TextInput" && n.props.accessibilityLabel === "搜索上下文条目",
+  )[0]!;
+  await act(async () => {
+    searchInput.props.onChangeText("用户消息");
+  });
+  // While bashItem is filtered out by search, visible "用户消息 #4" card MUST NOT be dimmed!
+  const visibleUserCardWhileFiltered = findButton(root, "上下文条目：用户消息 #4");
+  assert.equal(
+    visibleUserCardWhileFiltered.props.style.opacity,
+    1,
+    "visible Context Browser cards must not dim when the selected item is filtered out by search",
+  );
+
+  // Click Change Reason targeting bashItem -> must auto-clear incompatible searchQuery and reveal bashItem!
+  await act(async () => {
+    findButton(root, "变化事件：bash 大体积返回").props.onPress();
+  });
+  assert.equal(
+    root.root.findAll((n) => String(n.type) === "TextInput" && n.props.accessibilityLabel === "搜索上下文条目")[0]!.props.value,
+    "",
+    "explicitly locating an item via Change Reason must clear an incompatible browser search query",
+  );
+
+  // Simulate distinct Grouped mode layout coordinates with `catY = 0` on the target category:
+  // browserSection=400, groupedBody=80, toolOutputCategoryCard=0, toolOutputItemsWrap=30, bashItem=120 -> y = 400+80+0+30+120-56 = 574!
+  const beforeGroupedLayoutScroll = getScrollCalls().length;
+  for (const viewNode of root.root.findAll((n) => String(n.type) === "View" && typeof n.props.onLayout === "function")) {
+    const hasTimelineSectionTitle =
+      viewNode.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "上下文时间线与趋势")).length > 0;
+    assert.equal(
+      hasTimelineSectionTitle,
+      false,
+      "Context Timeline section must NOT attach an onLayout writer to browserSectionYRef",
+    );
+    const hasBrowserSectionTitle =
+      viewNode.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "上下文浏览器")).length > 0;
+    const catHeaders = viewNode.findAll(
+      (c) => String(c.type) === "Pressable" && String(c.props.accessibilityLabel ?? "").startsWith("折叠或展开类别："),
+    );
+    const cardButtons = viewNode.findAll(
+      (c) => String(c.type) === "Pressable" && String(c.props.accessibilityLabel ?? "").startsWith("上下文条目："),
+    );
+
+    let y = 10;
+    if (hasBrowserSectionTitle) y = 400;
+    else if (catHeaders.length > 1) y = 80;
+    else if (catHeaders.length === 1) {
+      y = catHeaders[0]!.props.accessibilityLabel === "折叠或展开类别：工具返回结果" ? 0 : 220;
+    } else if (
+      cardButtons.some((b) => b.props.accessibilityLabel === "上下文条目：bash 返回结果") &&
+      cardButtons.length >= 1 &&
+      // Distinguish categoryItemsWrap (parent of item wrappers) from the single item wrapper
+      viewNode.findAll((child) => child !== viewNode && String(child.type) === "View" && typeof child.props.onLayout === "function").length > 0
+    ) {
+      y = 30;
+    } else if (cardButtons.length === 1 && cardButtons[0]!.props.accessibilityLabel === "上下文条目：bash 返回结果") {
+      y = 120;
+    }
+
+    await act(async () => {
+      viewNode.props.onLayout({ nativeEvent: { layout: { x: 0, y, width: 360, height: 60 } } });
+    });
+  }
+  const groupedScrolls = getScrollCalls().slice(beforeGroupedLayoutScroll) as Array<{ kind?: string; y?: number }>;
+  assert.ok(
+    groupedScrolls.some((s) => s.kind === "scrollView" && s.y === 574),
+    `grouped Context Browser jump with zero-offset category must scroll to exact y=574, got ${JSON.stringify(groupedScrolls)}`,
+  );
+
+  // Immediately close Context inspector within 85ms settle window -> must cancel settle timer!
+  await act(async () => {
+    findButton(root, "收起动作详情").props.onPress();
+  });
+  const countAfterContextClose = getScrollCalls().length;
+  await new Promise((resolve) => setTimeout(resolve, 115));
+  assert.equal(
+    getScrollCalls().length,
+    countAfterContextClose,
+    "closing Context inspector within 85ms settle window must cancel pending settle scroll",
+  );
+
+  // 5. Collapsing the selected item's category in Grouped mode MUST NOT leave remaining visible cards dimmed,
+  //    whereas DNA mode preserves sibling dimming; and navigating Context Timeline points within 85ms cancels item settle scrolling!
+  await act(async () => {
+    findButton(root, "变化事件：bash 大体积返回").props.onPress();
+  });
+  // Immediately click "回到最新上下文状态" within 85ms settle window -> cancels vertical item settle scroll!
+  await act(async () => {
+    findButton(root, "回到最新上下文状态").props.onPress();
+  });
+  const countAfterReturnLatest = getScrollCalls().length;
+  await new Promise((resolve) => setTimeout(resolve, 115));
+  assert.equal(
+    getScrollCalls().length,
+    countAfterReturnLatest,
+    "returning to latest context within 85ms settle window must cancel previous item settle scroll",
+  );
+
+  // Trigger another jump, then immediately click a Context Timeline point within 85ms -> cancels vertical item settle scroll!
+  await act(async () => {
+    findButton(root, "变化事件：bash 大体积返回").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文时间线节点 S1").props.onPress();
+  });
+  const countAfterPointNav = getScrollCalls().length;
+  await new Promise((resolve) => setTimeout(resolve, 115));
+  assert.equal(
+    getScrollCalls().filter((s) => (s as { kind?: string; y?: number }).kind === "scrollView" && typeof (s as { y?: number }).y === "number").length,
+    getScrollCalls()
+      .slice(0, countAfterPointNav)
+      .filter((s) => (s as { kind?: string; y?: number }).kind === "scrollView" && typeof (s as { y?: number }).y === "number").length,
+    "selecting another Context Timeline point must cancel pending vertical item scroll",
+  );
+
+  // Return to latest, select bashItem in Grouped mode, then collapse its category ("工具返回结果"):
+  // visible cards in other categories ("上下文条目：用户消息 #4") must NOT stay dimmed in Grouped mode,
+  // while switching to DNA mode still dims unselected siblings!
+  await act(async () => {
+    findButton(root, "回到最新上下文状态").props.onPress();
+  });
+  assert.equal(findButton(root, "上下文条目：bash 返回结果").props.accessibilityState?.selected, true);
+  assert.equal(findButton(root, "上下文条目：用户消息 #4").props.style.opacity, 0.62);
+  await act(async () => {
+    findButton(root, "折叠或展开类别：工具返回结果").props.onPress();
+  });
+  assert.equal(
+    findButton(root, "上下文条目：用户消息 #4").props.style.opacity,
+    1,
+    "collapsing the selected item's category in Grouped mode must undim remaining visible browser cards",
+  );
+  await act(async () => {
+    findButton(root, "上下文浏览器视图：DNA 平铺").props.onPress();
+  });
+  assert.equal(
+    findButton(root, "上下文条目：用户消息 #4").props.style.opacity,
+    0.62,
+    "DNA mode must preserve sibling dimming even when that category was collapsed in Grouped mode",
+  );
 });
