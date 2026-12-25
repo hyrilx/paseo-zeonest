@@ -145,6 +145,10 @@ export function ContextTab({
 
   useEffect(() => {
     if (!context) return;
+    if (selectedItemId && !context.items.some((item) => item.itemId === selectedItemId)) {
+      setSelectedItemId(null);
+      onClearActionDetail();
+    }
     if (pinnedOrder !== null && pinnedOrder > maxActionOrder) {
       setPinnedOrder(null);
       setSelectedPointId(null);
@@ -158,7 +162,7 @@ export function ContextTab({
         setPinnedOrder(null);
       }
     }
-  }, [context, maxActionOrder, pinnedOrder, selectedPointId]);
+  }, [context, maxActionOrder, onClearActionDetail, pinnedOrder, selectedItemId, selectedPointId]);
 
   useEffect(() => {
     if (!activeIntent || activeIntent.tab !== "context" || !inspection) return;
@@ -210,6 +214,8 @@ export function ContextTab({
           setUnavailableWarning("目标动作已被撤回或超出当前加载窗口，已展示最新上下文快照。");
           setPinnedOrder(null);
           setSelectedPointId(null);
+          setSelectedItemId(null);
+          onClearActionDetail();
         }
         return;
       }
@@ -228,6 +234,18 @@ export function ContextTab({
       if (matchedItem) {
         setSelectedItemId(matchedItem.itemId);
         setCollapsedCategories((prev) => ({ ...prev, [matchedItem!.category]: false }));
+        const matchedAct = timelineActions.find((a) => a.actionId === matchedItem!.actionId);
+        void onLoadActionDetail({
+          actionId: matchedItem.actionId,
+          seqStart: matchedAct ? matchedAct.seqStart : matchedItem.seqStart,
+          seqEnd: matchedAct ? matchedAct.seqEnd : matchedItem.seqEnd,
+          callId: matchedAct?.callId ?? null,
+          status: matchedAct?.status ?? null,
+          expandFull: false,
+        });
+      } else {
+        setSelectedItemId(null);
+        onClearActionDetail();
       }
       return;
     }
@@ -240,11 +258,15 @@ export function ContextTab({
         setGranularity("turn");
         setSelectedPointId(tp.pointId);
         setPinnedOrder(tp.actionOrder);
+        setSelectedItemId(null);
+        onClearActionDetail();
       } else if (!pendingRefresh) {
         resolvedIntentSeqRef.current = activeIntent.intentSeq;
         setUnavailableWarning("目标轮次已被撤回或超出当前加载窗口，已展示最新上下文快照。");
         setPinnedOrder(null);
         setSelectedPointId(null);
+        setSelectedItemId(null);
+        onClearActionDetail();
       }
       return;
     }
@@ -257,21 +279,27 @@ export function ContextTab({
         setGranularity("turn");
         setSelectedPointId(tp.pointId);
         setPinnedOrder(tp.actionOrder);
+        setSelectedItemId(null);
+        onClearActionDetail();
       } else if (!pendingRefresh) {
         resolvedIntentSeqRef.current = activeIntent.intentSeq;
         setUnavailableWarning("目标轮次已被撤回或超出当前加载窗口，已展示最新上下文快照。");
         setPinnedOrder(null);
         setSelectedPointId(null);
+        setSelectedItemId(null);
+        onClearActionDetail();
       }
       return;
     }
 
     resolvedIntentSeqRef.current = activeIntent.intentSeq;
     setUnavailableWarning(null);
+    setSelectedItemId(null);
+    onClearActionDetail();
     if (activeIntent.contextCategory) {
       setCollapsedCategories((prev) => ({ ...prev, [activeIntent.contextCategory!]: false }));
     }
-  }, [activeIntent, inspection, maxActionOrder, pendingRefresh]);
+  }, [activeIntent, inspection, maxActionOrder, onClearActionDetail, onLoadActionDetail, pendingRefresh]);
 
   const timelinePoints = useMemo(() => {
     if (!context) return [];
@@ -386,8 +414,8 @@ export function ContextTab({
     setPinnedOrder(order);
   };
 
-  const handleInspectBrowserItem = (item: ContextBrowserItem) => {
-    if (selectedItemId === item.itemId) {
+  const selectBrowserItem = (item: ContextBrowserItem, toggle = true) => {
+    if (toggle && selectedItemId === item.itemId) {
       setSelectedItemId(null);
       onClearActionDetail();
       return;
@@ -404,6 +432,10 @@ export function ContextTab({
     });
   };
 
+  const handleInspectBrowserItem = (item: ContextBrowserItem) => {
+    selectBrowserItem(item, true);
+  };
+
   const handleContextHighlightPress = (hl: ContextHighlight) => {
     pinToActionStep(hl.targetActionOrder);
     if (hl.targetCategory) {
@@ -412,9 +444,12 @@ export function ContextTab({
     if (hl.targetItemId) {
       const targetItem = context.items.find((item) => item.itemId === hl.targetItemId);
       if (targetItem) {
-        handleInspectBrowserItem(targetItem);
+        selectBrowserItem(targetItem, false);
+        return;
       }
     }
+    setSelectedItemId(null);
+    onClearActionDetail();
   };
 
   const maxTotalBar = Math.max(
@@ -424,7 +459,8 @@ export function ContextTab({
   const maxAbsDeltaBar = Math.max(1, ...timelinePoints.map((pt) => Math.abs(pt.netDeltaTokens)));
 
   return (
-    <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: pad, gap: 14 }}>
+    <View style={{ flex: 1, minHeight: 0 }}>
+      <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: pad, gap: 14 }}>
       {unavailableWarning ? (
         <View
           style={{
@@ -923,8 +959,13 @@ export function ContextTab({
                   pinToActionStep(ev.actionOrder);
                   if (ev.itemId) {
                     const matched = context.items.find((it) => it.itemId === ev.itemId);
-                    if (matched) handleInspectBrowserItem(matched);
+                    if (matched) {
+                      selectBrowserItem(matched, false);
+                      return;
+                    }
                   }
+                  setSelectedItemId(null);
+                  onClearActionDetail();
                 }}
                 style={{
                   flexDirection: "row",
@@ -1196,45 +1237,57 @@ export function ContextTab({
             </View>
           </View>
         )}
-
-        {selectedBrowserItem && selectedActionForInspector ? (
-          <ActionDetailInspector
-            action={selectedActionForInspector}
-            detailState={detailState}
-            theme={theme}
-            defaultTab="preview"
-            crossJumpLabel="在时间轴查看此步"
-            crossJumpAccessibilityLabel="在时间轴查看此步"
-            onCrossJump={() =>
-              onCrossJump({
-                tab: "timeline",
-                turnKey: selectedBrowserItem.turnKey,
-                turnIndex: selectedBrowserItem.turnIndex,
-                actionId: selectedBrowserItem.actionId,
-                seqStart: selectedBrowserItem.seqStart,
-              })
-            }
-            onExpandFull={() => {
-              const matchedAction = inspection?.timeline.actions.find(
-                (a) => a.actionId === selectedBrowserItem.actionId,
-              );
-              void onLoadActionDetail({
-                actionId: selectedBrowserItem.actionId,
-                seqStart: matchedAction ? matchedAction.seqStart : selectedBrowserItem.seqStart,
-                seqEnd: matchedAction ? matchedAction.seqEnd : selectedBrowserItem.seqEnd,
-                callId: matchedAction?.callId ?? null,
-                status: matchedAction?.status ?? null,
-                expandFull: true,
-              });
-            }}
-            onClose={() => {
-              setSelectedItemId(null);
-              onClearActionDetail();
-            }}
-          />
-        ) : null}
       </View>
-    </ScrollView>
+      </ScrollView>
+
+      {selectedBrowserItem && selectedActionForInspector ? (
+        <View
+          style={{
+            maxHeight: "48%",
+            borderTopWidth: 1,
+            borderTopColor: colors.border,
+            backgroundColor: colors.surface0,
+          }}
+        >
+          <ScrollView contentContainerStyle={{ padding: pad }}>
+            <ActionDetailInspector
+              action={selectedActionForInspector}
+              detailState={detailState}
+              theme={theme}
+              defaultTab="preview"
+              crossJumpLabel="在时间轴查看此步"
+              crossJumpAccessibilityLabel="在时间轴查看此步"
+              onCrossJump={() =>
+                onCrossJump({
+                  tab: "timeline",
+                  turnKey: selectedBrowserItem.turnKey,
+                  turnIndex: selectedBrowserItem.turnIndex,
+                  actionId: selectedBrowserItem.actionId,
+                  seqStart: selectedBrowserItem.seqStart,
+                })
+              }
+              onExpandFull={() => {
+                const matchedAction = inspection?.timeline.actions.find(
+                  (a) => a.actionId === selectedBrowserItem.actionId,
+                );
+                void onLoadActionDetail({
+                  actionId: selectedBrowserItem.actionId,
+                  seqStart: matchedAction ? matchedAction.seqStart : selectedBrowserItem.seqStart,
+                  seqEnd: matchedAction ? matchedAction.seqEnd : selectedBrowserItem.seqEnd,
+                  callId: matchedAction?.callId ?? null,
+                  status: matchedAction?.status ?? null,
+                  expandFull: true,
+                });
+              }}
+              onClose={() => {
+                setSelectedItemId(null);
+                onClearActionDetail();
+              }}
+            />
+          </ScrollView>
+        </View>
+      ) : null}
+    </View>
   );
 }
 

@@ -25,7 +25,7 @@ updated: 2026-12-25
 - **执行时间轴（Timeline）、逻辑动作节点（`ActionNode`）与 9 条语义轴（`TimelineAxisId`）**：
   - 区别于阶段步数 `counts.steps`，投影视图以稳定的 epoch 级锚点 `actionId`（`${epoch}:${seqStart}`）与 `turnKey` 标识每个逻辑动作节点（「一步一块」：归并连续同类型流式分片与同 `callId` 工具起止事件）；分页截断或 `rewind` 淘汰目标在深链定位时显示明确不可用提示而不越界重编号。
   - 语义轴固定顺序为 `thinking`（思考与回复）、`read`（读文件）、`write`（写改文件）、`search`（本地搜索检索）、`shell`（命令执行）、`web`（联网请求与网页搜索）、`agent`（子 Agent 与规划）、`system`（授权等待/压缩/模型切换/报错）、`other`（其他工具与插件记录），自动折叠当前范围无记录的空轴。
-  - 按轮分区并折叠轮间长空闲断口；进行中动作仅展示运行态与起点，不虚构完成耗时。点击块或顶部时间轴重点指标，联动滚动定位至同页下方的按轮动作记录表并展开 **6 维检查器（`概述` / `预览` / `参数` / `结果` / `原始内容` / `计时`）**。
+  - 按轮分区并折叠轮间长空闲断口；轮内顺序动作首尾相接、并发工具同列对齐（同轴并发自动分行防重叠），进行中动作仅展示运行态与起点、不虚构完成耗时。点击块或顶部时间轴重点指标，联动滚动定位至同页按轮动作记录表并在底部固定停靠区展开 **6 维检查器（`概述` / `预览` / `参数` / `结果` / `原始内容` / `计时`）**。
 - **上下文生命周期投影（Context）与 7 类组成（`ContextCategoryId`）**：
   - 基于官方 SDK 可见时间线与上报 `usage`，将上下文归入 7 类：`baseline`（系统与工具基座：仅在非截断窗口具备时点对齐的 `contextWindowUsedTokens`、或未截断首轮单请求 `per_turn` 输入锚点时取 `max(0, anchor - activeVisible)` 差值估算；严禁用累计 `inputTokens` 或截断残缺历史减出伪基座，亦不将最新窗口占用倒推回填至历史步；未锚定时标未上报、不伪造系统提示词原文，并附本会话已观测工具目录）、`user`、`tool_output`、`tool_input`、`assistant`、`reasoning`、`injected`（识别 `SKILL.md`/`AGENTS.md`/`CLAUDE.md` 读取、`/skill` 触发、`todo`、`provider_switch`、`plugin` 与通知）。
   - 每个上下文条目记录引入动作序号与**估算压缩归档边界**（以最近已完成 `compaction` 为界标注压缩前历史为估算归档，不冒称精确存活成员集合），驱动按轮/按步 × 累计总量（Total）/净变化（Delta）上下文时间线、变化原因事件流及可回溯历史节点的上下文浏览器（分组与 DNA 倒序平铺双视图）。
@@ -73,7 +73,7 @@ updated: 2026-12-25
 - **稳定 `turnKey` 幂等融合、跨 Provider `usage` 防双算与无权限污染的并发耗时口径**：按三级优先级合并 `observed`/`native`/`fused`；严格区分累计/单轮/未知 Provider `usage`；`averageTps` 去首块去死区且禁混整轮产出，互斥墙钟 `permissionMs + toolWallMs + modelMs === observedWallMs` 非负守恒，`parallelSavedMs` 严格剔除授权等待重叠，仅 `warning`/`danger` 级重点触发空闲胶囊告警染色（验证：[statistics.test.ts](../tests/statistics.test.ts)、[runtime.test.ts](../tests/runtime.test.ts)）。
 - **时间轴 `ActionNode` 聚合、时点对齐 `baseline` 估算与估算压缩边界**：时间轴以 epoch 级稳定锚点聚合逻辑单步并映射至 9 条语义轴（进行中不虚构耗时，分页截断或撤回目标安全提示）；上下文仅用非截断时点 `contextWindowUsedTokens`（或首轮单请求 `per_turn` 输入）估算 `baseline`（绝不混用累计 `inputTokens` 或倒推历史步），压缩前条目明确按估算归档边界标注且仅在前后锚点可比时报告回收量，`action-detail` 有界截断并标注原始长度（验证：[projection.test.ts](../tests/projection.test.ts)、[runtime.test.ts](../tests/runtime.test.ts)）。
 - **设置 `v1（双历史形状）/ v2 → v3` 无损直迁与 `kit/client` 冲突保护**：`{}`、含 `visibleMetrics` 或 `visibleSections`（及旧胶囊字段）的 `v1` 文档与 `v2` 文档均直接无损迁移至 `v3` `visibleCategories` 并支持保存再读；配置页锁定 `revision` 保护未保存草稿（验证：[settings.test.tsx](../tests/settings.test.tsx)）。
-- **恒定纯图标胶囊、精简跳板 Popover 与侧栏三页签可重入深链定位**：原生胶囊全程保持 `label === ""`；底部状态条仅活跃期极简内联展示；Popover 展示置顶重点、四维核心读数与三页签直达入口；侧栏支持 `总览 / 时间轴 / 上下文` 切换、已挂载面板重复点击同一焦点重定位、点击时间轴块展开动作行 6 维检查器及上下文分组/DNA 浏览器联动（验证：[ui.test.tsx](../tests/ui.test.tsx)）。
+- **恒定纯图标胶囊、精简跳板 Popover 与侧栏三页签可重入深链定位**：原生胶囊全程保持 `label === ""`；底部状态条仅活跃期极简内联展示；Popover 展示置顶重点、四维核心读数与三页签直达入口；侧栏支持 `总览 / 时间轴 / 上下文` 切换、已挂载面板重复点击同一焦点重定位、泳道顺序块首尾相接无重叠/不越界，以及时间轴与上下文浏览器统一在底部固定停靠区展开 6 维检查器（验证：[ui.test.tsx](../tests/ui.test.tsx)）。
 
 ## 决策与否决记录
 

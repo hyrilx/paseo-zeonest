@@ -10,6 +10,7 @@ import {
   buildSessionInspection,
   reconstructContextAtOrder,
 } from "../server/projection-engine";
+import { buildSwimlaneLayout } from "../shared/context-model";
 
 function makeTurnRecord(overrides: Partial<PersistedTurnRecord> & { turnKey: string; turnIndex: number }): PersistedTurnRecord {
   return {
@@ -880,4 +881,313 @@ test("projection edge cases: upgraded turnKey sync, live thinking running state 
   assert.equal(splitNodes[1]!.actionId, "e1:16");
   assert.equal(splitNodes[1]!.status, "failed");
   assert.notEqual(splitToolInsp.timeline.turns[0]!.outcome, "running", "completed turn must not remain stuck running");
+});
+
+test("buildSwimlaneLayout connects sequential canonical steps head-to-tail without overlap or right-edge overflow, and stacks same-axis parallel tools into sub-rows", () => {
+  // 1. Reproduce 7-step canonical Turn #1 with 0ms point timestamps clustered at 0..150ms and 14.1..14.3s:
+  //    system(1) -> thinking(2) -> read(3) -> thinking(4) -> other(5) -> thinking(6) -> thinking(7)
+  const sevenStepEntries: CanonicalTimelineEntry[] = [
+    { provider: "antigravity", turnId: "t1", timestamp: "2026-12-25T05:00:00.000Z", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: "u1", text: "analyze repo" } },
+    { provider: "antigravity", turnId: "t1", timestamp: "2026-12-25T05:00:00.050Z", seqStart: 2, seqEnd: 2, item: { type: "reasoning", text: "initial plan ".repeat(30) } },
+    {
+      provider: "antigravity",
+      turnId: "t1",
+      timestamp: "2026-12-25T05:00:00.100Z",
+      seqStart: 3,
+      seqEnd: 3,
+      item: { type: "tool_call", callId: "c-r1", name: "read_file", status: "completed", error: null, detail: { type: "read", filePath: "README.md", content: "ok" } },
+    },
+    { provider: "antigravity", turnId: "t1", timestamp: "2026-12-25T05:00:00.150Z", seqStart: 4, seqEnd: 4, item: { type: "reasoning", text: "deep analysis ".repeat(80) } },
+    { provider: "antigravity", turnId: "t1", timestamp: "2026-12-25T05:00:14.100Z", seqStart: 5, seqEnd: 5, item: { type: "plugin", id: "p1", version: 1, pluginId: "z", kind: "step", data: {} } },
+    { provider: "antigravity", turnId: "t1", timestamp: "2026-12-25T05:00:14.200Z", seqStart: 6, seqEnd: 6, item: { type: "reasoning", text: "final check ".repeat(25) } },
+    { provider: "antigravity", turnId: "t1", timestamp: "2026-12-25T05:00:14.300Z", seqStart: 7, seqEnd: 7, item: { type: "assistant_message", text: "summary answer ".repeat(40) } },
+  ];
+
+  const insp = buildSessionInspection({
+    agentId: "a-swim",
+    provider: "antigravity",
+    epoch: "e1",
+    entries: sevenStepEntries,
+    retirements: [],
+    persistedTurns: [],
+    liveTurn: null,
+    latestUsage: null,
+    calibrationFactor: 1.0,
+    truncated: false,
+    now: Date.parse("2026-12-25T05:00:15.000Z"),
+  });
+
+  const layout = buildSwimlaneLayout(insp.timeline.turns, insp.timeline.actions, 420, {
+    minStageWidth: 20,
+    now: insp.generatedAt,
+  });
+
+  assert.equal(layout.trackWidth, 420, "7 stages * 20px fits inside 420px viewport and fills 100% of trackWidth");
+  assert.equal(layout.turns.length, 1);
+  assert.equal(layout.turns[0]!.left, 0);
+  assert.equal(layout.turns[0]!.width, 420, "turn header must align flush with trackWidth");
+
+  const orderedBlocks = insp.timeline.actions.map((act) => layout.blocksByActionId[act.actionId]!);
+  assert.equal(orderedBlocks.length, 7);
+  assert.equal(orderedBlocks[0]!.left, 0, "first block starts at x=0");
+
+  // Every sequential block connects strictly head-to-tail (`prev.endX === next.left`) and never overflows `trackWidth`
+  for (let i = 0; i < orderedBlocks.length; i += 1) {
+    const blk = orderedBlocks[i]!;
+    assert.ok(blk.left >= 0 && blk.width >= 16);
+    assert.ok(blk.left + blk.width <= layout.trackWidth, `block ${blk.actionId} must not overflow trackWidth`);
+    if (i > 0) {
+      const prev = orderedBlocks[i - 1]!;
+      assert.equal(prev.endX, blk.left, `sequential stage ${i - 1} -> ${i} must meet head-to-tail`);
+    }
+  }
+  const lastBlk = orderedBlocks[orderedBlocks.length - 1]!;
+  assert.equal(lastBlk.left + lastBlk.width, layout.trackWidth, "final block ends flush at trackWidth");
+
+  // Consecutive same-axis `thinking` blocks (#1.6 reasoning & #1.7 assistant_message) have a 1px visual seam with zero overlap!
+  const think6 = orderedBlocks[5]!;
+  const think7 = orderedBlocks[6]!;
+  assert.equal(think6.axis, "thinking");
+  assert.equal(think7.axis, "thinking");
+  assert.equal(think6.touchesNextSameAxis, true);
+  assert.equal(think7.touchesPrevSameAxis, true);
+  assert.equal(think6.left + think6.width + 1, think7.left, "same-axis touching blocks keep an exact 1px non-overlapping seam");
+
+  // Long 13.95s inference gap stage (#1.4) gets noticeably wider visual allocation than instant user_message (#1.1)
+  assert.ok(orderedBlocks[3]!.width > orderedBlocks[0]!.width * 2);
+
+  // 2. Parallel tools (2 on `read` + 1 on `shell`) in Turn 1 + 120s idle pause before Turn 2:
+  //    stacks same-axis concurrent reads into subRow 0 and 1 without overlap, and inserts 16px idle break
+  const parallelEntries: CanonicalTimelineEntry[] = [
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:00:00.000Z", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: "u1", text: "parallel" } },
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:00:01.000Z", seqStart: 10, seqEnd: 10, item: { type: "tool_call", callId: "r-a", name: "read_file", status: "running", error: null, detail: { type: "read", filePath: "a.ts" } } },
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:00:01.050Z", seqStart: 11, seqEnd: 11, item: { type: "tool_call", callId: "r-b", name: "read_file", status: "running", error: null, detail: { type: "read", filePath: "b.ts" } } },
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:00:01.100Z", seqStart: 12, seqEnd: 12, item: { type: "tool_call", callId: "sh-c", name: "bash", status: "running", error: null, detail: { type: "shell", command: "ls" } } },
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:00:02.000Z", seqStart: 13, seqEnd: 13, item: { type: "tool_call", callId: "r-a", name: "read_file", status: "completed", error: null, detail: { type: "read", filePath: "a.ts", content: "1" } } },
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:00:02.100Z", seqStart: 14, seqEnd: 14, item: { type: "tool_call", callId: "r-b", name: "read_file", status: "completed", error: null, detail: { type: "read", filePath: "b.ts", content: "2" } } },
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:00:02.500Z", seqStart: 15, seqEnd: 15, item: { type: "tool_call", callId: "sh-c", name: "bash", status: "completed", error: null, detail: { type: "shell", command: "ls", exitCode: 0, output: "ok" } } },
+    // 120s idle gap before Turn 2
+    { provider: "claude", turnId: "t2", timestamp: "2026-12-25T05:02:05.000Z", seqStart: 20, seqEnd: 20, item: { type: "user_message", messageId: "u2", text: "next" } },
+    { provider: "claude", turnId: "t2", timestamp: "2026-12-25T05:02:07.000Z", seqStart: 21, seqEnd: 21, item: { type: "assistant_message", text: "done" } },
+  ];
+
+  const parInsp = buildSessionInspection({
+    agentId: "a-par",
+    provider: "claude",
+    epoch: "e1",
+    entries: parallelEntries,
+    retirements: [],
+    persistedTurns: [],
+    liveTurn: null,
+    latestUsage: null,
+    calibrationFactor: 1.0,
+    truncated: false,
+    now: Date.parse("2026-12-25T05:02:08.000Z"),
+  });
+
+  const parLayout = buildSwimlaneLayout(parInsp.timeline.turns, parInsp.timeline.actions, 360);
+  assert.equal(parLayout.subRowsByAxis.read, 2, "two concurrent read_file calls must stack into 2 non-overlapping sub-rows");
+  assert.equal(parLayout.laneHeightByAxis.read, 44);
+  assert.equal(parLayout.subRowsByAxis.shell, 1);
+  assert.equal(parLayout.laneHeightByAxis.shell, 24);
+  assert.equal(parLayout.breaks.length, 1, "120s inter-turn idle pause folds into 1 break column");
+  assert.equal(parLayout.breaks[0]!.width, 16);
+
+  const readBlocks = parInsp.timeline.actions
+    .filter((a) => a.axis === "read")
+    .map((a) => parLayout.blocksByActionId[a.actionId]!);
+  assert.equal(readBlocks.length, 2);
+  assert.notEqual(readBlocks[0]!.subRow, readBlocks[1]!.subRow, "concurrent blocks on same axis never share a subRow");
+  assert.equal(parLayout.turns[1]!.left + parLayout.turns[1]!.width, parLayout.trackWidth);
+
+  // 3. Live open tool (`r-live-a` running at seq 10) + intervening sideband notification (`seq 11`) + completed sibling read (`r-live-b` at seq 12..13):
+  //    stays concurrent across 2 sub-rows instead of collapsing onto 1 sequential row!
+  const liveConcurrentEntries: CanonicalTimelineEntry[] = [
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:10:00.000Z", seqStart: 1, seqEnd: 1, item: { type: "user_message", messageId: "u1", text: "live parallel" } },
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:10:01.000Z", seqStart: 10, seqEnd: 10, item: { type: "tool_call", callId: "r-live-a", name: "read_file", status: "running", error: null, detail: { type: "read", filePath: "slow.ts" } } },
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:10:01.100Z", seqStart: 11, seqEnd: 11, item: { type: "notification", level: "info", message: "progress" } },
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:10:01.200Z", seqStart: 12, seqEnd: 12, item: { type: "tool_call", callId: "r-live-b", name: "read_file", status: "running", error: null, detail: { type: "read", filePath: "fast.ts" } } },
+    { provider: "claude", turnId: "t1", timestamp: "2026-12-25T05:10:01.400Z", seqStart: 13, seqEnd: 13, item: { type: "tool_call", callId: "r-live-b", name: "read_file", status: "completed", error: null, detail: { type: "read", filePath: "fast.ts", content: "done" } } },
+  ];
+  const liveConcInsp = buildSessionInspection({
+    agentId: "a-live-conc",
+    provider: "claude",
+    epoch: "e1",
+    entries: liveConcurrentEntries,
+    retirements: [],
+    persistedTurns: [],
+    liveTurn: null,
+    latestUsage: null,
+    calibrationFactor: 1.0,
+    truncated: false,
+    now: Date.parse("2026-12-25T05:10:03.000Z"),
+  });
+  const liveConcLayout = buildSwimlaneLayout(liveConcInsp.timeline.turns, liveConcInsp.timeline.actions, 360, {
+    now: liveConcInsp.generatedAt,
+  });
+  assert.equal(liveConcLayout.subRowsByAxis.read, 2, "running tool + completed sibling across sideband notification must keep 2 sub-rows");
+
+  // 4. Parallel stage with 100ms fast read + 10s long shell command followed by a short thinking stage (10.5s total turn):
+  //    parallel stage retains its 10s explicit weight (wider than the short trailing thinking stage),
+  //    and 50ms-overlapping same-axis reads (`0..30s` and `29.95..60s`) never share a sub-row even when pixel rounding touches!
+  const weightedTurn = [
+    {
+      turnKey: "turn:tw",
+      turnIndex: 1,
+      outcome: "completed" as const,
+      promptExcerpt: "build",
+      replyExcerpt: "ok",
+      startedAt: 0,
+      endedAt: 10_500,
+      durationMs: 10_500,
+      actionCount: 3,
+      toolCount: 2,
+      failedCount: 0,
+      outputTokens: 30,
+      costUsd: null,
+    },
+  ];
+  const weightedActions = [
+    {
+      actionId: "e1:1",
+      actionOrder: 1,
+      turnKey: "turn:tw",
+      turnIndex: 1,
+      turnActionIndex: 1,
+      axis: "read" as const,
+      itemType: "tool_call",
+      name: "read_file",
+      target: "a.ts",
+      summary: "read a.ts",
+      previewExcerpt: "",
+      status: "completed" as const,
+      startedAt: 0,
+      endedAt: 100,
+      durationMs: 100,
+      ttftMs: null,
+      tps: null,
+      tpsSource: null,
+      timingSource: "observed" as const,
+      seqStart: 1,
+      seqEnd: 3,
+      callId: "c1",
+      linesAdded: 0,
+      linesRemoved: 0,
+      exitCode: null,
+      checkKind: null,
+      estimatedTokens: 30,
+      attachmentCount: 0,
+      hasDetail: true,
+    },
+    {
+      actionId: "e1:2",
+      actionOrder: 2,
+      turnKey: "turn:tw",
+      turnIndex: 1,
+      turnActionIndex: 2,
+      axis: "shell" as const,
+      itemType: "tool_call",
+      name: "bash",
+      target: "npm test",
+      summary: "npm test",
+      previewExcerpt: "",
+      status: "completed" as const,
+      startedAt: 10,
+      endedAt: 10_010,
+      durationMs: 10_000,
+      ttftMs: null,
+      tps: null,
+      tpsSource: null,
+      timingSource: "observed" as const,
+      seqStart: 2,
+      seqEnd: 4,
+      callId: "c2",
+      linesAdded: 0,
+      linesRemoved: 0,
+      exitCode: 0,
+      checkKind: "test" as const,
+      estimatedTokens: 40,
+      attachmentCount: 0,
+      hasDetail: true,
+    },
+    {
+      actionId: "e1:5",
+      actionOrder: 3,
+      turnKey: "turn:tw",
+      turnIndex: 1,
+      turnActionIndex: 3,
+      axis: "thinking" as const,
+      itemType: "assistant_message",
+      name: "助手回复",
+      target: "文本输出",
+      summary: "done",
+      previewExcerpt: "done",
+      status: "completed" as const,
+      startedAt: 10_500,
+      endedAt: 10_500,
+      durationMs: 0,
+      ttftMs: null,
+      tps: null,
+      tpsSource: null,
+      timingSource: "timeline" as const,
+      seqStart: 5,
+      seqEnd: 5,
+      callId: null,
+      linesAdded: 0,
+      linesRemoved: 0,
+      exitCode: null,
+      checkKind: null,
+      estimatedTokens: 25,
+      attachmentCount: 0,
+      hasDetail: true,
+    },
+  ];
+  const weightedLayout = buildSwimlaneLayout(weightedTurn, weightedActions, 400);
+  assert.ok(
+    weightedLayout.blocksByActionId["e1:2"]!.width > weightedLayout.blocksByActionId["e1:5"]!.width * 2,
+    "10s parallel shell stage must outweigh 0.5s trailing thinking stage",
+  );
+
+  // 50ms overlap (`0..30_000` and `29_950..60_000`) whose rounded pixel boundary touches at 180px still allocates 2 sub-rows
+  const roundedOverlapActions = [
+    { ...weightedActions[0]!, actionId: "e1:r1", startedAt: 0, endedAt: 30_000, durationMs: 30_000, seqStart: 1, seqEnd: 3 },
+    { ...weightedActions[0]!, actionId: "e1:r2", actionOrder: 2, turnActionIndex: 2, startedAt: 29_950, endedAt: 60_000, durationMs: 30_050, seqStart: 2, seqEnd: 4 },
+  ];
+  const roundedOverlapLayout = buildSwimlaneLayout(
+    [{ ...weightedTurn[0]!, endedAt: 60_000, durationMs: 60_000, actionCount: 2 }],
+    roundedOverlapActions,
+    360,
+  );
+  assert.equal(roundedOverlapLayout.subRowsByAxis.read, 2, "genuine 50ms overlap must not collapse onto 1 sub-row after pixel rounding");
+
+  // 5. Zero-duration sideband notification at 8s inside a 0..10s shell stage MUST NOT erase relative timing of two sequential reads (0..5s and 5..10s):
+  //    both reads share subRow 0 and touch head-to-tail at x=180!
+  const sidebandTimedActions = [
+    { ...weightedActions[1]!, actionId: "e1:sh10", startedAt: 0, endedAt: 10_000, durationMs: 10_000, seqStart: 1, seqEnd: 7 },
+    { ...weightedActions[0]!, actionId: "e1:rd0_5", actionOrder: 2, turnActionIndex: 2, startedAt: 0, endedAt: 5000, durationMs: 5000, seqStart: 2, seqEnd: 3 },
+    { ...weightedActions[0]!, actionId: "e1:rd5_10", actionOrder: 3, turnActionIndex: 3, startedAt: 5000, endedAt: 10_000, durationMs: 5000, seqStart: 4, seqEnd: 5 },
+    {
+      ...weightedActions[2]!,
+      actionId: "e1:notif8",
+      actionOrder: 4,
+      turnActionIndex: 4,
+      axis: "system" as const,
+      itemType: "notification",
+      name: "通知",
+      startedAt: 8000,
+      endedAt: 8000,
+      durationMs: 0,
+      seqStart: 6,
+      seqEnd: 6,
+    },
+  ];
+  const sidebandTimedLayout = buildSwimlaneLayout(
+    [{ ...weightedTurn[0]!, endedAt: 10_000, durationMs: 10_000, actionCount: 4 }],
+    sidebandTimedActions,
+    360,
+  );
+  assert.equal(sidebandTimedLayout.subRowsByAxis.read, 1, "two sequential reads inside a long shell stage with a notification must share subRow 0");
+  assert.equal(sidebandTimedLayout.blocksByActionId["e1:rd0_5"]!.subRow, 0);
+  assert.equal(sidebandTimedLayout.blocksByActionId["e1:rd5_10"]!.subRow, 0);
+  assert.equal(sidebandTimedLayout.blocksByActionId["e1:rd0_5"]!.touchesNextSameAxis, true);
 });

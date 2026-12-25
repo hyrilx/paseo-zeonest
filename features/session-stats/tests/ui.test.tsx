@@ -1304,7 +1304,21 @@ test("already-mounted side panel retargets on repeated identical deep-link click
   setSettingsState(readySettings());
   setRpcHandlers({
     [inspectAgentSessionRpc.name]: async () => makeRichInspection(),
-    [getAgentActionDetailRpc.name]: async () => makeBashActionDetail(false),
+    [getAgentActionDetailRpc.name]: async (rawInput) => {
+      const input = rawInput as { actionId: string };
+      if (input.actionId === "ep1:10") {
+        const base = makeBashActionDetail(false);
+        return {
+          ...base,
+          actionId: "ep1:10",
+          preview: {
+            ...base.preview,
+            body: { text: "USER_MESSAGE_4_DISTINCT_PREVIEW", truncated: false, totalChars: 31 },
+          },
+        };
+      }
+      return makeBashActionDetail(false);
+    },
   });
 
   let root!: ReactTestRenderer;
@@ -1459,7 +1473,21 @@ test("context tab renders 7-category composition, Total/Delta step & turn timeli
 
   setRpcHandlers({
     [inspectAgentSessionRpc.name]: async () => makeRichInspection(),
-    [getAgentActionDetailRpc.name]: async () => makeBashActionDetail(false),
+    [getAgentActionDetailRpc.name]: async (rawInput) => {
+      const input = rawInput as { actionId: string };
+      if (input.actionId === "ep1:10") {
+        const base = makeBashActionDetail(false);
+        return {
+          ...base,
+          actionId: "ep1:10",
+          preview: {
+            ...base.preview,
+            body: { text: "USER_MESSAGE_4_DISTINCT_PREVIEW", truncated: false, totalChars: 31 },
+          },
+        };
+      }
+      return makeBashActionDetail(false);
+    },
   });
 
   let root!: ReactTestRenderer;
@@ -1528,11 +1556,67 @@ test("context tab renders 7-category composition, Total/Delta step & turn timeli
   });
   assert.ok(strings(root).includes("读取契约 spec.md"), "enabling archived toggle reveals estimated compacted items");
 
-  // Click an item in Context Browser to inspect its detail via action-detail RPC
+  // Click an item in Context Browser to inspect its detail via action-detail RPC in the fixed bottom-docked pane
   await act(async () => {
     findButton(root, "上下文条目：bash 返回结果").props.onPress();
   });
   assert.ok(strings(root).includes("TRUNCATED_SHELL_PREVIEW"));
+
+  // Verify the inspector is docked in a fixed bottom sibling pane OUTSIDE the main upper Context ScrollView,
+  // switches items in place with distinct payload replacement, clears on non-item compaction event click, and closes cleanly!
+  const topScrollViews = root.root.findAll((n) => String(n.type) === "ScrollView");
+  const mainContextScroll = topScrollViews.find(
+    (sv) => sv.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch.includes("上下文浏览器"))).length > 0,
+  )!;
+  assert.ok(strings(root).includes("TRUNCATED_SHELL_PREVIEW"), "root must display docked bash preview");
+  assert.equal(
+    mainContextScroll.findAll(
+      (c) => c.children.some((ch) => typeof ch === "string" && ch.includes("TRUNCATED_SHELL_PREVIEW")),
+    ).length,
+    0,
+    "Context Browser inspector MUST be docked outside the main scrollable list (substring check)",
+  );
+
+  // Switch directly to another Context Browser item (`ep1:10`) -> replaces old bash preview in place!
+  await act(async () => {
+    findButton(root, "上下文条目：用户消息 #4").props.onPress();
+  });
+  assert.ok(strings(root).includes("USER_MESSAGE_4_DISTINCT_PREVIEW"), "switching browser items loads new item payload in fixed bottom dock");
+  assert.equal(strings(root).includes("TRUNCATED_SHELL_PREVIEW"), false, "old item payload must be replaced");
+
+  // Re-open item, then click a compaction event without a browser item (`itemId: null`) -> clears unrelated docked detail!
+  const inspWithNullCompItem = makeRichInspection();
+  inspWithNullCompItem.context.events[0]!.itemId = null;
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => inspWithNullCompItem,
+    [getAgentActionDetailRpc.name]: async () => makeBashActionDetail(false),
+  });
+  await act(async () => {
+    findButton(root, "刷新会话洞察").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文条目：bash 返回结果").props.onPress();
+  });
+  assert.ok(strings(root).includes("TRUNCATED_SHELL_PREVIEW"));
+  await act(async () => {
+    findButton(root, "变化事件：上下文自动压缩").props.onPress();
+  });
+  assert.equal(
+    strings(root).includes("TRUNCATED_SHELL_PREVIEW"),
+    false,
+    "navigating to a compaction event without a browser item must clear stale docked inspector",
+  );
+  await act(async () => {
+    findButton(root, "回到最新上下文状态").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文条目：bash 返回结果").props.onPress();
+  });
+  assert.ok(strings(root).includes("TRUNCATED_SHELL_PREVIEW"));
+  await act(async () => {
+    findButton(root, "收起动作详情").props.onPress();
+  });
+  assert.equal(strings(root).includes("TRUNCATED_SHELL_PREVIEW"), false);
 });
 
 test("turn-level context jump pins target turn, running-to-completed action updates detail cache, and 160K ceiling hides expand button", async (t) => {
