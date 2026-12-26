@@ -1,5 +1,6 @@
 import type { AgentMetric, AgentStreamEvent, AgentTimelineItem, AgentUsage } from "@getpaseo/protocol/agent-types";
 import {
+  CACHE_DROP_REASON_LABELS,
   CHECK_KIND_LABELS,
   CONTEXT_CATEGORY_META,
   formatCost,
@@ -11,11 +12,18 @@ import {
 import type {
   AgentMeta,
   AgentStatsSnapshot,
+  BranchSummary,
+  CacheDropDiagnostic,
   CacheHealth,
+  CheckHistoryEntry,
   CheckKind,
   ContextCategoryId,
   ContextHealth,
+  CostBreakdown,
+  EnrichmentStatus,
+  ErrorCluster,
   ExecutionStats,
+  FileChurnEntry,
   HealthAlert,
   HealthTone,
   InsightHighlight,
@@ -24,11 +32,21 @@ import type {
   NativeMetric,
   PrecisionSource,
   SessionCounts,
+  SubagentTree,
   TimelineAxisId,
   ToolStat,
   TurnSummary,
   UsageStats,
 } from "../shared/contracts";
+import {
+  analyzeCheckHistory,
+  analyzeErrorClusters,
+  analyzeFileChurn,
+  normalizeCommandResolutionKey,
+  type FileActivitySample,
+  type ToolExecutionSample,
+} from "./diagnostics";
+import type { LocalEnrichmentResult } from "./local-enricher-types";
 import {
   classifyTimelineItemAxis,
   classifyToolAxis,
@@ -409,10 +427,15 @@ export function resolveTurnUsageDelta(input: {
   };
 }
 
-export function computeCacheHitPercent(inputTokens: number | null, cachedInputTokens: number | null): number | null {
+export function computeCacheHitPercent(
+  inputTokens: number | null,
+  cachedInputTokens: number | null,
+  cacheWriteTokens: number | null = 0,
+): number | null {
   if (cachedInputTokens === null || cachedInputTokens < 0) return null;
-  const uncached = inputTokens ?? 0;
-  const total = uncached + cachedInputTokens;
+  const uncached = Math.max(0, inputTokens ?? 0);
+  const cacheWrite = Math.max(0, cacheWriteTokens ?? 0);
+  const total = uncached + cachedInputTokens + cacheWrite;
   if (total <= 0) return null;
   return Math.max(0, Math.min(100, (cachedInputTokens / total) * 100));
 }
@@ -489,6 +512,15 @@ export interface SanitizedEntryTelemetry {
   axis: TimelineAxisId;
   callId?: string;
   filePathHash?: string | null;
+  /** Light structured metadata (file path / read interval / command summary / short error excerpt <= 240 chars). */
+  filePath?: string | null;
+  fileOp?: "read" | "edit" | "write" | null;
+  readOffset?: number;
+  readLimit?: number;
+  readTokens?: number;
+  commandSummary?: string | null;
+  targetKey?: string | null;
+  errorExcerpt?: string | null;
   linesAdded: number;
   linesRemoved: number;
   checkKind?: CheckKind | null;
@@ -525,8 +557,23 @@ function extractEntryTelemetry(item: AgentTimelineItem): SanitizedEntryTelemetry
     }
     const detail = item.detail;
     let filePathHash: string | null = null;
+    let filePath: string | null = null;
+    let fileOp: "read" | "edit" | "write" | null = null;
+    let readOffset: number | undefined;
+    let readLimit: number | undefined;
+    let readTokens: number | undefined;
+    let targetKey: string | null = null;
+    let commandSummary: string | null = null;
     if (detail.type === "read" || detail.type === "edit" || detail.type === "write") {
       filePathHash = hashPathIdentity(detail.filePath);
+      filePath = detail.filePath.trim() || null;
+      fileOp = detail.type;
+      targetKey = filePath;
+      if (detail.type === "read") {
+        readOffset = detail.offset;
+        readLimit = detail.limit;
+        readTokens = footprint.outputTokens;
+      }
     }
     const { added, removed } = countToolDiffLines(detail);
     let checkKind: CheckKind | null = null;
@@ -534,17 +581,42 @@ function extractEntryTelemetry(item: AgentTimelineItem): SanitizedEntryTelemetry
     if (detail.type === "shell") {
       checkKind = detectCheckKind(detail.command);
       if (checkKind) {
+        const firstLine = detail.command.split(/\r?\n/, 1)[0]?.trim() ?? detail.command;
+        commandSummary = firstLine.slice(0, 120) || null;
+        targetKey = `check:${checkKind}`;
         if (item.status === "failed" || (typeof detail.exitCode === "number" && detail.exitCode !== 0)) {
           checkOk = false;
         } else if (item.status === "completed") {
           checkOk = true;
         }
+      } else {
+        targetKey = `cmd:${hashPathIdentity(normalizeCommandResolutionKey(detail.command))}`;
       }
+    }
+    let errorExcerpt: string | null = null;
+    if (item.status === "failed" || (detail.type === "shell" && typeof detail.exitCode === "number" && detail.exitCode !== 0)) {
+      const rawErr =
+        typeof item.error === "string"
+          ? item.error
+          : item.error
+            ? JSON.stringify(item.error)
+            : detail.type === "shell"
+              ? detail.output ?? `exitCode ${detail.exitCode ?? "non-zero"}`
+              : `${item.name} failed`;
+      errorExcerpt = rawErr.replace(/\s+/g, " ").trim().slice(0, 240) || null;
     }
     return {
       axis,
       callId: item.callId,
       filePathHash,
+      filePath,
+      fileOp,
+      readOffset,
+      readLimit,
+      readTokens,
+      commandSummary,
+      targetKey,
+      errorExcerpt,
       linesAdded: added,
       linesRemoved: removed,
       checkKind,
@@ -752,6 +824,9 @@ export interface ZeroProseExecutionSummary {
   lastFailedToolSeqStart?: number | null;
   lastFailedToolTurnKey?: string | null;
   lastFailedToolTurnIndex?: number | null;
+  fileChurn?: FileChurnEntry[];
+  errorClusters?: ErrorCluster[];
+  checkHistory?: CheckHistoryEntry[];
 }
 
 export interface ZeroProseContextSummary {
@@ -843,6 +918,7 @@ export function projectCanonicalHistory(
   const seenUsers = new Set<string>();
 
   const touchedFileHashes = new Set<string>();
+  const completedCompactionSeqs: number[] = [];
   const toolTelemetryByCallId = new Map<
     string,
     {
@@ -936,6 +1012,7 @@ export function projectCanonicalHistory(
       }
       if (signal?.type === "compaction" && signal.compactionCompleted) {
         current.compactionSeq = rawEntry.seqEnd;
+        completedCompactionSeqs.push(rawEntry.seqEnd);
         activeNonToolTokens = { user: 0, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 };
         for (const t of toolTelemetryByCallId.values()) t.compacted = true;
       } else if (telemetry.callId) {
@@ -1083,10 +1160,43 @@ export function projectCanonicalHistory(
   let lastFailedToolTurnKey: string | null = null;
   let lastFailedToolTurnIndex: number | null = null;
   const failCountByTool = new Map<string, number>();
+  const sequencedFileSamples: Array<{ seq: number; sample: FileActivitySample }> = completedCompactionSeqs.map((seq) => ({
+    seq,
+    sample: { kind: "compaction" },
+  }));
+  const toolExecSamples: ToolExecutionSample[] = [];
 
   const activeVisibleTokens = { ...activeNonToolTokens };
-  for (const item of toolTelemetryByCallId.values()) {
+  const orderedTools = [...toolTelemetryByCallId.values()].sort((a, b) => a.seqStart - b.seqStart);
+  for (const item of orderedTools) {
     const ownerTurn = turnKeyByOrd.get(item.turnOrd);
+    const effectiveStatus = item.telemetry.checkOk === false ? "failed" : item.status;
+    if (item.telemetry.fileOp && item.telemetry.filePath) {
+      sequencedFileSamples.push({
+        seq: item.seqEnd,
+        sample: {
+          kind: item.telemetry.fileOp,
+          filePath: item.telemetry.filePath,
+          offset: item.telemetry.readOffset,
+          limit: item.telemetry.readLimit,
+          estimatedTokens: item.telemetry.readTokens,
+          linesAdded: item.telemetry.linesAdded,
+          linesRemoved: item.telemetry.linesRemoved,
+          status: effectiveStatus,
+        },
+      });
+    }
+    toolExecSamples.push({
+      toolName: item.name,
+      status: effectiveStatus,
+      turnIndex: ownerTurn?.turnIndex ?? 1,
+      actionId: `${epoch}:${item.seqStart}`,
+      seqStart: item.seqStart,
+      targetKey: item.telemetry.targetKey,
+      checkKind: item.telemetry.checkKind,
+      commandSummary: item.telemetry.commandSummary,
+      errorText: item.telemetry.errorExcerpt,
+    });
     if (item.status === "completed") {
       linesAdded += item.telemetry.linesAdded;
       linesRemoved += item.telemetry.linesRemoved;
@@ -1152,6 +1262,9 @@ export function projectCanonicalHistory(
     canonicalToolsByName.set(info.name, entry);
   }
 
+  sequencedFileSamples.sort((a, b) => a.seq - b.seq);
+  const fileActivitySamples = sequencedFileSamples.map((entry) => entry.sample);
+
   return {
     counts: counter.get(),
     turns,
@@ -1174,6 +1287,9 @@ export function projectCanonicalHistory(
       lastFailedToolSeqStart,
       lastFailedToolTurnKey,
       lastFailedToolTurnIndex,
+      fileChurn: analyzeFileChurn(fileActivitySamples),
+      errorClusters: analyzeErrorClusters(toolExecSamples),
+      checkHistory: analyzeCheckHistory(toolExecSamples),
     },
     contextSummary: { activeVisibleTokens },
   };
@@ -2213,6 +2329,26 @@ export interface SnapshotBuildInput {
   >;
   executionSummary?: ZeroProseExecutionSummary | null;
   contextSummary?: ZeroProseContextSummary | null;
+  enrichment?: LocalEnrichmentResult | null;
+  persistedInsightsMeta?: {
+    enrichmentStatus: EnrichmentStatus | null;
+    fileChurn: FileChurnEntry[];
+    errorClusters: ErrorCluster[];
+    checkHistory: CheckHistoryEntry[];
+    cacheDiagnostics: CacheDropDiagnostic[];
+    branchSummary: BranchSummary | null;
+    subagentTree: SubagentTree | null;
+    sessionUsageOverride: {
+      inputTokens: number;
+      cachedInputTokens: number;
+      cacheWriteTokens: number | null;
+      outputTokens: number;
+      reasoningTokens: number | null;
+      totalCostUsd: number | null;
+      costBreakdown: CostBreakdown | null;
+      latestContextWindowUsedTokens: number | null;
+    } | null;
+  } | null;
   updatedAt: number;
 }
 
@@ -2303,8 +2439,13 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
   let fallbackRepeatedFailTool: string | null = null;
   const fallbackFailByTool = new Map<string, number>();
 
+  const localToolTimings = input.enrichment?.toolTimingsByCallId;
   const addToolEntry = (entry: TurnToolEntry) => {
     const axis = entry.axis ?? classifyToolAxis(entry.name);
+    const effectiveDurationMs =
+      entry.durationMs !== null
+        ? entry.durationMs
+        : (localToolTimings?.get(entry.callId)?.durationMs ?? null);
     const agg = toolAgg.get(entry.name) ?? {
       axis,
       count: 0,
@@ -2331,10 +2472,10 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       agg.canceled += 1;
     }
     if (entry.truncated) agg.truncated += 1;
-    if (entry.durationMs !== null) {
-      agg.totalMs += entry.durationMs;
+    if (effectiveDurationMs !== null) {
+      agg.totalMs += effectiveDurationMs;
       agg.timedCount += 1;
-      agg.maxMs = agg.maxMs === null ? entry.durationMs : Math.max(agg.maxMs, entry.durationMs);
+      agg.maxMs = agg.maxMs === null ? effectiveDurationMs : Math.max(agg.maxMs, effectiveDurationMs);
     }
     toolAgg.set(entry.name, agg);
   };
@@ -2664,6 +2805,13 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
         lastCompletedTurn.contextWindowUsedSeq === undefined ||
         lastCompletedTurn.compactionSeq >= lastCompletedTurn.contextWindowUsedSeq),
   );
+  const localSessionUsage =
+    input.enrichment?.status.mode === "local" && input.enrichment.usageComplete
+      ? (input.enrichment.sessionUsage ?? null)
+      : input.enrichment
+        ? null
+        : (input.persistedInsightsMeta?.sessionUsageOverride ?? null);
+
   const usedTokens =
     rawLatestUsed ??
     (!live &&
@@ -2673,7 +2821,8 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     Number.isFinite(lastCompletedTurn.contextWindowUsedTokens) &&
     lastCompletedTurn.contextWindowUsedTokens >= 0
       ? lastCompletedTurn.contextWindowUsedTokens
-      : null);
+      : null) ??
+    (!live ? (localSessionUsage?.latestContextWindowUsedTokens ?? null) : null);
   const maxTokens =
     typeof usage?.contextWindowMaxTokens === "number" && Number.isFinite(usage.contextWindowMaxTokens) && usage.contextWindowMaxTokens > 0
       ? usage.contextWindowMaxTokens
@@ -2760,20 +2909,29 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
       ? usage.totalCostUsd
       : parsedSessionNative.costUsd;
 
-  // For single-turn providers (`claude`, `codex`, `acp`, `antigravity`), `latestUsage` holds only the latest turn;
-  // sum deduplicated per-turn records across the session instead of overwriting session totals with the last turn.
-  const inputTokens =
+  // Replace-not-accumulate: when confirmed local active-path usage exists, it replaces SDK same-scope totals cleanly!
+  const sdkInputTokens =
     usageScope === "per_turn" && perTurnInputCount > 0 ? perTurnInputSum : rawLatestIn;
-  const cachedInputTokens =
+  const sdkCachedInputTokens =
     usageScope === "per_turn" && (perTurnCachedCount > 0 || perTurnInputCount > 0)
       ? perTurnCachedCount > 0
         ? perTurnCachedSum
         : null
       : rawLatestCached;
-  const outputTokens =
+  const sdkOutputTokens =
     usageScope === "per_turn" && perTurnOutputCount > 0 ? perTurnOutputSum : rawLatestOut;
-  const totalCostUsd =
+  const sdkTotalCostUsd =
     usageScope === "per_turn" && costTurnCount > 0 ? costTurnSum : rawLatestCost;
+
+  const inputTokens = localSessionUsage ? localSessionUsage.inputTokens : sdkInputTokens;
+  const cachedInputTokens = localSessionUsage ? localSessionUsage.cachedInputTokens : sdkCachedInputTokens;
+  const cacheWriteTokens = localSessionUsage ? localSessionUsage.cacheWriteTokens : null;
+  const outputTokens = localSessionUsage ? localSessionUsage.outputTokens : sdkOutputTokens;
+  const reasoningTokens = localSessionUsage ? localSessionUsage.reasoningTokens : null;
+  const totalCostUsd = localSessionUsage?.totalCostUsd !== null && localSessionUsage?.totalCostUsd !== undefined
+    ? localSessionUsage.totalCostUsd
+    : sdkTotalCostUsd;
+  const costBreakdown = localSessionUsage?.costBreakdown ?? null;
 
   const context: ContextHealth = {
     usedTokens,
@@ -2802,7 +2960,7 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     cacheHitPercent = latestTurnCachePercent;
     cacheScope = "last_turn";
   } else if (classifyProviderUsageScope(input.agentMeta.provider) !== "unknown") {
-    const computed = computeCacheHitPercent(inputTokens, cachedInputTokens);
+    const computed = computeCacheHitPercent(inputTokens, cachedInputTokens, cacheWriteTokens);
     if (computed !== null) {
       cacheHitPercent = computed;
       cacheScope = "session";
@@ -2823,13 +2981,25 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     }
   }
 
-  const hasAnyToken = inputTokens !== null || cachedInputTokens !== null || outputTokens !== null;
-  const totalPromptSide = (inputTokens ?? 0) + (cachedInputTokens ?? 0);
+  const hasAnyToken =
+    inputTokens !== null || cachedInputTokens !== null || cacheWriteTokens !== null || outputTokens !== null;
+  const totalPromptSide = (inputTokens ?? 0) + (cachedInputTokens ?? 0) + (cacheWriteTokens ?? 0);
   const totalBillableTokens = hasAnyToken ? totalPromptSide + (outputTokens ?? 0) : null;
   const ioRatio =
-    outputTokens !== null && outputTokens > 0 && (inputTokens !== null || cachedInputTokens !== null)
+    outputTokens !== null && outputTokens > 0 && (inputTokens !== null || cachedInputTokens !== null || cacheWriteTokens !== null)
       ? totalPromptSide / outputTokens
       : null;
+
+  const activeCacheDiagnostics: CacheDropDiagnostic[] =
+    input.enrichment && input.enrichment.cacheDiagnostics.length > 0
+      ? input.enrichment.cacheDiagnostics
+      : input.enrichment
+        ? []
+        : (input.persistedInsightsMeta?.cacheDiagnostics ?? []);
+  const latestLocalCacheDiag = activeCacheDiagnostics.at(-1) ?? null;
+  if (cacheDropPercent === null && latestLocalCacheDiag) {
+    cacheDropPercent = latestLocalCacheDiag.dropPercent;
+  }
 
   let avgTurnCostUsd: number | null = null;
   if (usageScope === "per_turn" && costTurnCount > 0) {
@@ -2843,10 +3013,13 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
   const usageStats: UsageStats = {
     inputTokens,
     cachedInputTokens,
+    ...(cacheWriteTokens !== null ? { cacheWriteTokens } : {}),
     outputTokens,
+    ...(reasoningTokens !== null ? { reasoningTokens } : {}),
     totalBillableTokens,
     ioRatio,
     totalCostUsd,
+    ...(costBreakdown ? { costBreakdown } : {}),
     avgTurnCostUsd,
     maxCostTurnIndex,
     maxCostTurnUsd,
@@ -2858,6 +3031,25 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
   const toolSuccessPercent = settledToolTotal > 0 ? (input.counts.toolsCompleted / settledToolTotal) * 100 : null;
   const toolsTruncated = toolBreakdown.reduce((sum, t) => sum + t.truncated, 0);
   const execSummary = input.executionSummary ?? null;
+  const localEnrichmentActive = input.enrichment?.status.mode === "local";
+  const fileChurn: FileChurnEntry[] =
+    (localEnrichmentActive && input.enrichment!.fileChurn.length > 0
+      ? input.enrichment!.fileChurn
+      : execSummary?.fileChurn && execSummary.fileChurn.length > 0
+        ? execSummary.fileChurn
+        : input.persistedInsightsMeta?.fileChurn) ?? [];
+  const errorClusters: ErrorCluster[] =
+    (localEnrichmentActive && input.enrichment!.errorClusters.length > 0
+      ? input.enrichment!.errorClusters
+      : execSummary?.errorClusters && execSummary.errorClusters.length > 0
+        ? execSummary.errorClusters
+        : input.persistedInsightsMeta?.errorClusters) ?? [];
+  const checkHistory: CheckHistoryEntry[] =
+    (localEnrichmentActive && input.enrichment!.checkHistory.length > 0
+      ? input.enrichment!.checkHistory
+      : execSummary?.checkHistory && execSummary.checkHistory.length > 0
+        ? execSummary.checkHistory
+        : input.persistedInsightsMeta?.checkHistory) ?? [];
 
   const execution: ExecutionStats = {
     avgStepsPerTurn: input.counts.rounds > 0 ? Math.round((input.counts.steps / input.counts.rounds) * 10) / 10 : null,
@@ -2866,12 +3058,15 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     maxFailStreak: execSummary ? Math.max(execSummary.maxFailStreak, fallbackMaxFailStreak) : fallbackMaxFailStreak,
     currentFailStreak: execSummary ? execSummary.currentFailStreak : fallbackCurrFailStreak,
     repeatedFailTool: execSummary?.repeatedFailTool ?? fallbackRepeatedFailTool,
-    filesTouched: execSummary?.filesTouched ?? 0,
+    filesTouched: execSummary?.filesTouched ?? fileChurn.length,
     linesAdded: execSummary?.linesAdded ?? 0,
     linesRemoved: execSummary?.linesRemoved ?? 0,
     checksPassed: execSummary?.checksPassed ?? 0,
     checksFailed: execSummary?.checksFailed ?? 0,
     lastFailedCheck: execSummary?.lastFailedCheck ?? null,
+    ...(fileChurn.length > 0 ? { fileChurn } : {}),
+    ...(errorClusters.length > 0 ? { errorClusters } : {}),
+    ...(checkHistory.length > 0 ? { checkHistory } : {}),
   };
 
   const averageTps = speedWeightMs > 0 ? (speedWeightTokens * 1000) / speedWeightMs : null;
@@ -3174,6 +3369,92 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     });
   }
 
+  // Enriched diagnostic highlights (cache bust root-cause, thrashing error cluster, repeat-read waste, branch sunk cost, subagent tree)
+  if (latestLocalCacheDiag) {
+    highlights.push({
+      id: "local-cache-drop-cause",
+      category: "usage",
+      tone: latestLocalCacheDiag.dropPercent >= 35 ? "warning" : "default",
+      title: `缓存失温归因：${CACHE_DROP_REASON_LABELS[latestLocalCacheDiag.reason]}`,
+      detail: `${latestLocalCacheDiag.detail}（命中率 ${latestLocalCacheDiag.prevHitPercent.toFixed(0)}% → ${latestLocalCacheDiag.currHitPercent.toFixed(0)}%，多消耗约 ${formatTokens(latestLocalCacheDiag.estimatedExtraInputTokens)} tok）`,
+      badge: `-${Math.round(latestLocalCacheDiag.dropPercent)}%`,
+      targetTab: "context",
+      turnKey: null,
+      turnIndex: latestLocalCacheDiag.turnIndex,
+      actionId: latestLocalCacheDiag.actionId ?? null,
+      seqStart: latestLocalCacheDiag.seqStart ?? null,
+    });
+  }
+  const thrashingCluster = errorClusters.find((c) => c.isThrashing && !c.resolved);
+  if (thrashingCluster) {
+    highlights.push({
+      id: "error-cluster-thrashing",
+      category: "tools",
+      tone: "warning",
+      title: `同错打转：${thrashingCluster.toolName}`,
+      detail: `${thrashingCluster.sampleMessage}（同类报错重复 ${thrashingCluster.count} 次）`,
+      badge: `×${thrashingCluster.count}`,
+      targetTab: "timeline",
+      turnKey: null,
+      turnIndex: thrashingCluster.lastTurnIndex,
+      actionId: thrashingCluster.lastActionId ?? null,
+      seqStart: thrashingCluster.lastSeqStart ?? null,
+    });
+  }
+  const totalWastedReadTokens = fileChurn.reduce((sum, f) => sum + f.estimatedWastedReadTokens, 0);
+  if (totalWastedReadTokens >= 2000) {
+    const topWaste = [...fileChurn].sort((a, b) => b.estimatedWastedReadTokens - a.estimatedWastedReadTokens)[0];
+    highlights.push({
+      id: "repeat-read-waste",
+      category: "tools",
+      tone: "default",
+      title: "存在重复读取浪费",
+      detail: topWaste
+        ? `累计重复读约 ${formatTokens(totalWastedReadTokens)} tok，最高为 ${topWaste.path}（重复 ${topWaste.repeatReadCount} 次）`
+        : `未修改文件重复读取约浪费 ${formatTokens(totalWastedReadTokens)} tok`,
+      badge: formatTokens(totalWastedReadTokens),
+      targetTab: "overview",
+      turnKey: null,
+      turnIndex: null,
+      seqStart: null,
+    });
+  }
+  const activeBranchSummary =
+    input.enrichment ? input.enrichment.branchSummary : (input.persistedInsightsMeta?.branchSummary ?? null);
+  if (activeBranchSummary && activeBranchSummary.abandonedBranchCount > 0 && activeBranchSummary.sunkInputTokens >= 2000) {
+    highlights.push({
+      id: "branch-sunk-cost",
+      category: "usage",
+      tone: "default",
+      title: `废弃分支沉没消耗（${activeBranchSummary.abandonedBranchCount} 支）`,
+      detail: `已切离分支累计消耗输入 ${formatTokens(activeBranchSummary.sunkInputTokens)} / 输出 ${formatTokens(activeBranchSummary.sunkOutputTokens)}${activeBranchSummary.sunkCostUsd !== null ? `（${formatCost(activeBranchSummary.sunkCostUsd)}）` : ""}`,
+      badge: formatTokens(activeBranchSummary.sunkInputTokens + activeBranchSummary.sunkOutputTokens),
+      targetTab: "overview",
+      turnKey: null,
+      turnIndex: null,
+      seqStart: null,
+    });
+  }
+  const activeSubagentTree =
+    input.enrichment ? input.enrichment.subagentTree : (input.persistedInsightsMeta?.subagentTree ?? null);
+  if (activeSubagentTree && activeSubagentTree.totalDescendants > 0) {
+    highlights.push({
+      id: "subagent-tree-aggregate",
+      category: "usage",
+      tone: "default",
+      title: `含 ${activeSubagentTree.totalDescendants} 个子 Agent / Swarm 会话`,
+      detail: `聚合总步数 ${activeSubagentTree.aggregateSteps}，总输入 ${formatTokens(activeSubagentTree.aggregateInputTokens + activeSubagentTree.aggregateCacheReadTokens)} / 输出 ${formatTokens(activeSubagentTree.aggregateOutputTokens)}`,
+      badge: `${activeSubagentTree.totalDescendants} 子任务`,
+      targetTab: "overview",
+      turnKey: null,
+      turnIndex: null,
+      seqStart: null,
+    });
+  }
+
+  const effectiveEnrichmentStatus =
+    input.enrichment?.status ?? input.persistedInsightsMeta?.enrichmentStatus ?? undefined;
+
   let livePhase: LivePhase = { kind: "idle", label: "空闲", detail: null, startedAt: null, elapsedMs: 0 };
   if (input.status === "error") {
     livePhase = { kind: "error", label: "读取失败", detail: null, startedAt: null, elapsedMs: 0 };
@@ -3226,6 +3507,10 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     alerts,
     highlights,
     calibration,
+    ...(effectiveEnrichmentStatus ? { enrichment: effectiveEnrichmentStatus } : {}),
+    ...(activeBranchSummary ? { branchSummary: activeBranchSummary } : {}),
+    ...(activeSubagentTree ? { subagentTree: activeSubagentTree } : {}),
+    ...(activeCacheDiagnostics.length > 0 ? { cacheDiagnostics: activeCacheDiagnostics } : {}),
     updatedAt: input.updatedAt,
   };
 }

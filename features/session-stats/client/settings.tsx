@@ -1,6 +1,13 @@
 import { Text, View } from "react-native";
 import type { PluginSettingsScreenContribution, PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { SettingsCard, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import {
+  SettingsCard,
+  SettingsInput,
+  SettingsRow,
+  SettingsSection,
+  SettingsSelect,
+  SettingsSwitch,
+} from "@getpaseo/plugin/client/ui";
 import { SettingsActionBar, SettingsStateGate, useDraftSettings } from "../../../kit/client";
 import {
   categoryOptions,
@@ -89,6 +96,27 @@ export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
                 />
               </SettingsCard>
             </SettingsSection>
+
+            <SettingsSection title="本地日志增强（Pi / Antigravity）">
+              <SettingsCard>
+                <SettingsSwitch
+                  label="启用本地日志增强"
+                  hint="只读解析 Pi 与 Antigravity 本地会话日志，提供步骤级精确 Token/成本、Pi 白盒系统基座与未调用工具税、KV Cache 失效归因、废弃分支沉没成本、子 Agent 树聚合与长会话零截断；关闭后立即退回纯 SDK 模式。"
+                  value={draft.enableLocalEnrichment}
+                  disabled={disabled}
+                  onValueChange={(enableLocalEnrichment) => controller.patchDraft({ enableLocalEnrichment })}
+                />
+                <SettingsInput
+                  key={`agy-dir:${controller.epoch}`}
+                  label="Antigravity 数据目录（可选）"
+                  hint="留空自动探测 AGY_APP_DATA_DIR、~/.gemini/antigravity-cli 与 ~/.gemini/antigravity；Pi 直接使用宿主提供的精确日志路径，不做目录扫描。"
+                  placeholder="留空自动探测（例如 ~/.gemini/antigravity-cli）"
+                  initialValue={draft.antigravityDataDir}
+                  disabled={disabled || !draft.enableLocalEnrichment}
+                  onChangeText={(antigravityDataDir) => controller.patchDraft({ antigravityDataDir })}
+                />
+              </SettingsCard>
+            </SettingsSection>
           </>
         )}
       </SettingsStateGate>
@@ -124,8 +152,8 @@ export function SessionStatsSettings({ theme, layout }: PluginSurfaceProps) {
             hint="由 daemon 侧采集并持久化至 $PASEO_HOME/zeonest/session-stats/stats.sqlite（SQLite WAL）。Agent 重载、插件重载、刷新页面或后台运行均保留历史实测指标，会话回退（rewind）自动扣减撤回轮次。"
           />
           <SettingsRow
-            label="零正文落盘、按需只读投影与零重启干扰"
-            hint="SQLite 账本仅存纯数值与工具名（原生指标经白名单清洗），绝不保存聊天正文、工具参数或路径命令；时间轴与上下文正文仅在打开对应面板时经官方 SDK 按需读取。不注册 agent.open.before，不重启活跃 Agent，不读供应商私有日志或访问外网。"
+            label="轻元数据入库、原文零复制与只读边界"
+            hint="SQLite 账本（v2，自 v1 无损升级）仅存数值指标、文件路径返工计数、验证命令摘要、归一化报错短摘要（≤240 字）与本地字节偏移索引，绝不复制完整聊天正文或大段工具输出；展开动作详情时按已核验文件身份的字节偏移零复制按需切片并支持分块续读。不注册 agent.open.before，不修改任何 Agent 本地文件或访问外网。"
           />
         </SettingsCard>
       </SettingsSection>

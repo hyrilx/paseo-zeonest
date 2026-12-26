@@ -88,6 +88,13 @@ const basePreferencesSchema = z.object({
     .refine((values) => new Set(values).size === values.length, "显示类别不能重复")
     .default([...allCategoryIds]),
   missingValues: missingValuesSchema.default("hide"),
+  enableLocalEnrichment: z.boolean().default(true),
+  antigravityDataDir: z
+    .string()
+    .trim()
+    .max(512, "目录路径过长")
+    .refine((value) => !value.includes("\0"), "目录路径不能包含非法空字符")
+    .default(""),
 });
 
 export const preferencesSchema = z.preprocess((raw) => {
@@ -147,14 +154,22 @@ function migrateV2Preferences(raw: unknown): Preferences {
   return preferencesSchema.parse(raw);
 }
 
+function migrateV3Preferences(raw: unknown): Preferences {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("无效的会话洞察 v3 配置文档");
+  }
+  return preferencesSchema.parse(raw);
+}
+
 export const preferences = defineSettings({
   id: "session-stats-preferences",
   scope: "host",
-  version: 3,
+  version: 4,
   schema: preferencesSchema,
   migrate: (values, fromVersion) => {
     if (fromVersion === 1) return migrateV1Preferences(values);
     if (fromVersion === 2) return migrateV2Preferences(values);
+    if (fromVersion === 3) return migrateV3Preferences(values);
     throw new Error("不支持的会话洞察配置版本");
   },
 });

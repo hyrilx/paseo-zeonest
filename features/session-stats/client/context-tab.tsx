@@ -15,7 +15,10 @@ import {
 } from "../shared/contracts";
 import { reconstructContextAtOrder } from "../shared/context-model";
 import {
+  CACHE_DROP_REASON_LABELS,
   CONTEXT_CATEGORY_META,
+  formatBaselineSectionLabel,
+  formatCost,
   formatPercent,
   formatSignedTokens,
   formatTokens,
@@ -35,11 +38,15 @@ const EVENT_FILTER_OPTIONS: ReadonlyArray<{ id: "all" | ContextEventKind; label:
   { id: "heavy_output", label: "大体积返回" },
   { id: "skill_injection", label: "技能与规则注入" },
   { id: "compaction", label: "上下文压缩" },
+  { id: "context_edit", label: "上下文裁剪" },
+  { id: "cache_drop", label: "缓存失温" },
   { id: "model_switch", label: "模型切换" },
 ];
 
 const MILESTONE_LABELS: Record<ContextMilestoneFlag, string> = {
   compaction: "压缩",
+  context_edit: "已裁剪",
+  cache_drop: "缓存跌落",
   skill_injection: "注入",
   heavy_output: "大输出",
   model_switch: "切模型",
@@ -47,6 +54,8 @@ const MILESTONE_LABELS: Record<ContextMilestoneFlag, string> = {
 };
 
 function baselineReasonNote(reason: SessionInspectionFull["context"]["baselineReason"]): string {
+  if (reason === "whitebox_sections") return "Pi 本地日志白盒解析：系统提示分段与完整注册工具 Schema";
+  if (reason === "api_anchor") return "Antigravity 本地日志精确输入锚点估算系统基座";
   if (reason === "window_anchor") return "系统基座按当前时点窗口占用差值估算";
   if (reason === "first_turn_prompt") return "系统基座按首轮单请求输入差值估算";
   if (reason === "truncated_history") return "长会话分页已截断早期历史，不推算系统基座";
@@ -839,7 +848,7 @@ export function ContextTab({
           }}
         >
           <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "600", flexShrink: 1 }}>
-            {`正在回溯动作 #${pinnedOrder} 时的上下文快照（活跃 ${reconstructed.activeItems.length} 项 · 估算归档 ${reconstructed.archivedItems.length} 项）`}
+            {`正在回溯动作 #${pinnedOrder} 时的上下文快照（活跃 ${reconstructed.activeItems.length} 项 · ${context.compactionExact ? "精确归档" : "估算归档"} ${reconstructed.archivedItems.length} 项）`}
           </Text>
           <Pressable
             accessibilityRole="button"
@@ -936,9 +945,11 @@ export function ContextTab({
                     </Text>
                     <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
                       {row.category === "baseline"
-                        ? context.observedTools.length > 0
-                          ? `${context.observedTools.length} 工具`
-                          : "估算"
+                        ? context.toolSchemas && context.toolSchemas.length > 0
+                          ? `${context.toolSchemas.length} 注册工具`
+                          : context.observedTools.length > 0
+                            ? `${context.observedTools.length} 工具`
+                            : "估算"
                         : `${row.itemCount} 项`}
                     </Text>
                   </View>
@@ -1312,6 +1323,124 @@ export function ContextTab({
         )}
       </View>
 
+      {context.cacheDiagnostics && context.cacheDiagnostics.length > 0 ? (
+        <View
+          style={{
+            padding: 11,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.surface1,
+            gap: 8,
+          }}
+        >
+          <SectionHeader
+            title="KV Cache 失效根因诊断"
+            icon="Flame"
+            trailing={`${context.cacheDiagnostics.length} 次骤降`}
+            theme={theme}
+          />
+          <View style={{ gap: 6 }}>
+            {context.cacheDiagnostics.map((diag) => (
+              <Pressable
+                key={diag.id}
+                accessibilityRole="button"
+                accessibilityLabel={`定位缓存失温：第 ${diag.turnIndex} 轮 ${CACHE_DROP_REASON_LABELS[diag.reason]}`}
+                onPress={() => {
+                  if (diag.actionId || diag.seqStart !== null) {
+                    onCrossJump({
+                      tab: "timeline",
+                      turnIndex: diag.turnIndex,
+                      actionId: diag.actionId ?? null,
+                      seqStart: diag.seqStart ?? null,
+                    });
+                  }
+                }}
+                style={{
+                  paddingHorizontal: 9,
+                  paddingVertical: 7,
+                  borderRadius: 6,
+                  backgroundColor: colors.surface0,
+                  borderLeftWidth: 3,
+                  borderLeftColor: colors.statusWarning,
+                  gap: 3,
+                }}
+              >
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <Text style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                      {`#${diag.turnIndex} · ${Math.round(diag.prevHitPercent)}% → ${Math.round(diag.currHitPercent)}%`}
+                    </Text>
+                    <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: colors.surface2 }}>
+                      <Text style={{ color: colors.statusWarning, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
+                        {CACHE_DROP_REASON_LABELS[diag.reason]}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text style={{ color: colors.statusWarning, fontSize: 10, lineHeight: 14, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                    {`+${formatTokens(diag.estimatedExtraInputTokens)} 重算${diag.estimatedExtraCostUsd !== null ? ` (${formatCost(diag.estimatedExtraCostUsd)})` : ""}`}
+                  </Text>
+                </View>
+                <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+                  {diag.detail}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+      ) : null}
+
+      {context.compactionSummaries && context.compactionSummaries.length > 0 ? (
+        <View
+          style={{
+            padding: 11,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.surface1,
+            gap: 8,
+          }}
+        >
+          <SectionHeader
+            title={context.compactionExact ? "精确压缩边界与摘要" : "压缩检查点摘要"}
+            icon="Minimize2"
+            trailing={`${context.compactionSummaries.length} 次`}
+            theme={theme}
+          />
+          <View style={{ gap: 6 }}>
+            {context.compactionSummaries.map((comp, idx) => (
+              <View
+                key={`comp:${comp.actionOrder}:${idx}`}
+                style={{ padding: 8, borderRadius: 6, backgroundColor: colors.surface0, gap: 4 }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <Text style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                    {`动作 #${comp.actionOrder}`}
+                  </Text>
+                  <Text style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                    {comp.tokensBefore !== null && comp.tokensAfter !== null
+                      ? `${formatTokens(comp.tokensBefore)} → ${formatTokens(comp.tokensAfter)}`
+                      : comp.tokensBefore !== null
+                        ? `压缩前 ${formatTokens(comp.tokensBefore)}`
+                        : "压缩已完成"}
+                  </Text>
+                </View>
+                {comp.summary ? (
+                  <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
+                    {comp.summary}
+                  </Text>
+                ) : null}
+                {comp.readFiles.length > 0 || comp.modifiedFiles.length > 0 ? (
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                    {`摘要追踪文件：读 ${comp.readFiles.length} · 改 ${comp.modifiedFiles.length}`}
+                  </Text>
+                ) : null}
+              </View>
+            ))}
+          </View>
+        </View>
+      ) : null}
+
       <View
         onLayout={(e) => {
           const nextY = Math.round(e.nativeEvent.layout.y);
@@ -1387,7 +1516,7 @@ export function ContextTab({
           {reconstructed.archivedItems.length > 0 ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="切换显示估算已压缩归档"
+              accessibilityLabel={context.compactionExact ? "切换显示精确已压缩归档" : "切换显示估算已压缩归档"}
               onPress={() => {
                 cancelPendingScroll();
                 setShowArchived((prev) => !prev);
@@ -1403,7 +1532,7 @@ export function ContextTab({
               }}
             >
               <Text style={{ color: showArchived ? colors.accent : colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
-                {`估算归档 (${reconstructed.archivedItems.length})`}
+                {`${context.compactionExact ? "精确归档" : "估算归档"} (${reconstructed.archivedItems.length})`}
               </Text>
             </Pressable>
           ) : null}
@@ -1420,7 +1549,11 @@ export function ContextTab({
             }}
             style={{ gap: 8 }}
           >
-            {!isPinnedHistorical && (context.baselineTokens !== null || context.observedTools.length > 0) ? (
+            {!isPinnedHistorical &&
+            (context.baselineTokens !== null ||
+              context.observedTools.length > 0 ||
+              (context.baselineSections && context.baselineSections.length > 0) ||
+              (context.toolSchemas && context.toolSchemas.length > 0)) ? (
               <View style={{ borderRadius: 6, backgroundColor: colors.surface0, padding: 9, gap: 6 }}>
                 <Pressable
                   accessibilityRole="button"
@@ -1442,25 +1575,96 @@ export function ContextTab({
                   </Text>
                 </Pressable>
 
-                {!collapsedCategories.baseline && context.observedTools.length > 0 ? (
+                {!collapsedCategories.baseline && context.baselineSections && context.baselineSections.length > 0 ? (
+                  <View style={{ gap: 5, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
+                      Pi 系统提示白盒分段
+                    </Text>
+                    {context.baselineSections.map((sec) => {
+                      const denom = Math.max(1, context.baselineTokens ?? context.baselineSections!.reduce((s, x) => s + x.tokens, 0));
+                      const pct = Math.min(100, Math.round((sec.tokens / denom) * 100));
+                      return (
+                        <View key={sec.id} style={{ gap: 2 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                            <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, flexShrink: 1 }}>
+                              {sec.label || formatBaselineSectionLabel(sec.id)}
+                            </Text>
+                            <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                              {`${formatTokens(sec.tokens)} (${pct}%)`}
+                            </Text>
+                          </View>
+                          <View style={{ height: 4, borderRadius: 2, backgroundColor: colors.surface2, overflow: "hidden" }}>
+                            <View
+                              style={{
+                                height: 4,
+                                width: `${Math.max(2, pct)}%`,
+                                backgroundColor: contextCategoryColor("baseline", theme),
+                              }}
+                            />
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </View>
+                ) : null}
+
+                {!collapsedCategories.baseline && context.toolSchemas && context.toolSchemas.length > 0 ? (
+                  <View style={{ gap: 4, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
+                        {`完整注册工具 Schema 目录 (${context.toolSchemas.length} 个)`}
+                      </Text>
+                      {(context.unusedToolSchemaTokens ?? 0) > 0 ? (
+                        <Text style={{ color: colors.statusWarning, fontSize: 10, lineHeight: 14, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                          {`未调用隐性税 ~${formatTokens(context.unusedToolSchemaTokens ?? 0)}`}
+                        </Text>
+                      ) : null}
+                    </View>
+                    {context.toolSchemas.map((tool) => (
+                      <View
+                        key={tool.name}
+                        style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                      >
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                          <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11, lineHeight: 16, flexShrink: 1 }}>
+                            {tool.name}
+                          </Text>
+                          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, flexShrink: 0 }}>
+                            {tool.sourceLabel}
+                          </Text>
+                          {tool.unused ? (
+                            <View style={{ paddingHorizontal: 4, paddingVertical: 1, borderRadius: 3, backgroundColor: colors.surface2, flexShrink: 0 }}>
+                              <Text numberOfLines={1} style={{ color: colors.statusWarning, fontSize: 9, lineHeight: 12, fontWeight: "600" }}>
+                                未调用
+                              </Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, flexShrink: 0, fontVariant: ["tabular-nums"] }}>
+                          {`${tool.calledCount} 次 · Schema ${formatTokens(tool.schemaTokens)}`}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : !collapsedCategories.baseline && context.observedTools.length > 0 ? (
                   <View style={{ gap: 4, paddingTop: 4, borderTopWidth: 1, borderTopColor: colors.border }}>
                     <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>
-                      本会话已观测工具目录（宿主未公开未调用工具 Schema 原文）
+                      本会话已观测工具目录（当前模式未公开未调用工具 Schema 原文）
                     </Text>
                     {context.observedTools.map((tool) => (
                       <View
                         key={tool.name}
                         style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
                       >
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
                           <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11, lineHeight: 16, flexShrink: 1 }}>
                             {tool.name}
                           </Text>
-                          <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>
+                          <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, flexShrink: 0 }}>
                             {tool.sourceLabel}
                           </Text>
                         </View>
-                        <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, fontVariant: ["tabular-nums"] }}>
+                        <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, flexShrink: 0, fontVariant: ["tabular-nums"] }}>
                           {`${tool.calls} 次 · ${formatTokens(tool.totalTokens)}`}
                         </Text>
                       </View>
@@ -1554,6 +1758,7 @@ export function ContextTab({
                             selected={selectedItemId === item.itemId}
                             hasAnySelection={hasSelectedBrowserItem}
                             effectiveOrder={reconstructed.targetOrder}
+                            compactionExact={Boolean(context.compactionExact)}
                             theme={theme}
                             onPress={() => handleInspectBrowserItem(item, false)}
                           />
@@ -1648,6 +1853,7 @@ export function ContextTab({
                     selected={selectedItemId === item.itemId}
                     hasAnySelection={hasSelectedBrowserItem}
                     effectiveOrder={reconstructed.targetOrder}
+                    compactionExact={Boolean(context.compactionExact)}
                     showCategoryBadge
                     theme={theme}
                     onPress={() => handleInspectBrowserItem(item, false)}
@@ -1699,6 +1905,20 @@ export function ContextTab({
                   expandFull: true,
                 });
               }}
+              onLoadNextChunk={(nextCharOffset) => {
+                const matchedAction = inspection?.timeline.actions.find(
+                  (a) => a.actionId === selectedBrowserItem.actionId,
+                );
+                void onLoadActionDetail({
+                  actionId: selectedBrowserItem.actionId,
+                  seqStart: matchedAction ? matchedAction.seqStart : selectedBrowserItem.seqStart,
+                  seqEnd: matchedAction ? matchedAction.seqEnd : selectedBrowserItem.seqEnd,
+                  callId: matchedAction?.callId ?? null,
+                  status: matchedAction?.status ?? null,
+                  expandFull: true,
+                  charOffset: nextCharOffset,
+                });
+              }}
               onClose={() => {
                 cancelPendingScroll();
                 setSelectedItemId(null);
@@ -1717,6 +1937,7 @@ function BrowserItemCard({
   selected,
   hasAnySelection = false,
   effectiveOrder,
+  compactionExact = false,
   showCategoryBadge = false,
   theme,
   onPress,
@@ -1725,6 +1946,7 @@ function BrowserItemCard({
   selected: boolean;
   hasAnySelection?: boolean;
   effectiveOrder: number;
+  compactionExact?: boolean;
   showCategoryBadge?: boolean;
   theme: PluginTheme;
   onPress: () => void;
@@ -1732,6 +1954,8 @@ function BrowserItemCard({
   const colors = theme.colors;
   const archived =
     item.estimatedCompactedAtOrder !== null && item.estimatedCompactedAtOrder <= effectiveOrder;
+  const effectiveEdits = (item.contextEdits ?? []).filter((e) => e.editActionOrder <= effectiveOrder);
+  const latestEdit = effectiveEdits.at(-1) ?? null;
   const catColor = contextCategoryColor(item.category, theme);
 
   return (
@@ -1799,7 +2023,12 @@ function BrowserItemCard({
           </Text>
           {archived ? (
             <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, flexShrink: 0 }}>
-              估算已归档
+              {compactionExact ? "精确已压缩" : "估算已归档"}
+            </Text>
+          ) : null}
+          {latestEdit ? (
+            <Text style={{ color: colors.statusWarning, fontSize: 10, lineHeight: 14, flexShrink: 0 }}>
+              {latestEdit.removed ? "编辑已移除" : "已裁剪"}
             </Text>
           ) : null}
         </View>

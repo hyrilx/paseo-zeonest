@@ -469,10 +469,42 @@ export function TimelineTab({
         </View>
       ) : null}
 
-      {inspection?.truncated ? (
+      {inspection?.localBacked ? (
+        <Text style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 16 }}>
+          {`完整历史已由本地偏移索引接管（零截断 · 共 ${inspection.loadedEntries} 条事件）。`}
+        </Text>
+      ) : inspection?.truncated ? (
         <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
           {`长会话保护：当前仅投影最近 ${inspection.loadedEntries} 条时间线事件。`}
         </Text>
+      ) : null}
+
+      {timeline.subagentTree && timeline.subagentTree.totalDescendants > 0 ? (
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            borderRadius: 6,
+            backgroundColor: colors.surface1,
+            borderWidth: 1,
+            borderColor: colors.border,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name="Network" size={12} color={axisColor("agent", theme)} />
+            <Text style={{ color: colors.foreground, fontSize: 11, lineHeight: 16, fontWeight: "600" }}>
+              {`含 ${timeline.subagentTree.totalDescendants} 个子 Agent / Swarm 会话`}
+            </Text>
+          </View>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+            {`${timeline.subagentTree.aggregateSteps} 步 · ${formatTokens(timeline.subagentTree.aggregateInputTokens + timeline.subagentTree.aggregateCacheReadTokens + timeline.subagentTree.aggregateOutputTokens)} tok`}
+          </Text>
+        </View>
       ) : null}
 
       <View
@@ -1175,6 +1207,17 @@ export function TimelineTab({
                   callId: visibleSelectedAction.callId,
                   status: visibleSelectedAction.status,
                   expandFull: true,
+                });
+              }}
+              onLoadNextChunk={(nextCharOffset) => {
+                void onLoadActionDetail({
+                  actionId: visibleSelectedAction.actionId,
+                  seqStart: visibleSelectedAction.seqStart,
+                  seqEnd: visibleSelectedAction.seqEnd,
+                  callId: visibleSelectedAction.callId,
+                  status: visibleSelectedAction.status,
+                  expandFull: true,
+                  charOffset: nextCharOffset,
                 });
               }}
               onClose={() => {

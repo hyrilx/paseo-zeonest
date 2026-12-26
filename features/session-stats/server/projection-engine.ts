@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import type { AgentTimelineItem, AgentUsage, ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
-import { reconstructContextAtOrder } from "../shared/context-model";
+import { reconstructContextAtOrder, resolveItemStateAtOrder } from "../shared/context-model";
 import {
+  CACHE_DROP_REASON_LABELS,
   CHECK_KIND_LABELS,
   CONTEXT_CATEGORY_META,
   formatDuration,
@@ -23,6 +24,7 @@ import {
   type ContextChangeEvent,
   type ContextCompositionRow,
   type ContextHighlight,
+  type ContextItemEdit,
   type ContextMilestoneFlag,
   type ContextProjection,
   type ContextTimelinePoint,
@@ -34,8 +36,10 @@ import {
   type TimelineHighlight,
   type TimelineProjection,
   type TimelineTurnPartition,
+  type ToolSchemaEntry,
   type TruncatedTextBlock,
 } from "../shared/contracts";
+import type { LocalApiStepRecord, LocalEnrichmentResult } from "./local-enricher-types";
 import {
   classifyTimelineItemAxis,
   classifyToolSource,
@@ -69,15 +73,18 @@ function collapseLine(text: string, maxLen = 140): string {
   return `${cleaned.slice(0, Math.max(1, maxLen - 1))}…`;
 }
 
-function truncateBlock(text: string, limit: number): TruncatedTextBlock {
+function truncateBlock(text: string, limit: number, charOffset = 0): TruncatedTextBlock {
   const totalChars = text.length;
-  if (totalChars <= limit) {
-    return { text, truncated: false, totalChars };
-  }
+  const safeOffset = Math.max(0, Math.min(totalChars, Math.floor(charOffset)));
+  const slice = text.slice(safeOffset, safeOffset + limit);
+  const nextEnd = safeOffset + slice.length;
+  const hasMore = nextEnd < totalChars;
   return {
-    text: text.slice(0, limit),
-    truncated: true,
+    text: slice,
+    truncated: hasMore,
     totalChars,
+    ...(safeOffset > 0 ? { charOffset: safeOffset } : {}),
+    ...(hasMore ? { nextCharOffset: nextEnd } : { nextCharOffset: null }),
   };
 }
 
@@ -202,6 +209,7 @@ export interface BuildSessionInspectionInput {
   epoch: string | null;
   incarnation?: number;
   projectionVersion?: number;
+  enrichmentVersion?: number;
   entries: readonly CanonicalTimelineEntry[];
   retirements: readonly TimelineRetirement[];
   persistedTurns: readonly PersistedTurnRecord[];
@@ -213,6 +221,8 @@ export interface BuildSessionInspectionInput {
   latestUsageAligned?: boolean;
   calibrationFactor: number;
   truncated: boolean;
+  localBacked?: boolean;
+  enrichment?: LocalEnrichmentResult | null;
   now: number;
 }
 
@@ -270,13 +280,14 @@ function buildSnapshotHash(
   projectionVersion: number,
   retirements: readonly TimelineRetirement[],
   truncated: boolean,
+  enrichmentVersion = 0,
 ): string {
   const retiredSig = [...retirements]
     .sort((a, b) => a.retireFromSeq - b.retireFromSeq || a.seq - b.seq)
     .map((r) => `${r.retireFromSeq}-${r.seq}`)
     .join(",");
   const hash = createHash("sha256")
-    .update(`${epoch ?? "none"}|inc:${incarnation}|pv:${projectionVersion}|${truncated ? "1" : "0"}|${retiredSig}`)
+    .update(`${epoch ?? "none"}|inc:${incarnation}|pv:${projectionVersion}|ev:${enrichmentVersion}|${truncated ? "1" : "0"}|${retiredSig}`)
     .digest("hex")
     .slice(0, 16);
   return `${epoch ?? "none"}:inc${incarnation}:pv${projectionVersion}:${hash}`;
@@ -787,6 +798,344 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     }
   }
 
+  // Strict local-mode gate: degraded/disabled enrichment MUST NEVER leak candidate-branch steps, timings, baseline, or edits!
+  const enrichment = input.enrichment?.status.mode === "local" ? input.enrichment : null;
+
+  // Unified chronological ordering across canonical actions AND ALL Pi `context_edit` transitions!
+  // Both inline edits (occurring between two canonical actions) and trailing edits receive their own
+  // distinct monotonic integer order + stepPoint so consecutive edits NEVER collapse onto the same step.
+  interface StandaloneEditStepMeta {
+    order: number;
+    afterActionIndex: number;
+    timestamp: number;
+    turnKey: string;
+    turnIndex: number;
+    label: string;
+  }
+  const standaloneEditStepsByAfterIdx = new Map<number, StandaloneEditStepMeta[]>();
+  const resolvedEditOrderByTransitionId = new Map<string, number>();
+  let maxUnifiedOrder = actions.length;
+  if (enrichment?.contextEditTransitions && enrichment.contextEditTransitions.length > 0 && actions.length > 0) {
+    const sortedTransitions = [...enrichment.contextEditTransitions].sort(
+      (a, b) => a.timestamp - b.timestamp || a.localSeq - b.localSeq,
+    );
+    const transitionsByAfterIdx = new Map<number, typeof sortedTransitions>();
+    let prevSlot = 0;
+    for (const tr of sortedTransitions) {
+      let targetIdx = -1;
+      for (let i = 0; i < actions.length; i += 1) {
+        const a = actions[i]!;
+        const msgId =
+          a.latestItem.type === "user_message" || a.latestItem.type === "assistant_message"
+            ? (a.latestItem.messageId ?? null)
+            : null;
+        if ((msgId !== null && tr.targetEntryId === msgId) || (a.callId !== null && tr.targetCallId === a.callId)) {
+          targetIdx = i;
+          break;
+        }
+      }
+      let slot = -1;
+      if (tr.timestamp > 0) {
+        for (let i = 0; i < actions.length; i += 1) {
+          if (actions[i]!.startedAt <= tr.timestamp) {
+            slot = i;
+          } else {
+            break;
+          }
+        }
+      } else {
+        slot = Math.max(0, Math.min(actions.length - 1, tr.localSeq - 2));
+      }
+      if (targetIdx >= 0 && slot < targetIdx) slot = targetIdx;
+      if (slot < prevSlot) slot = prevSlot;
+      if (slot < 0) slot = 0;
+      prevSlot = slot;
+      const bucket = transitionsByAfterIdx.get(slot) ?? [];
+      bucket.push(tr);
+      transitionsByAfterIdx.set(slot, bucket);
+    }
+
+    let unifiedOrder = 0;
+    const editCountByTurnIdx = new Map<number, number>();
+    for (let i = 0; i < actions.length; i += 1) {
+      const act = actions[i]!;
+      act.actionOrder = ++unifiedOrder;
+      const afterEdits = transitionsByAfterIdx.get(i);
+      if (afterEdits && afterEdits.length > 0) {
+        const turnIdx = resolvedTurnIndexByOrd.get(act.localTurnOrd)?.turnIndex ?? 1;
+        const stepList: StandaloneEditStepMeta[] = [];
+        for (const tr of afterEdits) {
+          const order = ++unifiedOrder;
+          resolvedEditOrderByTransitionId.set(tr.editId, order);
+          const editNum = (editCountByTurnIdx.get(turnIdx) ?? 0) + 1;
+          editCountByTurnIdx.set(turnIdx, editNum);
+          stepList.push({
+            order,
+            afterActionIndex: i,
+            timestamp: tr.timestamp > 0 ? tr.timestamp : act.startedAt,
+            turnKey: act.turnKey,
+            turnIndex: turnIdx,
+            label: `#${turnIdx}.E${editNum}`,
+          });
+        }
+        standaloneEditStepsByAfterIdx.set(i, stepList);
+      }
+    }
+    maxUnifiedOrder = unifiedOrder;
+  }
+
+  // 2-pass verifiable 1-to-many alignment of local API steps onto canonical/local thinking actions:
+  // - Pass 1: Strong verifiable anchors ONLY (`toolCallIds` preceding thinking action, or concrete `textAnchor >= 4`).
+  //   A tool-only step with no preceding thinking action, or a step whose `textAnchor` explicitly disagrees with
+  //   candidates, NEVER falls through to weak timestamp matching (prevents stealing another step's reply!).
+  // - Pass 2: Weak timestamp match (`<= 5_000ms` unique closest) ONLY for remaining non-tool steps without concrete textAnchor.
+  const apiStepByPrimaryActionOrder = new Map<number, LocalApiStepRecord>();
+  const actionIndexByOrder = new Map<number, number>();
+  for (let i = 0; i < actions.length; i += 1) {
+    actionIndexByOrder.set(actions[i]!.actionOrder, i);
+  }
+  const localToolTimings = enrichment?.toolTimingsByCallId;
+  if (enrichment && enrichment.apiSteps.length > 0 && actions.length > 0) {
+    const actionIdxByCallId = new Map<string, number>();
+    const thinkingActionsByTurn = new Map<number, InternalCoalescedAction[]>();
+    for (let i = 0; i < actions.length; i += 1) {
+      const act = actions[i]!;
+      const resolvedTurnIdx = resolvedTurnIndexByOrd.get(act.localTurnOrd)?.turnIndex ?? act.localTurnOrd;
+      if (act.callId) actionIdxByCallId.set(act.callId, i);
+      if (act.axis === "thinking") {
+        const list = thinkingActionsByTurn.get(resolvedTurnIdx) ?? [];
+        list.push(act);
+        thinkingActionsByTurn.set(resolvedTurnIdx, list);
+      }
+    }
+    const normalizeMatch = (s: string): string => s.replace(/\s+/g, " ").trim().toLowerCase();
+    const matchesAnchorText = (cand: InternalCoalescedAction, normAnchor: string): boolean => {
+      const p = normalizeMatch(cand.previewExcerpt);
+      const s = normalizeMatch(cand.summary);
+      return (
+        (p.length > 0 && (p.includes(normAnchor) || normAnchor.includes(p.slice(0, 24)))) ||
+        (s.length > 0 && (s.includes(normAnchor) || normAnchor.includes(s.slice(0, 24))))
+      );
+    };
+
+    const usedOrders = new Set<number>();
+    const weakFallbackSteps: LocalApiStepRecord[] = [];
+
+    // Pass 1: Strong anchors (toolCallIds & concrete textAnchor >= 4)
+    for (const step of enrichment.apiSteps) {
+      const normAnchor = normalizeMatch(step.textAnchor).slice(0, 32);
+      let anchoredOrder: number | null = null;
+
+      if (step.toolCallIds.length > 0) {
+        let minToolIdx = Number.POSITIVE_INFINITY;
+        for (const cid of step.toolCallIds) {
+          const idx = actionIdxByCallId.get(cid);
+          if (idx !== undefined && idx < minToolIdx) minToolIdx = idx;
+        }
+        if (Number.isFinite(minToolIdx)) {
+          const toolAct = actions[minToolIdx]!;
+          const precedingThinking: InternalCoalescedAction[] = [];
+          for (let k = minToolIdx - 1; k >= 0; k -= 1) {
+            const candidate = actions[k]!;
+            if (candidate.localTurnOrd !== toolAct.localTurnOrd) break;
+            if (candidate.itemType === "tool_call" || candidate.itemType === "user_message") break;
+            if (candidate.axis === "thinking" && !usedOrders.has(candidate.actionOrder)) {
+              precedingThinking.push(candidate);
+            }
+          }
+          if (precedingThinking.length > 0) {
+            const textHit =
+              normAnchor.length >= 4
+                ? precedingThinking.find((cand) => matchesAnchorText(cand, normAnchor))
+                : undefined;
+            anchoredOrder = (textHit ?? precedingThinking[0]!).actionOrder;
+          }
+        }
+        // Tool-bearing step with no preceding thinking action is pure tool-only: NEVER fall through to steal another reply!
+      } else if (normAnchor.length >= 4) {
+        if (step.turnIndexHint > 0) {
+          const candidates = (thinkingActionsByTurn.get(step.turnIndexHint) ?? []).filter(
+            (a) => !usedOrders.has(a.actionOrder),
+          );
+          const textMatches = candidates.filter((cand) => matchesAnchorText(cand, normAnchor));
+          if (textMatches.length === 1) {
+            anchoredOrder = textMatches[0]!.actionOrder;
+          } else if (textMatches.length > 1 && step.timestamp > 0) {
+            const sorted = textMatches
+              .map((cand) => ({ cand, delta: Math.abs(cand.startedAt - step.timestamp) }))
+              .filter((x) => x.delta <= 15_000)
+              .sort((a, b) => a.delta - b.delta);
+            if (sorted.length === 1 || (sorted.length > 1 && sorted[0]!.delta < sorted[1]!.delta)) {
+              anchoredOrder = sorted[0]!.cand.actionOrder;
+            }
+          }
+        }
+        // Concrete textAnchor that did not match any candidate NEVER falls through to weak timestamp matching!
+      } else {
+        weakFallbackSteps.push(step);
+      }
+
+      if (anchoredOrder !== null && !usedOrders.has(anchoredOrder)) {
+        usedOrders.add(anchoredOrder);
+        apiStepByPrimaryActionOrder.set(anchoredOrder, step);
+      }
+    }
+
+    // Pass 2: Weak timestamp matching ONLY for non-tool steps without concrete textAnchor
+    for (const step of weakFallbackSteps) {
+      if (step.turnIndexHint <= 0 || step.timestamp <= 0) continue;
+      const candidates = (thinkingActionsByTurn.get(step.turnIndexHint) ?? []).filter(
+        (a) => !usedOrders.has(a.actionOrder),
+      );
+      if (candidates.length === 0) continue;
+      const near = candidates
+        .map((cand) => ({ cand, delta: Math.abs(cand.startedAt - step.timestamp) }))
+        .filter((x) => x.delta <= 5_000)
+        .sort((a, b) => a.delta - b.delta);
+      if (near.length === 1 || (near.length > 1 && near[0]!.delta < near[1]!.delta)) {
+        const order = near[0]!.cand.actionOrder;
+        usedOrders.add(order);
+        apiStepByPrimaryActionOrder.set(order, step);
+      }
+    }
+  }
+
+  // Propagate `apiStepId` (for zero-copy full-text offset binding & exact reasoning compaction identity ONLY —
+  // never duplicating usage/exactTokens!) to an immediately adjacent sibling `reasoning` <-> `assistant_message`.
+  const apiStepIdForOffsetByOrder = new Map<number, string>();
+  for (const [ord, step] of apiStepByPrimaryActionOrder.entries()) {
+    apiStepIdForOffsetByOrder.set(ord, step.apiStepId);
+    const primaryIdx = actionIndexByOrder.get(ord);
+    if (primaryIdx === undefined) continue;
+    const primaryAct = actions[primaryIdx]!;
+    const siblingType =
+      primaryAct.itemType === "assistant_message"
+        ? "reasoning"
+        : primaryAct.itemType === "reasoning"
+          ? "assistant_message"
+          : null;
+    if (!siblingType) continue;
+    for (const neighborIdx of [primaryIdx - 1, primaryIdx + 1]) {
+      const neighbor = actions[neighborIdx];
+      if (!neighbor) continue;
+      if (neighbor.localTurnOrd !== primaryAct.localTurnOrd) continue;
+      if (neighbor.itemType !== siblingType) continue;
+      if (apiStepByPrimaryActionOrder.has(neighbor.actionOrder)) continue;
+      if (Math.abs(neighbor.startedAt - primaryAct.startedAt) <= 1_500) {
+        apiStepIdForOffsetByOrder.set(neighbor.actionOrder, step.apiStepId);
+        break;
+      }
+    }
+  }
+
+  // Build entry-identity mapping decoupled from billable `usage` completeness (R3-P1-3):
+  // - Includes `apiStepIdForOffsetByOrder`
+  // - For `localBacked` entries: direct `offsetByLocalSeq` lookup (O(1), works even without usage!)
+  // - For canonical entries: aligns `localAssistantEntryAnchors` by strong anchors + sibling propagation
+  const entryIdByActionOrder = new Map<number, string>(apiStepIdForOffsetByOrder);
+  if (enrichment && actions.length > 0) {
+    if (input.localBacked && enrichment.offsetByLocalSeq.size > 0) {
+      for (const act of actions) {
+        if (entryIdByActionOrder.has(act.actionOrder)) continue;
+        const binding = enrichment.offsetByLocalSeq.get(act.seqStart);
+        if (binding?.localId) {
+          entryIdByActionOrder.set(act.actionOrder, binding.localId);
+        }
+      }
+    }
+    if (enrichment.localAssistantEntryAnchors && enrichment.localAssistantEntryAnchors.length > 0) {
+      const idxByCallId = new Map<string, number>();
+      const thinkByTurn = new Map<number, InternalCoalescedAction[]>();
+      for (let i = 0; i < actions.length; i += 1) {
+        const act = actions[i]!;
+        const tIdx = resolvedTurnIndexByOrd.get(act.localTurnOrd)?.turnIndex ?? act.localTurnOrd;
+        if (act.callId) idxByCallId.set(act.callId, i);
+        if (act.axis === "thinking") {
+          const list = thinkByTurn.get(tIdx) ?? [];
+          list.push(act);
+          thinkByTurn.set(tIdx, list);
+        }
+      }
+      const norm = (s: string): string => s.replace(/\s+/g, " ").trim().toLowerCase();
+      const textMatch = (cand: InternalCoalescedAction, anchor: string): boolean => {
+        const p = norm(cand.previewExcerpt);
+        const s = norm(cand.summary);
+        return (
+          (p.length > 0 && (p.includes(anchor) || anchor.includes(p.slice(0, 24)))) ||
+          (s.length > 0 && (s.includes(anchor) || anchor.includes(s.slice(0, 24))))
+        );
+      };
+      const alreadyBoundEntryIds = new Set(entryIdByActionOrder.values());
+      for (const anc of enrichment.localAssistantEntryAnchors) {
+        if (alreadyBoundEntryIds.has(anc.entryId)) continue;
+        const normAnc = norm(anc.textAnchor).slice(0, 32);
+        let matchedOrder: number | null = null;
+        if (anc.toolCallIds.length > 0) {
+          let minIdx = Number.POSITIVE_INFINITY;
+          for (const cid of anc.toolCallIds) {
+            const idx = idxByCallId.get(cid);
+            if (idx !== undefined && idx < minIdx) minIdx = idx;
+          }
+          if (Number.isFinite(minIdx)) {
+            const toolAct = actions[minIdx]!;
+            const prevThinking: InternalCoalescedAction[] = [];
+            for (let k = minIdx - 1; k >= 0; k -= 1) {
+              const cand = actions[k]!;
+              if (cand.localTurnOrd !== toolAct.localTurnOrd) break;
+              if (cand.itemType === "tool_call" || cand.itemType === "user_message") break;
+              if (cand.axis === "thinking" && !entryIdByActionOrder.has(cand.actionOrder)) {
+                prevThinking.push(cand);
+              }
+            }
+            if (prevThinking.length > 0) {
+              const hit = normAnc.length >= 4 ? prevThinking.find((c) => textMatch(c, normAnc)) : undefined;
+              matchedOrder = (hit ?? prevThinking[0]!).actionOrder;
+            }
+          }
+        } else if (normAnc.length >= 4 && anc.turnIndexHint > 0) {
+          const cands = (thinkByTurn.get(anc.turnIndexHint) ?? []).filter((c) => !entryIdByActionOrder.has(c.actionOrder));
+          const hits = cands.filter((c) => textMatch(c, normAnc));
+          if (hits.length === 1) {
+            matchedOrder = hits[0]!.actionOrder;
+          } else if (hits.length > 1 && anc.timestamp > 0) {
+            const near = hits
+              .map((c) => ({ c, d: Math.abs(c.startedAt - anc.timestamp) }))
+              .filter((x) => x.d <= 15_000)
+              .sort((a, b) => a.d - b.d);
+            if (near.length === 1 || (near.length > 1 && near[0]!.d < near[1]!.d)) {
+              matchedOrder = near[0]!.c.actionOrder;
+            }
+          }
+        }
+        if (matchedOrder !== null) {
+          entryIdByActionOrder.set(matchedOrder, anc.entryId);
+          alreadyBoundEntryIds.add(anc.entryId);
+          const pIdx = actionIndexByOrder.get(matchedOrder);
+          if (pIdx !== undefined) {
+            const pAct = actions[pIdx]!;
+            const sibType =
+              pAct.itemType === "assistant_message"
+                ? "reasoning"
+                : pAct.itemType === "reasoning"
+                  ? "assistant_message"
+                  : null;
+            if (sibType) {
+              for (const nIdx of [pIdx - 1, pIdx + 1]) {
+                const nb = actions[nIdx];
+                if (!nb || nb.localTurnOrd !== pAct.localTurnOrd || nb.itemType !== sibType) continue;
+                if (entryIdByActionOrder.has(nb.actionOrder)) continue;
+                if (Math.abs(nb.startedAt - pAct.startedAt) <= 1_500) {
+                  entryIdByActionOrder.set(nb.actionOrder, anc.entryId);
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   for (const act of actions) {
     const turnResolution = resolvedTurnIndexByOrd.get(act.localTurnOrd)!;
     const turnIndex = turnResolution.turnIndex;
@@ -799,6 +1148,7 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     let ttftMs: number | null = null;
     let tps: number | null = null;
     let tpsSource: TimelineActionNode["tpsSource"] = null;
+    const anchoredApiStep = apiStepByPrimaryActionOrder.get(act.actionOrder) ?? null;
 
     if (act.status === "running") {
       endedAt = null;
@@ -810,9 +1160,21 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
         durationMs = obsTool.durationMs;
         endedAt = act.startedAt + obsTool.durationMs;
         timingSource = "observed";
+      } else if (localToolTimings?.get(act.callId)?.durationMs !== null && localToolTimings?.get(act.callId)?.durationMs !== undefined) {
+        durationMs = localToolTimings.get(act.callId)!.durationMs!;
+        endedAt = act.startedAt + durationMs;
+        timingSource = "local";
       } else if (act.endedAt !== null) {
         durationMs = Math.max(0, act.endedAt - act.startedAt);
       }
+    } else if (act.callId && localToolTimings?.get(act.callId)?.durationMs !== null && localToolTimings?.get(act.callId)?.durationMs !== undefined) {
+      durationMs = localToolTimings.get(act.callId)!.durationMs!;
+      endedAt = act.startedAt + durationMs;
+      timingSource = "local";
+    } else if (anchoredApiStep && anchoredApiStep.durationMs !== null) {
+      durationMs = anchoredApiStep.durationMs;
+      endedAt = act.startedAt + durationMs;
+      timingSource = "local";
     } else if (act.endedAt !== null) {
       durationMs = Math.max(0, act.endedAt - act.startedAt);
     }
@@ -862,6 +1224,11 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
       exitCode: act.exitCode,
       checkKind: act.checkKind,
       estimatedTokens: Math.round(act.inputTokensEst + act.outputTokensEst),
+      ...(anchoredApiStep
+        ? { exactTokens: Math.round(anchoredApiStep.outputTokens), stopReason: anchoredApiStep.stopReason, apiStepId: anchoredApiStep.apiStepId }
+        : apiStepIdForOffsetByOrder.has(act.actionOrder)
+          ? { apiStepId: apiStepIdForOffsetByOrder.get(act.actionOrder)! }
+          : {}),
       attachmentCount: act.attachmentCount,
       hasDetail: true,
     });
@@ -1045,22 +1412,105 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     turns: timelineTurns,
     actions: timelineActions,
     highlights: timelineHighlights,
+    ...(enrichment?.subagentTree ? { subagentTree: enrichment.subagentTree } : {}),
   };
 
   /* ==========================================================================
    * Context Projection (7 Categories, Step/Turn Timeline, Change Reasons, Browser)
    * ======================================================================== */
 
-  // Find completed compaction orders to assign deterministic estimated archival boundaries
-  const completedCompactionOrders = actions
-    .filter((a) => a.itemType === "compaction" && a.status === "completed")
-    .map((a) => a.actionOrder);
+  // Find completed compaction orders to assign deterministic per-compaction archival boundaries
+  // separating `tool_input` (assistant toolCall) vs `tool_output` (`toolResult`)!
+  const completedCompactionActions = actions.filter((a) => a.itemType === "compaction" && a.status === "completed");
+  const completedCompactionOrders = completedCompactionActions.map((a) => a.actionOrder);
 
-  const findNextCompactionOrder = (order: number): number | null => {
-    for (const compOrder of completedCompactionOrders) {
-      if (compOrder > order) return compOrder;
+  interface AlignedCompactionBoundary {
+    order: number;
+    entryIds: ReadonlySet<string> | null;
+    toolCallIds: ReadonlySet<string> | null;
+    toolResultCallIds: ReadonlySet<string> | null;
+  }
+
+  const alignedCompactions: AlignedCompactionBoundary[] = [];
+  const localCompactions = enrichment?.compactions ?? [];
+  const canMapExactPerCompaction = Boolean(
+    enrichment?.compactionExact &&
+      completedCompactionActions.length > 0 &&
+      localCompactions.length === completedCompactionActions.length,
+  );
+  for (let idx = 0; idx < completedCompactionActions.length; idx += 1) {
+    const compAct = completedCompactionActions[idx]!;
+    const localComp = canMapExactPerCompaction ? localCompactions[idx] : undefined;
+    const hasExactSet = Boolean(localComp && localComp.firstKeptEntryId && localComp.compactedEntryIds);
+    alignedCompactions.push({
+      order: compAct.actionOrder,
+      entryIds: hasExactSet ? new Set(localComp!.compactedEntryIds) : null,
+      toolCallIds: hasExactSet ? new Set(localComp!.compactedToolCallIds ?? []) : null,
+      toolResultCallIds: hasExactSet ? new Set(localComp!.compactedToolResultCallIds ?? []) : null,
+    });
+  }
+
+  const compactionExact = Boolean(canMapExactPerCompaction && alignedCompactions.some((c) => c.entryIds !== null));
+  const findCompactionBoundaryForSlot = (
+    act: InternalCoalescedAction,
+    slot: "body" | "tool_input" | "tool_output",
+  ): { order: number | null; precision: "exact" | "estimated" } => {
+    const msgId =
+      act.latestItem.type === "user_message" || act.latestItem.type === "assistant_message"
+        ? (act.latestItem.messageId ?? null)
+        : null;
+    for (const comp of alignedCompactions) {
+      if (comp.order <= act.actionOrder) continue;
+      if (!compactionExact || !comp.entryIds) {
+        return { order: comp.order, precision: "estimated" };
+      }
+      if (slot === "tool_input") {
+        if (act.callId !== null) {
+          if (comp.toolCallIds?.has(act.callId)) return { order: comp.order, precision: "exact" };
+          continue;
+        }
+        return { order: comp.order, precision: "exact" };
+      }
+      if (slot === "tool_output") {
+        if (act.callId !== null) {
+          if (comp.toolResultCallIds?.has(act.callId)) return { order: comp.order, precision: "exact" };
+          continue;
+        }
+        return { order: comp.order, precision: "exact" };
+      }
+      // slot === "body": check `messageId` AND decoupled `entryIdByActionOrder` (independent of usage completeness!).
+      // If entry identity cannot be confirmed, NEVER assert `precision: "exact"`!
+      const bodyEntryId = msgId ?? entryIdByActionOrder.get(act.actionOrder) ?? null;
+      if (bodyEntryId !== null) {
+        if (comp.entryIds.has(bodyEntryId)) return { order: comp.order, precision: "exact" };
+        continue;
+      }
+      return { order: comp.order, precision: "estimated" };
     }
-    return null;
+    return { order: null, precision: compactionExact ? "exact" : "estimated" };
+  };
+
+  const contextEditsForAction = (act: InternalCoalescedAction): ContextItemEdit[] | undefined => {
+    if (!enrichment?.contextEditTransitions || enrichment.contextEditTransitions.length === 0) return undefined;
+    const msgId =
+      act.latestItem.type === "user_message" || act.latestItem.type === "assistant_message"
+        ? (act.latestItem.messageId ?? null)
+        : null;
+    const matched: ContextItemEdit[] = [];
+    for (const tr of enrichment.contextEditTransitions) {
+      const hitByMsg = msgId !== null && tr.targetEntryId === msgId;
+      const hitByCall = act.callId !== null && tr.targetCallId === act.callId;
+      if (hitByMsg || hitByCall) {
+        const rawOrder = resolvedEditOrderByTransitionId.get(tr.editId) ?? Math.max(1, Math.min(maxUnifiedOrder, tr.localSeq));
+        const editActionOrder = Math.max(act.actionOrder + 1, rawOrder);
+        matched.push({
+          editActionOrder,
+          tokensAfter: tr.tokensAfter,
+          removed: tr.removed,
+        });
+      }
+    }
+    return matched.length > 0 ? matched.sort((a, b) => a.editActionOrder - b.editActionOrder) : undefined;
   };
 
   const contextItems: ContextBrowserItem[] = [];
@@ -1071,7 +1521,8 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
 
   for (const act of actions) {
     const turnIndex = resolvedTurnIndexByOrd.get(act.localTurnOrd)!.turnIndex;
-    const estCompacted = findNextCompactionOrder(act.actionOrder);
+    const itemContextEdits = contextEditsForAction(act);
+    const anchoredStep = apiStepByPrimaryActionOrder.get(act.actionOrder) ?? null;
 
     if (act.itemType === "tool_call") {
       const catEntry = toolCatalogMap.get(act.name) ?? { calls: 0, inputTokens: 0, outputTokens: 0 };
@@ -1079,6 +1530,9 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
       catEntry.inputTokens += act.inputTokensEst;
       catEntry.outputTokens += act.outputTokensEst;
       toolCatalogMap.set(act.name, catEntry);
+
+      const inputComp = findCompactionBoundaryForSlot(act, "tool_input");
+      const outputComp = findCompactionBoundaryForSlot(act, "tool_output");
 
       if (act.isSkillInjection) {
         contextItems.push({
@@ -1096,7 +1550,9 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
           excerpt: act.previewExcerpt,
           tokens: Math.round(act.inputTokensEst + act.outputTokensEst),
           attachmentCount: 0,
-          estimatedCompactedAtOrder: estCompacted,
+          estimatedCompactedAtOrder: outputComp.order,
+          compactionPrecision: outputComp.precision,
+          ...(itemContextEdits ? { contextEdits: itemContextEdits } : {}),
         });
       } else {
         if (act.inputTokensEst > 0) {
@@ -1115,7 +1571,8 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
             excerpt: act.summary,
             tokens: Math.round(act.inputTokensEst),
             attachmentCount: 0,
-            estimatedCompactedAtOrder: estCompacted,
+            estimatedCompactedAtOrder: inputComp.order,
+            compactionPrecision: inputComp.precision,
           });
         }
         if (act.outputTokensEst > 0) {
@@ -1134,7 +1591,9 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
             excerpt: act.previewExcerpt,
             tokens: Math.round(act.outputTokensEst),
             attachmentCount: 0,
-            estimatedCompactedAtOrder: estCompacted,
+            estimatedCompactedAtOrder: outputComp.order,
+            compactionPrecision: outputComp.precision,
+            ...(itemContextEdits ? { contextEdits: itemContextEdits } : {}),
           });
         }
       }
@@ -1143,6 +1602,7 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
 
     if (act.itemType === "compaction") continue;
 
+    const bodyComp = findCompactionBoundaryForSlot(act, "body");
     const totalTok = Math.round(act.inputTokensEst + act.outputTokensEst);
     let assistantKind: ContextBrowserItem["assistantKind"] = null;
     if (act.itemType === "reasoning") assistantKind = "thinking";
@@ -1162,8 +1622,11 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
       subtitle: act.target,
       excerpt: act.previewExcerpt,
       tokens: totalTok,
+      ...(anchoredStep ? { exactTokens: Math.round(anchoredStep.outputTokens) } : {}),
       attachmentCount: act.attachmentCount,
-      estimatedCompactedAtOrder: estCompacted,
+      estimatedCompactedAtOrder: bodyComp.order,
+      compactionPrecision: bodyComp.precision,
+      ...(itemContextEdits ? { contextEdits: itemContextEdits } : {}),
     });
   }
 
@@ -1293,23 +1756,68 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     input.latestUsage.contextWindowMaxTokens > 0
       ? input.latestUsage.contextWindowMaxTokens
       : tailTurnPersisted?.contextWindowMaxTokens ?? null;
-  const windowUsedTokens = usageAlignedToTail ? rawLatestWindowUsed : tailValidPersistedUsed;
+  const latestLocalWindowUsed =
+    enrichment?.status.mode === "local" ? (enrichment.sessionUsage?.latestContextWindowUsedTokens ?? null) : null;
+  const windowUsedTokens = (usageAlignedToTail ? rawLatestWindowUsed : tailValidPersistedUsed) ?? latestLocalWindowUsed;
   const remainingTokens =
     windowMaxTokens !== null && windowUsedTokens !== null ? Math.max(0, windowMaxTokens - windowUsedTokens) : null;
   const windowPercent =
     windowMaxTokens !== null && windowUsedTokens !== null ? (windowUsedTokens / windowMaxTokens) * 100 : null;
 
-  const maxOrder = actions.length;
-  const currentActiveVisibleSum = contextItems
-    .filter((item) => item.estimatedCompactedAtOrder === null || item.estimatedCompactedAtOrder > maxOrder)
-    .reduce((sum, item) => sum + item.tokens, 0);
+  const maxOrder = maxUnifiedOrder;
+  const resolveActiveItemTokensAt = resolveItemStateAtOrder;
+  const computeVisibleCatsAtOrder = (order: number): ContextCategoryTotals => {
+    const totals: ContextCategoryTotals = {
+      baseline: 0,
+      user: 0,
+      tool_output: 0,
+      tool_input: 0,
+      assistant: 0,
+      reasoning: 0,
+      injected: 0,
+    };
+    for (const item of contextItems) {
+      if (item.actionOrder > order) continue;
+      const st = resolveItemStateAtOrder(item, order);
+      if (!st.archived) totals[item.category] += st.tokens;
+    }
+    return totals;
+  };
+
+  const currentActiveVisibleSum = contextItems.reduce((sum, item) => {
+    const st = resolveActiveItemTokensAt(item, maxOrder);
+    return st.archived ? sum : sum + st.tokens;
+  }, 0);
 
   let baselineTokens: number | null = null;
   let baselineReason: ContextProjection["baselineReason"] = "unreported";
+  let baselineSections = enrichment?.baseline?.sections;
+  let toolSchemas: ToolSchemaEntry[] | undefined;
+  let unusedToolSchemaTokens: number | undefined;
 
-  if (input.truncated) {
+  if (enrichment?.baseline?.toolSchemas && enrichment.baseline.toolSchemas.length > 0) {
+    // Reconcile tool schema call counts with canonical observed tool calls so unused count is exact
+    let unusedSum = 0;
+    toolSchemas = enrichment.baseline.toolSchemas.map((schema) => {
+      const canonicalCalls = toolCatalogMap.get(schema.name)?.calls ?? 0;
+      const calledCount = Math.max(schema.calledCount, canonicalCalls);
+      const unused = calledCount === 0;
+      if (unused) unusedSum += schema.schemaTokens;
+      return { ...schema, calledCount, unused };
+    });
+    toolSchemas.sort((a, b) => Number(b.unused) - Number(a.unused) || b.schemaTokens - a.schemaTokens || a.name.localeCompare(b.name));
+    unusedToolSchemaTokens = unusedSum;
+  }
+
+  if (enrichment?.baseline?.reason === "whitebox_sections" && enrichment.baseline.totalTokens !== null) {
+    baselineTokens = enrichment.baseline.totalTokens;
+    baselineReason = "whitebox_sections";
+  } else if (input.truncated) {
     baselineTokens = null;
     baselineReason = "truncated_history";
+  } else if (enrichment?.baseline?.reason === "api_anchor" && latestLocalWindowUsed !== null) {
+    baselineTokens = Math.max(0, Math.round(latestLocalWindowUsed - currentActiveVisibleSum));
+    baselineReason = "api_anchor";
   } else if (windowUsedTokens !== null) {
     baselineTokens = Math.max(0, Math.round(windowUsedTokens - currentActiveVisibleSum));
     baselineReason = "window_anchor";
@@ -1348,10 +1856,11 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     }
   }
 
-  // Build step-level Context Timeline points & Change Events
+  // Build step-level Context Timeline points & Change Events using unified `computeVisibleCatsAtOrder`
+  // so exact compaction survivors and ordered `context_edit` transitions stay 100% consistent between trend bars and browser!
   const stepPoints: ContextTimelinePoint[] = [];
   const contextEvents: ContextChangeEvent[] = [];
-  let runningCats: ContextCategoryTotals = {
+  let prevCats: ContextCategoryTotals = {
     baseline: 0,
     user: 0,
     tool_output: 0,
@@ -1366,23 +1875,23 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     const act = actions[idx]!;
     const { turnIndex, persisted } = resolvedTurnIndexByOrd.get(act.localTurnOrd)!;
     const turnMeta = turns.find((t) => t.localOrd === act.localTurnOrd)!;
-    const isLastOverall = idx === actions.length - 1;
-    const prevCats = { ...runningCats };
+    const isLastOverall = act.actionOrder === maxOrder;
     const flags: ContextMilestoneFlag[] = [];
+
+    const runningCats = computeVisibleCatsAtOrder(act.actionOrder);
+    const totalVisible = Math.round(
+      runningCats.user +
+        runningCats.tool_output +
+        runningCats.tool_input +
+        runningCats.assistant +
+        runningCats.reasoning +
+        runningCats.injected,
+    );
     let compactedDropTokens = 0;
 
     if (act.itemType === "compaction" && act.status === "completed") {
       flags.push("compaction");
-      compactedDropTokens = prevTotalVisible;
-      runningCats = {
-        baseline: 0,
-        user: 0,
-        tool_output: 0,
-        tool_input: 0,
-        assistant: 0,
-        reasoning: 0,
-        injected: 0,
-      };
+      compactedDropTokens = Math.max(0, prevTotalVisible - totalVisible);
 
       // Comparable before/after occupancy anchor check for compaction event (post-anchor MUST sit inside `(act.seqEnd, nextCompSeq)`!)
       let comparableDelta: number | null = null;
@@ -1427,9 +1936,6 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
       });
     } else {
       const ownItems = contextItems.filter((item) => item.actionOrder === act.actionOrder);
-      for (const item of ownItems) {
-        runningCats[item.category] += item.tokens;
-      }
 
       if (act.isSkillInjection) {
         flags.push("skill_injection");
@@ -1492,15 +1998,6 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
       }
     }
 
-    const totalVisible = Math.round(
-      runningCats.user +
-        runningCats.tool_output +
-        runningCats.tool_input +
-        runningCats.assistant +
-        runningCats.reasoning +
-        runningCats.injected,
-    );
-
     // NEVER retroactively assign latest baselineTokens to historical steps!
     const pointBaseline = isLastOverall && baselineTokens !== null ? baselineTokens : 0;
     const pointCats: ContextCategoryTotals = {
@@ -1527,6 +2024,60 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     const turnUserItem = contextItems.find((i) => i.turnIndex === turnIndex && i.category === "user");
     const inItem = ownItems.find((i) => i.category === "tool_output" || i.category === "injected" || i.category === "tool_input");
     const respItem = ownItems.find((i) => i.category === "assistant" || i.category === "reasoning");
+    const anchoredStep = apiStepByPrimaryActionOrder.get(act.actionOrder) ?? null;
+    const stepReportedUsed = anchoredStep ? anchoredStep.totalPromptTokens : (isLastOverall ? windowUsedTokens : null);
+    const stepReportedOut = anchoredStep ? anchoredStep.outputTokens : null;
+    const stepReportedCacheHit =
+      anchoredStep && anchoredStep.totalPromptTokens > 0
+        ? Math.round((anchoredStep.cacheReadTokens / anchoredStep.totalPromptTokens) * 1000) / 10
+        : null;
+
+    // Flag cache_drop / context_edit milestones aligned to this step
+    if (anchoredStep && enrichment?.cacheDiagnostics) {
+      const matchedDrop = enrichment.cacheDiagnostics.find((d) => d.apiStepId === anchoredStep.apiStepId);
+      if (matchedDrop) {
+        flags.push("cache_drop");
+        contextEvents.push({
+          eventId: `evt:${act.actionId}:cache_drop`,
+          kind: "cache_drop",
+          turnKey: act.turnKey,
+          turnIndex,
+          actionOrder: act.actionOrder,
+          actionId: act.actionId,
+          itemId: respItem?.itemId ?? null,
+          timestamp: act.startedAt,
+          title: `缓存失温：${CACHE_DROP_REASON_LABELS[matchedDrop.reason]}`,
+          source: `${matchedDrop.detail}（${matchedDrop.prevHitPercent.toFixed(0)}% → ${matchedDrop.currHitPercent.toFixed(0)}%）`,
+          deltaTokens: matchedDrop.estimatedExtraInputTokens,
+          estimated: false,
+        });
+      }
+    }
+    const editedAtThisStep = contextItems.filter((ci) =>
+      ci.contextEdits?.some((ed) => ed.editActionOrder === act.actionOrder),
+    );
+    if (editedAtThisStep.length > 0) {
+      flags.push("context_edit");
+      for (const ci of editedAtThisStep) {
+        const beforeState = resolveItemStateAtOrder(ci, act.actionOrder - 1);
+        const afterState = resolveItemStateAtOrder(ci, act.actionOrder);
+        const delta = (afterState.archived ? 0 : afterState.tokens) - (beforeState.archived ? 0 : beforeState.tokens);
+        contextEvents.push({
+          eventId: `evt:${act.actionId}:edit:${ci.itemId}`,
+          kind: "context_edit",
+          turnKey: act.turnKey,
+          turnIndex,
+          actionOrder: act.actionOrder,
+          actionId: act.actionId,
+          itemId: ci.itemId,
+          timestamp: act.startedAt,
+          title: afterState.archived ? `上下文移除：${ci.title}` : `上下文裁剪：${ci.title}`,
+          source: ci.subtitle || "Pi context_edit",
+          deltaTokens: Math.round(delta),
+          estimated: false,
+        });
+      }
+    }
 
     stepPoints.push({
       pointId: `step:${act.actionOrder}`,
@@ -1538,7 +2089,12 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
       label: `#${turnIndex}.${act.turnActionIndex}`,
       timestamp: act.startedAt,
       totalVisibleTokens: totalVisible,
-      totalEstimatedWindowTokens: isLastOverall && baselineTokens !== null ? totalVisible + baselineTokens : null,
+      totalEstimatedWindowTokens:
+        stepReportedUsed !== null
+          ? stepReportedUsed
+          : isLastOverall && baselineTokens !== null
+            ? totalVisible + baselineTokens
+            : null,
       netDeltaTokens: totalVisible - prevTotalVisible,
       compactedDropTokens: Math.round(compactedDropTokens),
       categories: pointCats,
@@ -1552,12 +2108,109 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
         incomingItemId: inItem?.itemId ?? null,
         responseItemId: respItem?.itemId ?? null,
       },
-      reportedWindowUsedTokens: isLastOverall ? windowUsedTokens : null,
-      reportedOutputTokens: null,
-      reportedCacheHitPercent: null,
+      reportedWindowUsedTokens: stepReportedUsed,
+      reportedOutputTokens: stepReportedOut,
+      reportedCacheHitPercent: stepReportedCacheHit,
+      ...(anchoredStep ? {
+        reportedCacheWriteTokens: anchoredStep.cacheWriteTokens,
+        reportedReasoningTokens: anchoredStep.reasoningTokens,
+        reportedCostUsd: anchoredStep.costUsd,
+        stopReason: anchoredStep.stopReason,
+      } : {}),
     });
 
+    prevCats = runningCats;
     prevTotalVisible = totalVisible;
+
+    // Emit distinct chronological stepPoints for any `context_edit` operations occurring right after this action
+    // (handles both inline edits between two canonical actions AND trailing edits after the final action uniformly!)
+    const afterEditSteps = standaloneEditStepsByAfterIdx.get(idx);
+    if (afterEditSteps && afterEditSteps.length > 0) {
+      for (const editStep of afterEditSteps) {
+        const isLastEdit = editStep.order === maxOrder;
+        const editRunningCats = computeVisibleCatsAtOrder(editStep.order);
+        const editTotalVisible = Math.round(
+          editRunningCats.user +
+            editRunningCats.tool_output +
+            editRunningCats.tool_input +
+            editRunningCats.assistant +
+            editRunningCats.reasoning +
+            editRunningCats.injected,
+        );
+        const editBaseline = isLastEdit && baselineTokens !== null ? baselineTokens : 0;
+        const editPointCats: ContextCategoryTotals = {
+          baseline: editBaseline,
+          user: Math.round(editRunningCats.user),
+          tool_output: Math.round(editRunningCats.tool_output),
+          tool_input: Math.round(editRunningCats.tool_input),
+          assistant: Math.round(editRunningCats.assistant),
+          reasoning: Math.round(editRunningCats.reasoning),
+          injected: Math.round(editRunningCats.injected),
+        };
+        const editDeltas: ContextCategoryDeltas = {
+          baseline: 0,
+          user: Math.round(editRunningCats.user - prevCats.user),
+          tool_output: Math.round(editRunningCats.tool_output - prevCats.tool_output),
+          tool_input: Math.round(editRunningCats.tool_input - prevCats.tool_input),
+          assistant: Math.round(editRunningCats.assistant - prevCats.assistant),
+          reasoning: Math.round(editRunningCats.reasoning - prevCats.reasoning),
+          injected: Math.round(editRunningCats.injected - prevCats.injected),
+        };
+        const editedHere = contextItems.filter((ci) =>
+          ci.contextEdits?.some((ed) => ed.editActionOrder === editStep.order),
+        );
+        for (const ci of editedHere) {
+          const beforeState = resolveItemStateAtOrder(ci, editStep.order - 1);
+          const afterState = resolveItemStateAtOrder(ci, editStep.order);
+          const delta = (afterState.archived ? 0 : afterState.tokens) - (beforeState.archived ? 0 : beforeState.tokens);
+          contextEvents.push({
+            eventId: `evt:context-edit:${editStep.order}:${ci.itemId}`,
+            kind: "context_edit",
+            turnKey: editStep.turnKey,
+            turnIndex: editStep.turnIndex,
+            actionOrder: editStep.order,
+            actionId: ci.actionId,
+            itemId: ci.itemId,
+            timestamp: editStep.timestamp,
+            title: afterState.archived ? `上下文移除：${ci.title}` : `上下文裁剪：${ci.title}`,
+            source: ci.subtitle || "Pi context_edit",
+            deltaTokens: Math.round(delta),
+            estimated: false,
+          });
+        }
+        const firstEdited = editedHere[0] ?? null;
+        stepPoints.push({
+          pointId: `step:${editStep.order}`,
+          granularity: "step",
+          order: stepPoints.length + 1,
+          turnKey: editStep.turnKey,
+          turnIndex: editStep.turnIndex,
+          actionOrder: editStep.order,
+          label: editStep.label,
+          timestamp: editStep.timestamp,
+          totalVisibleTokens: editTotalVisible,
+          totalEstimatedWindowTokens: isLastEdit && baselineTokens !== null ? editTotalVisible + baselineTokens : null,
+          netDeltaTokens: editTotalVisible - prevTotalVisible,
+          compactedDropTokens: 0,
+          categories: editPointCats,
+          deltas: editDeltas,
+          flags: ["context_edit"],
+          brief: {
+            user: "—",
+            incoming: firstEdited ? `上下文编辑：${firstEdited.title}` : "Pi context_edit",
+            response: "已应用上下文裁剪/移除",
+            userItemId: null,
+            incomingItemId: firstEdited?.itemId ?? null,
+            responseItemId: null,
+          },
+          reportedWindowUsedTokens: null,
+          reportedOutputTokens: null,
+          reportedCacheHitPercent: null,
+        });
+        prevCats = editRunningCats;
+        prevTotalVisible = editTotalVisible;
+      }
+    }
   }
 
   // Fold stepPoints into turnPoints (1 bar per turn)
@@ -1652,20 +2305,26 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     prevTurnVisible = lastStep.totalVisibleTokens;
   }
 
-  // Current composition breakdown (with vs-previous-turn signed deltas!)
-  const activeNowItems = contextItems.filter(
-    (item) => item.estimatedCompactedAtOrder === null || item.estimatedCompactedAtOrder > maxOrder,
-  );
+  // Current composition breakdown (with vs-previous-turn signed deltas & context_edit awareness!)
+  const activeNowItems: ContextBrowserItem[] = [];
+  for (const item of contextItems) {
+    const st = resolveActiveItemTokensAt(item, maxOrder);
+    if (!st.archived) {
+      activeNowItems.push(st.tokens === item.tokens ? item : { ...item, tokens: st.tokens });
+    }
+  }
   const prevTurnEndOrder =
     turnPoints.length >= 2 ? turnPoints[turnPoints.length - 2]!.actionOrder : 0;
-  const activePrevTurnItems =
-    prevTurnEndOrder > 0
-      ? contextItems.filter(
-          (item) =>
-            item.actionOrder <= prevTurnEndOrder &&
-            (item.estimatedCompactedAtOrder === null || item.estimatedCompactedAtOrder > prevTurnEndOrder),
-        )
-      : [];
+  const activePrevTurnItems: ContextBrowserItem[] = [];
+  if (prevTurnEndOrder > 0) {
+    for (const item of contextItems) {
+      if (item.actionOrder > prevTurnEndOrder) continue;
+      const st = resolveActiveItemTokensAt(item, prevTurnEndOrder);
+      if (!st.archived) {
+        activePrevTurnItems.push(st.tokens === item.tokens ? item : { ...item, tokens: st.tokens });
+      }
+    }
+  }
 
   const currCatTokens: Record<ContextCategoryId, number> = {
     baseline: baselineTokens ?? 0,
@@ -1778,11 +2437,17 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
 
   if (baselineTokens !== null && totalCurrentTokens > 0) {
     const basePct = (baselineTokens / totalCurrentTokens) * 100;
+    const baseDetail =
+      baselineReason === "whitebox_sections"
+        ? `白盒解析约 ${formatTokens(baselineTokens)}（注册 ${toolSchemas?.length ?? 0} 种工具${(unusedToolSchemaTokens ?? 0) > 0 ? `，未调用税 ~${formatTokens(unusedToolSchemaTokens ?? 0)}` : ""}）`
+        : baselineReason === "api_anchor"
+          ? `本地输入锚点估算约 ${formatTokens(baselineTokens)}（已观测 ${observedTools.length} 种工具）`
+          : `差值估算约 ${formatTokens(baselineTokens)}（已观测 ${observedTools.length} 种工具）`;
     contextHighlights.push({
       id: "ctx-baseline-share",
       tone: "default",
       title: "系统提示词与工具基座",
-      detail: `差值估算约 ${formatTokens(baselineTokens)}（已观测 ${observedTools.length} 种工具）`,
+      detail: baseDetail,
       badge: formatPercent(basePct, 0),
       targetCategory: "baseline",
       targetActionOrder: maxOrder || null,
@@ -1815,6 +2480,16 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     windowPercent,
     baselineTokens,
     baselineReason,
+    ...(baselineSections && baselineSections.length > 0 ? { baselineSections } : {}),
+    ...(toolSchemas && toolSchemas.length > 0 ? { toolSchemas } : {}),
+    ...(unusedToolSchemaTokens !== undefined ? { unusedToolSchemaTokens } : {}),
+    ...(compactionExact ? { compactionExact: true } : {}),
+    ...(enrichment?.compactionSummaries && enrichment.compactionSummaries.length > 0
+      ? { compactionSummaries: enrichment.compactionSummaries }
+      : {}),
+    ...(enrichment?.cacheDiagnostics && enrichment.cacheDiagnostics.length > 0
+      ? { cacheDiagnostics: enrichment.cacheDiagnostics }
+      : {}),
     currentComposition,
     turnPoints,
     stepPoints,
@@ -1830,6 +2505,7 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     input.projectionVersion ?? 0,
     input.retirements,
     input.truncated,
+    input.enrichmentVersion ?? 0,
   );
   const revisionDigest = createHash("sha256")
     .update(
@@ -1838,6 +2514,9 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
         seq: highSeq,
         tr: input.truncated,
         live: input.liveTurn?.phase.kind ?? "idle",
+        enr: input.enrichment?.status
+          ? [input.enrichment.status.mode, input.enrichment.status.provider, input.enrichment.status.label, input.enrichment.status.detail]
+          : null,
         tl: timeline,
         cx: context,
       }),
@@ -1853,6 +2532,8 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     agentId: input.agentId,
     epoch: input.epoch,
     truncated: input.truncated,
+    ...(input.localBacked ? { localBacked: true } : {}),
+    ...(input.enrichment?.status ? { enrichment: input.enrichment.status } : {}),
     loadedEntries: activeEntries.length,
     generatedAt: input.now,
     timeline,
@@ -1867,10 +2548,14 @@ export interface BuildActionDetailInput {
   entries: readonly CanonicalTimelineEntry[];
   retirements?: readonly TimelineRetirement[];
   expandFull?: boolean;
+  charOffset?: number;
+  /** Optional validated full record read zero-copy from Pi `.jsonl` or Antigravity `transcript_full.jsonl`. */
+  overrideFullRecord?: Record<string, unknown> | null;
 }
 
 export function buildActionDetailFromEntries(input: BuildActionDetailInput): ActionDetailPayload {
   const limit = input.expandFull ? EXPANDED_DETAIL_CHAR_LIMIT : COMPACT_DETAIL_CHAR_LIMIT;
+  const charOffset = Math.max(0, Math.floor(input.charOffset ?? 0));
   const retirements = input.retirements ?? [];
   const { node } = input;
 
@@ -2136,11 +2821,59 @@ export function buildActionDetailFromEntries(input: BuildActionDetailInput): Act
     }
   }
 
-  const rawItemJson = JSON.stringify(
+  let rawItemJson = JSON.stringify(
     matching.length === 1 ? latest : matching.map((m) => ({ seqStart: m.seqStart, seqEnd: m.seqEnd, timestamp: m.timestamp, item: m.item })),
     null,
     2,
   );
+
+  // Merge zero-copy full record payload strictly by action itemType so reasoning NEVER mixes with reply content!
+  if (input.overrideFullRecord) {
+    const rec = input.overrideFullRecord;
+    rawItemJson = JSON.stringify(rec, null, 2);
+
+    const extractPiTypedBlocks = (kind: "thinking" | "text"): string => {
+      if (!rec.message || typeof rec.message !== "object" || Array.isArray(rec.message)) return "";
+      const msg = rec.message as Record<string, unknown>;
+      if (typeof msg.content === "string") return kind === "text" ? msg.content : "";
+      if (!Array.isArray(msg.content)) return "";
+      const parts: string[] = [];
+      for (const blk of msg.content) {
+        if (!blk || typeof blk !== "object") continue;
+        const b = blk as Record<string, unknown>;
+        if (kind === "thinking" && b.type === "thinking" && typeof b.thinking === "string") parts.push(b.thinking);
+        else if (kind === "text" && b.type === "text" && typeof b.text === "string") parts.push(b.text);
+      }
+      return parts.join("\n");
+    };
+
+    if (item.type === "reasoning") {
+      const fullThinking = typeof rec.thinking === "string" ? rec.thinking : extractPiTypedBlocks("thinking");
+      if (fullThinking.length > previewText.length) {
+        previewText = fullThinking;
+        resultText = fullThinking;
+        hasResult = true;
+      }
+    } else if (item.type === "assistant_message") {
+      const fullReply = typeof rec.content === "string" ? rec.content : extractPiTypedBlocks("text");
+      if (fullReply.length > previewText.length) {
+        previewText = fullReply;
+        resultText = fullReply;
+        hasResult = true;
+      }
+    } else {
+      const fullOutput = typeof rec.content === "string" ? rec.content : extractPiTypedBlocks("text");
+      if (fullOutput.length > resultText.length) {
+        resultText = fullOutput;
+        if (previewKind === "shell" && item.type === "tool_call" && item.detail.type === "shell") {
+          previewText = `$ ${item.detail.command}\n\n${fullOutput}`;
+        } else {
+          previewText = fullOutput;
+        }
+        hasResult = true;
+      }
+    }
+  }
 
   let decodeMs: number | null = null;
   if (node.durationMs !== null && node.ttftMs !== null && node.durationMs >= node.ttftMs) {
@@ -2194,20 +2927,20 @@ export function buildActionDetailFromEntries(input: BuildActionDetailInput): Act
     preview: {
       kind: previewKind,
       title: boundedTitle,
-      body: truncateBlock(previewText, limit),
+      body: truncateBlock(previewText, limit, charOffset),
       metaLines: boundedMetaLines,
       todoItems: boundedTodoItems,
     },
     params: {
       entries: boundedParamEntries,
-      raw: truncateBlock(rawParamsText, limit),
+      raw: truncateBlock(rawParamsText, limit, charOffset),
     },
     result: {
       hasResult,
       isError,
-      body: truncateBlock(resultText, limit),
+      body: truncateBlock(resultText, limit, charOffset),
     },
-    raw: truncateBlock(rawItemJson, limit),
+    raw: truncateBlock(rawItemJson, limit, charOffset),
     timing: {
       startedAt: node.startedAt,
       endedAt: node.endedAt,

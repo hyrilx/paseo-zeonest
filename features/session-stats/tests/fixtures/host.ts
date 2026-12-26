@@ -110,6 +110,7 @@ const compiled = await build({
             });
             export const SettingsAction = component('SettingsAction');
             export const SettingsCard = component('SettingsCard');
+            export const SettingsInput = component('SettingsInput');
             export const SettingsRow = component('SettingsRow');
             export const SettingsSection = component('SettingsSection');
             export const SettingsSelect = component('SettingsSelect');

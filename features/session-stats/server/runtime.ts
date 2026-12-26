@@ -1,7 +1,25 @@
+import type { PluginSettings } from "@getpaseo/plugin/server";
+import type { preferencesSchema } from "../shared/settings";
 import type { SessionStatsService } from "./service";
 
+export type SharedSessionStatsSettings = PluginSettings<typeof preferencesSchema>;
+
 let activeService: SessionStatsService | null = null;
+let sharedSettings: SharedSessionStatsSettings | null = null;
 const stopListeners = new Set<() => void>();
+
+export function registerSharedSettings(handle: SharedSessionStatsSettings): () => void {
+  sharedSettings = handle;
+  return () => {
+    if (sharedSettings === handle) {
+      sharedSettings = null;
+    }
+  };
+}
+
+export function getSharedSettings(): SharedSessionStatsSettings | null {
+  return sharedSettings;
+}
 
 export function mountRuntime(service: SessionStatsService): () => Promise<void> {
   activeService = service;

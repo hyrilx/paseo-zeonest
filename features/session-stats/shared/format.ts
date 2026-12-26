@@ -1,5 +1,6 @@
 import type {
   AgentStatsSnapshot,
+  CacheDropReason,
   CheckKind,
   ContextCategoryId,
   HealthTone,
@@ -43,6 +44,37 @@ export const CHECK_KIND_LABELS: Record<CheckKind, string> = {
   lint: "Lint",
   build: "构建",
 };
+
+export const CACHE_DROP_REASON_LABELS: Record<CacheDropReason, string> = {
+  compaction: "上下文压缩重置",
+  context_edit: "上下文编辑裁剪",
+  model_switch: "切换模型/供应方",
+  system_changed: "系统提示词变更",
+  tools_changed: "工具 Schema 变更",
+  ttl_or_eviction: "缓存 TTL 过期",
+  prefix_mutated: "历史前缀变更",
+  unknown: "缓存淘汰或未知原因",
+};
+
+export const BASELINE_SECTION_LABELS: Record<string, string> = {
+  preamble: "基础引导词",
+  tools: "工具使用指引",
+  rules: "行为规则",
+  docs: "文档说明",
+  project_context: "项目上下文",
+  skills: "技能目录",
+  cwd: "工作目录环境",
+  model: "模型上下文",
+  paseo_tools: "Paseo 工具指令",
+  paseo_system_prompt: "Paseo 系统指令",
+  mcp_servers: "MCP 服务器",
+  codemode: "代码模式",
+  agent_browser: "浏览器工具指引",
+};
+
+export function formatBaselineSectionLabel(id: string): string {
+  return BASELINE_SECTION_LABELS[id] ?? id;
+}
 
 export function pickLiveTps(snapshot: AgentStatsSnapshot, windowSeconds: InstantWindowSeconds): number | null {
   if (windowSeconds === 1) return snapshot.speed.liveTpsByWindow.w1;

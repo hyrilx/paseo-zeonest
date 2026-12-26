@@ -2743,3 +2743,323 @@ test("selection spotlight and jump scrolling handle zero-offset grouped layout, 
     "DNA mode must preserve sibling dimming even when that category was collapsed in Grouped mode",
   );
 });
+
+test("Local enrichment UI: source badge, file churn, error clusters, Pi branch & whitebox baseline, Agy subagent tree, KV diagnostics & >160K chunked continuation", async (t) => {
+  resetHostStubs();
+  setSettingsState(readySettings());
+
+  const enrichedSnapshot = makeRichSnapshot({
+    enrichment: {
+      mode: "local",
+      provider: "pi",
+      label: "Pi 本地日志",
+      detail: "已绑定 session.jsonl，启用白盒基座、分支沉没成本与 KV 归因。",
+      fileLabel: "session.jsonl",
+      lastSyncedAt: 5000,
+    },
+    usage: {
+      ...makeRichSnapshot().usage,
+      cacheWriteTokens: 4200,
+      reasoningTokens: 640,
+      costBreakdown: { input: 0.012, output: 0.018, cacheRead: 0.004, cacheWrite: 0.008, total: 0.042 },
+    },
+    execution: {
+      ...makeRichSnapshot().execution,
+      fileChurn: [
+        {
+          path: "/repo/features/session-stats/server/service.ts",
+          reads: 4,
+          writes: 0,
+          edits: 2,
+          totalTouches: 6,
+          linesAdded: 45,
+          linesRemoved: 12,
+          repeatReadCount: 2,
+          estimatedWastedReadTokens: 3100,
+        },
+      ],
+      errorClusters: [
+        {
+          fingerprint: "fp-ts-1",
+          toolName: "bash",
+          sampleMessage: "TS2339: Property missing on ContextTab",
+          count: 3,
+          firstTurnIndex: 2,
+          lastTurnIndex: 4,
+          resolved: false,
+          isThrashing: true,
+          lastActionId: "ep1:12",
+          lastSeqStart: 12,
+        },
+      ],
+      checkHistory: [
+        {
+          kind: "test",
+          commandSummary: "npm run test",
+          status: "passed",
+          turnIndex: 4,
+          actionId: "ep1:12",
+          seqStart: 12,
+        },
+      ],
+    },
+    branchSummary: {
+      activeLeafConfirmed: true,
+      totalEntries: 28,
+      activeBranchEntries: 20,
+      abandonedBranchCount: 2,
+      abandonedEntries: 8,
+      sunkInputTokens: 15_000,
+      sunkOutputTokens: 2400,
+      sunkCostUsd: 0.064,
+    },
+    subagentTree: {
+      rootConversationId: "conv-root-001",
+      parentConversationId: null,
+      totalDescendants: 2,
+      maxDepth: 2,
+      degradedReason: null,
+      aggregateInputTokens: 24_000,
+      aggregateCacheReadTokens: 18_000,
+      aggregateOutputTokens: 3200,
+      aggregateSteps: 9,
+      nodes: [
+        {
+          conversationId: "conv-child-001",
+          parentConversationId: "conv-root-001",
+          title: "Codebase Researcher",
+          agentName: "research",
+          status: "completed",
+          depth: 1,
+          coordinator: false,
+          stepCount: 5,
+          inputTokens: 14_000,
+          cacheReadTokens: 10_000,
+          outputTokens: 1800,
+          lastModifiedAt: 4900,
+        },
+      ],
+    },
+  });
+
+  const enrichedInspection: SessionInspectionFull = {
+    ...makeRichInspection(),
+    localBacked: true,
+    enrichment: enrichedSnapshot.enrichment,
+    timeline: {
+      ...makeRichInspection().timeline,
+      subagentTree: enrichedSnapshot.subagentTree,
+      actions: makeRichInspection().timeline.actions.map((a, idx) =>
+        idx === 0 ? { ...a, timingSource: "local" as const } : a,
+      ),
+    },
+    context: {
+      ...makeRichInspection().context,
+      baselineReason: "whitebox_sections",
+      compactionExact: true,
+      baselineSections: [
+        { id: "identity", label: "系统身份与约束", tokens: 1200, chars: 4200 },
+        { id: "tool_schemas", label: "工具定义 Schema", tokens: 3800, chars: 13_000 },
+      ],
+      toolSchemas: [
+        { name: "read_file", sourceKind: "builtin", sourceLabel: "内置工具", schemaTokens: 420, calledCount: 2, unused: false },
+        { name: "unused_mcp_tool", sourceKind: "mcp", sourceLabel: "MCP 工具", schemaTokens: 1850, calledCount: 0, unused: true },
+      ],
+      unusedToolSchemaTokens: 1850,
+      cacheDiagnostics: [
+        {
+          id: "cd-1",
+          apiStepId: "e-step-4",
+          stepOrder: 4,
+          turnIndex: 4,
+          timestamp: 4500,
+          prevHitPercent: 92,
+          currHitPercent: 34,
+          dropPercent: 58,
+          prevCacheReadTokens: 22_000,
+          currCacheReadTokens: 6000,
+          reason: "tools_changed",
+          detail: "动态增删注册工具集导致前缀失效",
+          estimatedExtraInputTokens: 16_000,
+          estimatedExtraCostUsd: 0.024,
+          actionId: "ep1:2",
+          seqStart: 2,
+        },
+      ],
+      compactionSummaries: [
+        {
+          actionOrder: 2,
+          summary: "已完成服务端引擎设计并进入 UI 联调。",
+          tokensBefore: 120_000,
+          tokensAfter: 38_000,
+          readFiles: ["a.ts", "b.ts"],
+          modifiedFiles: ["c.ts"],
+        },
+      ],
+    },
+  };
+
+  const detailCalls: Array<{ expandFull?: boolean; charOffset?: number }> = [];
+  setSubscriptionControl({ initialEvent: enrichedSnapshot });
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => enrichedInspection,
+    [getAgentActionDetailRpc.name]: async (rawInput) => {
+      const input = rawInput as { actionId: string; expandFull?: boolean; charOffset?: number };
+      detailCalls.push({ expandFull: input.expandFull, charOffset: input.charOffset });
+      const offset = input.charOffset ?? 0;
+      const isSecondChunk = offset === 160_000;
+      const payload: ActionDetailPayload = {
+        agentId: "a1",
+        snapshotToken: enrichedInspection.snapshotToken,
+        actionId: input.actionId,
+        expanded: Boolean(input.expandFull),
+        overview: {
+          axis: "read",
+          itemType: "tool_call",
+          name: "read_file",
+          target: "features/session-stats/docs/spec.md",
+          status: "completed",
+          turnIndex: 1,
+          turnActionIndex: 1,
+          summary: "读取超大文件",
+          errorMessage: null,
+          exitCode: null,
+          linesAdded: 0,
+          linesRemoved: 0,
+          estimatedTokens: 50_000,
+          attachments: [],
+        },
+        preview: {
+          kind: "text",
+          title: "预览",
+          metaLines: [],
+          todoItems: [],
+          body: {
+            text: isSecondChunk ? "[CHUNK_2_TAIL]" : input.expandFull ? "[CHUNK_1_EXPANDED]" : "[PREVIEW]",
+            truncated: !isSecondChunk,
+            totalChars: 210_000,
+            charOffset: offset,
+            nextCharOffset: isSecondChunk ? null : input.expandFull ? 160_000 : null,
+          },
+        },
+        params: { entries: [], raw: { text: "{}", truncated: false, totalChars: 2, charOffset: 0, nextCharOffset: null } },
+        result: {
+          hasResult: true,
+          isError: false,
+          body: {
+            text: isSecondChunk ? "[RES_CHUNK_2]" : input.expandFull ? "[RES_CHUNK_1]" : "[RES_PREVIEW]",
+            truncated: !isSecondChunk,
+            totalChars: 210_000,
+            charOffset: offset,
+            nextCharOffset: isSecondChunk ? null : input.expandFull ? 160_000 : null,
+          },
+        },
+        raw: { text: "{}", truncated: false, totalChars: 2, charOffset: 0, nextCharOffset: null },
+        timing: {
+          startedAt: 1_000_100,
+          endedAt: 1_000_500,
+          durationMs: 400,
+          ttftMs: null,
+          decodeMs: null,
+          tps: null,
+          tpsSource: null,
+          timingSource: "local",
+          seqStart: 2,
+          seqEnd: 3,
+        },
+      };
+      return payload;
+    },
+  });
+
+  // Render in compact + light theme to verify full responsive + contrast compatibility
+  const lightCompactProps = {
+    ...panelProps,
+    layout: { compact: true, platform: "web" as const },
+    theme: {
+      colors: {
+        ...baseTheme.colors,
+        surface0: "#ffffff",
+        surface1: "#f5f6f8",
+        surface2: "#e9ecf0",
+        foreground: "#111827",
+        foregroundMuted: "#6b7280",
+        border: "#d1d5db",
+      },
+    },
+  };
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(<SessionStatsPanel {...lightCompactProps} />);
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  const overviewJson = JSON.stringify(root.toJSON());
+  assert.match(overviewJson, /Pi 本地日志/);
+  assert.match(overviewJson, /缓存写入/);
+  assert.match(overviewJson, /推理思考.*含于输出/);
+  assert.match(overviewJson, /文件返工与重复读取/);
+  assert.match(overviewJson, /重复读 2 次/);
+  assert.match(overviewJson, /报错指纹聚类/);
+  assert.match(overviewJson, /同错打转/);
+  assert.match(overviewJson, /验证检查轨迹/);
+  assert.match(overviewJson, /Pi 分支探索与沉没成本/);
+  assert.match(overviewJson, /子 Agent \/ Swarm 树聚合/);
+  assert.match(overviewJson, /Codebase Researcher/);
+
+  // Toggle source badge info panel
+  await act(async () => {
+    findButton(root, "数据源：Pi 本地日志").props.onPress();
+  });
+  assert.match(JSON.stringify(root.toJSON()), /已绑定 session\.jsonl/);
+
+  // Switch to Context tab -> verify whitebox baseline sections, unused tool tax, KV Cache diagnostics & exact compaction
+  await act(async () => {
+    findButton(root, "切换到上下文页签").props.onPress();
+  });
+  const contextJson = JSON.stringify(root.toJSON());
+  assert.match(contextJson, /Pi 本地日志白盒解析/);
+  assert.match(contextJson, /KV Cache 失效根因诊断/);
+  assert.match(contextJson, /工具 Schema 变更/);
+  assert.match(contextJson, /精确压缩边界与摘要/);
+  assert.match(contextJson, /Pi 系统提示白盒分段/);
+  assert.match(contextJson, /系统身份与约束/);
+  assert.match(contextJson, /unused_mcp_tool/);
+  assert.match(contextJson, /未调用隐性税/);
+
+  // Switch to Timeline tab -> verify zero-truncation local banner, subagent strip, local timingSource & >160K chunked continuation
+  await act(async () => {
+    findButton(root, "切换到时间轴页签").props.onPress();
+  });
+  const timelineJson = JSON.stringify(root.toJSON());
+  assert.match(timelineJson, /完整历史已由本地偏移索引接管（零截断/);
+  assert.match(timelineJson, /含 2 个子 Agent \/ Swarm 会话/);
+
+  await act(async () => {
+    findButton(root, "动作行 #1.1 read_file").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "动作详情页签：计时").props.onPress();
+  });
+  assert.match(JSON.stringify(root.toJSON()), /本地日志精确计时/);
+
+  // Switch to Result tab, expand full, then load next chunk (charOffset = 160_000) and verify concatenated text!
+  await act(async () => {
+    findButton(root, "动作详情页签：结果").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "加载完整动作内容").props.onPress();
+  });
+  assert.match(JSON.stringify(root.toJSON()), /\[RES_CHUNK_1\]/);
+  await act(async () => {
+    findButton(root, "加载下一段正文").props.onPress();
+  });
+  const afterChunk2Json = JSON.stringify(root.toJSON());
+  assert.match(afterChunk2Json, /\[RES_CHUNK_1\]\[RES_CHUNK_2\]/);
+  assert.equal(afterChunk2Json.includes("已达单步展开安全上限"), false);
+  assert.equal(afterChunk2Json.includes("加载下一段正文"), false);
+  assert.equal(detailCalls.at(-1)?.charOffset, 160_000);
+});
