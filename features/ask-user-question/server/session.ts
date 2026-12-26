@@ -105,15 +105,37 @@ export async function readSession(path: string): Promise<string | null> {
   } finally { await file.close(); }
 }
 
+export async function refreshAgentPersistence(
+  handle: ReturnType<Pick<PaseoApi, "agents">["agents"]["ref"]>,
+  check: () => void,
+) {
+  const snapshot = await handle.refresh();
+  check();
+  if (snapshot) return snapshot.agent.persistence ?? null;
+  // Paseo 0.22.x's fetch_agent_request returns null for projectless/managed workspaces on plugin clients;
+  // timeline.refetch({ direction: "tail", limit: 1 }) still returns the agent snapshot and updates handle.current().
+  if (typeof handle.timeline?.refetch === "function") {
+    let page;
+    try {
+      page = await handle.timeline.refetch({ direction: "tail", limit: 1 });
+    } catch {
+      check();
+      return null;
+    }
+    check();
+    return page?.agent?.persistence ?? null;
+  }
+  return null;
+}
+
 export async function recover(
   paseo: Pick<PaseoApi, "agents">, input: Request, check: () => void,
   read: (path: string) => Promise<string | null> = readSession,
 ): Promise<Questionnaire | null> {
   check();
   const handle = paseo.agents.ref(input.agentId);
-  const snapshot = await handle.refresh();
+  const persistence = await refreshAgentPersistence(handle, check);
   check();
-  const persistence = snapshot?.agent.persistence;
   if (persistence?.provider !== "pi" || !persistence.nativeHandle || !isAbsolute(persistence.nativeHandle)
     || !persistence.nativeHandle.endsWith(".jsonl")) return null;
   let text: string | null;

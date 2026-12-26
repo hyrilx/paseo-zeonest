@@ -4,9 +4,11 @@ import { createRequire } from "node:module";
 import { build } from "esbuild";
 import React from "react";
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from "react-test-renderer";
-import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import type { PluginClientContext, PluginSettingsScreenContribution, PluginSurfaceProps, PluginTimelineItemProps, SettingsState } from "@getpaseo/plugin/client";
 import { questionnaireTransformer, type Questionnaire } from "../client/transform";
 import type { TimelineData } from "../shared/contracts";
+import { preferences } from "../shared/settings";
+import { antigravityOutputText, antigravityQuestions, antigravityToolCall } from "./fixtures/antigravity";
 import { questions, result } from "./fixtures/questionnaire";
 import { goalQuestionnaireCall } from "./fixtures/goal-questionnaire";
 
@@ -14,23 +16,34 @@ const require = createRequire(import.meta.url);
 // The compiled renderer uses CJS; share its Query context rather than the ESM copy.
 const { QueryClient, QueryClientProvider } = require("@tanstack/react-query") as typeof import("@tanstack/react-query");
 const compiled = await build({
-  stdin: { contents: "export { default } from './index'; export { QuestionnaireRenderer } from './questionnaire';", resolveDir: new URL("../client", import.meta.url).pathname, loader: "ts" },
+  stdin: {
+    contents: "export { default } from './index'; export { QuestionnaireRenderer } from './questionnaire'; export { default as settingsScreen, AskUserQuestionSettings } from './settings';",
+    resolveDir: new URL("../client", import.meta.url).pathname,
+    loader: "ts",
+  },
   bundle: true, write: false, format: "cjs", platform: "node", jsx: "automatic", external: ["react", "react/jsx-runtime", "@tanstack/react-query"],
   plugins: [{ name: "native-host", setup(builder) {
     builder.onResolve({ filter: /^@getpaseo\/plugin\/client$/ }, () => ({ path: "rpc", namespace: "test-rpc" }));
-    builder.onLoad({ filter: /.*/, namespace: "test-rpc" }, () => ({ loader: "js", contents: `export const useRpc = () => globalThis.__questionnaireRpc;` }));
+    builder.onLoad({ filter: /.*/, namespace: "test-rpc" }, () => ({ loader: "js", contents: `
+      export const useRpc = (contract) => (input) => globalThis.__questionnaireRpc(input, contract?.name);
+      export const useSettings = (definition) => globalThis.__askQuestionSettings(definition);
+    ` }));
     builder.onResolve({ filter: /^(@getpaseo\/plugin\/client\/ui|react-native)$/ }, (args) => ({ path: args.path, namespace: "test-host" }));
     builder.onLoad({ filter: /.*/, namespace: "test-host" }, () => ({ loader: "js", contents: `import React from 'react';
       const component = name => props => React.createElement(name, props, props.children);
-      export const Text = component('Text'), View = component('View'), Pressable = component('Pressable'), Icon = component('Icon');` }));
+      export const Text = component('Text'), View = component('View'), Pressable = component('Pressable'), Icon = component('Icon');
+      export const SettingsSection = component('SettingsSection'), SettingsCard = component('SettingsCard'),
+        SettingsRow = component('SettingsRow'), SettingsInput = component('SettingsInput'), SettingsAction = component('SettingsAction');` }));
   } }],
 });
 const module = { exports: {} as {
   default(client: PluginClientContext): () => void;
   QuestionnaireRenderer: React.ComponentType<PluginTimelineItemProps<TimelineData>>;
+  settingsScreen: PluginSettingsScreenContribution;
+  AskUserQuestionSettings: React.ComponentType<PluginSurfaceProps>;
 } };
 new Function("require", "module", "exports", compiled.outputFiles[0]!.text)(require, module, module.exports);
-const { default: contribute, QuestionnaireRenderer } = module.exports;
+const { default: contribute, QuestionnaireRenderer, settingsScreen, AskUserQuestionSettings } = module.exports;
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const theme: PluginTimelineItemProps["theme"] = { colors: {
   surface0: "#101010", surface1: "#202020", surface2: "#303030", border: "#404040", foreground: "#eeeeee", foregroundMuted: "#aaaaaa",
@@ -241,15 +254,35 @@ test("long questions and option text wrap without truncation or fixed content wi
 });
 
 const rpcGlobal = globalThis as typeof globalThis & {
-  __questionnaireRpc: (input: { agentId: string; callId: string; summary: string }) => Promise<Questionnaire | null>;
+  __questionnaireRpc: (input: unknown, rpcName?: string) => Promise<Questionnaire | null>;
+  __askQuestionSettings: (definition: typeof preferences) => SettingsState<typeof preferences.schema>;
 };
-async function mountRecovered(t: { after(fn: () => Promise<void>): void }, rpc: typeof rpcGlobal.__questionnaireRpc, input = props({ callId: "call-1", summary: "原始问题: 用户答案" })) {
+function readySettingsState(antigravityDataDir = "", revision = "rev-default"): SettingsState<typeof preferences.schema> {
+  return {
+    status: "ready",
+    revision,
+    values: { antigravityDataDir },
+    saving: false,
+    saveError: null,
+    save: async () => true,
+    reset: async () => true,
+    reload: async () => {},
+  };
+}
+
+async function mountRecovered(
+  t: { after(fn: () => Promise<void>): void },
+  rpc: typeof rpcGlobal.__questionnaireRpc,
+  input = props({ callId: "call-1", summary: "原始问题: 用户答案" }),
+  settingsProvider: () => SettingsState<typeof preferences.schema> = () => readySettingsState(),
+) {
   rpcGlobal.__questionnaireRpc = rpc;
+  rpcGlobal.__askQuestionSettings = () => settingsProvider();
   const client = new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } });
   let root!: ReactTestRenderer;
   await act(async () => { root = create(<QueryClientProvider client={client}><QuestionnaireRenderer {...input} /></QueryClientProvider>); });
   t.after(async () => { await act(async () => root.unmount()); client.clear(); });
-  return root;
+  return { root, client };
 }
 const flushQuery = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
 
@@ -257,7 +290,7 @@ test("projected Questions rows recover on first expansion and retain expansion o
   let calls = 0;
   let resolve!: (data: Questionnaire) => void;
   const pending = new Promise<Questionnaire>((done) => { resolve = done; });
-  const root = await mountRecovered(t, async (input) => {
+  const { root } = await mountRecovered(t, async (input) => {
     calls++; assert.deepEqual(input, { agentId: "agent-1", callId: "call-1", summary: "原始问题: 用户答案" });
     return pending;
   });
@@ -279,7 +312,7 @@ test("missing session and RPC errors retain Q/A and allow manual recovery retry"
   for (const missing of [true, false]) {
     let calls = 0;
     let ready = false;
-    const root = await mountRecovered(t, async () => {
+    const { root } = await mountRecovered(t, async () => {
       calls++;
       if (ready) return { questions, result };
       if (missing) return null;
@@ -335,4 +368,271 @@ test("transformer cleanup failure still releases renderer once", () => {
   assert.throws(cleanup, /cleanup failed/);
   cleanup();
   assert.deepEqual(events, ["renderer:add", "transformer:add", "transformer:remove", "renderer:remove"]);
+});
+
+test("antigravity lookup rows show questions immediately on expand, lazily recover answers and retain cache", async (t) => {
+  const direct = questionnaireTransformer.transform({
+    item: antigravityToolCall({ questions: antigravityQuestions }, antigravityOutputText),
+    phase: "complete",
+  })!.items[0]!.data as Questionnaire;
+  const lookup = questionnaireTransformer.transform({
+    item: antigravityToolCall(),
+    phase: "complete",
+  })!.items[0]!.data as TimelineData;
+
+  let calls = 0;
+  let resolve!: (data: Questionnaire) => void;
+  const pending = new Promise<Questionnaire>((done) => { resolve = done; });
+  const { root } = await mountRecovered(t, async (input, rpcName) => {
+    calls++;
+    assert.equal(rpcName, "zeonest.ask-user-question.recover-antigravity");
+    assert.deepEqual(input, { agentId: "agent-1", callId: "call_agy_question_1", antigravityQuestions });
+    return pending;
+  }, props(lookup));
+
+  assert.equal(calls, 0);
+  assert.ok(text(root).includes("3 个问题 · 选项回顾"));
+  await press(root, "问答选项回顾");
+  assert.equal(calls, 1);
+  assert.ok(text(root).includes("正在读取答案"));
+  assert.equal(find(root, "View", (node) => /^option-/.test(node.props.testID ?? "")).length, 8);
+  assert.ok(text(root).includes("（推荐）"));
+  assert.ok(!text(root).includes("未回答"));
+
+  await act(async () => { resolve(direct); });
+  await flushQuery();
+  assert.equal(button(root, "问答选项回顾").props.accessibilityState.expanded, true);
+  assert.ok(text(root).includes("3 个问题 · 已回答"));
+  assert.equal(find(root, "Text", (node) => JSON.stringify(node.props.children).includes("（已选）")).length, 3);
+  assert.ok(text(root).includes("自定义：需要新增 Antigravity 数据目录覆写"));
+
+  await press(root, "问答选项回顾");
+  await press(root, "问答选项回顾");
+  assert.equal(calls, 1);
+});
+
+test("antigravity recovery failure preserves all questions/options and supports manual retry on mobile and web", async (t) => {
+  const direct = questionnaireTransformer.transform({
+    item: antigravityToolCall({ questions: antigravityQuestions }, antigravityOutputText),
+    phase: "complete",
+  })!.items[0]!.data as Questionnaire;
+  const lookup = questionnaireTransformer.transform({
+    item: antigravityToolCall(),
+    phase: "complete",
+  })!.items[0]!.data as TimelineData;
+
+  for (const platform of ["web", "ios"] as const) {
+    let calls = 0;
+    let ready = false;
+    const input = props(lookup);
+    input.layout = { compact: platform === "ios", platform };
+    const { root } = await mountRecovered(t, async () => {
+      calls++;
+      if (ready) return direct;
+      return null;
+    }, input);
+    await press(root, "问答选项回顾");
+    await flushQuery();
+    await flushQuery();
+    assert.equal(calls, 2);
+    assert.ok(text(root).includes("答案记录暂不可用"));
+    assert.equal(find(root, "View", (node) => /^option-/.test(node.props.testID ?? "")).length, 8);
+    assert.ok(!text(root).includes("未回答"));
+    const retryBtn = button(root, "重试读取答案");
+    assert.equal(retryBtn.props.style.minHeight, platform === "web" ? undefined : 44);
+    for (const node of find(root, "Text")) assert.ok(Object.values(theme.colors).includes(node.props.style.color));
+
+    ready = true;
+    await press(root, "重试读取答案");
+    await flushQuery();
+    assert.ok(text(root).includes("3 个问题 · 已回答"));
+    assert.equal(find(root, "Text", (node) => JSON.stringify(node.props.children).includes("（已选）")).length, 3);
+  }
+});
+
+test("antigravity skipped answers render 已跳过 for partial and all-skipped sessions", async (t) => {
+  const twoQs = antigravityQuestions.slice(0, 2);
+  const partialData = questionnaireTransformer.transform({
+    item: antigravityToolCall({ questions: twoQs }, "A1: 仅直解已有输出\nA2: User Skipped"),
+    phase: "complete",
+  })!.items[0]!.data as TimelineData;
+  const root = await mount(t, props(partialData));
+  assert.ok(text(root).includes("2 个问题 · 部分回答"));
+  await press(root, "问答选项回顾");
+  assert.ok(text(root).includes("已跳过"));
+  assert.ok(!text(root).includes("未回答"));
+
+  const allSkippedData = questionnaireTransformer.transform({
+    item: antigravityToolCall({ questions: twoQs }, "A1: User Skipped\nA2: User Skipped"),
+    phase: "complete",
+  })!.items[0]!.data as TimelineData;
+  await act(async () => root.update(<QuestionnaireRenderer {...props(allSkippedData)} />));
+  assert.ok(text(root).includes("2 个问题 · 已跳过"));
+});
+
+test("settings screen uses kit/client for validation, revision-safe save, conflict guard and invalid reset", async (t) => {
+  assert.equal(settingsScreen.id, "ask-user-question-settings");
+  assert.equal(settingsScreen.title, "问答选项回顾");
+  assert.equal(settingsScreen.icon, "MessageCircleQuestion");
+
+  let state: SettingsState<typeof preferences.schema> = { status: "loading", saving: false, saveError: null, save: async () => false, reset: async () => false, reload: async () => {} };
+  rpcGlobal.__askQuestionSettings = (definition) => {
+    assert.equal(definition.id, "ask-user-question-preferences");
+    return state;
+  };
+  const surfaceProps = (compact = false): PluginSurfaceProps => ({
+    theme,
+    host: { id: "host-1", label: "Host" },
+    layout: { compact, platform: "web" },
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => { root = create(<AskUserQuestionSettings {...surfaceProps(false)} />); });
+  t.after(async () => { await act(async () => root.unmount()); });
+  assert.ok(text(root).includes("正在读取问答选项回顾配置"));
+
+  let resetCalls = 0;
+  state = {
+    status: "invalid",
+    revision: "rev-bad",
+    error: "格式损坏",
+    saving: false,
+    saveError: null,
+    save: async () => false,
+    reset: async () => { resetCalls++; return true; },
+    reload: async () => {},
+  };
+  await act(async () => root.update(<AskUserQuestionSettings {...surfaceProps(true)} />));
+  assert.ok(text(root).includes("无法读取问答选项回顾配置"));
+  const resetAction = find(root, "SettingsAction", (node) => node.props.testID === "zeonest-kit-settings-invalid-reset")[0]!;
+  await act(async () => resetAction.props.onPress());
+  assert.equal(resetCalls, 1);
+
+  const saves: Array<{ values: { antigravityDataDir: string }; revision: string }> = [];
+  let saveOk = true;
+  let reloadCalls = 0;
+  const setReady = (antigravityDataDir: string, revision: string) => {
+    state = {
+      status: "ready",
+      revision,
+      values: { antigravityDataDir },
+      saving: false,
+      saveError: null,
+      save: async (values, rev) => {
+        saves.push({ values, revision: rev });
+        return saveOk;
+      },
+      reset: async () => true,
+      reload: async () => { reloadCalls++; },
+    };
+  };
+  setReady("", "rev-1");
+  await act(async () => root.update(<AskUserQuestionSettings {...surfaceProps(false)} />));
+  const input = () => find(root, "SettingsInput", (node) => node.props.label === "Antigravity 数据目录（可选）")[0]!;
+  const saveButton = () => find(root, "Pressable", (node) => node.props.testID === "zeonest-kit-save")[0]!;
+  assert.equal(input().props.initialValue, "");
+  assert.equal(saveButton().props.disabled, true);
+
+  // Invalid relative path shows validation error without invoking host save.
+  await act(async () => input().props.onChangeText("relative/dir"));
+  await act(async () => { await saveButton().props.onPress(); });
+  assert.equal(saves.length, 0);
+  assert.ok(find(root, "Text", (node) => node.props.testID === "zeonest-kit-settings-validation-error").length === 1);
+
+  // Valid path trims whitespace and saves with exact revision.
+  await act(async () => input().props.onChangeText("  /opt/custom-agy  "));
+  await act(async () => { await saveButton().props.onPress(); });
+  assert.deepEqual(saves, [{ values: { antigravityDataDir: "/opt/custom-agy" }, revision: "rev-1" }]);
+  assert.ok(text(root).includes("立即生效"));
+
+  // Failed save preserves draft and reports error.
+  saveOk = false;
+  await act(async () => input().props.onChangeText("~/alt-agy"));
+  await act(async () => { await saveButton().props.onPress(); });
+  assert.equal(saves.length, 2);
+  assert.ok(find(root, "Text", (node) => node.props.testID === "zeonest-kit-settings-save-error").length === 1);
+
+  // Remote revision bump while holding local draft locks save as stale.
+  setReady("/opt/remote", "rev-2");
+  await act(async () => root.update(<AskUserQuestionSettings {...surfaceProps(false)} />));
+  assert.equal(saveButton().props.disabled, true);
+  assert.ok(text(root).includes("其他客户端已更新配置"));
+
+  // Reload clears stale draft.
+  const reloadButton = find(root, "Pressable", (node) => node.props.testID === "zeonest-kit-reload")[0]!;
+  await act(async () => { await reloadButton.props.onPress(); });
+  assert.equal(reloadCalls, 1);
+  assert.equal(input().props.initialValue, "/opt/remote");
+
+  // Apply defaults fills "" non-destructively (marks dirty without calling reset).
+  const defaultsButton = find(root, "Pressable", (node) => node.props.testID === "zeonest-kit-defaults")[0]!;
+  await act(async () => defaultsButton.props.onPress());
+  assert.equal(input().props.initialValue, "");
+  assert.equal(saveButton().props.disabled, false);
+});
+
+test("antigravity recovery invalidates cached answers when host settings revision changes without fetching while collapsed", async (t) => {
+  const dirAAnswer = questionnaireTransformer.transform({
+    item: antigravityToolCall({ questions: antigravityQuestions }, antigravityOutputText),
+    phase: "complete",
+  })!.items[0]!.data as Questionnaire;
+  const lookup = questionnaireTransformer.transform({
+    item: antigravityToolCall(),
+    phase: "complete",
+  })!.items[0]!.data as TimelineData;
+  const input = props(lookup);
+
+  let currentSettings = readySettingsState("/dir-a", "rev-1");
+  let activeAnswer: Questionnaire | null = dirAAnswer;
+  let calls = 0;
+
+  const { root, client } = await mountRecovered(
+    t,
+    async () => {
+      calls++;
+      return activeAnswer;
+    },
+    input,
+    () => currentSettings,
+  );
+
+  // First expand recovers from dir A.
+  await press(root, "问答选项回顾");
+  await flushQuery();
+  assert.equal(calls, 1);
+  assert.ok(text(root).includes("3 个问题 · 已回答"));
+
+  // Collapse row, then change settings to dir B where recovery returns null.
+  await press(root, "问答选项回顾");
+  currentSettings = readySettingsState("/dir-b", "rev-2");
+  activeAnswer = null;
+  await act(async () => {
+    root.update(<QueryClientProvider client={client}><QuestionnaireRenderer {...input} /></QueryClientProvider>);
+  });
+  await flushQuery();
+  // Must stay silent while collapsed and drop stale dir A status.
+  assert.equal(calls, 1);
+  assert.ok(text(root).includes("3 个问题 · 选项回顾"));
+
+  // Next expand re-fetches under rev-2 (with 1 auto retry -> +2 calls) and never leaks stale dir A answers.
+  await press(root, "问答选项回顾");
+  await flushQuery();
+  await flushQuery();
+  assert.equal(calls, 3);
+  assert.ok(text(root).includes("答案记录暂不可用"));
+  assert.equal(find(root, "Text", (node) => JSON.stringify(node.props.children).includes("（已选）")).length, 0);
+});
+
+test("cascading Recommended collision highlights only the single chosen multi-select option in UI", async (t) => {
+  const data = questionnaireTransformer.transform({
+    item: antigravityToolCall(
+      { questions: [{ question: "嵌套推荐？", is_multi_select: true, options: ["A", "(Recommended) A", "(Recommended) (Recommended) A"] }] },
+      "A1: (Recommended) A",
+    ),
+    phase: "complete",
+  })!.items[0]!.data as TimelineData;
+  const root = await mount(t, props(data));
+  await press(root, "问答选项回顾");
+  assert.equal(find(root, "Icon", (node) => node.props.name === "Check").length, 1);
+  assert.equal(find(root, "Text", (node) => JSON.stringify(node.props.children).includes("（已选）")).length, 1);
 });
