@@ -84,6 +84,47 @@ test("only the requested host-provided Pi session path is read, with stale-sessi
     host.change({ provider: "pi", sessionId: "new-session", nativeHandle: "/host/new.jsonl" });
     return session;
   }), null);
+
+  // Projectless/managed workspaces fall back to timeline.refetch when refresh() returns null.
+  let managedCurrent: { persistence: { provider: string; sessionId: string; nativeHandle: string } } | null = null;
+  const managedPi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => null,
+        timeline: {
+          refetch: async () => {
+            managedCurrent = { persistence: { provider: "pi", sessionId, nativeHandle: "/host/session.jsonl" } };
+            return { agent: managedCurrent };
+          },
+        },
+        current: () => managedCurrent,
+      }),
+    },
+  } as unknown as Pick<PaseoApi, "agents">;
+  assert.deepEqual(await recover(managedPi, request, () => {}, read), data);
+
+  // Stop between refreshAgentPersistence settling and caller resuming must block disk reads.
+  let releasePending!: (value: { agent: { persistence: { provider: string; sessionId: string; nativeHandle: string } } }) => void;
+  let microtaskStopped = false;
+  let microtaskReads = 0;
+  const microtaskPi = {
+    agents: {
+      ref: () => ({
+        refresh: () => new Promise((resolve) => { releasePending = resolve; }),
+        current: () => ({ persistence: { provider: "pi", sessionId, nativeHandle: "/host/session.jsonl" } }),
+      }),
+    },
+  } as unknown as Pick<PaseoApi, "agents">;
+  const microtaskRecover = recover(
+    microtaskPi,
+    request,
+    () => { if (microtaskStopped) throw new Error("stopped"); },
+    async () => { microtaskReads++; return session; },
+  );
+  releasePending({ agent: { persistence: { provider: "pi", sessionId, nativeHandle: "/host/session.jsonl" } } });
+  queueMicrotask(() => { microtaskStopped = true; });
+  await assert.rejects(microtaskRecover, /stopped/);
+  assert.equal(microtaskReads, 0);
 });
 
 test("oversized recovered previews are not sent through RPC", () => {
@@ -108,11 +149,16 @@ test("file reader uses bounded read-only access and closes handles", async (t) =
 
 test("RPC registers synchronously but refuses disabled, stopped and late requests", async () => {
   let handler!: (input: typeof request, context: { paseo: Pick<PaseoApi, "agents"> }) => Promise<Questionnaire | null>;
+  const registered = new Set<string>();
   const context = { handle(contract: { name: string }, callback: typeof handler) {
-    assert.equal(contract.name, "zeonest.ask-user-question.recover");
-    handler = callback;
+    registered.add(contract.name);
+    if (contract.name === "zeonest.ask-user-question.recover") handler = callback;
   } } as unknown as PluginServerContext;
   const stopRpc = register(context);
+  assert.deepEqual([...registered].sort(), [
+    "zeonest.ask-user-question.recover",
+    "zeonest.ask-user-question.recover-antigravity",
+  ]);
   const host = api();
   await assert.rejects(handler(request, { paseo: host.paseo }), /未启用或已停止/);
   const stop = contribute(context);

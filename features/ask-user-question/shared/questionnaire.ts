@@ -26,6 +26,7 @@ const answerSchema = z.object({
 const resultSchema = z.object({
   answers: z.array(answerSchema), cancelled: z.boolean(),
   globalNote: z.string().optional(), unanswered: z.array(z.number().int().nonnegative()).optional(),
+  skipped: z.array(z.number().int().nonnegative()).optional(),
   error: z.string().optional(),
 });
 export const questionnaireSchema = z.object({

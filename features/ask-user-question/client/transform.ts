@@ -1,5 +1,6 @@
 import type { PluginTimelineTransformerContribution } from "@getpaseo/plugin/client";
 import { lookupSchema, type TimelineData } from "../shared/contracts";
+import { parseAntigravityLookup, parseAntigravityQuestionnaire } from "../shared/antigravity";
 import { parseQuestionnaire } from "../shared/questionnaire";
 import { parseGoalQuestionnaire } from "./goal-questionnaire";
 
@@ -19,6 +20,10 @@ export const questionnaireTransformer = {
         data = parseQuestionnaire(detail.input, detail.output);
       } else if (name === "goal_question" || name === "goal_questionnaire") {
         data = parseGoalQuestionnaire(name, detail.input, detail.output);
+      } else if (name === "ask_question") {
+        data = detail.output === null
+          ? parseAntigravityLookup(item.callId, detail.input)
+          : parseAntigravityQuestionnaire(detail.input, detail.output);
       }
     } else if (name === "ask_user_question" && detail.type === "plain_text" && detail.label === "Questions") {
       data = lookupSchema.safeParse({ callId: item.callId, summary: detail.text }).data;
