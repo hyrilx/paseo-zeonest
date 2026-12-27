@@ -47,13 +47,19 @@ export interface DeepLinkJumpTarget {
 export interface DockedPaneBudget {
   cockpitMaxHeight: number | `${number}%`;
   inspectorMaxHeight: number | `${number}%`;
+  /** Constant bottom scroll padding so bottom rows can clear the floating overlay drawer with zero clamp snapback on close. */
+  drawerClearance: number;
+  /** Conservative initial estimate (px) for the overlay drawer height before its first onLayout measurement. */
+  drawerEstimateHeight: number;
   minBodyHeight: number;
   swimlaneMaxHeight: number;
 }
 
 /**
- * Reserves a guaranteed minimum viewport height for the scrollable ledger/browser between a
- * docked top cockpit and an optional docked bottom inspector, even on short compact screens.
+ * Computes a locked-height budget for the top cockpit + full-height scrollable body, while the
+ * action detail inspector floats as a bottom overlay drawer.
+ * `cockpitMaxHeight`, `minBodyHeight`, `swimlaneMaxHeight`, and `drawerClearance` NEVER vary with
+ * `hasInspector`, preventing vertical jumps or scroll-clamp snapback when opening/closing details.
  */
 export function computeDockedPaneBudget(
   tabHeight: number,
@@ -61,27 +67,42 @@ export function computeDockedPaneBudget(
   hasInspector: boolean,
 ): DockedPaneBudget {
   if (!Number.isFinite(tabHeight) || tabHeight <= 0) {
+    const drawerClearance = compact ? 220 : 280;
+    const drawerEstimateHeight = compact ? 200 : 225;
     return {
-      cockpitMaxHeight: hasInspector ? (compact ? "36%" : "40%") : compact ? "54%" : "58%",
-      inspectorMaxHeight: compact ? "38%" : "44%",
-      minBodyHeight: compact ? 120 : 150,
-      swimlaneMaxHeight: hasInspector ? (compact ? 92 : 132) : compact ? 128 : 186,
+      cockpitMaxHeight: compact ? "44%" : "46%",
+      inspectorMaxHeight: hasInspector ? (compact ? "38%" : "38%") : 0,
+      drawerClearance,
+      drawerEstimateHeight,
+      minBodyHeight: compact ? 140 : 170,
+      swimlaneMaxHeight: compact ? 108 : 156,
     };
   }
-  const minBodyHeight = Math.min(compact ? 140 : 170, Math.max(96, Math.floor(tabHeight * 0.28)));
-  if (!hasInspector) {
-    const cockpitMaxHeight = Math.max(120, Math.floor(tabHeight - minBodyHeight));
-    const swimlaneMaxHeight = Math.max(76, Math.min(compact ? 128 : 186, Math.floor(cockpitMaxHeight * 0.45)));
-    return { cockpitMaxHeight, inspectorMaxHeight: 0, minBodyHeight, swimlaneMaxHeight };
-  }
-  const availableNonBody = Math.max(160, tabHeight - minBodyHeight);
-  const inspectorMaxHeight = Math.min(
-    Math.floor(tabHeight * (compact ? 0.38 : 0.44)),
-    Math.floor(availableNonBody * 0.54),
+  const minBodyHeight = Math.min(compact ? 160 : 200, Math.max(110, Math.floor(tabHeight * 0.32)));
+  const cockpitMaxHeight = Math.max(
+    110,
+    Math.min(Math.floor(tabHeight * (compact ? 0.44 : 0.46)), Math.floor(tabHeight - minBodyHeight)),
   );
-  const cockpitMaxHeight = Math.max(96, Math.floor(tabHeight - minBodyHeight - inspectorMaxHeight));
-  const swimlaneMaxHeight = Math.max(68, Math.min(compact ? 104 : 148, Math.floor(cockpitMaxHeight * 0.44)));
-  return { cockpitMaxHeight, inspectorMaxHeight, minBodyHeight, swimlaneMaxHeight };
+  const swimlaneMaxHeight = Math.max(76, Math.min(compact ? 112 : 156, Math.floor(cockpitMaxHeight * 0.44)));
+  const estimatedBodyH = Math.max(96, tabHeight - cockpitMaxHeight);
+  // Reserve ~28px ledger subheader + at least 1 full action row (~64px) so unobscured physical height fits a full row even on short 400px screens
+  const drawerMaxHeight = Math.max(
+    100,
+    Math.min(
+      compact ? 240 : 300,
+      Math.floor(tabHeight * 0.36),
+      Math.max(100, estimatedBodyH - 92),
+    ),
+  );
+  const drawerEstimateHeight = Math.min(compact ? 200 : 225, drawerMaxHeight);
+  return {
+    cockpitMaxHeight,
+    inspectorMaxHeight: hasInspector ? drawerMaxHeight : 0,
+    drawerClearance: drawerMaxHeight,
+    drawerEstimateHeight,
+    minBodyHeight,
+    swimlaneMaxHeight,
+  };
 }
 
 const DEFAULT_POPOVER_HIGHLIGHTS = 2;

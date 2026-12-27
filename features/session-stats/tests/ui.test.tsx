@@ -3651,21 +3651,22 @@ test("review regressions: granularity sync, independent change-event selection, 
     findButton(root, "动作行 #1.7 custom_tool").props.onPress();
   });
   const tlScrolls = getScrollCalls().slice(scrollBeforeLowerAxis) as Array<{ kind?: string; y?: number }>;
-  const outerCockpitScroll = tlScrolls.find((s) => s.kind === "scrollView" && s.y === 121);
+  // With locked cockpit height at 560px compact: cockpitMaxHeight = 246 -> 188 + 135 - 246 + 6 = 83
+  const outerCockpitScroll = tlScrolls.find((s) => s.kind === "scrollView" && s.y === 83);
   assert.ok(
     outerCockpitScroll,
-    `selecting 9th lower axis on compact cockpit must scroll outer cockpit to reveal swimlane (y=121 so card [67..202] fits within 208px), got ${JSON.stringify(tlScrolls)}`,
+    `selecting 9th lower axis on compact cockpit must scroll outer cockpit to reveal swimlane (y=83 so card [105..240] fits within 246px), got ${JSON.stringify(tlScrolls)}`,
   );
   assert.ok(
-    tlScrolls.some((s) => s.kind === "scrollView" && typeof s.y === "number" && s.y > 121),
+    tlScrolls.some((s) => s.kind === "scrollView" && typeof s.y === "number" && s.y > 83),
     `selecting 9th lower axis on compact swimlane must also vertically scroll inner swimlane viewport, got ${JSON.stringify(tlScrolls)}`,
   );
-  // Verify combined Timeline pane heights (cockpit + budgeted ledger region containing subheader & FlatList + inspector) <= 560px!
+  // Verify Timeline root uses 2 locked-height flex panes (cockpit + budgeted ledger region) + 1 floating overlay drawer!
   const tlPaneViews = tlRootView.children
     .filter((ch): ch is ReturnType<typeof findButton> => typeof ch === "object" && ch !== null)
     .map((ch) => (String(ch.type) === "View" ? ch : ch.findAll((n) => String(n.type) === "View")[0]!))
     .filter(Boolean);
-  assert.equal(tlPaneViews.length, 3, "Timeline root must contain exactly 3 budgeted panes (cockpit, ledger region, inspector)");
+  assert.equal(tlPaneViews.length, 3, "Timeline root must contain cockpit, ledger region, and floating overlay inspector");
   const [cockpitPane, ledgerRegionPane, inspectorPane] = tlPaneViews;
   assert.ok(
     ledgerRegionPane!.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "按轮动作记录")).length > 0 &&
@@ -3675,10 +3676,16 @@ test("review regressions: granularity sync, independent change-event selection, 
   const cockpitMaxH = Number(cockpitPane!.props.style.maxHeight);
   const ledgerMinH = Number(ledgerRegionPane!.props.style.minHeight);
   const inspectorMaxH = Number(inspectorPane!.props.style.maxHeight);
+  assert.equal(inspectorPane!.props.style.position, "absolute", "inspector must float as an overlay drawer");
+  assert.equal(inspectorPane!.props.style.bottom, 0);
   assert.ok(ledgerMinH >= 140, `expected compact ledger region minHeight >= 140, got ${ledgerMinH}`);
   assert.ok(
-    cockpitMaxH + ledgerMinH + inspectorMaxH <= 560,
-    `combined Timeline panes (${cockpitMaxH} + ${ledgerMinH} + ${inspectorMaxH}) must not exceed 560px tab height`,
+    cockpitMaxH + ledgerMinH <= 560,
+    `locked Timeline flex panes (${cockpitMaxH} + ${ledgerMinH}) must fit within 560px tab height`,
+  );
+  assert.ok(
+    560 - cockpitMaxH - inspectorMaxH >= 100,
+    `unobstructed ledger space above overlay drawer (${560 - cockpitMaxH - inspectorMaxH}px) must fit at least ~2 rows`,
   );
 
   // 2. Context tab regressions
@@ -4139,5 +4146,576 @@ test("session-stats: round-2 review regressions — highlight target scrolling a
   assert.ok(
     repeatBaselineScrolls.some((s) => s.kind === "scrollView" && s.y === 404),
     `repeated baseline highlight jump must scroll again to y=404, got ${JSON.stringify(repeatBaselineScrolls)}`,
+  );
+});
+
+test("session-stats: historical anchored baseline toggle & zero-jump overlay inspector drawer", async (t) => {
+  resetHostStubs();
+  const baseInsp = makeRichInspection();
+  // Give Turn #1 its own independent measured window anchor (21.1K = 20.7K baseline + 400 visible)
+  // while Step S1 remains unanchored (baseline=0, reportedWindowUsedTokens=null).
+  const uxInsp: SessionInspectionFull = {
+    ...baseInsp,
+    timeline: {
+      ...baseInsp.timeline,
+      actions: [
+        ...baseInsp.timeline.actions,
+        { ...baseInsp.timeline.actions[0]!, actionId: "ep1:21", actionOrder: 6, turnKey: "turn:t4", turnIndex: 4, turnActionIndex: 4, name: "extra_step_4", seqStart: 21, seqEnd: 21 },
+        { ...baseInsp.timeline.actions[0]!, actionId: "ep1:22", actionOrder: 7, turnKey: "turn:t4", turnIndex: 4, turnActionIndex: 5, name: "extra_step_5", seqStart: 22, seqEnd: 22 },
+        { ...baseInsp.timeline.actions[0]!, actionId: "ep1:23", actionOrder: 8, turnKey: "turn:t4", turnIndex: 4, turnActionIndex: 6, name: "bottom_action", seqStart: 23, seqEnd: 23 },
+      ],
+    },
+    context: {
+      ...baseInsp.context,
+      turnPoints: [
+        {
+          ...baseInsp.context.turnPoints[0]!,
+          totalVisibleTokens: 400,
+          totalEstimatedWindowTokens: 21_100,
+          reportedWindowUsedTokens: 21_100,
+          categories: {
+            baseline: 20_700,
+            user: 80,
+            tool_output: 60,
+            tool_input: 20,
+            assistant: 120,
+            reasoning: 120,
+            injected: 0,
+          },
+        },
+        baseInsp.context.turnPoints[1]!,
+      ],
+    },
+  };
+
+  setSubscriptionControl({ initialEvent: makeRichSnapshot() });
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => uxInsp,
+    [getAgentActionDetailRpc.name]: async () => makeBashActionDetail(false),
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(<SessionStatsPanel {...panelProps} />);
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  // --- PART A: Historical anchored baseline consistency & dialogue-only vs include-baseline toggle ---
+  await act(async () => {
+    findButton(root, "切换到上下文页签").props.onPress();
+  });
+  // Default `仅看对话` mode: shows `窗 21.1K` caption and visible token count `400` on Turn #1!
+  assert.equal(findButton(root, "上下文柱图口径：仅看对话").props.accessibilityState?.selected, true);
+  assert.ok(strings(root).includes("窗 21.1K"), "default dialogue-only mode must still annotate window total 窗 21.1K");
+  assert.ok(strings(root).includes("400"), "default dialogue-only mode must show visible dialogue token value 400");
+
+  // Pin Turn #1 -> composition MUST reflect Turn #1's measured 20.7K baseline (consistent with Turn #1's 21.1K anchor)!
+  await act(async () => {
+    findButton(root, "上下文时间线节点 #1").props.onPress();
+  });
+  const pinnedTurn1Text = strings(root);
+  assert.ok(pinnedTurn1Text.includes("已锚定该轮实测窗口基座"), "anchored historical turn banner must indicate measured turn baseline");
+  assert.ok(pinnedTurn1Text.includes("20.7K"), "anchored historical turn composition must include its measured 20.7K baseline");
+  assert.ok(pinnedTurn1Text.includes("窗口 21.1K"), "anchored historical turn header must show measured window 21.1K");
+
+  // Toggle `含基座` -> hides `窗 ` prefix and displays full anchored 21.1K bar scale!
+  await act(async () => {
+    findButton(root, "上下文柱图口径：含基座").props.onPress();
+  });
+  assert.equal(findButton(root, "上下文柱图口径：含基座").props.accessibilityState?.selected, true);
+  assert.equal(strings(root).includes("窗 21.1K"), false, "include-baseline mode displays full 21.1K directly without 窗 prefix");
+  assert.ok(strings(root).includes("21.1K"));
+
+  // Switch to unanchored Step S1 -> MUST NOT fabricate 20.7K or latest 15.0K baseline!
+  await act(async () => {
+    findButton(root, "上下文粒度：按步").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文时间线节点 S1").props.onPress();
+  });
+  const unanchoredS1Text = strings(root);
+  assert.ok(unanchoredS1Text.includes("该节点无独立窗口锚点"), "unanchored step banner must state no independent window anchor");
+  assert.equal(unanchoredS1Text.includes("20.7K"), false, "unanchored step must not inherit Turn 1 baseline");
+  assert.equal(unanchoredS1Text.includes("15.0K"), false, "unanchored step must not fabricate latest baseline");
+
+  // --- PART B: ContextTab floating overlay drawer locks cockpit height & avoids jumping on visible items ---
+  await act(async () => {
+    findButton(root, "回到最新上下文状态").props.onPress();
+  });
+  const ctxRootView = root.root.findAll(
+    (n) => String(n.type) === "View" && typeof n.props.onLayout === "function" && n.props.style?.flex === 1,
+  )[0]!;
+  await act(async () => {
+    ctxRootView.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 460, height: 640 } } });
+  });
+  const getDirectViewPanes = (parent: ReturnType<typeof findButton>) =>
+    parent.children
+      .filter((ch): ch is ReturnType<typeof findButton> => typeof ch === "object" && ch !== null)
+      .map((ch) => (String(ch.type) === "View" ? ch : ch.findAll((n) => String(n.type) === "View")[0]!))
+      .filter(Boolean);
+
+  const ctxCockpitBefore = getDirectViewPanes(ctxRootView)[0]!;
+  const ctxCockpitMaxBefore = ctxCockpitBefore.props.style.maxHeight;
+  const ctxMainScroll = root.root.findAll(
+    (n) =>
+      String(n.type) === "ScrollView" &&
+      typeof n.props.onScroll === "function" &&
+      n.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "上下文浏览器")).length > 0,
+  )[0]!;
+  const ctxPaddingBottomBefore = ctxMainScroll.props.contentContainerStyle.paddingBottom;
+
+  // Measure Context main ScrollView viewport = 380px, drawer estimate = 225px -> safeVisibleH = 155px ([4, 147])
+  await act(async () => {
+    ctxMainScroll.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 440, height: 380 } } });
+  });
+  for (const viewNode of root.root.findAll(
+    (n) => String(n.type) === "View" && typeof n.props.onLayout === "function" && n.props.style?.flex !== 1,
+  )) {
+    const hasBrowserSection =
+      viewNode.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "上下文浏览器")).length > 0;
+    const catHeaders = viewNode.findAll(
+      (c) => String(c.type) === "Pressable" && String(c.props.accessibilityLabel ?? "").startsWith("折叠或展开类别："),
+    );
+    const cardButtons = viewNode.findAll(
+      (c) => String(c.type) === "Pressable" && String(c.props.accessibilityLabel ?? "").startsWith("上下文条目："),
+    );
+    let y = 0;
+    if (hasBrowserSection) y = 40;
+    else if (catHeaders.length > 1) y = 20;
+    else if (catHeaders.length === 1) {
+      y = catHeaders[0]!.props.accessibilityLabel === "折叠或展开类别：工具返回结果" ? 0 : 220;
+    } else if (
+      cardButtons.length >= 1 &&
+      viewNode.findAll((child) => child !== viewNode && String(child.type) === "View" && typeof child.props.onLayout === "function").length > 0
+    ) {
+      y = 20;
+    } else if (cardButtons.length === 1 && cardButtons[0]!.props.accessibilityLabel === "上下文条目：bash 返回结果") {
+      // top = 40 + 20 + 0 + 20 + 10 = 90, bottom = 144 -> fully inside [4, 147]!
+      y = 10;
+    } else if (cardButtons.length === 1 && cardButtons[0]!.props.accessibilityLabel === "上下文条目：用户消息 #4") {
+      // top = 40 + 20 + 220 + 20 + 10 = 310, bottom = 364 -> obscured by floating drawer!
+      y = 10;
+    }
+    await act(async () => {
+      viewNode.props.onLayout({ nativeEvent: { layout: { x: 0, y, width: 420, height: 54 } } });
+    });
+  }
+
+  // Click visible item (`bash 返回结果` at [90..144]) -> ZERO scroll, locked cockpit height, overlay drawer!
+  const ctxScrollsBeforeVisible = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "上下文条目：bash 返回结果").props.onPress();
+  });
+  assert.equal(
+    getScrollCalls().slice(ctxScrollsBeforeVisible).length,
+    0,
+    "selecting an already-visible Context Browser item must produce ZERO scroll jumps",
+  );
+  assert.equal(getDirectViewPanes(ctxRootView)[0]!.props.style.maxHeight, ctxCockpitMaxBefore);
+  assert.equal(ctxMainScroll.props.contentContainerStyle.paddingBottom, ctxPaddingBottomBefore);
+
+  // Click obscured bottom item (`用户消息 #4` at [310..364]) -> gentle minimal scroll (364 - 155 + 12 = 221)!
+  const ctxScrollsBeforeObscured = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "上下文条目：用户消息 #4").props.onPress();
+  });
+  const ctxObscuredScrolls = getScrollCalls().slice(ctxScrollsBeforeObscured) as Array<{ kind?: string; y?: number }>;
+  assert.ok(
+    ctxObscuredScrolls.some((s) => s.kind === "scrollView" && s.y === 221),
+    `selecting an obscured bottom Context item must gently scroll minimal delta y=221, got ${JSON.stringify(ctxObscuredScrolls)}`,
+  );
+
+  // Close drawer -> ZERO scroll snapback & locked paddingBottom/cockpit!
+  const ctxScrollsBeforeClose = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "收起动作详情").props.onPress();
+  });
+  assert.equal(getScrollCalls().slice(ctxScrollsBeforeClose).length, 0);
+  assert.equal(getDirectViewPanes(ctxRootView)[0]!.props.style.maxHeight, ctxCockpitMaxBefore);
+  assert.equal(ctxMainScroll.props.contentContainerStyle.paddingBottom, ctxPaddingBottomBefore);
+
+  // --- PART C: TimelineTab floating overlay drawer locks cockpit height & avoids jumping on visible swimlane/ledger rows ---
+  await act(async () => {
+    findButton(root, "切换到时间轴页签").props.onPress();
+  });
+  const tlRoot = root.root.findAll(
+    (n) => String(n.type) === "View" && typeof n.props.onLayout === "function" && n.props.style?.flex === 1,
+  )[0]!;
+  await act(async () => {
+    tlRoot.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 460, height: 640 } } });
+  });
+  const tlCockpitBefore = getDirectViewPanes(tlRoot)[0]!;
+  const tlCockpitMaxBefore = tlCockpitBefore.props.style.maxHeight;
+  const tlFlatList = root.root.findAll((n) => String(n.type) === "FlatList")[0]!;
+  const tlPaddingBottomBefore = tlFlatList.props.contentContainerStyle.paddingBottom;
+
+  // Measure FlatList viewport = 380px, scrollY = 0 -> safeVisibleH = 380 - 225 = 155px ([4, 147])
+  await act(async () => {
+    tlFlatList.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 440, height: 380 } } });
+  });
+
+  // Click visible swimlane block #1.1 (`read_file`, row idx 1: turn hdr 39 + action 52 -> [39..91] inside [4..147]!) -> ZERO FlatList scroll!
+  const tlScrollsBeforeVisible = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "时间轴块 #1.1 read_file").props.onPress();
+  });
+  const tlVisibleFlatListScrolls = (
+    getScrollCalls().slice(tlScrollsBeforeVisible) as Array<{ index?: number; offset?: number }>
+  ).filter((s) => typeof s.index === "number" || typeof s.offset === "number");
+  assert.equal(
+    tlVisibleFlatListScrolls.length,
+    0,
+    `clicking swimlane block whose ledger row is already visible above drawer must NOT jump FlatList, got ${JSON.stringify(tlVisibleFlatListScrolls)}`,
+  );
+  assert.equal(getDirectViewPanes(tlRoot)[0]!.props.style.maxHeight, tlCockpitMaxBefore);
+  assert.equal(tlFlatList.props.contentContainerStyle.paddingBottom, tlPaddingBottomBefore);
+
+  // Click obscured bottom row (`bottom_action`, way below 155px) -> gently reveals via scrollToOffset (NOT scrollToIndex recenter!)
+  const tlScrollsBeforeBottom = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "时间轴块 #4.6 bottom_action").props.onPress();
+  });
+  const tlBottomFlatListScrolls = (
+    getScrollCalls().slice(tlScrollsBeforeBottom) as Array<{ index?: number; offset?: number }>
+  ).filter((s) => typeof s.index === "number" || typeof s.offset === "number");
+  assert.ok(
+    tlBottomFlatListScrolls.some((s) => typeof s.offset === "number" && s.offset > 0),
+    `clicking obscured bottom swimlane block must gently scroll via scrollToOffset, got ${JSON.stringify(tlBottomFlatListScrolls)}`,
+  );
+  assert.equal(
+    tlBottomFlatListScrolls.some((s) => typeof s.index === "number"),
+    false,
+    "measured FlatList reveal must NOT call scrollToIndex recenter",
+  );
+
+  // Toggle-deselect same block -> ZERO FlatList scroll snapback & locked cockpit/paddingBottom!
+  const tlScrollsBeforeDeselect = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "时间轴块 #4.6 bottom_action").props.onPress();
+  });
+  const tlDeselectFlatListScrolls = (
+    getScrollCalls().slice(tlScrollsBeforeDeselect) as Array<{ index?: number; offset?: number }>
+  ).filter((s) => typeof s.index === "number" || typeof s.offset === "number");
+  assert.equal(tlDeselectFlatListScrolls.length, 0);
+  assert.equal(getDirectViewPanes(tlRoot)[0]!.props.style.maxHeight, tlCockpitMaxBefore);
+  assert.equal(tlFlatList.props.contentContainerStyle.paddingBottom, tlPaddingBottomBefore);
+});
+
+test("session-stats: round-2 gate-b regressions — whitebox latest agreement, measured-only captions, exact virtualized offsets, delayed drawer growth & zero-jump polish", async (t) => {
+  resetHostStubs();
+  const baseInsp = makeRichInspection();
+
+  // Build 105 Timeline actions (105 unmounted virtualized rows) + whitebox latest turn disagreement scenario
+  const manyActions = Array.from({ length: 105 }, (_, i) => ({
+    ...baseInsp.timeline.actions[0]!,
+    actionId: `ep1:bulk:${i + 1}`,
+    actionOrder: i + 1,
+    turnKey: "turn:t1",
+    turnIndex: 1,
+    turnActionIndex: i + 1,
+    name: i === 104 ? "distant_action_105" : `bulk_step_${i + 1}`,
+    seqStart: i + 1,
+    seqEnd: i + 1,
+  }));
+
+  // Whitebox Pi session: latest Composition has baseline=15K + 400 visible = 15.4K,
+  // while latest turnPoint carries residual baseline=20.7K & reportedWindowUsedTokens=21.1K.
+  // Also include a historical step with reportedWindowUsedTokens (1_800) <= totalVisibleTokens (2_100) and baseline=0,
+  // and a latest step with totalEstimatedWindowTokens=15_400 but reportedWindowUsedTokens=null (estimate only!).
+  const whiteboxInsp: SessionInspectionFull = {
+    ...baseInsp,
+    timeline: {
+      ...baseInsp.timeline,
+      turns: [baseInsp.timeline.turns[0]!],
+      actions: manyActions,
+    },
+    context: {
+      ...baseInsp.context,
+      baselineTokens: 15_000,
+      baselineReason: "whitebox_sections",
+      windowUsedTokens: 21_100,
+      currentComposition: [
+        { category: "baseline", tokens: 15_000, sharePercent: 97.4, windowPercent: 7.5, itemCount: 1, deltaTokens: 0, deltaItems: 0, estimated: true },
+        { category: "user", tokens: 400, sharePercent: 2.6, windowPercent: 0.2, itemCount: 1, deltaTokens: 400, deltaItems: 1, estimated: true },
+        { category: "tool_output", tokens: 0, sharePercent: 0, windowPercent: 0, itemCount: 0, deltaTokens: 0, deltaItems: 0, estimated: true },
+        { category: "tool_input", tokens: 0, sharePercent: 0, windowPercent: 0, itemCount: 0, deltaTokens: 0, deltaItems: 0, estimated: true },
+        { category: "assistant", tokens: 0, sharePercent: 0, windowPercent: 0, itemCount: 0, deltaTokens: 0, deltaItems: 0, estimated: true },
+        { category: "reasoning", tokens: 0, sharePercent: 0, windowPercent: 0, itemCount: 0, deltaTokens: 0, deltaItems: 0, estimated: true },
+        { category: "injected", tokens: 0, sharePercent: 0, windowPercent: 0, itemCount: 0, deltaTokens: 0, deltaItems: 0, estimated: true },
+      ],
+      turnPoints: [
+        {
+          ...baseInsp.context.turnPoints[1]!,
+          pointId: "turn:1",
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          actionOrder: 105,
+          label: "#1",
+          totalVisibleTokens: 400,
+          totalEstimatedWindowTokens: 21_100,
+          reportedWindowUsedTokens: 21_100,
+          categories: { baseline: 20_700, user: 400, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 },
+        },
+      ],
+      stepPoints: [
+        {
+          ...baseInsp.context.stepPoints[0]!,
+          pointId: "step:1",
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          actionOrder: 1,
+          label: "S1",
+          totalVisibleTokens: 2_100,
+          totalEstimatedWindowTokens: 1_800,
+          reportedWindowUsedTokens: 1_800, // measured occupancy <= visible estimate, baseline=0!
+          categories: { baseline: 0, user: 2_100, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 },
+        },
+        {
+          ...baseInsp.context.stepPoints[1]!,
+          pointId: "step:105",
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          actionOrder: 105,
+          label: "S105",
+          totalVisibleTokens: 400,
+          totalEstimatedWindowTokens: 15_400,
+          reportedWindowUsedTokens: null, // estimate only, NOT reported!
+          categories: { baseline: 15_000, user: 400, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 },
+        },
+      ],
+      items: [
+        {
+          ...baseInsp.context.items[0]!,
+          itemId: "item-wb-1",
+          actionId: "ep1:bulk:1",
+          actionOrder: 1,
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          category: "user",
+          title: "白盒测试条目",
+          tokens: 400,
+          estimatedCompactedAtOrder: null,
+        },
+      ],
+      highlights: [
+        {
+          id: "ctx-baseline-share",
+          tone: "default",
+          title: "系统提示词与工具基座",
+          detail: "白盒解析约 15.0K",
+          badge: "97%",
+          targetCategory: "baseline",
+          targetActionOrder: 105,
+          targetItemId: null,
+        },
+      ],
+    },
+  };
+
+  setSubscriptionControl({ initialEvent: makeRichSnapshot() });
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => whiteboxInsp,
+    [getAgentActionDetailRpc.name]: async () => makeBashActionDetail(false),
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(<SessionStatsPanel {...panelProps} />);
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  // 1. P1 #1: Latest-turn `含基座` agrees with whitebox Composition (15.4K) and keeps reported `窗 21.1K` separate!
+  await act(async () => {
+    findButton(root, "切换到上下文页签").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文柱图口径：含基座").props.onPress();
+  });
+  const latestIncludeBaseText = strings(root);
+  assert.ok(latestIncludeBaseText.includes("合计 15.4K Token"));
+  assert.ok(latestIncludeBaseText.includes("窗 21.1K"), "reported window occupancy stays shown separately when differing from whitebox composition");
+  // Latest turn bar button text must show 15.4K (matching Composition), NOT 21.1K as bar total!
+  const latestBarNode = findButton(root, "上下文时间线节点 #1");
+  const latestBarStrings = latestBarNode
+    .findAll((c) => String(c.type) === "Text")
+    .flatMap((c) => c.children)
+    .filter((ch): ch is string => typeof ch === "string");
+  assert.ok(latestBarStrings.includes("15.4K"), `latest turn bar must match Composition 15.4K, got ${JSON.stringify(latestBarStrings)}`);
+
+  // 2. P1 #2: Measured captions strictly gated on reportedWindowUsedTokens (S1 shows `窗 1.80K` + consistent wording; S105 with null reportedWindowUsedTokens does NOT fabricate `窗 15.4K`!)
+  await act(async () => {
+    findButton(root, "上下文柱图口径：仅看对话").props.onPress();
+    findButton(root, "上下文粒度：按步").props.onPress();
+  });
+  const s1BarStrings = findButton(root, "上下文时间线节点 S1")
+    .findAll((c) => String(c.type) === "Text")
+    .flatMap((c) => c.children)
+    .filter((ch): ch is string => typeof ch === "string");
+  const s105BarStrings = findButton(root, "上下文时间线节点 S105")
+    .findAll((c) => String(c.type) === "Text")
+    .flatMap((c) => c.children)
+    .filter((ch): ch is string => typeof ch === "string");
+  assert.ok(s1BarStrings.includes("窗 1.80K"), `measured historical step S1 <= visible must keep 窗 1.80K, got ${JSON.stringify(s1BarStrings)}`);
+  assert.equal(
+    s105BarStrings.some((s) => s.startsWith("窗 ")),
+    false,
+    `unreported estimate-only step S105 must NOT fabricate 窗 caption, got ${JSON.stringify(s105BarStrings)}`,
+  );
+  await act(async () => {
+    findButton(root, "上下文时间线节点 S1").props.onPress();
+  });
+  const s1PinnedText = strings(root);
+  assert.ok(s1PinnedText.includes("窗口 1.80K"));
+  assert.ok(s1PinnedText.includes("已记录该步实测窗口占用"), "banner must not contradict 窗口 1.80K with 该节点无独立窗口锚点");
+  assert.equal(s1PinnedText.includes("该节点无独立窗口锚点"), false);
+
+  // 3. P2 #3: While pinned on S1, clicking an already-visible browser item MUST NOT recenter horizontal timelineScrollRef!
+  const scrollsBeforeBrowserTap = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "上下文条目：白盒测试条目").props.onPress();
+  });
+  const horizAfterBrowserTap = (
+    getScrollCalls().slice(scrollsBeforeBrowserTap) as Array<{ kind?: string; x?: number }>
+  ).filter((s) => s.kind === "scrollView" && typeof s.x === "number");
+  assert.equal(
+    horizAfterBrowserTap.length,
+    0,
+    `clicking visible browser item must NOT recenter horizontal timelineScrollRef, got ${JSON.stringify(horizAfterBrowserTap)}`,
+  );
+  await act(async () => {
+    findButton(root, "收起动作详情").props.onPress();
+  });
+
+  // 4. P2 #2: Baseline highlight on measured viewport does NOT scroll when baseline section is ALREADY visible!
+  const ctxMainScroll = root.root.findAll(
+    (n) => String(n.type) === "ScrollView" && typeof n.props.onScroll === "function" && n.props.scrollEventThrottle === 16,
+  )[0]!;
+  await act(async () => {
+    ctxMainScroll.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 440, height: 380 } } });
+  });
+  await act(async () => {
+    findButton(root, "上下文重点：系统提示词与工具基座").props.onPress();
+  });
+  const baselineView = root.root.findAll(
+    (n) =>
+      String(n.type) === "View" &&
+      typeof n.props.onLayout === "function" &&
+      n.props.style?.flex !== 1 &&
+      n.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "系统与工具基座")).length > 0,
+  )[0]!;
+  // Baseline at y=120 inside 380px viewport (curY=0) -> already visible!
+  const scrollsBeforeVisibleBaseline = getScrollCalls().length;
+  await act(async () => {
+    baselineView.props.onLayout({ nativeEvent: { layout: { x: 0, y: 120, width: 420, height: 180 } } });
+  });
+  assert.equal(
+    getScrollCalls().slice(scrollsBeforeVisibleBaseline).length,
+    0,
+    "baseline highlight must NOT jump ScrollView when baseline section is already visible in measured viewport",
+  );
+
+  // 5. P1 #3 & P1 #4 & P2 #1: Timeline exact getItemLayout across 105 virtualized rows + delayed drawer growth + short 400px compact cap!
+  await act(async () => {
+    findButton(root, "切换到时间轴页签").props.onPress();
+  });
+  const tlRoot = root.root.findAll(
+    (n) => String(n.type) === "View" && typeof n.props.onLayout === "function" && n.props.style?.flex === 1,
+  )[0]!;
+  await act(async () => {
+    tlRoot.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 400 } } });
+  });
+  const tlFlatList = root.root.findAll((n) => String(n.type) === "FlatList")[0]!;
+  assert.equal(typeof tlFlatList.props.getItemLayout, "function", "Timeline FlatList must provide exact getItemLayout");
+  // Verify exact 105th row offset: 1 turn slot (37) + 104 action slots (104 * 57 = 5928) = 5965!
+  const layout105 = tlFlatList.props.getItemLayout(null, 105);
+  assert.equal(layout105.offset, 37 + 104 * 57);
+  assert.equal(layout105.length, 57);
+
+  // Measure 800px noncompact tab (drawerMaxHeight = 288px, estimate = 225px) & 405px FlatList viewport!
+  await act(async () => {
+    tlRoot.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 460, height: 800 } } });
+    tlFlatList.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 440, height: 405 } } });
+  });
+  const findOverlayDrawer = () =>
+    tlRoot.children
+      .filter((ch): ch is ReturnType<typeof findButton> => typeof ch === "object" && ch !== null)
+      .map((ch) => (String(ch.type) === "View" ? ch : ch.findAll((n) => String(n.type) === "View")[0]!))
+      .find((v) => v?.props?.style?.position === "absolute");
+
+  // (a) Select obscured row #1.8 (index 8 -> offset = 37 + 7*57 = 436, bottom = 488), triggers animated scroll to targetY = 320!
+  //     Emit intermediate animated onScroll frames (140 -> near-destination 317 -> final 320) -> MUST NOT cancel delayed-growth reveal!
+  //     Wait past 85ms settle window, finish animation (317 -> 320), then grow drawer 120px -> 288px (within 288px max) -> MUST gently nudge!
+  await act(async () => {
+    findButton(root, "动作行 #1.8 bulk_step_8").props.onPress();
+  });
+  const drawer = findOverlayDrawer()!;
+  assert.ok(drawer, "overlay drawer must mount");
+  await act(async () => {
+    drawer.props.onLayout({ nativeEvent: { layout: { x: 0, y: 680, width: 460, height: 120 } } });
+    tlFlatList.props.onScroll({ nativeEvent: { contentOffset: { y: 140 } } });
+  });
+  await new Promise((resolve) => setTimeout(resolve, 110));
+  await act(async () => {
+    tlFlatList.props.onScroll({ nativeEvent: { contentOffset: { y: 317 } } });
+    tlFlatList.props.onScroll({ nativeEvent: { contentOffset: { y: 320 } } });
+  });
+  const scrollsBeforeLateGrowth = getScrollCalls().length;
+  await act(async () => {
+    drawer.props.onLayout({ nativeEvent: { layout: { x: 0, y: 512, width: 460, height: 288 } } });
+  });
+  const lateGrowthScrolls = (
+    getScrollCalls().slice(scrollsBeforeLateGrowth) as Array<{ offset?: number }>
+  ).filter((s) => typeof s.offset === "number");
+  assert.ok(
+    lateGrowthScrolls.length > 0,
+    `intermediate animated onScroll must NOT disarm delayed drawer growth (>85ms) reveal, got ${JSON.stringify(lateGrowthScrolls)}`,
+  );
+
+  // (b) Same-height drawer replacement while open (drawer stays mounted at 288px, NO new onLayout):
+  //     Scroll back to y=0 manually, then click row #1.2 (offset = 37 + 57 = 94, bottom = 146).
+  //     With actual 288px drawer (safeVisibleH = 405 - 288 = 117px < 146), MUST reveal row #1.2 instead of falling back to 225px estimate!
+  await act(async () => {
+    tlFlatList.props.onScrollBeginDrag();
+    tlFlatList.props.onScroll({ nativeEvent: { contentOffset: { y: 0 } } });
+  });
+  const scrollsBeforeSameHeightReplace = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "动作行 #1.2 bulk_step_2").props.onPress();
+  });
+  const sameHeightReplaceScrolls = (
+    getScrollCalls().slice(scrollsBeforeSameHeightReplace) as Array<{ offset?: number }>
+  ).filter((s) => typeof s.offset === "number");
+  assert.ok(
+    sameHeightReplaceScrolls.some((s) => s.offset === 41),
+    `replacing selection while 288px drawer stays mounted must preserve 288px height and reveal [94..146] to y=41, got ${JSON.stringify(sameHeightReplaceScrolls)}`,
+  );
+
+  // (c) Manual drag within 85ms cancels BOTH settle timer AND delayed drawer growth!
+  await act(async () => {
+    tlFlatList.props.onScrollBeginDrag();
+    tlFlatList.props.onScroll({ nativeEvent: { contentOffset: { y: 600 } } });
+  });
+  const scrollsAfterManualDrag = getScrollCalls().length;
+  await new Promise((resolve) => setTimeout(resolve, 110));
+  assert.equal(
+    (getScrollCalls().slice(scrollsAfterManualDrag) as Array<{ offset?: number }>).filter(
+      (s) => typeof s.offset === "number",
+    ).length,
+    0,
+    "manual drag within 85ms must cancel pending settle timer (zero pull-back)",
+  );
+  await act(async () => {
+    drawer.props.onLayout({ nativeEvent: { layout: { x: 0, y: 508, width: 460, height: 292 } } });
+  });
+  assert.equal(
+    (getScrollCalls().slice(scrollsAfterManualDrag) as Array<{ offset?: number }>).filter(
+      (s) => typeof s.offset === "number",
+    ).length,
+    0,
+    "manual user scroll must cancel active reveal so late drawer growth never hijacks scroll position",
   );
 });

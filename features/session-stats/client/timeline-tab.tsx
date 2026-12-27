@@ -35,6 +35,14 @@ type LedgerRow =
   | { key: string; type: "turn"; turn: TimelineTurnPartition }
   | { key: string; type: "action"; action: TimelineActionNode };
 
+// Exact single-line fixed row geometry for O(1) virtualized FlatList layout & zero cumulative scroll drift
+const TURN_ROW_HEIGHT = 28;
+const TURN_ROW_MARGIN_TOP = 4;
+const ACTION_ROW_HEIGHT = 52;
+const LEDGER_ROW_MARGIN_BOTTOM = 5;
+const TURN_ROW_SLOT = TURN_ROW_MARGIN_TOP + TURN_ROW_HEIGHT + LEDGER_ROW_MARGIN_BOTTOM; // 37
+const ACTION_ROW_SLOT = ACTION_ROW_HEIGHT + LEDGER_ROW_MARGIN_BOTTOM; // 57
+
 type TimelineStatusFilter = "all" | "failed" | "tools" | "thinking";
 
 function matchesStatusFilter(action: TimelineActionNode, filter: TimelineStatusFilter): boolean {
@@ -89,6 +97,12 @@ export function TimelineTab({
   const cockpitScrollRef = useRef<NativeScrollView | null>(null);
   const swimlaneScrollRef = useRef<NativeScrollView | null>(null);
   const swimlaneVerticalScrollRef = useRef<NativeScrollView | null>(null);
+  const ledgerScrollYRef = useRef<number>(0);
+  const ledgerViewportHeightRef = useRef<number>(0);
+  const inspectorHeightRef = useRef<number>(0);
+  const programmaticScrollRef = useRef<{ minY: number; maxY: number; targetY: number; until: number } | null>(null);
+  const activeRevealTargetRef = useRef<{ actionId: string; mode: "locate" | "reveal" } | null>(null);
+  const pendingScrollModeRef = useRef<"locate" | "reveal">("locate");
   const settleScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastAgentIdRef = useRef<string | null>(inspection?.agentId ?? null);
   const resolvedIntentSeqRef = useRef<number>(-1);
@@ -99,6 +113,8 @@ export function TimelineTab({
       clearTimeout(settleScrollTimerRef.current);
       settleScrollTimerRef.current = null;
     }
+    activeRevealTargetRef.current = null;
+    programmaticScrollRef.current = null;
     setPendingScrollActionId(null);
   }, []);
 
@@ -128,6 +144,10 @@ export function TimelineTab({
     setAxisFilter("all");
     setSwimlaneCollapsed(false);
     setSwimlaneCardLayout({ y: 0, height: 0 });
+    ledgerScrollYRef.current = 0;
+    inspectorHeightRef.current = 0;
+    programmaticScrollRef.current = null;
+    activeRevealTargetRef.current = null;
     setUnavailableWarning(null);
   }, [cancelPendingScroll, inspection?.agentId]);
 
@@ -193,11 +213,28 @@ export function TimelineTab({
     [filteredActions, selectedActionId],
   );
 
+  const ledgerOffsets = useMemo(() => {
+    const offsets: number[] = [];
+    let y = 0;
+    for (const row of ledgerRows) {
+      offsets.push(y);
+      y += row.type === "turn" ? TURN_ROW_SLOT : ACTION_ROW_SLOT;
+    }
+    return offsets;
+  }, [ledgerRows]);
+
   const clearSelection = useCallback(() => {
     cancelPendingScroll();
+    inspectorHeightRef.current = 0;
     setSelectedActionId(null);
     onClearActionDetail();
   }, [cancelPendingScroll, onClearActionDetail]);
+
+  useEffect(() => {
+    if (!visibleSelectedAction) {
+      inspectorHeightRef.current = 0;
+    }
+  }, [visibleSelectedAction]);
 
   const applyTurnFilter = useCallback(
     (nextTurnKey: string) => {
@@ -238,14 +275,16 @@ export function TimelineTab({
   const selectAndLocateAction = useCallback(
     (
       action: TimelineActionNode,
-      options: { shouldScroll?: boolean; toggle?: boolean } = {},
+      options: { shouldScroll?: boolean; revealIfObscured?: boolean; toggle?: boolean } = {},
     ) => {
-      const { shouldScroll = true, toggle = false } = options;
+      const { shouldScroll = true, revealIfObscured = false, toggle = false } = options;
       if (toggle && selectedActionId === action.actionId) {
         clearSelection();
         return;
       }
 
+      // Preserve measured inspectorHeightRef while the same overlay drawer remains mounted;
+      // it is cleared on actual unmount (`!visibleSelectedAction` effect / clearSelection).
       setSelectedActionId(action.actionId);
       if (turnFilter !== "all" && turnFilter !== action.turnKey) {
         setTurnFilter("all");
@@ -257,11 +296,14 @@ export function TimelineTab({
         setAxisFilter("all");
       }
 
-      if (shouldScroll) {
+      if (shouldScroll || revealIfObscured) {
         if (settleScrollTimerRef.current !== null) {
           clearTimeout(settleScrollTimerRef.current);
           settleScrollTimerRef.current = null;
         }
+        const nextMode = shouldScroll ? "locate" : "reveal";
+        pendingScrollModeRef.current = nextMode;
+        activeRevealTargetRef.current = { actionId: action.actionId, mode: nextMode };
         setPendingScrollActionId(action.actionId);
         setLocateSeq((s) => s + 1);
       } else {
@@ -292,23 +334,71 @@ export function TimelineTab({
     ],
   );
 
+  const paneBudget = computeDockedPaneBudget(tabHeight, compact, visibleSelectedAction !== null);
+
   const scrollLedgerToActionId = useCallback(
-    (targetActionId: string): boolean => {
+    (targetActionId: string, mode: "locate" | "reveal"): boolean => {
       const idx = ledgerRows.findIndex(
         (row) => row.type === "action" && row.action.actionId === targetActionId,
       );
       if (idx < 0) return false;
+
+      const viewportH = ledgerViewportHeightRef.current;
+      if (viewportH > 0) {
+        const top = ledgerOffsets[idx] ?? 0;
+        const bottom = top + ACTION_ROW_HEIGHT;
+        const drawerH =
+          inspectorHeightRef.current > 0 ? inspectorHeightRef.current : paneBudget.drawerEstimateHeight;
+        // True physical unobscured viewport height above the floating overlay drawer (no artificial floor)
+        const safeVisibleH = Math.max(0, viewportH - drawerH);
+        const curY = programmaticScrollRef.current?.targetY ?? ledgerScrollYRef.current;
+
+        // Already fully visible inside the unobscured viewport above the floating drawer -> zero jump!
+        if (safeVisibleH >= ACTION_ROW_HEIGHT + 12 && top >= curY + 4 && bottom <= curY + safeVisibleH - 8) {
+          return true;
+        }
+
+        const targetY =
+          safeVisibleH < ACTION_ROW_HEIGHT + 12 || top < curY + 4
+            ? Math.max(0, top - 12)
+            : Math.max(0, Math.min(top - 12, bottom - safeVisibleH + 12));
+        if (Math.abs(targetY - curY) < 1) {
+          return true;
+        }
+        const fromY = ledgerScrollYRef.current;
+        programmaticScrollRef.current = {
+          minY: Math.min(fromY, targetY) - 6,
+          maxY: Math.max(fromY, targetY) + 6,
+          targetY,
+          until: Date.now() + 600,
+        };
+        ledgerListRef.current?.scrollToOffset({ offset: targetY, animated: true });
+        ledgerScrollYRef.current = targetY;
+        return true;
+      }
+
+      if (mode === "reveal") {
+        return true;
+      }
       try {
         ledgerListRef.current?.scrollToIndex({ index: idx, animated: true, viewPosition: 0.25 });
       } catch {
+        const fallbackOffset = Math.max(0, (ledgerOffsets[idx] ?? idx * ACTION_ROW_SLOT) - 36);
+        const fromY = ledgerScrollYRef.current;
+        programmaticScrollRef.current = {
+          minY: Math.min(fromY, fallbackOffset) - 6,
+          maxY: Math.max(fromY, fallbackOffset) + 6,
+          targetY: fallbackOffset,
+          until: Date.now() + 600,
+        };
         ledgerListRef.current?.scrollToOffset({
-          offset: Math.max(0, idx * 54 - 36),
+          offset: fallbackOffset,
           animated: true,
         });
       }
       return true;
     },
-    [ledgerRows],
+    [ledgerOffsets, ledgerRows, paneBudget.drawerEstimateHeight],
   );
 
   const scrollLedgerToActionIdRef = useRef(scrollLedgerToActionId);
@@ -317,16 +407,18 @@ export function TimelineTab({
   useEffect(() => {
     if (!pendingScrollActionId) return;
     const targetActionId = pendingScrollActionId;
-    if (!scrollLedgerToActionId(targetActionId)) return;
+    const mode = pendingScrollModeRef.current;
+    if (!scrollLedgerToActionId(targetActionId, mode)) return;
 
     setPendingScrollActionId(null);
     if (settleScrollTimerRef.current !== null) {
       clearTimeout(settleScrollTimerRef.current);
     }
-    // Re-center after docked bottom inspector settles layout
+    // Gentle re-check once floating overlay drawer measures its actual rendered height (guarded against cancellation)
     settleScrollTimerRef.current = setTimeout(() => {
       settleScrollTimerRef.current = null;
-      scrollLedgerToActionIdRef.current(targetActionId);
+      if (activeRevealTargetRef.current?.actionId !== targetActionId) return;
+      scrollLedgerToActionIdRef.current(targetActionId, mode);
     }, 85);
   }, [locateSeq, pendingScrollActionId, scrollLedgerToActionId]);
 
@@ -431,8 +523,6 @@ export function TimelineTab({
       now: fallbackNow,
     });
   }, [compact, effectiveViewportWidth, inspection?.generatedAt, turnScopedActions, turnScopedTurns]);
-
-  const paneBudget = computeDockedPaneBudget(tabHeight, compact, visibleSelectedAction !== null);
 
   useEffect(() => {
     if (!visibleSelectedAction || swimlaneCollapsed) return;
@@ -571,7 +661,7 @@ export function TimelineTab({
 
   return (
     <View
-      style={{ flex: 1, minHeight: 0 }}
+      style={{ flex: 1, minHeight: 0, position: "relative" }}
       onLayout={(e) => {
         const nextH = Math.floor(e.nativeEvent.layout.height);
         if (nextH > 0 && Math.abs(nextH - tabHeight) >= 4) {
@@ -1350,13 +1440,55 @@ export function TimelineTab({
         <FlatList
           ref={ledgerListRef}
           style={{ flex: 1, minHeight: 0 }}
-          contentContainerStyle={{ paddingHorizontal: pad, paddingBottom: pad, gap: 5 }}
+          contentContainerStyle={{ paddingHorizontal: pad, paddingBottom: pad + paneBudget.drawerClearance }}
+          scrollEventThrottle={16}
+          getItemLayout={(_data, index) => ({
+            length: ledgerRows[index]?.type === "turn" ? TURN_ROW_SLOT : ACTION_ROW_SLOT,
+            offset: ledgerOffsets[index] ?? 0,
+            index,
+          })}
+          onLayout={(e) => {
+            const nextH = Math.max(0, Math.round(e.nativeEvent.layout.height));
+            if (nextH > 0) ledgerViewportHeightRef.current = nextH;
+          }}
+          onScrollBeginDrag={() => {
+            cancelPendingScroll();
+          }}
+          onScroll={(e) => {
+            const nextY = Math.max(0, e.nativeEvent.contentOffset.y);
+            const prevY = ledgerScrollYRef.current;
+            ledgerScrollYRef.current = nextY;
+            const prog = programmaticScrollRef.current;
+            if (prog !== null) {
+              if (Math.abs(nextY - prog.targetY) <= 1) {
+                programmaticScrollRef.current = null;
+                return;
+              }
+              if (Date.now() <= prog.until && nextY >= prog.minY && nextY <= prog.maxY) {
+                // Intermediate frame of our own animated programmatic scroll — keep delayed-growth reveal armed!
+                return;
+              }
+              // Diverged outside animation corridor or past animation window -> genuine manual scroll
+              cancelPendingScroll();
+              return;
+            }
+            if (Math.abs(nextY - prevY) > 2) {
+              cancelPendingScroll();
+            }
+          }}
           data={ledgerRows}
           keyExtractor={(item) => item.key}
           onScrollToIndexFailed={(info) => {
-            const rowLen = Math.max(48, info.averageItemLength || 54);
+            const fallbackOffset = Math.max(0, (ledgerOffsets[info.index] ?? info.index * ACTION_ROW_SLOT) - 36);
+            const fromY = ledgerScrollYRef.current;
+            programmaticScrollRef.current = {
+              minY: Math.min(fromY, fallbackOffset) - 6,
+              maxY: Math.max(fromY, fallbackOffset) + 6,
+              targetY: fallbackOffset,
+              until: Date.now() + 600,
+            };
             ledgerListRef.current?.scrollToOffset({
-              offset: Math.max(0, rowLen * info.index - 36),
+              offset: fallbackOffset,
               animated: true,
             });
           }}
@@ -1366,9 +1498,10 @@ export function TimelineTab({
               return (
                 <View
                   style={{
-                    marginTop: 4,
+                    height: TURN_ROW_HEIGHT,
+                    marginTop: TURN_ROW_MARGIN_TOP,
+                    marginBottom: LEDGER_ROW_MARGIN_BOTTOM,
                     paddingHorizontal: 9,
-                    paddingVertical: 5,
                     borderRadius: 5,
                     backgroundColor: colors.surface1,
                     borderLeftWidth: 3,
@@ -1443,15 +1576,17 @@ export function TimelineTab({
                 accessibilityRole="button"
                 accessibilityLabel={`动作行 #${action.turnIndex}.${action.turnActionIndex} ${action.name}`}
                 accessibilityState={{ selected }}
-                onPress={() => selectAndLocateAction(action, { shouldScroll: false, toggle: true })}
+                onPress={() => selectAndLocateAction(action, { shouldScroll: false, revealIfObscured: true, toggle: true })}
                 style={{
+                  height: ACTION_ROW_HEIGHT,
+                  marginBottom: LEDGER_ROW_MARGIN_BOTTOM,
                   paddingHorizontal: 10,
-                  paddingVertical: 7,
+                  justifyContent: "center",
                   borderRadius: 6,
                   backgroundColor: selected ? colors.surface2 : colors.surface0,
-                  borderTopWidth: selected ? 1.5 : 1,
-                  borderRightWidth: selected ? 1.5 : 1,
-                  borderBottomWidth: selected ? 1.5 : 1,
+                  borderTopWidth: 1,
+                  borderRightWidth: 1,
+                  borderBottomWidth: 1,
                   borderLeftWidth: selected ? 4 : 3,
                   borderColor: selected ? colors.accent : action.status === "failed" ? colors.statusDanger : colors.border,
                   borderLeftColor: selected ? colors.accent : action.status === "failed" ? colors.statusDanger : laneTint,
@@ -1547,11 +1682,36 @@ export function TimelineTab({
 
       {visibleSelectedAction ? (
         <View
+          onLayout={(e) => {
+            const nextH = Math.round(e.nativeEvent.layout.height);
+            if (nextH <= 0) return;
+            const prevH = inspectorHeightRef.current;
+            inspectorHeightRef.current = nextH;
+            // If async detail RPC grew the overlay drawer after initial open, gently re-check visibility
+            if (nextH > prevH && activeRevealTargetRef.current?.actionId === visibleSelectedAction.actionId) {
+              scrollLedgerToActionIdRef.current(
+                activeRevealTargetRef.current.actionId,
+                activeRevealTargetRef.current.mode,
+              );
+            }
+          }}
           style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            zIndex: 20,
             maxHeight: paneBudget.inspectorMaxHeight,
-            borderTopWidth: 1,
-            borderTopColor: colors.border,
+            borderTopWidth: 1.5,
+            borderTopColor: colors.accent,
+            borderTopLeftRadius: 10,
+            borderTopRightRadius: 10,
             backgroundColor: colors.surface0,
+            shadowColor: "#000000",
+            shadowOffset: { width: 0, height: -4 },
+            shadowOpacity: 0.16,
+            shadowRadius: 12,
+            elevation: 8,
           }}
         >
           <ScrollView contentContainerStyle={{ padding: pad }}>

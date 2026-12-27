@@ -42,18 +42,29 @@ export function resolveItemStateAtOrder(
   return { archived: false, tokens: item.tokens };
 }
 
+export interface ReconstructContextOptions {
+  /**
+   * Independent baseline token count anchored to the selected historical point (e.g. a turnPoint
+   * with its own measured `reportedWindowUsedTokens`). Never retroactively borrows the latest
+   * session baseline when null/undefined.
+   */
+  anchoredBaselineTokens?: number | null;
+}
+
 /**
  * Pure client/server reconstruction of the active context window at any historical `actionOrder`.
  * - Active items: introduced on or before `targetOrder`, not compacted, and not removed by an earlier `context_edit`.
  * - Archived items: compacted at/before `targetOrder` OR removed by a `context_edit` at/before `targetOrder`.
  * - Context edits: replays only the latest `context_edit` with `editActionOrder <= targetOrder` so final edits
  *   never retroactively overwrite earlier historical snapshots.
- * - Baseline: included ONLY when viewing the latest step and `projection.baselineTokens !== null`
- *   (never retroactively fabricated onto historical steps!).
+ * - Baseline: included when viewing the latest step (`projection.baselineTokens !== null`) OR when an
+ *   explicit per-point `anchoredBaselineTokens` measured for that historical point is supplied
+ *   (never retroactively fabricated onto unanchored historical steps!).
  */
 export function reconstructContextAtOrder(
   projection: ContextProjection,
   targetOrder?: number | null,
+  options?: ReconstructContextOptions,
 ): ReconstructedContextSnapshot {
   const maxOrder = Math.max(
     projection.items.reduce((max, item) => Math.max(max, item.actionOrder), 0),
@@ -87,8 +98,22 @@ export function reconstructContextAtOrder(
 
   const activeItems: ContextBrowserItem[] = [];
   const archivedItems: ContextBrowserItem[] = [];
+  const anchoredHistoricalBaseline =
+    !isLatest &&
+    options?.anchoredBaselineTokens !== undefined &&
+    options.anchoredBaselineTokens !== null &&
+    Number.isFinite(options.anchoredBaselineTokens) &&
+    options.anchoredBaselineTokens > 0
+      ? Math.round(options.anchoredBaselineTokens)
+      : 0;
+  const resolvedBaselineTokens =
+    isLatest && projection.baselineTokens !== null
+      ? projection.baselineTokens
+      : anchoredHistoricalBaseline;
+  const hasBaseline = resolvedBaselineTokens > 0 || (isLatest && projection.baselineTokens !== null);
+
   const bucketTokens: Record<ContextCategoryId, number> = {
-    baseline: isLatest && projection.baselineTokens !== null ? projection.baselineTokens : 0,
+    baseline: resolvedBaselineTokens,
     user: 0,
     tool_output: 0,
     tool_input: 0,
@@ -97,7 +122,7 @@ export function reconstructContextAtOrder(
     injected: 0,
   };
   const bucketCounts: Record<ContextCategoryId, number> = {
-    baseline: isLatest && projection.baselineTokens !== null ? 1 : 0,
+    baseline: hasBaseline ? 1 : 0,
     user: 0,
     tool_output: 0,
     tool_input: 0,

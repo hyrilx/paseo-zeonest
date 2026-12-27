@@ -1777,4 +1777,19 @@ test("reconstructContextDeltaAtPoint computes exact added, edited, compacted, an
   );
   assert.equal(guardedTurn2Delta.baselineDeltaTokens, 0);
   assert.equal(guardedTurn2Delta.netVisibleDeltaTokens, twoTurnInsp.context.turnPoints[1]!.netDeltaTokens);
+
+  // Historical anchored baseline consistency: reconstructContextAtOrder includes an explicitly anchored
+  // historical turn baseline without retroactively borrowing the latest baseline when omitted/null.
+  const turn1Order = twoTurnInsp.context.turnPoints[0]!.actionOrder;
+  const unanchoredTurn1 = reconstructContextAtOrder(twoTurnInsp.context, turn1Order);
+  const unanchoredBaseline = unanchoredTurn1.composition.find((r) => r.category === "baseline");
+  assert.equal(unanchoredBaseline?.tokens, 0, "unanchored historical turn must not borrow latest baseline");
+
+  const anchoredTurn1 = reconstructContextAtOrder(twoTurnInsp.context, turn1Order, {
+    anchoredBaselineTokens: 20_700,
+  });
+  const anchoredBaseline = anchoredTurn1.composition.find((r) => r.category === "baseline");
+  assert.equal(anchoredBaseline?.tokens, 20_700, "anchored historical turn must include its measured baseline");
+  assert.equal(anchoredBaseline?.itemCount, 1);
+  assert.equal(anchoredTurn1.totalTokens, 20_700 + unanchoredTurn1.totalTokens);
 });

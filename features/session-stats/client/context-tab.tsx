@@ -164,6 +164,7 @@ export function ContextTab({
   const [trendCollapsed, setTrendCollapsed] = useState(false);
   const [granularity, setGranularity] = useState<"turn" | "step">("turn");
   const [trendMode, setTrendMode] = useState<"total" | "delta">("total");
+  const [includeBaselineInTrend, setIncludeBaselineInTrend] = useState(false);
   const [pinnedOrder, setPinnedOrder] = useState<number | null>(null);
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
@@ -184,18 +185,25 @@ export function ContextTab({
     | null
   >(null);
   const [locateSeq, setLocateSeq] = useState<number>(0);
+  const [itemRevealSeq, setItemRevealSeq] = useState<number>(0);
   const [layoutVersion, setLayoutVersion] = useState<number>(0);
   const [tabHeight, setTabHeight] = useState<number>(0);
   const [unavailableWarning, setUnavailableWarning] = useState<string | null>(null);
 
   const mainScrollRef = useRef<NativeScrollView | null>(null);
+  const mainScrollYRef = useRef<number>(0);
+  const mainViewportHeightRef = useRef<number>(0);
+  const inspectorHeightRef = useRef<number>(0);
+  const programmaticScrollRef = useRef<{ minY: number; maxY: number; targetY: number; until: number } | null>(null);
+  const activeRevealItemRef = useRef<{ itemId: string; mode: "locate" | "reveal" } | null>(null);
+  const pendingItemScrollModeRef = useRef<"locate" | "reveal">("locate");
   const timelineScrollRef = useRef<NativeScrollView | null>(null);
   const browserSectionYRef = useRef<number | null>(null);
   const browserBodyYRef = useRef<number | null>(null);
   const categoryCardYRef = useRef<Record<string, number>>({});
   const categoryItemsWrapYRef = useRef<Record<string, number>>({});
   const dnaItemsWrapYRef = useRef<number | null>(null);
-  const itemLocalYRef = useRef<Record<string, { y: number; category: string }>>({});
+  const itemLocalYRef = useRef<Record<string, { y: number; height: number; category: string }>>({});
   const eventsCardYRef = useRef<number | null>(null);
   const eventsListWrapYRef = useRef<number | null>(null);
   const eventRowLocalYRef = useRef<Record<string, number>>({});
@@ -210,6 +218,8 @@ export function ContextTab({
       clearTimeout(scrollSettleTimerRef.current);
       scrollSettleTimerRef.current = null;
     }
+    activeRevealItemRef.current = null;
+    programmaticScrollRef.current = null;
     setPendingScrollItemId(null);
     setPendingScrollTarget(null);
   }, []);
@@ -256,8 +266,11 @@ export function ContextTab({
     resetBrowserBodyMeasurements();
     resetChangesMeasurements();
     resetDiagnosticsMeasurements();
+    mainScrollYRef.current = 0;
+    inspectorHeightRef.current = 0;
     setActiveSubView("browse");
     setTrendCollapsed(false);
+    setIncludeBaselineInTrend(false);
     setSelectedItemId(null);
     setSelectedPointId(null);
     setSelectedEventId(null);
@@ -296,6 +309,7 @@ export function ContextTab({
         }
         setActiveSubView(nextView);
         if (resetScroll) {
+          mainScrollYRef.current = 0;
           mainScrollRef.current?.scrollTo({ y: 0, animated: false });
         }
       }
@@ -391,10 +405,17 @@ export function ContextTab({
     [activePoint?.actionOrder, cancelPendingScroll, context, granularity, hasExplicitPointSelection, resolvedPinnedOrder],
   );
 
+  const historicalAnchoredBaseline =
+    hasExplicitPointSelection && activePoint && activePoint.categories.baseline > 0
+      ? activePoint.categories.baseline
+      : null;
+
   const reconstructed = useMemo(() => {
     if (!context) return null;
-    return reconstructContextAtOrder(context, resolvedPinnedOrder);
-  }, [context, resolvedPinnedOrder]);
+    return reconstructContextAtOrder(context, resolvedPinnedOrder, {
+      anchoredBaselineTokens: historicalAnchoredBaseline,
+    });
+  }, [context, historicalAnchoredBaseline, resolvedPinnedOrder]);
 
   const deltaSnapshot = useMemo(() => {
     if (!context) return null;
@@ -432,6 +453,7 @@ export function ContextTab({
       options: {
         toggle?: boolean;
         shouldScroll?: boolean;
+        revealIfObscured?: boolean;
         targetOrder?: number | null;
         ensureBrowseSubView?: boolean;
         clearFiltersIfIncompatible?: boolean;
@@ -441,6 +463,7 @@ export function ContextTab({
       const {
         toggle = true,
         shouldScroll = false,
+        revealIfObscured = false,
         targetOrder,
         ensureBrowseSubView = false,
         clearFiltersIfIncompatible = false,
@@ -448,59 +471,72 @@ export function ContextTab({
       } = options;
       if (toggle && selectedItemId === item.itemId) {
         cancelPendingScroll();
+        inspectorHeightRef.current = 0;
         setSelectedItemId(null);
         if (!keepEventSelection) setSelectedEventId(null);
         onClearActionDetail();
         return;
       }
+      // Preserve measured inspectorHeightRef while the same overlay drawer remains mounted;
+      // it is cleared on actual unmount (`!hasOpenInspector` effect / onClose / toggle-off).
       setSelectedItemId(item.itemId);
       if (!keepEventSelection) setSelectedEventId(null);
       if (ensureBrowseSubView || shouldScroll) {
         setActiveSubView("browse");
       }
-      if (shouldScroll) {
+      if (shouldScroll || revealIfObscured) {
         if (scrollSettleTimerRef.current !== null) {
           clearTimeout(scrollSettleTimerRef.current);
           scrollSettleTimerRef.current = null;
         }
-        setCollapsedCategories((prev) => ({ ...prev, [item.category]: false }));
-        setExpandedCategoryCaps((prev) => ({ ...prev, [item.category]: true }));
-        if (clearFiltersIfIncompatible) {
-          if (categoryFilter !== "all" && categoryFilter !== item.category) {
-            setCategoryFilter("all");
+        if (shouldScroll) {
+          setCollapsedCategories((prev) => ({ ...prev, [item.category]: false }));
+          setExpandedCategoryCaps((prev) => ({ ...prev, [item.category]: true }));
+          if (clearFiltersIfIncompatible) {
+            if (categoryFilter !== "all" && categoryFilter !== item.category) {
+              setCategoryFilter("all");
+            }
+            if (deltaKindFilter !== "all") {
+              setDeltaKindFilter("all");
+            }
+            if (!matchesBrowserSearch(item, searchQuery)) {
+              setSearchQuery("");
+            }
           }
-          if (deltaKindFilter !== "all") {
-            setDeltaKindFilter("all");
+          const effectiveOrder =
+            targetOrder !== undefined ? (targetOrder ?? maxActionOrder) : (resolvedPinnedOrder ?? maxActionOrder);
+          const archivedAtEffectiveOrder = resolveItemStateAtOrder(item, effectiveOrder).archived;
+          if (trendMode === "total" && !showArchived && archivedAtEffectiveOrder) {
+            setShowArchived(true);
           }
-          if (!matchesBrowserSearch(item, searchQuery)) {
-            setSearchQuery("");
-          }
-        }
-        const effectiveOrder =
-          targetOrder !== undefined ? (targetOrder ?? maxActionOrder) : (resolvedPinnedOrder ?? maxActionOrder);
-        const archivedAtEffectiveOrder = resolveItemStateAtOrder(item, effectiveOrder).archived;
-        if (trendMode === "total" && !showArchived && archivedAtEffectiveOrder) {
-          setShowArchived(true);
-        }
-        if (clearFiltersIfIncompatible && trendMode === "delta" && context) {
-          const checkGranularity = targetOrder !== undefined && targetOrder !== null ? "step" : granularity;
-          const checkPoint =
-            targetOrder !== undefined && targetOrder !== null
-              ? context.stepPoints.find((p) => p.actionOrder === targetOrder) ??
-                context.stepPoints.find((p) => p.actionOrder >= targetOrder) ??
-                activePoint
-              : activePoint;
-          const freshDelta = reconstructContextDeltaAtPoint(context, checkGranularity, checkPoint);
-          if (!freshDelta.entries.some((e) => e.item.itemId === item.itemId)) {
-            setTrendMode("total");
-            if (!showArchived && archivedAtEffectiveOrder) {
-              setShowArchived(true);
+          if (clearFiltersIfIncompatible && trendMode === "delta" && context) {
+            const checkGranularity = targetOrder !== undefined && targetOrder !== null ? "step" : granularity;
+            const checkPoint =
+              targetOrder !== undefined && targetOrder !== null
+                ? context.stepPoints.find((p) => p.actionOrder === targetOrder) ??
+                  context.stepPoints.find((p) => p.actionOrder >= targetOrder) ??
+                  activePoint
+                : activePoint;
+            const freshDelta = reconstructContextDeltaAtPoint(context, checkGranularity, checkPoint);
+            if (!freshDelta.entries.some((e) => e.item.itemId === item.itemId)) {
+              setTrendMode("total");
+              if (!showArchived && archivedAtEffectiveOrder) {
+                setShowArchived(true);
+              }
             }
           }
         }
+        const nextMode = shouldScroll ? "locate" : "reveal";
+        pendingItemScrollModeRef.current = nextMode;
+        activeRevealItemRef.current = { itemId: item.itemId, mode: nextMode };
         setPendingScrollTarget(null);
         setPendingScrollItemId(item.itemId);
-        setLocateSeq((s) => s + 1);
+        // Use separate itemRevealSeq for reveal-only clicks so ordinary browser selection does NOT recenter a pinned horizontal timeline;
+        // still bump locateSeq on explicit deep-link/highlight locates (`shouldScroll: true`)!
+        setItemRevealSeq((s) => s + 1);
+        if (shouldScroll) {
+          setLocateSeq((s) => s + 1);
+        }
       } else {
         cancelPendingScroll();
       }
@@ -787,150 +823,6 @@ export function ContextTab({
     visibleBrowserItemIds,
   ]);
 
-  useEffect(() => {
-    if (!pendingScrollTarget) return;
-
-    if (pendingScrollTarget.kind === "event") {
-      if (activeSubView !== "changes") return;
-      const targetEventId = pendingScrollTarget.eventId;
-      if (!filteredEvents.some((ev) => ev.eventId === targetEventId)) {
-        cancelPendingScroll();
-        return;
-      }
-      const computeEventTargetY = (eventId: string): number | null => {
-        if (eventsCardYRef.current === null || eventsListWrapYRef.current === null) return null;
-        const rowY = eventRowLocalYRef.current[eventId];
-        if (rowY === undefined) return null;
-        return Math.max(0, eventsCardYRef.current + eventsListWrapYRef.current + rowY - 36);
-      };
-      const targetY = computeEventTargetY(targetEventId);
-      if (targetY !== null) {
-        setPendingScrollTarget(null);
-        mainScrollRef.current?.scrollTo({ y: targetY, animated: true });
-        if (scrollSettleTimerRef.current !== null) {
-          clearTimeout(scrollSettleTimerRef.current);
-        }
-        scrollSettleTimerRef.current = setTimeout(() => {
-          scrollSettleTimerRef.current = null;
-          const settledY = computeEventTargetY(targetEventId);
-          if (settledY !== null) {
-            mainScrollRef.current?.scrollTo({ y: settledY, animated: true });
-          }
-        }, 85);
-      } else if (eventsCardYRef.current !== null) {
-        mainScrollRef.current?.scrollTo({ y: Math.max(0, eventsCardYRef.current - 16), animated: true });
-      }
-      return;
-    }
-
-    if (pendingScrollTarget.section === "baseline") {
-      if (activeSubView !== "diagnostics") return;
-      const computeBaselineY = (): number | null => {
-        if (baselineSectionYRef.current === null) return null;
-        return Math.max(0, baselineSectionYRef.current - 16);
-      };
-      const targetY = computeBaselineY();
-      if (targetY !== null) {
-        setPendingScrollTarget(null);
-        mainScrollRef.current?.scrollTo({ y: targetY, animated: true });
-        if (scrollSettleTimerRef.current !== null) {
-          clearTimeout(scrollSettleTimerRef.current);
-        }
-        scrollSettleTimerRef.current = setTimeout(() => {
-          scrollSettleTimerRef.current = null;
-          const settledY = computeBaselineY();
-          if (settledY !== null) {
-            mainScrollRef.current?.scrollTo({ y: settledY, animated: true });
-          }
-        }, 85);
-      }
-      return;
-    }
-
-    if (pendingScrollTarget.section === "browser") {
-      if (activeSubView !== "browse") return;
-      const computeBrowserY = (): number | null => {
-        if (browserSectionYRef.current === null) return null;
-        return Math.max(0, browserSectionYRef.current - 16);
-      };
-      const targetY = computeBrowserY();
-      if (targetY !== null) {
-        setPendingScrollTarget(null);
-        mainScrollRef.current?.scrollTo({ y: targetY, animated: true });
-        if (scrollSettleTimerRef.current !== null) {
-          clearTimeout(scrollSettleTimerRef.current);
-        }
-        scrollSettleTimerRef.current = setTimeout(() => {
-          scrollSettleTimerRef.current = null;
-          const settledY = computeBrowserY();
-          if (settledY !== null) {
-            mainScrollRef.current?.scrollTo({ y: settledY, animated: true });
-          }
-        }, 85);
-      }
-    }
-  }, [activeSubView, cancelPendingScroll, filteredEvents, layoutVersion, locateSeq, pendingScrollTarget]);
-
-  useEffect(() => {
-    if (!pendingScrollItemId || activeSubView !== "browse") return;
-    const targetItemId = pendingScrollItemId;
-    const targetItem = context?.items.find((it) => it.itemId === targetItemId) ?? null;
-    if (
-      !targetItem ||
-      !visibleBrowserItemIds.has(targetItemId) ||
-      (browserMode === "grouped" && Boolean(collapsedCategories[targetItem.category]))
-    ) {
-      cancelPendingScroll();
-      return;
-    }
-
-    const computeTargetY = (itemId: string): number | null => {
-      if (!visibleBrowserItemIds.has(itemId)) return null;
-      if (browserSectionYRef.current === null || browserBodyYRef.current === null) return null;
-      const currentRec = itemLocalYRef.current[itemId];
-      if (!currentRec) return null;
-      const base = browserSectionYRef.current + browserBodyYRef.current;
-      if (browserMode === "grouped") {
-        if (currentRec.category === "__dna__") return null;
-        if (Boolean(collapsedCategories[currentRec.category])) return null;
-        const catY = categoryCardYRef.current[currentRec.category];
-        const wrapY = categoryItemsWrapYRef.current[currentRec.category];
-        if (catY === undefined || wrapY === undefined) return null;
-        return Math.max(0, base + catY + wrapY + currentRec.y - 56);
-      }
-      if (currentRec.category !== "__dna__" || dnaItemsWrapYRef.current === null) return null;
-      return Math.max(0, base + dnaItemsWrapYRef.current + currentRec.y - 56);
-    };
-
-    const targetY = computeTargetY(targetItemId);
-    if (targetY !== null) {
-      setPendingScrollItemId(null);
-      mainScrollRef.current?.scrollTo({ y: targetY, animated: true });
-      if (scrollSettleTimerRef.current !== null) {
-        clearTimeout(scrollSettleTimerRef.current);
-      }
-      scrollSettleTimerRef.current = setTimeout(() => {
-        scrollSettleTimerRef.current = null;
-        const settledY = computeTargetY(targetItemId);
-        if (settledY !== null) {
-          mainScrollRef.current?.scrollTo({ y: settledY, animated: true });
-        }
-      }, 85);
-    } else if (browserSectionYRef.current !== null) {
-      mainScrollRef.current?.scrollTo({ y: Math.max(0, browserSectionYRef.current - 24), animated: true });
-    }
-  }, [
-    activeSubView,
-    browserMode,
-    cancelPendingScroll,
-    collapsedCategories,
-    context?.items,
-    layoutVersion,
-    locateSeq,
-    pendingScrollItemId,
-    visibleBrowserItemIds,
-  ]);
-
   const selectedBrowserItem = useMemo(
     () => context?.items.find((item) => item.itemId === selectedItemId) ?? null,
     [context?.items, selectedItemId],
@@ -943,6 +835,300 @@ export function ContextTab({
       buildFallbackActionNode(selectedBrowserItem)
     );
   }, [inspection, selectedBrowserItem]);
+
+  const hasOpenInspector = Boolean(selectedBrowserItem && selectedActionForInspector);
+  const paneBudget = computeDockedPaneBudget(tabHeight, compact, hasOpenInspector);
+
+  useEffect(() => {
+    if (!hasOpenInspector) {
+      inspectorHeightRef.current = 0;
+    }
+  }, [hasOpenInspector]);
+
+  useEffect(() => {
+    if (!pendingScrollTarget) return;
+
+    const scrollIfOutsideViewport = (targetY: number, itemHeight: number): boolean => {
+      const viewportH = mainViewportHeightRef.current;
+      if (viewportH > 0) {
+        const curY = programmaticScrollRef.current?.targetY ?? mainScrollYRef.current;
+        const drawerH =
+          selectedItemId !== null
+            ? inspectorHeightRef.current > 0
+              ? inspectorHeightRef.current
+              : paneBudget.drawerEstimateHeight
+            : 0;
+        const safeVisibleH = Math.max(0, viewportH - drawerH);
+        const targetBottom = targetY + itemHeight;
+        if (safeVisibleH >= itemHeight + 12 && targetY >= curY + 4 && targetBottom <= curY + safeVisibleH - 8) {
+          return false; // Already visible -> zero jump!
+        }
+        const nextY =
+          safeVisibleH < itemHeight + 12 || targetY < curY + 4
+            ? Math.max(0, targetY - 16)
+            : Math.max(0, Math.min(targetY - 16, targetBottom - safeVisibleH + 12));
+        if (Math.abs(nextY - curY) < 1) return false;
+        const fromY = mainScrollYRef.current;
+        programmaticScrollRef.current = {
+          minY: Math.min(fromY, nextY) - 6,
+          maxY: Math.max(fromY, nextY) + 6,
+          targetY: nextY,
+          until: Date.now() + 600,
+        };
+        mainScrollRef.current?.scrollTo({ y: nextY, animated: true });
+        mainScrollYRef.current = nextY;
+        return true;
+      }
+      const fromY = mainScrollYRef.current;
+      programmaticScrollRef.current = {
+        minY: Math.min(fromY, targetY) - 6,
+        maxY: Math.max(fromY, targetY) + 6,
+        targetY,
+        until: Date.now() + 600,
+      };
+      mainScrollRef.current?.scrollTo({ y: targetY, animated: true });
+      return true;
+    };
+
+    if (pendingScrollTarget.kind === "event") {
+      if (activeSubView !== "changes") return;
+      const targetEventId = pendingScrollTarget.eventId;
+      if (!filteredEvents.some((ev) => ev.eventId === targetEventId)) {
+        cancelPendingScroll();
+        return;
+      }
+      const computeEventRowTop = (eventId: string): number | null => {
+        if (eventsCardYRef.current === null || eventsListWrapYRef.current === null) return null;
+        const rowY = eventRowLocalYRef.current[eventId];
+        if (rowY === undefined) return null;
+        return eventsCardYRef.current + eventsListWrapYRef.current + rowY;
+      };
+      const rowTop = computeEventRowTop(targetEventId);
+      if (rowTop !== null) {
+        setPendingScrollTarget(null);
+        const scrollVal = mainViewportHeightRef.current > 0 ? rowTop : Math.max(0, rowTop - 36);
+        scrollIfOutsideViewport(scrollVal, 52);
+        if (scrollSettleTimerRef.current !== null) {
+          clearTimeout(scrollSettleTimerRef.current);
+        }
+        scrollSettleTimerRef.current = setTimeout(() => {
+          scrollSettleTimerRef.current = null;
+          const settledTop = computeEventRowTop(targetEventId);
+          if (settledTop !== null) {
+            const settledVal = mainViewportHeightRef.current > 0 ? settledTop : Math.max(0, settledTop - 36);
+            scrollIfOutsideViewport(settledVal, 52);
+          }
+        }, 85);
+      } else if (eventsCardYRef.current !== null) {
+        const preY = Math.max(0, eventsCardYRef.current - 16);
+        const fromY = mainScrollYRef.current;
+        programmaticScrollRef.current = {
+          minY: Math.min(fromY, preY) - 6,
+          maxY: Math.max(fromY, preY) + 6,
+          targetY: preY,
+          until: Date.now() + 600,
+        };
+        mainScrollRef.current?.scrollTo({ y: preY, animated: true });
+      }
+      return;
+    }
+
+    if (pendingScrollTarget.section === "baseline") {
+      if (activeSubView !== "diagnostics") return;
+      const computeBaselineTop = (): number | null => {
+        if (baselineSectionYRef.current === null) return null;
+        return baselineSectionYRef.current;
+      };
+      const sectionTop = computeBaselineTop();
+      if (sectionTop !== null) {
+        setPendingScrollTarget(null);
+        const scrollVal = mainViewportHeightRef.current > 0 ? sectionTop : Math.max(0, sectionTop - 16);
+        scrollIfOutsideViewport(scrollVal, 64);
+        if (scrollSettleTimerRef.current !== null) {
+          clearTimeout(scrollSettleTimerRef.current);
+        }
+        scrollSettleTimerRef.current = setTimeout(() => {
+          scrollSettleTimerRef.current = null;
+          const settledTop = computeBaselineTop();
+          if (settledTop !== null) {
+            const settledVal = mainViewportHeightRef.current > 0 ? settledTop : Math.max(0, settledTop - 16);
+            scrollIfOutsideViewport(settledVal, 64);
+          }
+        }, 85);
+      }
+      return;
+    }
+
+    if (pendingScrollTarget.section === "browser") {
+      if (activeSubView !== "browse") return;
+      const computeBrowserTop = (): number | null => {
+        if (browserSectionYRef.current === null) return null;
+        return browserSectionYRef.current;
+      };
+      const sectionTop = computeBrowserTop();
+      if (sectionTop !== null) {
+        setPendingScrollTarget(null);
+        const scrollVal = mainViewportHeightRef.current > 0 ? sectionTop : Math.max(0, sectionTop - 16);
+        scrollIfOutsideViewport(scrollVal, 64);
+        if (scrollSettleTimerRef.current !== null) {
+          clearTimeout(scrollSettleTimerRef.current);
+        }
+        scrollSettleTimerRef.current = setTimeout(() => {
+          scrollSettleTimerRef.current = null;
+          const settledTop = computeBrowserTop();
+          if (settledTop !== null) {
+            const settledVal = mainViewportHeightRef.current > 0 ? settledTop : Math.max(0, settledTop - 16);
+            scrollIfOutsideViewport(settledVal, 64);
+          }
+        }, 85);
+      }
+    }
+  }, [
+    activeSubView,
+    cancelPendingScroll,
+    filteredEvents,
+    layoutVersion,
+    locateSeq,
+    paneBudget.drawerEstimateHeight,
+    pendingScrollTarget,
+    selectedItemId,
+  ]);
+
+  const computeBrowserItemBounds = useCallback(
+    (itemId: string): { top: number; bottom: number } | null => {
+      if (!visibleBrowserItemIds.has(itemId)) return null;
+      if (browserSectionYRef.current === null || browserBodyYRef.current === null) return null;
+      const currentRec = itemLocalYRef.current[itemId];
+      if (!currentRec) return null;
+      const base = browserSectionYRef.current + browserBodyYRef.current;
+      const itemHeight = currentRec.height > 0 ? currentRec.height : 54;
+      if (browserMode === "grouped") {
+        if (currentRec.category === "__dna__") return null;
+        if (Boolean(collapsedCategories[currentRec.category])) return null;
+        const catY = categoryCardYRef.current[currentRec.category];
+        const wrapY = categoryItemsWrapYRef.current[currentRec.category];
+        if (catY === undefined || wrapY === undefined) return null;
+        const top = base + catY + wrapY + currentRec.y;
+        return { top, bottom: top + itemHeight };
+      }
+      if (currentRec.category !== "__dna__" || dnaItemsWrapYRef.current === null) return null;
+      const top = base + dnaItemsWrapYRef.current + currentRec.y;
+      return { top, bottom: top + itemHeight };
+    },
+    [browserMode, collapsedCategories, visibleBrowserItemIds],
+  );
+
+  const revealBrowserItemBounds = useCallback(
+    (bounds: { top: number; bottom: number }, scrollMode: "locate" | "reveal"): void => {
+      const viewportH = mainViewportHeightRef.current;
+      if (viewportH > 0) {
+        const drawerH =
+          inspectorHeightRef.current > 0 ? inspectorHeightRef.current : paneBudget.drawerEstimateHeight;
+        // True physical unobstructed viewport height above the floating overlay drawer
+        const safeVisibleH = Math.max(0, viewportH - drawerH);
+        const curY = programmaticScrollRef.current?.targetY ?? mainScrollYRef.current;
+        const itemH = Math.max(1, bounds.bottom - bounds.top);
+        if (safeVisibleH >= itemH + 12 && bounds.top >= curY + 4 && bounds.bottom <= curY + safeVisibleH - 8) {
+          return; // Already fully visible above the floating drawer -> zero jump!
+        }
+        const targetY =
+          safeVisibleH < itemH + 12 || bounds.top < curY + 4
+            ? Math.max(0, bounds.top - 12)
+            : Math.max(0, Math.min(bounds.top - 12, bounds.bottom - safeVisibleH + 12));
+        if (Math.abs(targetY - curY) < 1) return;
+        const fromY = mainScrollYRef.current;
+        programmaticScrollRef.current = {
+          minY: Math.min(fromY, targetY) - 6,
+          maxY: Math.max(fromY, targetY) + 6,
+          targetY,
+          until: Date.now() + 600,
+        };
+        mainScrollRef.current?.scrollTo({ y: targetY, animated: true });
+        mainScrollYRef.current = targetY;
+        return;
+      }
+      if (scrollMode === "reveal") {
+        return;
+      }
+      const targetY = Math.max(0, bounds.top - 56);
+      const fromY = mainScrollYRef.current;
+      programmaticScrollRef.current = {
+        minY: Math.min(fromY, targetY) - 6,
+        maxY: Math.max(fromY, targetY) + 6,
+        targetY,
+        until: Date.now() + 600,
+      };
+      mainScrollRef.current?.scrollTo({ y: targetY, animated: true });
+    },
+    [paneBudget.drawerEstimateHeight],
+  );
+
+  const recheckActiveBrowserRevealRef = useRef<() => void>(() => {});
+  recheckActiveBrowserRevealRef.current = () => {
+    const active = activeRevealItemRef.current;
+    if (!active || activeSubView !== "browse") return;
+    const bounds = computeBrowserItemBounds(active.itemId);
+    if (bounds) {
+      revealBrowserItemBounds(bounds, active.mode);
+    }
+  };
+
+  useEffect(() => {
+    if (!pendingScrollItemId || activeSubView !== "browse") return;
+    const targetItemId = pendingScrollItemId;
+    const scrollMode = pendingItemScrollModeRef.current;
+    const targetItem = context?.items.find((it) => it.itemId === targetItemId) ?? null;
+    if (
+      !targetItem ||
+      !visibleBrowserItemIds.has(targetItemId) ||
+      (browserMode === "grouped" && Boolean(collapsedCategories[targetItem.category]))
+    ) {
+      cancelPendingScroll();
+      return;
+    }
+
+    const bounds = computeBrowserItemBounds(targetItemId);
+    if (bounds !== null) {
+      setPendingScrollItemId(null);
+      revealBrowserItemBounds(bounds, scrollMode);
+      if (scrollSettleTimerRef.current !== null) {
+        clearTimeout(scrollSettleTimerRef.current);
+      }
+      scrollSettleTimerRef.current = setTimeout(() => {
+        scrollSettleTimerRef.current = null;
+        if (activeRevealItemRef.current?.itemId !== targetItemId) return;
+        const settledBounds = computeBrowserItemBounds(targetItemId);
+        if (settledBounds !== null) {
+          revealBrowserItemBounds(settledBounds, scrollMode);
+        }
+      }, 85);
+    } else if (scrollMode === "locate" && browserSectionYRef.current !== null) {
+      const fallbackY = Math.max(0, browserSectionYRef.current - 24);
+      const fromY = mainScrollYRef.current;
+      programmaticScrollRef.current = {
+        minY: Math.min(fromY, fallbackY) - 6,
+        maxY: Math.max(fromY, fallbackY) + 6,
+        targetY: fallbackY,
+        until: Date.now() + 600,
+      };
+      mainScrollRef.current?.scrollTo({ y: fallbackY, animated: true });
+      if (mainViewportHeightRef.current > 0) {
+        mainScrollYRef.current = fallbackY;
+      }
+    }
+  }, [
+    activeSubView,
+    browserMode,
+    cancelPendingScroll,
+    collapsedCategories,
+    computeBrowserItemBounds,
+    context?.items,
+    itemRevealSeq,
+    layoutVersion,
+    pendingScrollItemId,
+    revealBrowserItemBounds,
+    visibleBrowserItemIds,
+  ]);
 
   if (loading && !context) {
     return (
@@ -1005,7 +1191,12 @@ export function ContextTab({
   };
 
   const handleInspectBrowserItem = (item: ContextBrowserItem, shouldScroll = false) => {
-    selectBrowserItem(item, { toggle: true, shouldScroll, clearFiltersIfIncompatible: false });
+    selectBrowserItem(item, {
+      toggle: true,
+      shouldScroll,
+      revealIfObscured: !shouldScroll,
+      clearFiltersIfIncompatible: false,
+    });
   };
 
   const handleContextHighlightPress = (hl: ContextHighlight) => {
@@ -1092,11 +1283,56 @@ export function ContextTab({
     visibleBrowserItemIds.has(selectedBrowserItem.itemId) &&
     (browserMode === "dna" || !collapsedCategories[selectedBrowserItem.category]);
 
+  // Align the latest timeline point's full-stack categories & total strictly with `currentComposition`
+  // so `含基座` never diverges from the Composition card (e.g. whitebox 15K baseline vs 21.1K reported window).
+  const latestCompositionCats: Record<ContextCategoryId, number> | null =
+    context.currentComposition.length > 0
+      ? CONTEXT_CATEGORIES.reduce(
+          (acc, cat) => {
+            acc[cat] = context.currentComposition.find((r) => r.category === cat)?.tokens ?? 0;
+            return acc;
+          },
+          {} as Record<ContextCategoryId, number>,
+        )
+      : null;
+
+  const resolvePointDisplay = (pt: ContextTimelinePoint) => {
+    const isLatestPoint = maxActionOrder > 0 && pt.actionOrder >= maxActionOrder;
+    const cats = isLatestPoint && latestCompositionCats ? latestCompositionCats : pt.categories;
+    const visibleSum =
+      cats.user + cats.tool_output + cats.tool_input + cats.assistant + cats.reasoning + cats.injected;
+    const baselineVal = cats.baseline;
+    const barTotalValue = includeBaselineInTrend ? visibleSum + baselineVal : visibleSum;
+    // Strictly gate `窗 ...` measured captions on non-null `reportedWindowUsedTokens` (never fabricate from estimates)
+    const measuredWindowTokens = pt.reportedWindowUsedTokens;
+    const showMeasuredWindowCaption =
+      measuredWindowTokens !== null && (!includeBaselineInTrend || measuredWindowTokens !== barTotalValue);
+    return {
+      cats,
+      barTotalValue,
+      measuredWindowTokens,
+      windowCaption: showMeasuredWindowCaption ? `窗 ${formatTokens(measuredWindowTokens)}` : null,
+    };
+  };
+
+  const pointDisplayById = new Map(timelinePoints.map((pt) => [pt.pointId, resolvePointDisplay(pt)]));
+  const hasAnyPointBaseline =
+    context.baselineTokens !== null || timelinePoints.some((pt) => (pointDisplayById.get(pt.pointId)?.cats.baseline ?? 0) > 0);
   const maxTotalBar = Math.max(
     1,
-    ...timelinePoints.map((pt) => pt.totalEstimatedWindowTokens ?? pt.totalVisibleTokens),
+    ...timelinePoints.map((pt) => pointDisplayById.get(pt.pointId)?.barTotalValue ?? pt.totalVisibleTokens),
   );
   const maxAbsDeltaBar = Math.max(1, ...timelinePoints.map((pt) => Math.abs(pt.netDeltaTokens)));
+  const hasAnyMeasuredWindowCaption =
+    trendMode === "total" &&
+    timelinePoints.some((pt) => pointDisplayById.get(pt.pointId)?.windowCaption !== null);
+
+  const hasMeasuredHistoricalWindow = activePoint !== null && activePoint.reportedWindowUsedTokens !== null;
+  const historicalWindowTokens = hasMeasuredHistoricalWindow ? activePoint!.reportedWindowUsedTokens : null;
+  const historicalWindowPercent =
+    historicalWindowTokens !== null && context.windowMaxTokens && context.windowMaxTokens > 0
+      ? Math.min(100, (historicalWindowTokens / context.windowMaxTokens) * 100)
+      : null;
 
   const sortedHighlights = sortByHealthSeverity(context.highlights);
   const changesBadgeCount = context.events.length + (context.compactionSummaries?.length ?? 0);
@@ -1123,9 +1359,6 @@ export function ContextTab({
     ? allToolSchemas.filter((t) => t.unused)
     : allToolSchemas;
 
-  const hasOpenInspector = Boolean(selectedBrowserItem && selectedActionForInspector);
-  const paneBudget = computeDockedPaneBudget(tabHeight, compact, hasOpenInspector);
-
   const scopeLabel =
     trendMode === "delta"
       ? `${granularity === "turn" ? `第 ${deltaSnapshot.turnIndex ?? "?"} 轮` : deltaSnapshot.pointLabel}净变化`
@@ -1135,7 +1368,7 @@ export function ContextTab({
 
   return (
     <View
-      style={{ flex: 1, minHeight: 0 }}
+      style={{ flex: 1, minHeight: 0, position: "relative" }}
       onLayout={(e) => {
         const nextH = Math.floor(e.nativeEvent.layout.height);
         if (nextH > 0 && Math.abs(nextH - tabHeight) >= 4) {
@@ -1231,7 +1464,7 @@ export function ContextTab({
                 style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"], flexShrink: 1 }}
               >
                 {isPinnedHistorical
-                  ? `活跃 ${reconstructed.activeItems.length} 项 · ${context.compactionExact ? "精确归档" : "估算归档"} ${reconstructed.archivedItems.length} 项`
+                  ? `${historicalWindowTokens !== null ? `窗口 ${formatTokens(historicalWindowTokens)} · ` : ""}活跃 ${reconstructed.activeItems.length} 项 · ${context.compactionExact ? "精确归档" : "估算归档"} ${reconstructed.archivedItems.length} 项`
                   : context.windowUsedTokens !== null && context.windowMaxTokens !== null
                     ? `${formatTokens(context.windowUsedTokens)} / ${formatTokens(context.windowMaxTokens)}${context.remainingTokens !== null ? ` · 余 ${formatTokens(context.remainingTokens)}` : ""}`
                     : `可见体积 ${formatTokens(reconstructed.totalTokens)}`}
@@ -1286,26 +1519,41 @@ export function ContextTab({
             </View>
           </View>
 
-          {!isPinnedHistorical && context.windowPercent !== null ? (
+          {context.windowPercent !== null ? (
             <View style={{ height: 5, borderRadius: 3, backgroundColor: colors.surface2, overflow: "hidden" }}>
-              <View
-                style={{
-                  height: 5,
-                  width: `${Math.max(0, Math.min(100, context.windowPercent))}%`,
-                  backgroundColor:
-                    context.windowPercent >= 90
-                      ? colors.statusDanger
-                      : context.windowPercent >= 75
-                        ? colors.statusWarning
-                        : colors.accent,
-                }}
-              />
+              {!isPinnedHistorical ? (
+                <View
+                  style={{
+                    height: 5,
+                    width: `${Math.max(0, Math.min(100, context.windowPercent))}%`,
+                    backgroundColor:
+                      context.windowPercent >= 90
+                        ? colors.statusDanger
+                        : context.windowPercent >= 75
+                          ? colors.statusWarning
+                          : colors.accent,
+                  }}
+                />
+              ) : historicalWindowPercent !== null ? (
+                <View
+                  style={{
+                    height: 5,
+                    width: `${Math.max(0, Math.min(100, historicalWindowPercent))}%`,
+                    backgroundColor: colors.accent,
+                    opacity: 0.72,
+                  }}
+                />
+              ) : null}
             </View>
           ) : null}
 
           <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>
             {isPinnedHistorical
-              ? "历史节点回溯态（仅统计该步可见上下文，不倒推当前基座）"
+              ? historicalAnchoredBaseline !== null
+                ? "历史节点回溯态（已锚定该轮实测窗口基座，不倒推最新基座）"
+                : hasMeasuredHistoricalWindow
+                  ? "历史节点回溯态（已记录该步实测窗口占用，基座未单独拆分，不倒推当前基座）"
+                  : "历史节点回溯态（该节点无独立窗口锚点，仅统计可见上下文，不倒推当前基座）"
               : baselineReasonNote(context.baselineReason)}
           </Text>
         </View>
@@ -1370,7 +1618,7 @@ export function ContextTab({
                   上下文时间线与趋势
                 </Text>
               </View>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
                 <SegmentedTrack theme={theme}>
                   <SegmentButton
                     label="按轮"
@@ -1403,6 +1651,24 @@ export function ContextTab({
                     theme={theme}
                   />
                 </SegmentedTrack>
+                {trendMode === "total" && hasAnyPointBaseline ? (
+                  <SegmentedTrack theme={theme}>
+                    <SegmentButton
+                      label="仅看对话"
+                      accessibilityLabel="上下文柱图口径：仅看对话"
+                      active={!includeBaselineInTrend}
+                      onPress={() => setIncludeBaselineInTrend(false)}
+                      theme={theme}
+                    />
+                    <SegmentButton
+                      label="含基座"
+                      accessibilityLabel="上下文柱图口径：含基座"
+                      active={includeBaselineInTrend}
+                      onPress={() => setIncludeBaselineInTrend(true)}
+                      theme={theme}
+                    />
+                  </SegmentedTrack>
+                ) : null}
               </View>
             </View>
 
@@ -1414,10 +1680,16 @@ export function ContextTab({
             >
               {timelinePoints.map((pt) => {
                 const isSelected = activePoint?.pointId === pt.pointId;
-                const totalValue = pt.totalEstimatedWindowTokens ?? pt.totalVisibleTokens;
+                const display = pointDisplayById.get(pt.pointId)!;
+                const barTotalValue = display.barTotalValue;
+                const barCategories = includeBaselineInTrend
+                  ? CONTEXT_CATEGORIES
+                  : CONTEXT_CATEGORIES.filter((cat) => cat !== "baseline");
+                const hasPositiveSegment = barCategories.some((cat) => display.cats[cat] > 0);
+                const windowCaption = display.windowCaption;
                 const barHeight =
                   trendMode === "total"
-                    ? Math.max(7, Math.round((totalValue / maxTotalBar) * 44))
+                    ? Math.max(7, Math.round((barTotalValue / maxTotalBar) * 44))
                     : Math.max(7, Math.round((Math.abs(pt.netDeltaTokens) / maxAbsDeltaBar) * 44));
 
                 return (
@@ -1440,7 +1712,7 @@ export function ContextTab({
                     style={{
                       width: 54,
                       paddingVertical: 5,
-                      paddingHorizontal: 4,
+                      paddingHorizontal: 3,
                       borderRadius: 6,
                       backgroundColor: isSelected ? colors.surface2 : colors.surface0,
                       borderWidth: isSelected ? 2 : 1,
@@ -1450,6 +1722,20 @@ export function ContextTab({
                       gap: 3,
                     }}
                   >
+                    {hasAnyMeasuredWindowCaption ? (
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: colors.foregroundMuted,
+                          fontSize: 8.5,
+                          lineHeight: 11,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {windowCaption ?? " "}
+                      </Text>
+                    ) : null}
+
                     <Text
                       numberOfLines={1}
                       style={{
@@ -1462,18 +1748,26 @@ export function ContextTab({
                             : colors.foregroundMuted,
                         fontSize: 9,
                         lineHeight: 12,
-                        fontWeight: isSelected ? "700" : "400",
+                        fontWeight: isSelected ? "700" : "500",
                         fontVariant: ["tabular-nums"],
                       }}
                     >
-                      {trendMode === "total" ? formatTokens(totalValue) : formatSignedTokens(pt.netDeltaTokens)}
+                      {trendMode === "total" ? formatTokens(barTotalValue) : formatSignedTokens(pt.netDeltaTokens)}
                     </Text>
 
                     <View style={{ height: 46, width: 22, justifyContent: "flex-end", borderRadius: 3, overflow: "hidden" }}>
                       {trendMode === "total" ? (
-                        <View style={{ height: barHeight, width: 22, borderRadius: 3, overflow: "hidden" }}>
-                          {CONTEXT_CATEGORIES.map((cat) => {
-                            const val = pt.categories[cat];
+                        <View
+                          style={{
+                            height: barHeight,
+                            width: 22,
+                            borderRadius: 3,
+                            overflow: "hidden",
+                            backgroundColor: hasPositiveSegment ? undefined : colors.surface2,
+                          }}
+                        >
+                          {barCategories.map((cat) => {
+                            const val = display.cats[cat];
                             if (val <= 0) return null;
                             return (
                               <View
@@ -1678,11 +1972,40 @@ export function ContextTab({
         </ScrollView>
       </View>
 
-      {/* Active Sub-View Scrollable Area */}
+      {/* Active Sub-View Scrollable Area — full height, constant bottom clearance so overlay drawer never triggers jump */}
       <ScrollView
         ref={mainScrollRef}
         style={{ flex: 1, minHeight: paneBudget.minBodyHeight }}
-        contentContainerStyle={{ padding: pad, gap: 12 }}
+        scrollEventThrottle={16}
+        onLayout={(e) => {
+          const nextH = Math.max(0, Math.round(e.nativeEvent.layout.height));
+          if (nextH > 0) mainViewportHeightRef.current = nextH;
+        }}
+        onScrollBeginDrag={() => {
+          cancelPendingScroll();
+        }}
+        onScroll={(e) => {
+          const nextY = Math.max(0, e.nativeEvent.contentOffset.y);
+          const prevY = mainScrollYRef.current;
+          mainScrollYRef.current = nextY;
+          const prog = programmaticScrollRef.current;
+          if (prog !== null) {
+            if (Math.abs(nextY - prog.targetY) <= 1) {
+              programmaticScrollRef.current = null;
+              return;
+            }
+            if (Date.now() <= prog.until && nextY >= prog.minY && nextY <= prog.maxY) {
+              // Intermediate frame of animated programmatic scroll — keep delayed-growth reveal armed!
+              return;
+            }
+            cancelPendingScroll();
+            return;
+          }
+          if (Math.abs(nextY - prevY) > 2) {
+            cancelPendingScroll();
+          }
+        }}
+        contentContainerStyle={{ padding: pad, paddingBottom: pad + paneBudget.drawerClearance, gap: 12 }}
       >
         {activeSubView === "browse" ? (
           <>
@@ -2223,9 +2546,19 @@ export function ContextTab({
                                 key={entry.item.itemId}
                                 onLayout={(e) => {
                                   const nextY = Math.round(e.nativeEvent.layout.y);
+                                  const nextH = Math.round(e.nativeEvent.layout.height);
                                   const prev = itemLocalYRef.current[entry.item.itemId];
-                                  if (!prev || prev.category !== category || Math.abs(nextY - prev.y) >= 1) {
-                                    itemLocalYRef.current[entry.item.itemId] = { y: nextY, category };
+                                  if (
+                                    !prev ||
+                                    prev.category !== category ||
+                                    Math.abs(nextY - prev.y) >= 1 ||
+                                    Math.abs(nextH - prev.height) >= 1
+                                  ) {
+                                    itemLocalYRef.current[entry.item.itemId] = {
+                                      y: nextY,
+                                      height: nextH > 0 ? nextH : 54,
+                                      category,
+                                    };
                                     if (pendingScrollItemId === entry.item.itemId) bumpLayoutVersion();
                                   }
                                 }}
@@ -2367,9 +2700,19 @@ export function ContextTab({
                         key={entry.item.itemId}
                         onLayout={(e) => {
                           const nextY = Math.round(e.nativeEvent.layout.y);
+                          const nextH = Math.round(e.nativeEvent.layout.height);
                           const prev = itemLocalYRef.current[entry.item.itemId];
-                          if (!prev || prev.category !== "__dna__" || Math.abs(nextY - prev.y) >= 1) {
-                            itemLocalYRef.current[entry.item.itemId] = { y: nextY, category: "__dna__" };
+                          if (
+                            !prev ||
+                            prev.category !== "__dna__" ||
+                            Math.abs(nextY - prev.y) >= 1 ||
+                            Math.abs(nextH - prev.height) >= 1
+                          ) {
+                            itemLocalYRef.current[entry.item.itemId] = {
+                              y: nextY,
+                              height: nextH > 0 ? nextH : 54,
+                              category: "__dna__",
+                            };
                             if (pendingScrollItemId === entry.item.itemId) bumpLayoutVersion();
                           }
                         }}
@@ -2501,9 +2844,9 @@ export function ContextTab({
                           paddingVertical: 7,
                           borderRadius: 6,
                           backgroundColor: isEvSelected ? colors.surface2 : colors.surface0,
-                          borderTopWidth: isEvSelected ? 1.5 : 1,
-                          borderRightWidth: isEvSelected ? 1.5 : 1,
-                          borderBottomWidth: isEvSelected ? 1.5 : 1,
+                          borderTopWidth: 1,
+                          borderRightWidth: 1,
+                          borderBottomWidth: 1,
                           borderLeftWidth: isEvSelected ? 4 : 1,
                           borderColor: isEvSelected ? colors.accent : colors.border,
                         }}
@@ -2940,11 +3283,33 @@ export function ContextTab({
 
       {selectedBrowserItem && selectedActionForInspector ? (
         <View
+          onLayout={(e) => {
+            const nextH = Math.round(e.nativeEvent.layout.height);
+            if (nextH <= 0) return;
+            const prevH = inspectorHeightRef.current;
+            inspectorHeightRef.current = nextH;
+            // Re-evaluate visibility if async detail RPC grew the floating drawer after initial open
+            if (nextH > prevH && activeRevealItemRef.current?.itemId === selectedBrowserItem.itemId) {
+              recheckActiveBrowserRevealRef.current();
+            }
+          }}
           style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 0,
+            zIndex: 20,
             maxHeight: paneBudget.inspectorMaxHeight,
-            borderTopWidth: 1,
-            borderTopColor: colors.border,
+            borderTopWidth: 1.5,
+            borderTopColor: colors.accent,
+            borderTopLeftRadius: 10,
+            borderTopRightRadius: 10,
             backgroundColor: colors.surface0,
+            shadowColor: "#000000",
+            shadowOffset: { width: 0, height: -4 },
+            shadowOpacity: 0.16,
+            shadowRadius: 12,
+            elevation: 8,
           }}
         >
           <ScrollView contentContainerStyle={{ padding: pad }}>
@@ -2993,6 +3358,7 @@ export function ContextTab({
               }}
               onClose={() => {
                 cancelPendingScroll();
+                inspectorHeightRef.current = 0;
                 setSelectedItemId(null);
                 setSelectedEventId(null);
                 onClearActionDetail();
@@ -3087,9 +3453,9 @@ function BrowserItemCard({
         paddingVertical: 7,
         borderRadius: 6,
         backgroundColor: selected ? colors.surface2 : colors.surface1,
-        borderTopWidth: selected ? 1.5 : 1,
-        borderRightWidth: selected ? 1.5 : 1,
-        borderBottomWidth: selected ? 1.5 : 1,
+        borderTopWidth: 1,
+        borderRightWidth: 1,
+        borderBottomWidth: 1,
         borderLeftWidth: selected ? 4 : 3,
         borderColor: selected ? colors.accent : colors.border,
         borderLeftColor: selected ? colors.accent : deltaBadge ? deltaBadge.color : catColor,
