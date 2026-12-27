@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginAgentPanelProps, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import type { PanelTabId } from "../shared/contracts";
+import type { EnrichmentStatus, PanelTabId } from "../shared/contracts";
 import { buildPanelTabTitle } from "../shared/format";
 import { ContextTab } from "./context-tab";
 import {
@@ -62,6 +62,64 @@ const PANEL_TAB_ITEMS: ReadonlyArray<{ id: PanelTabId; label: string; icon: stri
   { id: "context", label: "上下文", icon: "Layers" },
 ];
 
+function resolveSourceBadge(enrichment: EnrichmentStatus | undefined): {
+  label: string;
+  icon: string;
+  tone: "ok" | "warning" | "muted";
+  description: string;
+} {
+  if (!enrichment || enrichment.mode === "sdk_only") {
+    return {
+      label: enrichment?.label || "SDK 模式",
+      icon: "Radio",
+      tone: "muted",
+      description: enrichment?.detail ?? "使用 Paseo 官方实时流与时间线投影采集指标。",
+    };
+  }
+  if (enrichment.mode === "local") {
+    if (enrichment.provider === "pi") {
+      return {
+        label: enrichment.label || "Pi 本地日志",
+        icon: "Database",
+        tone: "ok",
+        description:
+          enrichment.detail ??
+          "已挂载 Pi 本地只读 JSONL 日志：启用白盒基座分段、工具 Schema 税、KV 诊断与分支成本分析。",
+      };
+    }
+    if (enrichment.provider === "antigravity") {
+      return {
+        label: enrichment.label || "Agy 本地日志",
+        icon: "Database",
+        tone: "ok",
+        description:
+          enrichment.detail ??
+          "已挂载 Antigravity 本地只读日志与偏移索引：启用步骤级精准用量、子 Agent 树聚合与超限原文续读。",
+      };
+    }
+    return {
+      label: enrichment.label || "本地日志增强",
+      icon: "Database",
+      tone: "ok",
+      description: enrichment.detail ?? "已挂载本地只读日志增强器。",
+    };
+  }
+  if (enrichment.mode === "disabled") {
+    return {
+      label: enrichment.label || "SDK 模式（已关增强）",
+      icon: "Shield",
+      tone: "muted",
+      description: enrichment.detail ?? "已在设置中关闭本地日志增强，当前仅使用 SDK 模式。",
+    };
+  }
+  return {
+    label: enrichment.label || "已降级 · SDK",
+    icon: "AlertTriangle",
+    tone: "warning",
+    description: enrichment.detail ?? "本地日志不可用或状态校验未通过，已无损退回 SDK 模式。",
+  };
+}
+
 export function SessionStatsPanel({ params, tab, theme, layout }: PluginAgentPanelProps) {
   const { agentId } = params;
   const { setTitle } = tab;
@@ -73,6 +131,7 @@ export function SessionStatsPanel({ params, tab, theme, layout }: PluginAgentPan
   );
   const [activeTab, setActiveTab] = useState<PanelTabId>(() => activeIntent?.tab ?? "overview");
   const [confirmReset, setConfirmReset] = useState(false);
+  const [showSourceInfo, setShowSourceInfo] = useState(false);
   const prevAgentIdRef = useRef(agentId);
 
   // Consume any unconsumed pending intent on agentId switch, and subscribe to live repeated intents
@@ -139,6 +198,13 @@ export function SessionStatsPanel({ params, tab, theme, layout }: PluginAgentPan
 
   const colors = theme.colors;
   const pad = layout.compact ? 14 : 16;
+  const sourceBadge = resolveSourceBadge(snapshot.enrichment ?? inspectionState.inspection?.enrichment);
+  const sourceBadgeColor =
+    sourceBadge.tone === "ok"
+      ? colors.statusSuccess
+      : sourceBadge.tone === "warning"
+        ? colors.statusWarning
+        : colors.foregroundMuted;
   const countsText =
     snapshot.status === "loading"
       ? "加载中…"
@@ -170,10 +236,33 @@ export function SessionStatsPanel({ params, tab, theme, layout }: PluginAgentPan
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1, minWidth: 0 }}>
           <Icon name="Gauge" size={18} color={colors.foreground} />
-          <View style={{ flexShrink: 1, minWidth: 0 }}>
-            <Text accessibilityRole="header" numberOfLines={1} style={{ color: colors.foreground, fontSize: 15, lineHeight: 20, fontWeight: "600" }}>
-              会话洞察
-            </Text>
+          <View style={{ flexShrink: 1, minWidth: 0, gap: 2 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+              <Text accessibilityRole="header" numberOfLines={1} style={{ color: colors.foreground, fontSize: 15, lineHeight: 20, fontWeight: "600" }}>
+                会话洞察
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`数据源：${sourceBadge.label}`}
+                onPress={() => setShowSourceInfo((prev) => !prev)}
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 2,
+                  borderRadius: 4,
+                  backgroundColor: colors.surface1,
+                  borderWidth: 1,
+                  borderColor: sourceBadge.tone === "warning" ? colors.statusWarning : colors.border,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                }}
+              >
+                <Icon name={sourceBadge.icon} size={10} color={sourceBadgeColor} />
+                <Text style={{ color: sourceBadgeColor, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
+                  {sourceBadge.label}
+                </Text>
+              </Pressable>
+            </View>
             {subtitleText ? (
               <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>
                 {subtitleText}
@@ -264,6 +353,38 @@ export function SessionStatsPanel({ params, tab, theme, layout }: PluginAgentPan
           )}
         </View>
       </View>
+
+      {showSourceInfo ? (
+        <View
+          style={{
+            paddingHorizontal: pad,
+            paddingVertical: 8,
+            borderBottomWidth: 1,
+            borderBottomColor: colors.border,
+            backgroundColor: colors.surface1,
+            flexDirection: "row",
+            alignItems: "flex-start",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text style={{ color: colors.foreground, fontSize: 11, lineHeight: 16, fontWeight: "600" }}>
+              {`数据来源：${sourceBadge.label}${inspectionState.inspection?.localBacked ? " · 完整历史零截断" : ""}`}
+            </Text>
+            <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
+              {sourceBadge.description}
+            </Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="收起数据源说明"
+            onPress={() => setShowSourceInfo(false)}
+          >
+            <Icon name="X" size={13} color={colors.foregroundMuted} />
+          </Pressable>
+        </View>
+      ) : null}
 
       <View
         style={{

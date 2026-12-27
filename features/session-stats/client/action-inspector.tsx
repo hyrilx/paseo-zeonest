@@ -37,6 +37,7 @@ function statusBadgeMeta(
 
 function timingSourceLabel(source: ActionDetailPayload["timing"]["timingSource"]): string {
   if (source === "observed") return "实时流式观测";
+  if (source === "local") return "本地日志精确计时";
   if (source === "running") return "进行中（尚未闭合）";
   return "时间线事件时间戳";
 }
@@ -84,6 +85,7 @@ export function ActionDetailInspector({
   crossJumpAccessibilityLabel,
   onCrossJump,
   onExpandFull,
+  onLoadNextChunk,
   onClose,
 }: {
   action: TimelineActionNode;
@@ -94,6 +96,7 @@ export function ActionDetailInspector({
   crossJumpAccessibilityLabel?: string;
   onCrossJump?: () => void;
   onExpandFull: () => void;
+  onLoadNextChunk?: (nextCharOffset: number) => void;
   onClose?: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<ActionInspectorTabId>(defaultTab);
@@ -501,7 +504,9 @@ export function ActionDetailInspector({
         >
           <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, fontVariant: ["tabular-nums"] }}>
             {detail?.expanded
-              ? `已达单步展开安全上限（原文共 ${truncatedBlock.totalChars.toLocaleString("en-US")} 字符）`
+              ? truncatedBlock.nextCharOffset !== null && truncatedBlock.nextCharOffset !== undefined && onLoadNextChunk
+                ? `已加载 ${truncatedBlock.text.length.toLocaleString("en-US")} / ${truncatedBlock.totalChars.toLocaleString("en-US")} 字符`
+                : `已达单步展开安全上限（原文共 ${truncatedBlock.totalChars.toLocaleString("en-US")} 字符）`
               : `已安全截断显示（原文共 ${truncatedBlock.totalChars.toLocaleString("en-US")} 字符）`}
           </Text>
           {!detail?.expanded ? (
@@ -521,6 +526,25 @@ export function ActionDetailInspector({
             >
               <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
                 {detailState.expanding ? "加载中…" : "加载完整内容"}
+              </Text>
+            </Pressable>
+          ) : truncatedBlock.nextCharOffset !== null && truncatedBlock.nextCharOffset !== undefined && onLoadNextChunk ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="加载下一段正文"
+              disabled={detailState.expanding}
+              onPress={() => onLoadNextChunk(truncatedBlock.nextCharOffset!)}
+              style={{
+                minHeight: 28,
+                paddingHorizontal: 10,
+                borderRadius: 5,
+                backgroundColor: colors.surface2,
+                justifyContent: "center",
+                opacity: detailState.expanding ? 0.55 : 1,
+              }}
+            >
+              <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
+                {detailState.expanding ? "加载中…" : "加载下一段正文"}
               </Text>
             </Pressable>
           ) : null}

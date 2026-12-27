@@ -52,17 +52,19 @@ async function update(root: ReactTestRenderer, state: State) {
   });
 }
 
-test("native preferences register as v3, parse {} defaults and losslessly migrate v1 (both v0.2 & v0.3 shapes) and v2", () => {
-  assert.equal(preferences.version, 3);
+test("native preferences register as v4, parse {} defaults and losslessly migrate v1, v2 and v3", () => {
+  assert.equal(preferences.version, 4);
   assert.deepEqual(defaults(), {
     showLiveFooter: true,
     instantWindowSeconds: 3,
     showCounts: true,
     visibleCategories: ["speed", "context", "usage", "tools"],
     missingValues: "hide",
+    enableLocalEnrichment: true,
+    antigravityDataDir: "",
   });
 
-  // Explicit legacy v0.2 (v1 with visibleMetrics) direct migration to v3
+  // Explicit legacy v0.2 (v1 with visibleMetrics) direct migration to v4
   assert.deepEqual(mapLegacyVisibleMetrics([]), []);
   assert.deepEqual(
     preferences.migrate!({ showCounts: false, visibleMetrics: [], missingValues: "label", instantWindowSeconds: 5 }, 1),
@@ -72,6 +74,8 @@ test("native preferences register as v3, parse {} defaults and losslessly migrat
       showCounts: false,
       visibleCategories: [],
       missingValues: "label",
+      enableLocalEnrichment: true,
+      antigravityDataDir: "",
     },
   );
   assert.deepEqual(
@@ -82,6 +86,8 @@ test("native preferences register as v3, parse {} defaults and losslessly migrat
       showCounts: true,
       visibleCategories: ["speed", "tools"],
       missingValues: "hide",
+      enableLocalEnrichment: true,
+      antigravityDataDir: "",
     },
   );
   assert.deepEqual(
@@ -93,7 +99,7 @@ test("native preferences register as v3, parse {} defaults and losslessly migrat
     ["speed", "context", "usage", "tools"],
   );
 
-  // Explicit v1 (v0.3 with visibleSections + pill width knobs) direct migration to v3
+  // Explicit v1 (v0.3 with visibleSections + pill width knobs) direct migration to v4
   assert.deepEqual(
     preferences.migrate!(
       {
@@ -112,10 +118,12 @@ test("native preferences register as v3, parse {} defaults and losslessly migrat
       showCounts: false,
       visibleCategories: ["speed", "context", "usage"],
       missingValues: "label",
+      enableLocalEnrichment: true,
+      antigravityDataDir: "",
     },
   );
 
-  // Explicit v2 (visibleSections) direct migration to v3
+  // Explicit v2 (visibleSections) direct migration to v4
   assert.deepEqual(mapLegacyVisibleSections([]), []);
   assert.deepEqual(mapLegacyVisibleSections(["time"]), ["speed"]);
   assert.deepEqual(mapLegacyVisibleSections(["native"]), ["usage"]);
@@ -143,21 +151,54 @@ test("native preferences register as v3, parse {} defaults and losslessly migrat
       showCounts: true,
       visibleCategories: ["speed", "tools"],
       missingValues: "label",
+      enableLocalEnrichment: true,
+      antigravityDataDir: "",
+    },
+  );
+
+  // Explicit v3 direct migration to v4 preserves all existing display fields and defaults local enrichment on
+  assert.deepEqual(
+    preferences.migrate!(
+      {
+        showLiveFooter: false,
+        instantWindowSeconds: 5,
+        showCounts: false,
+        visibleCategories: ["context", "tools"],
+        missingValues: "label",
+      },
+      3,
+    ),
+    {
+      showLiveFooter: false,
+      instantWindowSeconds: 5,
+      showCounts: false,
+      visibleCategories: ["context", "tools"],
+      missingValues: "label",
+      enableLocalEnrichment: true,
+      antigravityDataDir: "",
     },
   );
 
   // Explicit visibleCategories takes precedence and round-trips identically
-  const migrated = preferencesSchema.parse({ visibleCategories: ["context", "tools"], instantWindowSeconds: 1 });
+  const migrated = preferencesSchema.parse({
+    visibleCategories: ["context", "tools"],
+    instantWindowSeconds: 1,
+    enableLocalEnrichment: false,
+    antigravityDataDir: "  ~/.gemini/antigravity-cli  ",
+  });
+  assert.equal(migrated.antigravityDataDir, "~/.gemini/antigravity-cli");
   assert.deepEqual(preferencesSchema.parse(migrated), migrated);
 
   // Invalid legacy values or unsupported migration versions fail explicitly
   assert.throws(() => preferences.migrate!({}, 99));
   assert.throws(() => preferences.migrate!(null, 1));
   assert.throws(() => preferences.migrate!(null, 2));
+  assert.throws(() => preferences.migrate!(null, 3));
   assert.throws(() => preferences.migrate!({ idleDisplay: "banner" }, 1));
   assert.throws(() => preferences.migrate!({ showPhaseInPill: "yes" }, 1));
   assert.throws(() => preferences.migrate!({ visibleMetrics: ["bad"] }, 1));
   assert.throws(() => preferences.migrate!({ visibleSections: ["bad"] }, 2));
+  assert.throws(() => preferences.migrate!({ visibleCategories: ["bad"] }, 3));
 
   // Invalid current schema values are rejected explicitly
   for (const invalid of [
@@ -172,6 +213,8 @@ test("native preferences register as v3, parse {} defaults and losslessly migrat
     { visibleCategories: ["bad"] },
     { visibleCategories: ["speed", "speed"] },
     { missingValues: "zero" },
+    { enableLocalEnrichment: "yes" },
+    { antigravityDataDir: "bad\0path" },
   ]) {
     assert.equal(preferencesSchema.safeParse(invalid).success, false, JSON.stringify(invalid));
   }
@@ -187,7 +230,7 @@ test("native preferences register as v3, parse {} defaults and losslessly migrat
   cleanup();
 });
 
-test("settings omit duplicate top section, expose 4 orthogonal categories, constant-pill & live footer controls and persistence notes", async (t) => {
+test("settings omit duplicate top section, expose 4 orthogonal categories, local enrichment controls and persistence notes", async (t) => {
   const root = await render(ready());
   t.after(async () => {
     await act(async () => root.unmount());
@@ -198,15 +241,18 @@ test("settings omit duplicate top section, expose 4 orthogonal categories, const
   assert.equal(control(root, "SettingsSwitch", "聊天底部实时状态条").props.value, true);
   assert.equal(control(root, "SettingsSelect", "实时速度采样窗口").props.value, "3");
   assert.equal(control(root, "SettingsSelect", "没有样本的指标").props.value, "hide");
+  assert.equal(control(root, "SettingsSwitch", "启用本地日志增强").props.value, true);
+  assert.equal(control(root, "SettingsInput", "Antigravity 数据目录（可选）").props.initialValue, "");
+  assert.equal(control(root, "SettingsInput", "Antigravity 数据目录（可选）").props.disabled, false);
   for (const categoryLabel of ["速度与耗时", "上下文与记忆", "用量与缓存", "工具与执行"]) {
     assert.equal(control(root, "SettingsSwitch", categoryLabel).props.value, true, categoryLabel);
   }
-  for (const text of ["纯图标", "统计口径", "数据持久化与边界", "stats.sqlite", "零正文落盘", "agent.open.before"]) {
+  for (const text of ["纯图标", "本地日志增强（Pi / Antigravity）", "统计口径", "数据持久化与边界", "stats.sqlite", "原文零复制", "agent.open.before"]) {
     assert.ok(strings(root).includes(text), text);
   }
 });
 
-test("saves the entire v3 draft against original revision and blocks double-submit", async (t) => {
+test("saves the entire v4 draft against original revision and blocks double-submit", async (t) => {
   const pending = deferred<boolean>();
   const calls: { values: Preferences; revision: string }[] = [];
   const state = ready({
@@ -226,7 +272,10 @@ test("saves the entire v3 draft against original revision and blocks double-subm
     control(root, "SettingsSwitch", "轮数与步数").props.onValueChange(false);
     control(root, "SettingsSwitch", "用量与缓存").props.onValueChange(false);
     control(root, "SettingsSelect", "没有样本的指标").props.onValueChange("label");
+    control(root, "SettingsInput", "Antigravity 数据目录（可选）").props.onChangeText("/custom/agy-dir");
+    control(root, "SettingsSwitch", "启用本地日志增强").props.onValueChange(false);
   });
+  assert.equal(control(root, "SettingsInput", "Antigravity 数据目录（可选）").props.disabled, true);
 
   await act(async () => {
     const press = kit(root, "zeonest-kit-save").props.onPress;
@@ -242,6 +291,8 @@ test("saves the entire v3 draft against original revision and blocks double-subm
     showCounts: false,
     visibleCategories: ["speed", "context", "tools"],
     missingValues: "label",
+    enableLocalEnrichment: false,
+    antigravityDataDir: "/custom/agy-dir",
   });
   assert.equal(kit(root, "zeonest-kit-save").props.disabled, true);
   await act(async () => {

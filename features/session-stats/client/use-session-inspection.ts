@@ -17,6 +17,7 @@ export interface ActionDetailRequest {
   status?: string | null;
   nodeSig?: string | null;
   expandFull?: boolean;
+  charOffset?: number;
 }
 
 export function buildActionNodeVersionSig(node: TimelineActionNode): string {
@@ -71,6 +72,47 @@ const EMPTY_DETAIL_STATE: ActionDetailState = {
   expanding: false,
   error: null,
 };
+
+function mergeTruncatedChunk(
+  prev: ActionDetailPayload["preview"]["body"],
+  next: ActionDetailPayload["preview"]["body"],
+): ActionDetailPayload["preview"]["body"] {
+  if (
+    prev.nextCharOffset !== null &&
+    prev.nextCharOffset !== undefined &&
+    next.charOffset === prev.nextCharOffset &&
+    next.text.length > 0
+  ) {
+    return {
+      text: `${prev.text}${next.text}`,
+      totalChars: Math.max(prev.totalChars, next.totalChars),
+      truncated: next.truncated,
+      charOffset: prev.charOffset ?? 0,
+      nextCharOffset: next.nextCharOffset ?? null,
+    };
+  }
+  return prev;
+}
+
+function mergeActionDetailChunk(prev: ActionDetailPayload, next: ActionDetailPayload): ActionDetailPayload {
+  return {
+    ...prev,
+    expanded: prev.expanded || next.expanded,
+    preview: {
+      ...prev.preview,
+      body: mergeTruncatedChunk(prev.preview.body, next.preview.body),
+    },
+    params: {
+      ...prev.params,
+      raw: mergeTruncatedChunk(prev.params.raw, next.params.raw),
+    },
+    result: {
+      ...prev.result,
+      body: mergeTruncatedChunk(prev.result.body, next.result.body),
+    },
+    raw: mergeTruncatedChunk(prev.raw, next.raw),
+  };
+}
 
 export function useSessionInspection(
   agentId: string,
@@ -240,6 +282,7 @@ export function useSessionInspection(
       const normalizedReq: ActionDetailRequest = { ...request, nodeSig: effectiveSig };
       lastRequestRef.current = normalizedReq;
       const expandFull = Boolean(request.expandFull);
+      const charOffset = typeof request.charOffset === "number" && request.charOffset > 0 ? Math.floor(request.charOffset) : 0;
       const actionPrefix = `${token}:${request.actionId}:`;
       const versionPrefix = `${actionPrefix}${effectiveSig}:`;
       // Evict obsolete cached versions of the same actionId immediately
@@ -251,7 +294,7 @@ export function useSessionInspection(
       const cacheKey = `${versionPrefix}${expandFull ? "full" : "preview"}`;
       const fullCacheKey = `${versionPrefix}full`;
       const cached = detailCacheRef.current.get(fullCacheKey) ?? detailCacheRef.current.get(cacheKey);
-      if (cached && (!expandFull || detailCacheRef.current.has(fullCacheKey))) {
+      if (charOffset === 0 && cached && (!expandFull || detailCacheRef.current.has(fullCacheKey))) {
         detailSeqRef.current += 1;
         setDetailState({
           actionId: request.actionId,
@@ -270,8 +313,8 @@ export function useSessionInspection(
       setDetailState((prev) => ({
         actionId: request.actionId,
         detail: prev.actionId === request.actionId ? prev.detail : null,
-        loading: !expandFull || prev.actionId !== request.actionId,
-        expanding: expandFull && prev.actionId === request.actionId,
+        loading: (!expandFull && charOffset === 0) || prev.actionId !== request.actionId,
+        expanding: (expandFull || charOffset > 0) && prev.actionId === request.actionId,
         error: null,
       }));
 
@@ -283,7 +326,8 @@ export function useSessionInspection(
           seqStart: request.seqStart,
           seqEnd: request.seqEnd,
           callId: request.callId ?? null,
-          expandFull,
+          expandFull: expandFull || charOffset > 0,
+          ...(charOffset > 0 ? { charOffset } : {}),
         });
         if (
           !mountedRef.current ||
@@ -293,7 +337,11 @@ export function useSessionInspection(
         ) {
           return null;
         }
-        detailCacheRef.current.set(cacheKey, payload);
+        const mergedPayload =
+          charOffset > 0 && cached && cached.actionId === payload.actionId
+            ? mergeActionDetailChunk(cached, payload)
+            : payload;
+        detailCacheRef.current.set(charOffset > 0 ? fullCacheKey : cacheKey, mergedPayload);
         while (detailCacheRef.current.size > 24) {
           const oldest = detailCacheRef.current.keys().next().value;
           if (oldest === undefined) break;
@@ -302,13 +350,13 @@ export function useSessionInspection(
         if (reqSeq === detailSeqRef.current) {
           setDetailState({
             actionId: request.actionId,
-            detail: payload,
+            detail: mergedPayload,
             loading: false,
             expanding: false,
             error: null,
           });
         }
-        return payload;
+        return mergedPayload;
       } catch (err) {
         if (
           mountedRef.current &&

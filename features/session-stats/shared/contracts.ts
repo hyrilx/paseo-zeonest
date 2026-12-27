@@ -39,6 +39,182 @@ export type CheckKind = z.infer<typeof checkKindSchema>;
 export const precisionSourceSchema = z.enum(["exact", "calibrated", "estimated"]);
 export type PrecisionSource = z.infer<typeof precisionSourceSchema>;
 
+export const timingSourceSchema = z.enum(["observed", "local", "timeline", "running"]);
+export type TimingSource = z.infer<typeof timingSourceSchema>;
+
+export const enrichmentModeSchema = z.enum(["local", "sdk_only", "degraded", "disabled"]);
+export type EnrichmentMode = z.infer<typeof enrichmentModeSchema>;
+
+export const enrichmentProviderSchema = z.enum(["pi", "antigravity"]);
+export type EnrichmentProvider = z.infer<typeof enrichmentProviderSchema>;
+
+export const enrichmentStatusSchema = z.object({
+  mode: enrichmentModeSchema,
+  provider: enrichmentProviderSchema.nullable(),
+  label: z.string(),
+  detail: z.string().nullable(),
+  fileLabel: z.string().nullable(),
+  lastSyncedAt: z.number().nonnegative().nullable(),
+});
+export type EnrichmentStatus = z.infer<typeof enrichmentStatusSchema>;
+
+export const costBreakdownSchema = z.object({
+  input: z.number().nonnegative(),
+  output: z.number().nonnegative(),
+  cacheRead: z.number().nonnegative(),
+  cacheWrite: z.number().nonnegative(),
+  total: z.number().nonnegative(),
+  totalFromProvider: z.boolean().optional(),
+});
+export type CostBreakdown = z.infer<typeof costBreakdownSchema>;
+
+export const fileChurnEntrySchema = z.object({
+  path: z.string(),
+  reads: z.number().int().nonnegative(),
+  writes: z.number().int().nonnegative(),
+  edits: z.number().int().nonnegative(),
+  totalTouches: z.number().int().nonnegative(),
+  linesAdded: z.number().int().nonnegative(),
+  linesRemoved: z.number().int().nonnegative(),
+  repeatReadCount: z.number().int().nonnegative(),
+  estimatedWastedReadTokens: z.number().nonnegative(),
+});
+export type FileChurnEntry = z.infer<typeof fileChurnEntrySchema>;
+
+export const errorClusterSchema = z.object({
+  fingerprint: z.string(),
+  toolName: z.string(),
+  sampleMessage: z.string(),
+  count: z.number().int().positive(),
+  firstTurnIndex: z.number().int().positive(),
+  lastTurnIndex: z.number().int().positive(),
+  resolved: z.boolean(),
+  isThrashing: z.boolean(),
+  lastActionId: z.string().nullable().optional(),
+  lastSeqStart: z.number().int().nonnegative().nullable().optional(),
+});
+export type ErrorCluster = z.infer<typeof errorClusterSchema>;
+
+export const checkHistoryEntrySchema = z.object({
+  kind: checkKindSchema,
+  commandSummary: z.string(),
+  status: z.enum(["passed", "failed", "canceled"]),
+  turnIndex: z.number().int().positive(),
+  actionId: z.string().nullable().optional(),
+  seqStart: z.number().int().nonnegative().nullable().optional(),
+});
+export type CheckHistoryEntry = z.infer<typeof checkHistoryEntrySchema>;
+
+export const cacheDropReasonSchema = z.enum([
+  "compaction",
+  "context_edit",
+  "model_switch",
+  "system_changed",
+  "tools_changed",
+  "ttl_or_eviction",
+  "prefix_mutated",
+  "unknown",
+]);
+export type CacheDropReason = z.infer<typeof cacheDropReasonSchema>;
+
+export const cacheDropDiagnosticSchema = z.object({
+  id: z.string(),
+  apiStepId: z.string(),
+  stepOrder: z.number().int().positive(),
+  turnIndex: z.number().int().positive(),
+  timestamp: z.number().nonnegative(),
+  prevHitPercent: z.number().min(0).max(100),
+  currHitPercent: z.number().min(0).max(100),
+  dropPercent: z.number().min(0).max(100),
+  prevCacheReadTokens: z.number().nonnegative(),
+  currCacheReadTokens: z.number().nonnegative(),
+  reason: cacheDropReasonSchema,
+  detail: z.string(),
+  estimatedExtraInputTokens: z.number().nonnegative(),
+  estimatedExtraCostUsd: z.number().nonnegative().nullable(),
+  actionId: z.string().nullable().optional(),
+  seqStart: z.number().int().nonnegative().nullable().optional(),
+});
+export type CacheDropDiagnostic = z.infer<typeof cacheDropDiagnosticSchema>;
+
+export const branchSummarySchema = z.object({
+  activeLeafConfirmed: z.boolean(),
+  totalEntries: z.number().int().nonnegative(),
+  activeBranchEntries: z.number().int().nonnegative(),
+  abandonedBranchCount: z.number().int().nonnegative(),
+  abandonedEntries: z.number().int().nonnegative(),
+  sunkInputTokens: z.number().nonnegative(),
+  sunkOutputTokens: z.number().nonnegative(),
+  sunkCostUsd: z.number().nonnegative().nullable(),
+});
+export type BranchSummary = z.infer<typeof branchSummarySchema>;
+
+export const subagentNodeSchema = z.object({
+  conversationId: z.string(),
+  parentConversationId: z.string().nullable(),
+  title: z.string(),
+  agentName: z.string(),
+  status: z.string(),
+  depth: z.number().int().nonnegative(),
+  coordinator: z.boolean(),
+  stepCount: z.number().int().nonnegative(),
+  inputTokens: z.number().nonnegative(),
+  cacheReadTokens: z.number().nonnegative(),
+  outputTokens: z.number().nonnegative(),
+  lastModifiedAt: z.number().nonnegative().nullable(),
+});
+export type SubagentNode = z.infer<typeof subagentNodeSchema>;
+
+export const subagentTreeSchema = z.object({
+  rootConversationId: z.string(),
+  parentConversationId: z.string().nullable(),
+  totalDescendants: z.number().int().nonnegative(),
+  maxDepth: z.number().int().nonnegative(),
+  degradedReason: z.string().nullable(),
+  aggregateInputTokens: z.number().nonnegative(),
+  aggregateCacheReadTokens: z.number().nonnegative(),
+  aggregateOutputTokens: z.number().nonnegative(),
+  aggregateSteps: z.number().int().nonnegative(),
+  nodes: z.array(subagentNodeSchema),
+});
+export type SubagentTree = z.infer<typeof subagentTreeSchema>;
+
+export const baselineSectionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  tokens: z.number().nonnegative(),
+  chars: z.number().int().nonnegative(),
+});
+export type BaselineSection = z.infer<typeof baselineSectionSchema>;
+
+export const toolSchemaEntrySchema = z.object({
+  name: z.string(),
+  sourceKind: z.enum(["builtin", "mcp", "custom"]),
+  sourceLabel: z.string(),
+  schemaTokens: z.number().nonnegative(),
+  calledCount: z.number().int().nonnegative(),
+  unused: z.boolean(),
+  description: z.string().optional(),
+});
+export type ToolSchemaEntry = z.infer<typeof toolSchemaEntrySchema>;
+
+export const contextItemEditSchema = z.object({
+  editActionOrder: z.number().int().positive(),
+  tokensAfter: z.number().nonnegative(),
+  removed: z.boolean(),
+});
+export type ContextItemEdit = z.infer<typeof contextItemEditSchema>;
+
+export const compactionSummaryRecordSchema = z.object({
+  actionOrder: z.number().int().positive(),
+  summary: z.string(),
+  tokensBefore: z.number().nonnegative().nullable(),
+  tokensAfter: z.number().nonnegative().nullable(),
+  readFiles: z.array(z.string()),
+  modifiedFiles: z.array(z.string()),
+});
+export type CompactionSummaryRecord = z.infer<typeof compactionSummaryRecordSchema>;
+
 export const healthToneSchema = z.enum(["default", "ok", "warning", "danger"]);
 export type HealthTone = z.infer<typeof healthToneSchema>;
 
@@ -103,10 +279,13 @@ export type CacheHealth = z.infer<typeof cacheHealthSchema>;
 export const usageStatsSchema = z.object({
   inputTokens: z.number().nonnegative().nullable(),
   cachedInputTokens: z.number().nonnegative().nullable(),
+  cacheWriteTokens: z.number().nonnegative().nullable().optional(),
   outputTokens: z.number().nonnegative().nullable(),
+  reasoningTokens: z.number().nonnegative().nullable().optional(),
   totalBillableTokens: z.number().nonnegative().nullable(),
   ioRatio: z.number().nonnegative().nullable(),
   totalCostUsd: z.number().nonnegative().nullable(),
+  costBreakdown: costBreakdownSchema.nullable().optional(),
   avgTurnCostUsd: z.number().nonnegative().nullable(),
   maxCostTurnIndex: z.number().int().positive().nullable(),
   maxCostTurnUsd: z.number().nonnegative().nullable(),
@@ -128,6 +307,9 @@ export const executionStatsSchema = z.object({
   checksPassed: z.number().int().nonnegative(),
   checksFailed: z.number().int().nonnegative(),
   lastFailedCheck: checkKindSchema.nullable(),
+  fileChurn: z.array(fileChurnEntrySchema).optional(),
+  errorClusters: z.array(errorClusterSchema).optional(),
+  checkHistory: z.array(checkHistoryEntrySchema).optional(),
 });
 export type ExecutionStats = z.infer<typeof executionStatsSchema>;
 
@@ -283,6 +465,10 @@ export const agentStatsSnapshotSchema = z.object({
   alerts: z.array(healthAlertSchema),
   highlights: z.array(insightHighlightSchema),
   calibration: calibrationSchema,
+  enrichment: enrichmentStatusSchema.optional(),
+  branchSummary: branchSummarySchema.nullable().optional(),
+  subagentTree: subagentTreeSchema.nullable().optional(),
+  cacheDiagnostics: z.array(cacheDropDiagnosticSchema).optional(),
   updatedAt: z.number(),
 });
 export type AgentStatsSnapshot = z.infer<typeof agentStatsSnapshotSchema>;
@@ -344,7 +530,7 @@ export const timelineActionNodeSchema = z.object({
   ttftMs: z.number().nonnegative().nullable(),
   tps: z.number().nonnegative().nullable(),
   tpsSource: precisionSourceSchema.nullable(),
-  timingSource: z.enum(["observed", "timeline", "running"]),
+  timingSource: timingSourceSchema,
   seqStart: z.number().int().nonnegative(),
   seqEnd: z.number().int().nonnegative(),
   callId: z.string().nullable(),
@@ -353,6 +539,9 @@ export const timelineActionNodeSchema = z.object({
   exitCode: z.number().int().nullable(),
   checkKind: checkKindSchema.nullable(),
   estimatedTokens: z.number().nonnegative(),
+  exactTokens: z.number().nonnegative().nullable().optional(),
+  stopReason: z.string().nullable().optional(),
+  apiStepId: z.string().nullable().optional(),
   attachmentCount: z.number().int().nonnegative(),
   hasDetail: z.boolean(),
 });
@@ -365,6 +554,7 @@ export const timelineProjectionSchema = z.object({
   turns: z.array(timelineTurnPartitionSchema),
   actions: z.array(timelineActionNodeSchema),
   highlights: z.array(timelineHighlightSchema),
+  subagentTree: subagentTreeSchema.nullable().optional(),
 });
 export type TimelineProjection = z.infer<typeof timelineProjectionSchema>;
 
@@ -394,6 +584,8 @@ export type ContextCompositionRow = z.infer<typeof contextCompositionRowSchema>;
 
 export const contextMilestoneFlagSchema = z.enum([
   "compaction",
+  "context_edit",
+  "cache_drop",
   "skill_injection",
   "heavy_output",
   "model_switch",
@@ -454,6 +646,10 @@ export const contextTimelinePointSchema = z.object({
   reportedWindowUsedTokens: z.number().nonnegative().nullable(),
   reportedOutputTokens: z.number().nonnegative().nullable(),
   reportedCacheHitPercent: z.number().min(0).max(100).nullable(),
+  reportedCacheWriteTokens: z.number().nonnegative().nullable().optional(),
+  reportedReasoningTokens: z.number().nonnegative().nullable().optional(),
+  reportedCostUsd: z.number().nonnegative().nullable().optional(),
+  stopReason: z.string().nullable().optional(),
 });
 export type ContextTimelinePoint = z.infer<typeof contextTimelinePointSchema>;
 
@@ -461,6 +657,8 @@ export const contextEventKindSchema = z.enum([
   "heavy_output",
   "skill_injection",
   "compaction",
+  "context_edit",
+  "cache_drop",
   "model_switch",
 ]);
 export type ContextEventKind = z.infer<typeof contextEventKindSchema>;
@@ -496,9 +694,13 @@ export const contextBrowserItemSchema = z.object({
   subtitle: z.string(),
   excerpt: z.string(),
   tokens: z.number().nonnegative(),
+  exactTokens: z.number().nonnegative().nullable().optional(),
   attachmentCount: z.number().int().nonnegative(),
-  /** Action order of the earliest subsequent completed compaction (estimated archival boundary). */
+  /** Action order of the earliest subsequent completed compaction (exact when backed by Pi firstKeptEntryId). */
   estimatedCompactedAtOrder: z.number().int().positive().nullable(),
+  compactionPrecision: z.enum(["exact", "estimated"]).optional(),
+  /** Ordered Pi context_edit transitions so historical snapshots replay only edits <= targetOrder. */
+  contextEdits: z.array(contextItemEditSchema).optional(),
 });
 export type ContextBrowserItem = z.infer<typeof contextBrowserItemSchema>;
 
@@ -519,7 +721,20 @@ export const contextProjectionSchema = z.object({
   remainingTokens: z.number().nonnegative().nullable(),
   windowPercent: z.number().min(0).max(1000).nullable(),
   baselineTokens: z.number().nonnegative().nullable(),
-  baselineReason: z.enum(["window_anchor", "first_turn_prompt", "unreported", "truncated_history"]),
+  baselineReason: z.enum([
+    "whitebox_sections",
+    "api_anchor",
+    "window_anchor",
+    "first_turn_prompt",
+    "unreported",
+    "truncated_history",
+  ]),
+  baselineSections: z.array(baselineSectionSchema).optional(),
+  toolSchemas: z.array(toolSchemaEntrySchema).optional(),
+  unusedToolSchemaTokens: z.number().nonnegative().optional(),
+  compactionExact: z.boolean().optional(),
+  compactionSummaries: z.array(compactionSummaryRecordSchema).optional(),
+  cacheDiagnostics: z.array(cacheDropDiagnosticSchema).optional(),
   currentComposition: z.array(contextCompositionRowSchema),
   turnPoints: z.array(contextTimelinePointSchema),
   stepPoints: z.array(contextTimelinePointSchema),
@@ -542,6 +757,8 @@ export const sessionInspectionResponseSchema = z.discriminatedUnion("mode", [
     agentId: z.string(),
     epoch: z.string().nullable(),
     truncated: z.boolean(),
+    localBacked: z.boolean().optional(),
+    enrichment: enrichmentStatusSchema.optional(),
     loadedEntries: z.number().int().nonnegative(),
     generatedAt: z.number().nonnegative(),
     timeline: timelineProjectionSchema,
@@ -563,6 +780,8 @@ export const truncatedTextBlockSchema = z.object({
   text: z.string(),
   truncated: z.boolean(),
   totalChars: z.number().int().nonnegative(),
+  charOffset: z.number().int().nonnegative().optional(),
+  nextCharOffset: z.number().int().nonnegative().nullable().optional(),
 });
 export type TruncatedTextBlock = z.infer<typeof truncatedTextBlockSchema>;
 
@@ -617,7 +836,7 @@ export const actionDetailPayloadSchema = z.object({
     decodeMs: z.number().nonnegative().nullable(),
     tps: z.number().nonnegative().nullable(),
     tpsSource: precisionSourceSchema.nullable(),
-    timingSource: z.enum(["observed", "timeline", "running"]),
+    timingSource: timingSourceSchema,
     seqStart: z.number().int().nonnegative(),
     seqEnd: z.number().int().nonnegative(),
   }),
@@ -672,6 +891,7 @@ export const getAgentActionDetailRpc = defineRpc({
     seqEnd: z.number().int().nonnegative(),
     callId: z.string().nullable().optional(),
     expandFull: z.boolean().optional(),
+    charOffset: z.number().int().nonnegative().optional(),
   }),
   output: actionDetailPayloadSchema,
 });

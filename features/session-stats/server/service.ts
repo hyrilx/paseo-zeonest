@@ -1,5 +1,5 @@
 import type { PaseoApi, PaseoAgent, PaseoAgentHandle, PaseoAgentTimelineEvent } from "@getpaseo/client";
-import type { AgentMetric, AgentUsage } from "@getpaseo/protocol/agent-types";
+import type { AgentMetric, AgentPersistenceHandle, AgentUsage } from "@getpaseo/protocol/agent-types";
 import {
   createEmptySnapshot,
   type ActionDetailPayload,
@@ -9,6 +9,13 @@ import {
   type SessionInspectionFull,
   type SessionInspectionResponse,
 } from "../shared/contracts";
+import { extractAntigravityConversationId } from "./antigravity-enricher";
+import {
+  LocalSessionEnricher,
+  type CanonicalAlignmentAnchors,
+  type LocalEnrichmentConfig,
+  type LocalEnrichmentResult,
+} from "./local-enricher";
 import {
   buildAgentStatsSnapshot,
   classifyProviderUsageScope,
@@ -37,7 +44,13 @@ import {
   type ZeroProseExecutionSummary,
 } from "./metrics-engine";
 import { buildActionDetailFromEntries, buildSessionInspection } from "./projection-engine";
-import { StatsStore, type PersistedAgentRecord } from "./stats-store";
+import {
+  StatsStore,
+  type PersistedAgentRecord,
+  type PersistedInsightsMeta,
+  type PersistedOffsetCacheRecord,
+  type PersistedOffsetEntry,
+} from "./stats-store";
 
 const PAGE_SIZE = 100;
 const INSPECT_PAGE_SIZE = 200;
@@ -82,6 +95,7 @@ export interface SanitizedAgentSnapshot {
   activeTurnId: string | null;
   hasActiveTurnField: boolean;
   pendingPermissionIds: string[];
+  persistence: AgentPersistenceHandle | null;
 }
 
 export function sanitizeAgentSnapshot(agent: PaseoAgent): SanitizedAgentSnapshot {
@@ -113,6 +127,7 @@ export function sanitizeAgentSnapshot(agent: PaseoAgent): SanitizedAgentSnapshot
     pendingPermissionIds: Array.isArray(agent.pendingPermissions)
       ? agent.pendingPermissions.map((p) => p.id).filter((id): id is string => typeof id === "string" && id.length > 0)
       : [],
+    persistence: agent.persistence ?? null,
   };
 }
 
@@ -144,8 +159,17 @@ interface AgentWatcher {
   again: boolean;
   historyLoaded: boolean;
   epoch: string | null;
+  /** Live timeline stream dedup cursor ONLY (never advanced by historical backfill or read-only inspection!). */
   lastSeq: number;
+  /** Highest canonical seq observed by historical backfill (separate from live stream `lastSeq`). */
+  historyHighSeq: number;
   countSeq: number;
+  /** Monotonic version incremented ONLY when local enrichment fingerprint materially changes. */
+  enrichmentVersion: number;
+  /** Monotonic sequence per `refreshWatcherLocalEnrichment` launch to prevent stale concurrent overwrite. */
+  enrichmentReqSeq: number;
+  lastEnrichmentFingerprint: string;
+  enrichmentPromise: Promise<unknown> | null;
   /** Captures live signals arriving from subscription start until a backfill slot is acquired. */
   preBackfillBuffer: BackfillCapture | null;
   backfillBuffers: Map<number, BackfillCapture>;
@@ -165,6 +189,12 @@ interface AgentWatcher {
   canonicalToolsByName: Map<string, { count: number; completed: number; failed: number; canceled: number }>;
   executionSummary: ZeroProseExecutionSummary | null;
   contextSummary: ZeroProseContextSummary | null;
+  persistence: AgentPersistenceHandle | null;
+  persistenceRefreshedOnce: boolean;
+  enrichment: LocalEnrichmentResult | null;
+  persistedInsightsMeta: PersistedInsightsMeta | null;
+  persistedOffsetCache: PersistedOffsetCacheRecord | null;
+  lastCanonicalAnchors: CanonicalAlignmentAnchors | null;
   turns: PersistedTurnRecord[];
   counts: SessionCounts;
   partial: boolean;
@@ -185,6 +215,9 @@ export interface SessionStatsServiceOptions {
   graceMs?: number;
   pushThrottleMs?: number;
   liveTickMs?: number;
+  localEnricher?: LocalSessionEnricher;
+  initialEnrichmentConfig?: Partial<LocalEnrichmentConfig>;
+  enrichmentConfigConfirmed?: boolean;
 }
 
 const ZERO_COUNTS: SessionCounts = {
@@ -231,6 +264,42 @@ function pushCaptureSignal(capture: BackfillCapture, rec: BufferedSignal): void 
   }
 }
 
+function computeEnrichmentFingerprint(result: LocalEnrichmentResult | null): string {
+  if (!result) return "";
+  const fi = result.fileIdentity;
+  const ffi = result.fullFileIdentity;
+  const su = result.sessionUsage;
+  const bs = result.branchSummary;
+  const st = result.subagentTree;
+  const bl = result.baseline;
+  return JSON.stringify([
+    result.status.mode,
+    result.status.provider,
+    result.status.label,
+    result.status.detail,
+    result.status.fileLabel,
+    result.usageComplete,
+    fi ? [fi.filePath, fi.dev, fi.ino, fi.sizeBytes, fi.mtimeMs, fi.committedByteEnd, fi.prefixSha256, fi.tailSha256] : null,
+    ffi ? [ffi.filePath, ffi.dev, ffi.ino, ffi.sizeBytes, ffi.mtimeMs, ffi.committedByteEnd, ffi.prefixSha256, ffi.tailSha256] : null,
+    result.apiSteps.length,
+    result.localEntries.length,
+    result.compactions.length,
+    result.compactionExact,
+    result.contextEditTransitions?.length ?? 0,
+    result.cacheDiagnostics.length,
+    result.fileChurn.length,
+    result.errorClusters.length,
+    result.checkHistory.length,
+    result.offsetByLocalSeq.size,
+    result.offsetByCallId.size,
+    result.offsetByApiStepId?.size ?? 0,
+    bl ? [bl.reason, bl.totalTokens, bl.sections.length, bl.toolSchemas.length, bl.unusedToolSchemaTokens] : null,
+    su ? [su.inputTokens, su.cachedInputTokens, su.cacheWriteTokens, su.outputTokens, su.reasoningTokens, su.totalCostUsd, su.latestContextWindowUsedTokens] : null,
+    bs ? [bs.abandonedBranchCount, bs.abandonedEntries, bs.sunkInputTokens, bs.sunkOutputTokens, bs.sunkCostUsd] : null,
+    st ? [st.totalDescendants, st.aggregateSteps, st.aggregateInputTokens, st.aggregateOutputTokens, st.degradedReason] : null,
+  ]);
+}
+
 export class SessionStatsService {
   readonly store: StatsStore;
   private paseo: PaseoApi | null;
@@ -242,16 +311,25 @@ export class SessionStatsService {
   private readonly liveTickTimer: ReturnType<typeof setInterval>;
 
   private readonly watchers = new Map<string, AgentWatcher>();
+  private readonly localEnricher: LocalSessionEnricher;
+  private enrichmentConfig: LocalEnrichmentConfig;
+  private enrichmentConfigConfirmed: boolean;
+  private enrichmentConfigGen = 1;
+  private readonly archiveGenByAgent = new Map<string, number>();
   private readonly inspectionCache = new Map<
     string,
     {
       resetGeneration: number;
+      enrichmentConfigGen: number;
       projectionVersion: number;
+      enrichmentVersion: number;
       epoch: string | null;
       highSeq: number;
       truncated: boolean;
+      localBacked: boolean;
       entries: CanonicalTimelineEntry[];
       retirements: TimelineRetirement[];
+      enrichment: LocalEnrichmentResult | null;
       full: SessionInspectionFull;
     }
   >();
@@ -268,11 +346,90 @@ export class SessionStatsService {
     this.retryMs = options.retryMs ?? DEFAULT_RETRY_MS;
     this.graceMs = options.graceMs ?? DEFAULT_GRACE_MS;
     this.pushThrottleMs = options.pushThrottleMs ?? DEFAULT_PUSH_THROTTLE_MS;
+    this.localEnricher = options.localEnricher ?? new LocalSessionEnricher({ now: () => this.now() });
+    this.enrichmentConfig = {
+      enableLocalEnrichment: options.initialEnrichmentConfig?.enableLocalEnrichment ?? true,
+      antigravityDataDir: options.initialEnrichmentConfig?.antigravityDataDir ?? "",
+    };
+    this.enrichmentConfigConfirmed = options.enrichmentConfigConfirmed ?? true;
     const tickMs = options.liveTickMs ?? DEFAULT_LIVE_TICK_MS;
     this.liveTickTimer = setInterval(() => {
       this.tickActiveWatchers();
     }, tickMs);
     this.liveTickTimer.unref?.();
+  }
+
+  getEnrichmentConfigGeneration(): number {
+    return this.enrichmentConfigGen;
+  }
+
+  /**
+   * Live-updates local log enrichment config with a synchronous generation barrier:
+   * increments `enrichmentConfigGen` & every watcher's `projectionVersion`, invalidates cached inspections,
+   * drops stale local enrichment if disabled/unconfirmed, and triggers immediate refresh + snapshot push.
+   */
+  updateEnrichmentConfig(config: LocalEnrichmentConfig, confirmed = true): void {
+    if (this.disposed) return;
+    const normalized: LocalEnrichmentConfig = {
+      enableLocalEnrichment: Boolean(config.enableLocalEnrichment),
+      antigravityDataDir: (config.antigravityDataDir ?? "").trim(),
+    };
+    const changed =
+      this.enrichmentConfigConfirmed !== confirmed ||
+      this.enrichmentConfig.enableLocalEnrichment !== normalized.enableLocalEnrichment ||
+      this.enrichmentConfig.antigravityDataDir !== normalized.antigravityDataDir;
+    if (!changed) return;
+
+    const dirChanged = this.enrichmentConfig.antigravityDataDir !== normalized.antigravityDataDir;
+    this.enrichmentConfig = normalized;
+    this.enrichmentConfigConfirmed = confirmed;
+    this.enrichmentConfigGen += 1;
+    if (dirChanged || !normalized.enableLocalEnrichment || !confirmed) {
+      this.localEnricher.clearCache();
+    }
+    this.inspectionCache.clear();
+
+    for (const watcher of this.watchers.values()) {
+      watcher.projectionVersion += 1;
+      if (!normalized.enableLocalEnrichment || !confirmed) {
+        watcher.enrichment = null;
+        watcher.enrichmentReqSeq += 1;
+        watcher.lastEnrichmentFingerprint = "";
+        watcher.enrichmentVersion += 1;
+        if (watcher.persistedInsightsMeta) {
+          const keepSdkDiag = watcher.persistedInsightsMeta.diagnosticsOrigin === "sdk";
+          watcher.persistedInsightsMeta = {
+            ...watcher.persistedInsightsMeta,
+            diagnosticsOrigin: "sdk",
+            enrichmentStatus: {
+              mode: !confirmed ? "sdk_only" : "disabled",
+              provider: null,
+              label: !confirmed ? "SDK 模式" : "SDK 模式（已关闭本地增强）",
+              detail: !confirmed ? "配置尚未就绪或无效，已退回 SDK 模式" : "已在会话洞察配置页关闭本地日志增强",
+              fileLabel: null,
+              lastSyncedAt: null,
+            },
+            fileChurn: keepSdkDiag ? watcher.persistedInsightsMeta.fileChurn : (watcher.executionSummary?.fileChurn ?? []),
+            errorClusters: keepSdkDiag
+              ? watcher.persistedInsightsMeta.errorClusters
+              : (watcher.executionSummary?.errorClusters ?? []),
+            checkHistory: keepSdkDiag
+              ? watcher.persistedInsightsMeta.checkHistory
+              : (watcher.executionSummary?.checkHistory ?? []),
+            sessionUsageOverride: null,
+            branchSummary: null,
+            subagentTree: null,
+            cacheDiagnostics: [],
+          };
+        }
+        this.pushNow(watcher, false);
+      } else if (watcher.historyLoaded && watcher.lastCanonicalAnchors !== null) {
+        void this.refreshWatcherLocalEnrichment(watcher, watcher.lastCanonicalAnchors, {
+          capturedProjectionVersion: watcher.projectionVersion,
+          capturedArchiveGen: this.archiveGenByAgent.get(watcher.agentId) ?? 0,
+        });
+      }
+    }
   }
 
   private now(): number {
@@ -356,7 +513,12 @@ export class SessionStatsService {
       historyLoaded: false,
       epoch: loaded?.record.lastEpoch ?? null,
       lastSeq: -1,
+      historyHighSeq: -1,
       countSeq: -1,
+      enrichmentVersion: 0,
+      enrichmentReqSeq: 0,
+      lastEnrichmentFingerprint: "",
+      enrichmentPromise: null,
       preBackfillBuffer: null,
       backfillBuffers: new Map(),
       completedTurnIds,
@@ -373,6 +535,12 @@ export class SessionStatsService {
       canonicalToolsByName: loaded ? plainToRecordMap(loaded.record.canonicalToolsByName) : new Map(),
       executionSummary: null,
       contextSummary: null,
+      persistence: null,
+      persistenceRefreshedOnce: false,
+      enrichment: null,
+      persistedInsightsMeta: loaded?.insightsMeta ?? null,
+      persistedOffsetCache: loaded ? this.store.loadOffsetCache(agentId) : null,
+      lastCanonicalAnchors: null,
       turns: loaded?.turns ?? [],
       counts: loaded?.record.counts ?? { ...ZERO_COUNTS },
       partial: loaded?.record.partial ?? false,
@@ -440,6 +608,33 @@ export class SessionStatsService {
     const now = this.now();
     const calibration = recomputeCalibration(watcher.turns, watcher.agentMeta.provider);
     const liveTurn = watcher.liveTracker.getSnapshot(now, calibration.factor);
+    const localEnabled = this.enrichmentConfigConfirmed && this.enrichmentConfig.enableLocalEnrichment;
+    const effectiveEnrichment = localEnabled ? watcher.enrichment : null;
+    const persistedIsSdk = watcher.persistedInsightsMeta?.diagnosticsOrigin === "sdk";
+    const effectivePersistedMeta: PersistedInsightsMeta | null = localEnabled
+      ? watcher.persistedInsightsMeta
+      : {
+          agentId: watcher.agentId,
+          diagnosticsOrigin: "sdk",
+          enrichmentStatus: {
+            mode: !this.enrichmentConfigConfirmed ? "sdk_only" : "disabled",
+            provider: null,
+            label: !this.enrichmentConfigConfirmed ? "SDK 模式" : "SDK 模式（已关闭本地增强）",
+            detail: !this.enrichmentConfigConfirmed
+              ? "本地日志增强配置尚未就绪，暂按官方 SDK 统计"
+              : "已在会话洞察配置页关闭本地日志增强",
+            fileLabel: null,
+            lastSyncedAt: null,
+          },
+          fileChurn: persistedIsSdk ? (watcher.persistedInsightsMeta?.fileChurn ?? []) : [],
+          errorClusters: persistedIsSdk ? (watcher.persistedInsightsMeta?.errorClusters ?? []) : [],
+          checkHistory: persistedIsSdk ? (watcher.persistedInsightsMeta?.checkHistory ?? []) : [],
+          cacheDiagnostics: [],
+          branchSummary: null,
+          subagentTree: null,
+          sessionUsageOverride: null,
+          updatedAt: watcher.persistedInsightsMeta?.updatedAt ?? now,
+        };
     return buildAgentStatsSnapshot({
       agentId: watcher.agentId,
       status: this.resolveWatcherStatus(watcher),
@@ -455,8 +650,443 @@ export class SessionStatsService {
       canonicalToolsByName: watcher.canonicalToolsByName,
       executionSummary: watcher.executionSummary,
       contextSummary: watcher.contextSummary,
+      enrichment: effectiveEnrichment,
+      persistedInsightsMeta: effectivePersistedMeta,
       updatedAt: now,
     });
+  }
+
+  private buildCanonicalAnchorsFromSanitized(
+    entries: readonly SanitizedCanonicalEntry[],
+    retirements: readonly TimelineRetirement[],
+    truncated = false,
+  ): CanonicalAlignmentAnchors {
+    const activeToolCallIds = new Set<string>();
+    const retiredToolCallIds = new Set<string>();
+    let activeRounds = 0;
+    let activeMessageCount = 0;
+    let activeAssistantMessageCount = 0;
+    let lastActiveEntryKind: "user" | "assistant" | "tool" | null = null;
+    let lastActiveToolCallId: string | null = null;
+    let lastActiveTimestampMs: number | null = null;
+    let prevWasOutput = false;
+    for (const entry of entries) {
+      const retired = isSpanRetired(entry.seqStart, entry.seqEnd, retirements);
+      const ts = Date.parse(entry.timestamp);
+      if (entry.signal?.type === "tool" && entry.signal.id) {
+        if (retired) {
+          retiredToolCallIds.add(entry.signal.id);
+        } else {
+          activeToolCallIds.add(entry.signal.id);
+          activeMessageCount += 1;
+          lastActiveEntryKind = "tool";
+          lastActiveToolCallId = entry.signal.id;
+          if (Number.isFinite(ts)) lastActiveTimestampMs = ts;
+          prevWasOutput = false;
+        }
+      } else if (entry.signal?.type === "user" && !retired) {
+        activeRounds += 1;
+        activeMessageCount += 1;
+        lastActiveEntryKind = "user";
+        if (Number.isFinite(ts)) lastActiveTimestampMs = ts;
+        prevWasOutput = false;
+      } else if (entry.signal?.type === "output" && !retired) {
+        activeMessageCount += 1;
+        if (!prevWasOutput) activeAssistantMessageCount += 1;
+        prevWasOutput = true;
+        lastActiveEntryKind = "assistant";
+        if (Number.isFinite(ts)) lastActiveTimestampMs = ts;
+      }
+    }
+    return {
+      hasCanonicalHistory: entries.length > 0 || retirements.length > 0,
+      canonicalFetched: true,
+      canonicalTruncated: truncated,
+      activeToolCallIds,
+      retiredToolCallIds,
+      activeMessageCount,
+      activeAssistantMessageCount,
+      lastActiveEntryKind,
+      lastActiveToolCallId,
+      lastActiveTimestampMs,
+      lastUserText: null,
+      lastAssistantText: null,
+      activeRounds,
+    };
+  }
+
+  private buildCanonicalAnchorsFromFull(
+    entries: readonly CanonicalTimelineEntry[],
+    retirements: readonly TimelineRetirement[],
+    truncated = false,
+  ): CanonicalAlignmentAnchors {
+    const activeToolCallIds = new Set<string>();
+    const retiredToolCallIds = new Set<string>();
+    let lastUserText: string | null = null;
+    let lastAssistantText: string | null = null;
+    let activeRounds = 0;
+    let activeMessageCount = 0;
+    let activeAssistantMessageCount = 0;
+    let lastActiveEntryKind: "user" | "assistant" | "tool" | null = null;
+    let lastActiveToolCallId: string | null = null;
+    let lastActiveTimestampMs: number | null = null;
+    const seenUsers = new Set<string>();
+    let prevWasOutput = false;
+    for (const entry of entries) {
+      const retired = isSpanRetired(entry.seqStart, entry.seqEnd, retirements);
+      const item = entry.item;
+      const ts = Date.parse(entry.timestamp);
+      if (item.type === "tool_call") {
+        if (retired) {
+          retiredToolCallIds.add(item.callId);
+        } else {
+          activeToolCallIds.add(item.callId);
+          activeMessageCount += 1;
+          lastActiveEntryKind = "tool";
+          lastActiveToolCallId = item.callId;
+          if (Number.isFinite(ts)) lastActiveTimestampMs = ts;
+          prevWasOutput = false;
+        }
+      } else if (!retired && item.type === "user_message") {
+        const key = item.messageId || item.clientMessageId || `seq:${entry.seqStart}`;
+        if (!seenUsers.has(key)) {
+          seenUsers.add(key);
+          activeRounds += 1;
+        }
+        activeMessageCount += 1;
+        lastActiveEntryKind = "user";
+        if (Number.isFinite(ts)) lastActiveTimestampMs = ts;
+        prevWasOutput = false;
+        if (item.text.trim()) lastUserText = item.text.trim().slice(0, 120);
+      } else if (!retired && (item.type === "assistant_message" || item.type === "reasoning")) {
+        activeMessageCount += 1;
+        if (!prevWasOutput) activeAssistantMessageCount += 1;
+        prevWasOutput = true;
+        lastActiveEntryKind = "assistant";
+        if (Number.isFinite(ts)) lastActiveTimestampMs = ts;
+        if (item.type === "assistant_message" && item.text.trim()) {
+          lastAssistantText = item.text.trim().slice(0, 120);
+        }
+      }
+    }
+    return {
+      hasCanonicalHistory: entries.length > 0 || retirements.length > 0,
+      canonicalFetched: true,
+      canonicalTruncated: truncated,
+      activeToolCallIds,
+      retiredToolCallIds,
+      activeMessageCount,
+      activeAssistantMessageCount,
+      lastActiveEntryKind,
+      lastActiveToolCallId,
+      lastActiveTimestampMs,
+      lastUserText,
+      lastAssistantText,
+      activeRounds,
+    };
+  }
+
+  private hasRequiredLocalPersistence(
+    provider: string | null,
+    persistence: AgentPersistenceHandle | null,
+  ): boolean {
+    if (!persistence) return false;
+    const prov = (provider ?? persistence.provider ?? "").toLowerCase();
+    if (prov === "pi" || prov.startsWith("pi/") || prov.startsWith("pi-") || prov.startsWith("pi_")) {
+      return Boolean(persistence.nativeHandle?.trim());
+    }
+    if (
+      prov === "antigravity" ||
+      prov === "agy" ||
+      prov.startsWith("antigravity/") ||
+      prov.startsWith("antigravity-") ||
+      prov.startsWith("agy/") ||
+      prov.startsWith("agy-")
+    ) {
+      return Boolean(extractAntigravityConversationId(persistence));
+    }
+    return true;
+  }
+
+  private mergeWatcherPersistence(watcher: AgentWatcher, next: AgentPersistenceHandle): void {
+    const prev = watcher.persistence;
+    const sameSession = Boolean(prev?.sessionId && next.sessionId && prev.sessionId === next.sessionId);
+    const sameNativeHandle = Boolean(prev?.nativeHandle && next.nativeHandle && prev.nativeHandle === next.nativeHandle);
+    const switchedSession = Boolean(
+      prev &&
+        ((prev.sessionId && next.sessionId && prev.sessionId !== next.sessionId) ||
+          (prev.nativeHandle && next.nativeHandle && prev.nativeHandle !== next.nativeHandle) ||
+          (!sameSession && !sameNativeHandle && (prev.provider ?? null) !== (next.provider ?? null))),
+    );
+    if (switchedSession) {
+      watcher.persistenceRefreshedOnce = false;
+      watcher.enrichment = null;
+      watcher.enrichmentReqSeq += 1;
+      watcher.lastEnrichmentFingerprint = "";
+      watcher.enrichmentVersion += 1;
+      watcher.persistence = next;
+    } else if (sameSession && prev) {
+      // Sparse canonical snapshot for the SAME sessionId: preserve previously refreshed nativeHandle!
+      watcher.persistence = {
+        ...prev,
+        ...next,
+        nativeHandle: next.nativeHandle ?? prev.nativeHandle,
+      };
+    } else if (sameNativeHandle && prev) {
+      watcher.persistence = {
+        ...prev,
+        ...next,
+        sessionId: next.sessionId ?? prev.sessionId,
+      };
+    } else {
+      watcher.persistence = next;
+    }
+  }
+
+  private async ensureWatcherPersistence(
+    watcher: AgentWatcher,
+    paseo: PaseoApi | null,
+    capturedConfigGen: number,
+    capturedResetGen: number,
+    capturedProjectionVersion: number,
+    capturedArchiveGen: number,
+  ): Promise<AgentPersistenceHandle | null> {
+    if (this.hasRequiredLocalPersistence(watcher.agentMeta.provider, watcher.persistence)) {
+      return watcher.persistence;
+    }
+    if (watcher.persistenceRefreshedOnce || !paseo) return watcher.persistence;
+    const prov = watcher.agentMeta.provider?.toLowerCase() ?? "";
+    const mayHaveLocalLog =
+      prov === "pi" ||
+      prov.startsWith("pi/") ||
+      prov.startsWith("pi-") ||
+      prov === "antigravity" ||
+      prov === "agy" ||
+      prov.startsWith("antigravity/") ||
+      prov.startsWith("agy/");
+    if (!mayHaveLocalLog) return watcher.persistence;
+
+    watcher.persistenceRefreshedOnce = true;
+    try {
+      const refreshed = await paseo.agents.ref(watcher.agentId).refresh();
+      if (
+        this.disposed ||
+        this.watchers.get(watcher.agentId) !== watcher ||
+        this.enrichmentConfigGen !== capturedConfigGen ||
+        watcher.resetGeneration !== capturedResetGen ||
+        watcher.projectionVersion !== capturedProjectionVersion ||
+        (this.archiveGenByAgent.get(watcher.agentId) ?? 0) !== capturedArchiveGen
+      ) {
+        return null;
+      }
+      if (refreshed?.agent) {
+        const snap = sanitizeAgentSnapshot(refreshed.agent);
+        if (snap.persistence) this.mergeWatcherPersistence(watcher, snap.persistence);
+      }
+    } catch {
+      // Ignore refresh failure; enricher degrades gracefully to SDK mode
+    }
+    return watcher.persistence;
+  }
+
+  private persistEnrichmentArtifacts(
+    watcher: AgentWatcher,
+    result: LocalEnrichmentResult,
+    capturedResetGen: number,
+    capturedConfigGen: number,
+    capturedProjectionVersion: number,
+    capturedArchiveGen: number,
+    capturedEnrichReqSeq: number,
+  ): void {
+    const now = this.now();
+    const isLocal = result.status.mode === "local";
+    const localHasDiag =
+      isLocal && (result.fileChurn.length > 0 || result.errorClusters.length > 0 || result.checkHistory.length > 0);
+    const meta: PersistedInsightsMeta = {
+      agentId: watcher.agentId,
+      enrichmentStatus: result.status,
+      diagnosticsOrigin: localHasDiag ? "local" : "sdk",
+      fileChurn:
+        isLocal && result.fileChurn.length > 0
+          ? result.fileChurn
+          : watcher.executionSummary?.fileChurn && watcher.executionSummary.fileChurn.length > 0
+            ? watcher.executionSummary.fileChurn
+            : [],
+      errorClusters:
+        isLocal && result.errorClusters.length > 0
+          ? result.errorClusters
+          : watcher.executionSummary?.errorClusters && watcher.executionSummary.errorClusters.length > 0
+            ? watcher.executionSummary.errorClusters
+            : [],
+      checkHistory:
+        isLocal && result.checkHistory.length > 0
+          ? result.checkHistory
+          : watcher.executionSummary?.checkHistory && watcher.executionSummary.checkHistory.length > 0
+            ? watcher.executionSummary.checkHistory
+            : [],
+      cacheDiagnostics: isLocal ? result.cacheDiagnostics : [],
+      branchSummary: isLocal ? result.branchSummary : null,
+      subagentTree: isLocal ? result.subagentTree : null,
+      apiStepUsageSummary: isLocal
+        ? result.apiSteps.slice(-200).map((s) => ({
+            apiStepId: s.apiStepId,
+            stepOrder: s.stepOrder,
+            turnIndexHint: s.turnIndexHint,
+            inputTokens: s.inputTokens,
+            cacheReadTokens: s.cacheReadTokens,
+            cacheWriteTokens: s.cacheWriteTokens,
+            outputTokens: s.outputTokens,
+            costUsd: s.costUsd,
+          }))
+        : [],
+      prefixHashes: isLocal ? (result.prefixHashes ?? null) : null,
+      sessionUsageOverride: isLocal && result.usageComplete ? result.sessionUsage : null,
+      updatedAt: now,
+    };
+
+    const offsets: PersistedOffsetEntry[] = [];
+    if (result.fileIdentity && result.status.provider && isLocal) {
+      for (const [localSeq, binding] of result.offsetByLocalSeq.entries()) {
+        offsets.push({
+          localSeq,
+          localId: binding.localId,
+          byteStart: binding.primaryRef.byteStart,
+          byteLength: binding.primaryRef.byteLength,
+          ...(binding.primaryRef.lineSha256 ? { lineSha256: binding.primaryRef.lineSha256 } : {}),
+          ...(binding.fullRef
+            ? {
+                fullByteStart: binding.fullRef.byteStart,
+                fullByteLength: binding.fullRef.byteLength,
+                ...(binding.fullRef.lineSha256 ? { fullLineSha256: binding.fullRef.lineSha256 } : {}),
+              }
+            : {}),
+          ...(binding.callId ? { callId: binding.callId } : {}),
+        });
+      }
+    }
+
+    this.commitBackground(watcher, () => {
+      if (
+        this.disposed ||
+        this.watchers.get(watcher.agentId) !== watcher ||
+        watcher.resetGeneration !== capturedResetGen ||
+        this.enrichmentConfigGen !== capturedConfigGen ||
+        watcher.projectionVersion !== capturedProjectionVersion ||
+        (this.archiveGenByAgent.get(watcher.agentId) ?? 0) !== capturedArchiveGen ||
+        watcher.enrichmentReqSeq !== capturedEnrichReqSeq
+      ) {
+        return;
+      }
+      watcher.persistedInsightsMeta = meta;
+      this.store.saveInsightsMeta(meta);
+      if (result.fileIdentity && result.status.provider && isLocal) {
+        const nextCache: PersistedOffsetCacheRecord = {
+          agentId: watcher.agentId,
+          provider: result.status.provider,
+          sourcePath: result.fileIdentity.filePath,
+          fileIdentity: result.fileIdentity,
+          fullIdentity: result.fullFileIdentity ?? null,
+          offsets,
+          updatedAt: now,
+        };
+        watcher.persistedOffsetCache = nextCache;
+        this.store.saveOffsetCache(nextCache);
+      }
+    });
+  }
+
+  private async refreshWatcherLocalEnrichment(
+    watcher: AgentWatcher,
+    canonicalAnchors?: CanonicalAlignmentAnchors | null,
+    guards?: {
+      capturedProjectionVersion?: number;
+      capturedArchiveGen?: number;
+      capturedResetGen?: number;
+      capturedConfigGen?: number;
+      readOnlyInspection?: boolean;
+    },
+  ): Promise<LocalEnrichmentResult | null> {
+    const capturedConfigGen = guards?.capturedConfigGen ?? this.enrichmentConfigGen;
+    const capturedResetGen = guards?.capturedResetGen ?? watcher.resetGeneration;
+    const capturedProjectionVersion = guards?.capturedProjectionVersion ?? watcher.projectionVersion;
+    const capturedArchiveGen = guards?.capturedArchiveGen ?? (this.archiveGenByAgent.get(watcher.agentId) ?? 0);
+    const capturedConfig = { ...this.enrichmentConfig };
+    const capturedConfirmed = this.enrichmentConfigConfirmed;
+    const effectiveAnchors = canonicalAnchors !== undefined ? canonicalAnchors : watcher.lastCanonicalAnchors;
+    const reqSeq = ++watcher.enrichmentReqSeq;
+
+    const isStillCurrent = () =>
+      !this.disposed &&
+      this.watchers.get(watcher.agentId) === watcher &&
+      this.enrichmentConfigGen === capturedConfigGen &&
+      watcher.resetGeneration === capturedResetGen &&
+      watcher.projectionVersion === capturedProjectionVersion &&
+      (this.archiveGenByAgent.get(watcher.agentId) ?? 0) === capturedArchiveGen &&
+      watcher.enrichmentReqSeq === reqSeq;
+
+    if (!isStillCurrent()) return null;
+
+    const task = (async (): Promise<LocalEnrichmentResult | null> => {
+      const persistence =
+        capturedConfirmed && capturedConfig.enableLocalEnrichment
+          ? await this.ensureWatcherPersistence(
+              watcher,
+              this.paseo,
+              capturedConfigGen,
+              capturedResetGen,
+              capturedProjectionVersion,
+              capturedArchiveGen,
+            )
+          : watcher.persistence;
+
+      if (!isStillCurrent()) return null;
+
+      const result = await this.localEnricher.enrich({
+        provider: watcher.agentMeta.provider,
+        persistence,
+        config: capturedConfig,
+        configConfirmed: capturedConfirmed,
+        canonicalAnchors: effectiveAnchors,
+        persistedOffsetCache: watcher.persistedOffsetCache,
+      });
+
+      if (!isStillCurrent()) {
+        return null;
+      }
+
+      const nextFingerprint = computeEnrichmentFingerprint(result);
+      const enrichmentChanged = nextFingerprint !== watcher.lastEnrichmentFingerprint;
+      watcher.enrichment = result;
+      if (enrichmentChanged) {
+        watcher.lastEnrichmentFingerprint = nextFingerprint;
+        watcher.enrichmentVersion += 1;
+        if (!guards?.readOnlyInspection) {
+          this.invalidateInspectionCache(watcher.agentId);
+        }
+      }
+      this.persistEnrichmentArtifacts(
+        watcher,
+        result,
+        capturedResetGen,
+        capturedConfigGen,
+        capturedProjectionVersion,
+        capturedArchiveGen,
+        reqSeq,
+      );
+      // NEVER force-push an unchanged snapshot (prevents idle inspect -> push -> updatedAt -> inspect infinite loop!)
+      if (!guards?.readOnlyInspection) {
+        this.pushNow(watcher, false);
+      }
+      return result;
+    })();
+    watcher.enrichmentPromise = task;
+    try {
+      return await task;
+    } finally {
+      if (watcher.enrichmentPromise === task) {
+        watcher.enrichmentPromise = null;
+      }
+    }
   }
 
   private persistAgentMeta(watcher: AgentWatcher): void {
@@ -585,12 +1215,16 @@ export class SessionStatsService {
     agentId: string,
     value: {
       resetGeneration: number;
+      enrichmentConfigGen: number;
       projectionVersion: number;
+      enrichmentVersion: number;
       epoch: string | null;
       highSeq: number;
       truncated: boolean;
+      localBacked: boolean;
       entries: CanonicalTimelineEntry[];
       retirements: TimelineRetirement[];
+      enrichment: LocalEnrichmentResult | null;
       full: SessionInspectionFull;
     },
   ): void {
@@ -636,17 +1270,41 @@ export class SessionStatsService {
     nextEpoch: string,
     preserveSameEpochTracker = false,
     bumpTurnVersion = true,
+    insideCommit = false,
   ): void {
     const epochChanged = watcher.epoch !== null && watcher.epoch !== nextEpoch;
     watcher.epoch = nextEpoch;
     if (!epochChanged) return;
 
-    watcher.projectionVersion += 1;
+    const transitionProjVer = ++watcher.projectionVersion;
     this.invalidateInspectionCache(watcher.agentId);
     watcher.executionSummary = null;
     watcher.contextSummary = null;
+    watcher.enrichment = null;
+    watcher.enrichmentReqSeq += 1;
+    watcher.lastEnrichmentFingerprint = "";
+    watcher.enrichmentVersion += 1;
+    watcher.persistedInsightsMeta = null;
+    watcher.persistedOffsetCache = null;
+    watcher.lastCanonicalAnchors = null;
+    watcher.persistence = null;
+    watcher.persistenceRefreshedOnce = false;
     watcher.lastSeq = -1;
+    watcher.historyHighSeq = -1;
     watcher.countSeq = -1;
+    if (insideCommit) {
+      this.store.clearOffsetCache(watcher.agentId);
+      this.store.clearInsightsMeta(watcher.agentId);
+    } else {
+      const resetGen = watcher.resetGeneration;
+      this.commitBackground(watcher, () => {
+        if (this.disposed || watcher.resetGeneration !== resetGen || watcher.projectionVersion !== transitionProjVer) {
+          return;
+        }
+        this.store.clearOffsetCache(watcher.agentId);
+        this.store.clearInsightsMeta(watcher.agentId);
+      });
+    }
     // Isolate pre-backfill queue from old-epoch signals so queued watchers never leak stale seqs into new epoch!
     watcher.preBackfillBuffer = { signals: [], overflow: false };
     if (!preserveSameEpochTracker || watcher.liveTracker.getEpoch() !== nextEpoch) {
@@ -678,6 +1336,9 @@ export class SessionStatsService {
     };
     if (agent.usageScopeKey !== null) {
       watcher.usageScopeKey = agent.usageScopeKey;
+    }
+    if (agent.persistence) {
+      this.mergeWatcherPersistence(watcher, agent.persistence);
     }
     // Never blindly promote cold `agent.lastUsage` to `latestUsageAligned = true` before backfill has reconciled turns!
     if (agent.lastUsage && snapshotFresh) {
@@ -830,11 +1491,13 @@ export class SessionStatsService {
     backfillGen: number,
     resetGen: number,
   ): Promise<void> {
+    const startArchiveGen = this.archiveGenByAgent.get(watcher.agentId) ?? 0;
     const isCurrent = () =>
       !this.disposed &&
       this.watchers.get(watcher.agentId) === watcher &&
       watcher.backfillGen === backfillGen &&
-      watcher.resetGeneration === resetGen;
+      watcher.resetGeneration === resetGen &&
+      (this.archiveGenByAgent.get(watcher.agentId) ?? 0) === startArchiveGen;
 
     const startTurnVersion = watcher.turnEventVersion;
     const startPermVersion = watcher.permissionEventVersion;
@@ -907,7 +1570,7 @@ export class SessionStatsService {
         const permissionsFresh = watcher.permissionEventVersion === startPermVersion;
         const epoch = resolvedEpoch ?? watcher.epoch ?? "default";
         if (watcher.epoch !== null && watcher.epoch !== epoch) {
-          this.applyEpochTransition(watcher, epoch, true, false);
+          this.applyEpochTransition(watcher, epoch, true, false, true);
         } else {
           watcher.epoch = epoch;
         }
@@ -941,6 +1604,9 @@ export class SessionStatsService {
         }
 
         watcher.countSeq = mergedCountSeq;
+        if (mergedCountSeq >= 0 && mergedCountSeq > watcher.historyHighSeq) {
+          watcher.historyHighSeq = mergedCountSeq;
+        }
         watcher.counter = counter;
         watcher.counts = counter.get();
         watcher.turns = reconciled.turns;
@@ -980,13 +1646,50 @@ export class SessionStatsService {
         watcher.canonicalToolsByName = projection.canonicalToolsByName;
         watcher.executionSummary = projection.executionSummary;
         watcher.contextSummary = projection.contextSummary;
+        watcher.lastCanonicalAnchors = this.buildCanonicalAnchorsFromSanitized(
+          orderedEntries,
+          allRetirements,
+          bufferPartial,
+        );
         watcher.historyLoaded = true;
         watcher.loading = false;
         watcher.streamError = false;
         watcher.partial = bufferPartial;
         watcher.warning = bufferPartial ? "部分历史或跨代际记录未能完全对账，已保留既有实测数据。" : "";
         this.persistAgentMeta(watcher);
-        this.pushNow(watcher, true);
+        if (
+          projection.executionSummary.fileChurn?.length ||
+          projection.executionSummary.errorClusters?.length ||
+          projection.executionSummary.checkHistory?.length
+        ) {
+          const sdkMeta: PersistedInsightsMeta = {
+            agentId: watcher.agentId,
+            diagnosticsOrigin: "sdk",
+            enrichmentStatus: watcher.enrichment?.status ?? watcher.persistedInsightsMeta?.enrichmentStatus ?? null,
+            fileChurn: projection.executionSummary.fileChurn ?? [],
+            errorClusters: projection.executionSummary.errorClusters ?? [],
+            checkHistory: projection.executionSummary.checkHistory ?? [],
+            cacheDiagnostics: watcher.enrichment?.cacheDiagnostics ?? watcher.persistedInsightsMeta?.cacheDiagnostics ?? [],
+            branchSummary: watcher.enrichment?.branchSummary ?? watcher.persistedInsightsMeta?.branchSummary ?? null,
+            subagentTree: watcher.enrichment?.subagentTree ?? watcher.persistedInsightsMeta?.subagentTree ?? null,
+            apiStepUsageSummary: watcher.persistedInsightsMeta?.apiStepUsageSummary ?? [],
+            prefixHashes: watcher.persistedInsightsMeta?.prefixHashes ?? null,
+            sessionUsageOverride:
+              watcher.enrichment?.status.mode === "local" && watcher.enrichment.usageComplete
+                ? watcher.enrichment.sessionUsage
+                : (watcher.persistedInsightsMeta?.sessionUsageOverride ?? null),
+            updatedAt: this.now(),
+          };
+          watcher.persistedInsightsMeta = sdkMeta;
+          this.store.saveInsightsMeta(sdkMeta);
+        }
+        this.pushNow(watcher, false);
+        const capturedProjVer = watcher.projectionVersion;
+        void this.refreshWatcherLocalEnrichment(watcher, watcher.lastCanonicalAnchors, {
+          capturedProjectionVersion: capturedProjVer,
+          capturedArchiveGen: startArchiveGen,
+          capturedResetGen: resetGen,
+        });
       });
     } catch (commitError) {
       if (isCurrent()) {
@@ -1144,6 +1847,14 @@ export class SessionStatsService {
         );
       }
       watcher.historyLoaded = false;
+      watcher.historyHighSeq = -1;
+      watcher.enrichment = null;
+      watcher.enrichmentReqSeq += 1;
+      watcher.lastEnrichmentFingerprint = "";
+      watcher.enrichmentVersion += 1;
+      watcher.persistedInsightsMeta = null;
+      watcher.persistedOffsetCache = null;
+      watcher.lastCanonicalAnchors = null;
       watcher.latestUsage = null;
       watcher.latestUsageSeq = null;
       watcher.latestUsageTurnKey = null;
@@ -1153,6 +1864,8 @@ export class SessionStatsService {
       this.commitBackground(watcher, () => {
         if (watcher.resetGeneration !== resetGen) return;
         watcher.turns = this.store.applyRetirements(watcher.agentId, rewindEpoch, [{ retireFromSeq, seq }]);
+        this.store.clearOffsetCache(watcher.agentId);
+        this.store.clearInsightsMeta(watcher.agentId);
         watcher.usageBaseline = emptyUsageBaseline();
         watcher.latestUsage = null;
         watcher.latestUsageSeq = null;
@@ -1246,8 +1959,9 @@ export class SessionStatsService {
       let usageDelta = undefined;
       if (event.type === "turn_completed") {
         if (event.usage) {
+          const observedSeq = Math.max(watcher.lastSeq, watcher.historyHighSeq);
           watcher.latestUsage = event.usage;
-          watcher.latestUsageSeq = msgSeq ?? (watcher.lastSeq >= 0 ? watcher.lastSeq : null);
+          watcher.latestUsageSeq = msgSeq ?? (observedSeq >= 0 ? observedSeq : null);
           watcher.latestUsageTurnKey = turnKey;
           watcher.latestUsageAligned = true;
           watcher.usageEventVersion += 1;
@@ -1453,12 +2167,16 @@ export class SessionStatsService {
     const watcher = this.ensureWatcher(agentId);
     this.cancelIdleRelease(watcher);
     const capturedResetGen = watcher.resetGeneration;
+    const capturedArchiveGen = this.archiveGenByAgent.get(agentId) ?? 0;
     const assertCurrent = () => {
       if (this.disposed || this.watchers.get(agentId) !== watcher) {
         throw new Error("会话洞察 未启用或已停止。");
       }
       if (watcher.resetGeneration !== capturedResetGen) {
         throw new Error("会话实测记录已重置，请重新刷新。");
+      }
+      if ((this.archiveGenByAgent.get(agentId) ?? 0) !== capturedArchiveGen) {
+        throw new Error("会话已归档，请重新选择活跃会话。");
       }
     };
 
@@ -1509,6 +2227,13 @@ export class SessionStatsService {
         }
       }
       assertCurrent();
+      const pendingEnrich = watcher.enrichmentPromise;
+      if (pendingEnrich) {
+        await pendingEnrich.catch(() => undefined);
+        assertCurrent();
+        await watcher.commitChain;
+        assertCurrent();
+      }
       return this.buildSnapshot(watcher);
     } finally {
       if (!this.disposed && this.watchers.get(agentId) === watcher) {
@@ -1522,11 +2247,15 @@ export class SessionStatsService {
     if (paseo) this.attachPaseo(paseo);
     const watcher = this.ensureWatcher(agentId);
     this.cancelIdleRelease(watcher);
+    const capturedArchiveGen = this.archiveGenByAgent.get(agentId) ?? 0;
 
     // Transactional consistency: perform SQLite reset FIRST; if it fails, in-memory state stays untouched & live stream stays active!
     let nextResetGen = 0;
     try {
       nextResetGen = await this.enqueueCommit(watcher, () => {
+        if ((this.archiveGenByAgent.get(agentId) ?? 0) !== capturedArchiveGen) {
+          throw new Error("会话已归档，请重新选择活跃会话。");
+        }
         this.store.resetAgent(agentId, this.now());
         // Preserve bounded completedTurnIds tombstones + add cleared active turnId so pre-reset hooks/events never hijack post-reset turns!
         rememberCompletedTurnId(watcher.completedTurnIds, watcher.liveTracker.getTurnId());
@@ -1538,12 +2267,20 @@ export class SessionStatsService {
         this.supersedeBackfill(watcher);
         watcher.liveTracker.reset();
         watcher.historyLoaded = false;
+        watcher.historyHighSeq = -1;
         watcher.turns = [];
         watcher.counter = createStructuralCounter();
         watcher.counts = { ...ZERO_COUNTS };
         watcher.canonicalToolsByName = new Map();
         watcher.executionSummary = null;
         watcher.contextSummary = null;
+        watcher.enrichment = null;
+        watcher.enrichmentReqSeq += 1;
+        watcher.lastEnrichmentFingerprint = "";
+        watcher.enrichmentVersion += 1;
+        watcher.persistedInsightsMeta = null;
+        watcher.persistedOffsetCache = null;
+        watcher.lastCanonicalAnchors = null;
         watcher.usageBaseline = emptyUsageBaseline();
         watcher.latestUsageAligned = false;
         watcher.latestUsageSeq = null;
@@ -1566,6 +2303,9 @@ export class SessionStatsService {
       }
       if (watcher.resetGeneration !== nextResetGen) {
         throw new Error("会话实测重置已被后续操作取代。");
+      }
+      if ((this.archiveGenByAgent.get(agentId) ?? 0) !== capturedArchiveGen) {
+        throw new Error("会话已归档，请重新选择活跃会话。");
       }
     };
 
@@ -1752,7 +2492,7 @@ export class SessionStatsService {
     this.schedulePush(watcher, true);
   }
 
-  onHookAgentEnded(agent: { id: string; provider?: string }, paseo: PaseoApi): void {
+  onHookAgentClosed(agent: { id: string; provider?: string }, paseo: PaseoApi): void {
     if (this.disposed) return;
     this.attachPaseo(paseo);
     const watcher = this.watchers.get(agent.id);
@@ -1776,6 +2516,45 @@ export class SessionStatsService {
       }
     }
     this.maybeScheduleIdleRelease(watcher);
+  }
+
+  /**
+   * Independent archive handler: clears persisted `local_offset_cache` by `agentId` even when
+   * no active watcher exists in memory, and bumps archive generation to block pre-archive write-backs.
+   */
+  onHookAgentArchived(agent: { id: string; provider?: string }, paseo: PaseoApi): void {
+    if (this.disposed) return;
+    this.attachPaseo(paseo);
+    const nextArchiveGen = (this.archiveGenByAgent.get(agent.id) ?? 0) + 1;
+    this.archiveGenByAgent.set(agent.id, nextArchiveGen);
+    this.invalidateInspectionCache(agent.id);
+
+    const watcher = this.watchers.get(agent.id);
+    if (watcher) {
+      watcher.projectionVersion += 1;
+      watcher.enrichment = null;
+      watcher.enrichmentReqSeq += 1;
+      watcher.lastEnrichmentFingerprint = "";
+      watcher.enrichmentVersion += 1;
+      watcher.persistedOffsetCache = null;
+      this.supersedeBackfill(watcher);
+      this.commitBackground(watcher, () => {
+        if (this.disposed) return;
+        this.store.clearOffsetCache(agent.id);
+      });
+      this.onHookAgentClosed(agent, paseo);
+      return;
+    }
+
+    try {
+      this.store.clearOffsetCache(agent.id);
+    } catch {
+      // Ignore offset cache cleanup failure on archived agent without watcher
+    }
+  }
+
+  onHookAgentEnded(agent: { id: string; provider?: string }, paseo: PaseoApi): void {
+    this.onHookAgentClosed(agent, paseo);
   }
 
   getSnapshot(agentId: string): AgentStatsSnapshot {
@@ -1817,6 +2596,8 @@ export class SessionStatsService {
   private async loadOrFetchInspectionCache(
     watcher: AgentWatcher,
     capturedResetGen: number,
+    capturedConfigGen: number,
+    capturedArchiveGen: number,
   ) {
     const assertActive = () => {
       if (this.disposed || this.watchers.get(watcher.agentId) !== watcher) {
@@ -1824,6 +2605,12 @@ export class SessionStatsService {
       }
       if (watcher.resetGeneration !== capturedResetGen) {
         throw new Error("会话实测记录已重置，请重新刷新视图。");
+      }
+      if (this.enrichmentConfigGen !== capturedConfigGen) {
+        throw new Error("本地日志增强配置已变更，请重新刷新视图。");
+      }
+      if ((this.archiveGenByAgent.get(watcher.agentId) ?? 0) !== capturedArchiveGen) {
+        throw new Error("会话已归档，请重新选择活跃会话。");
       }
     };
 
@@ -1838,6 +2625,7 @@ export class SessionStatsService {
         epoch: watcher.epoch,
         incarnation: watcher.incarnation,
         projectionVersion: watcher.projectionVersion,
+        enrichmentVersion: watcher.enrichmentVersion,
         entries: [],
         retirements: [],
         persistedTurns: watcher.turns,
@@ -1847,16 +2635,21 @@ export class SessionStatsService {
         latestUsageAligned: watcher.historyLoaded ? this.isWatcherUsageAligned(watcher) : undefined,
         calibrationFactor: calibration.factor,
         truncated: false,
+        enrichment: watcher.enrichment,
         now: this.now(),
       });
       return {
         resetGeneration: capturedResetGen,
+        enrichmentConfigGen: capturedConfigGen,
         projectionVersion: watcher.projectionVersion,
+        enrichmentVersion: watcher.enrichmentVersion,
         epoch: watcher.epoch,
         highSeq: -1,
         truncated: false,
+        localBacked: false,
         entries: [],
         retirements: [],
+        enrichment: watcher.enrichment,
         full: emptyFull,
       };
     }
@@ -1866,12 +2659,15 @@ export class SessionStatsService {
     }
 
     const existing = this.inspectionCache.get(watcher.agentId);
+    const requiredSeq = Math.max(watcher.lastSeq, watcher.historyHighSeq);
     if (
       existing &&
       existing.resetGeneration === capturedResetGen &&
+      existing.enrichmentConfigGen === capturedConfigGen &&
       existing.projectionVersion === watcher.projectionVersion &&
-      watcher.lastSeq >= 0 &&
-      existing.highSeq >= watcher.lastSeq
+      existing.enrichmentVersion === watcher.enrichmentVersion &&
+      existing.highSeq >= requiredSeq &&
+      (requiredSeq >= 0 || watcher.epoch === null || existing.epoch === watcher.epoch)
     ) {
       const calibration = recomputeCalibration(watcher.turns, watcher.agentMeta.provider);
       const liveTurn = watcher.liveTracker.getSnapshot(this.now(), calibration.factor);
@@ -1881,6 +2677,7 @@ export class SessionStatsService {
         epoch: existing.epoch,
         incarnation: watcher.incarnation,
         projectionVersion: existing.projectionVersion,
+        enrichmentVersion: existing.enrichmentVersion,
         entries: existing.entries,
         retirements: existing.retirements,
         persistedTurns: watcher.turns,
@@ -1890,6 +2687,8 @@ export class SessionStatsService {
         latestUsageAligned: watcher.historyLoaded ? this.isWatcherUsageAligned(watcher) : undefined,
         calibrationFactor: calibration.factor,
         truncated: existing.truncated,
+        localBacked: existing.localBacked,
+        enrichment: existing.enrichment,
         now: this.now(),
       });
       const updated = { ...existing, full: refreshedFull };
@@ -1942,12 +2741,12 @@ export class SessionStatsService {
           break;
         }
         resolvedEpoch = response.epoch;
+        if (!latestSanitizedAgent && response.agent) {
+          latestSanitizedAgent = sanitizeAgentSnapshot(response.agent);
+        }
         if (response.staleCursor || response.gap) {
           truncated = true;
           break;
-        }
-        if (!latestSanitizedAgent && response.agent) {
-          latestSanitizedAgent = sanitizeAgentSnapshot(response.agent);
         }
         if (response.retirements) {
           for (const r of response.retirements) {
@@ -2019,6 +2818,31 @@ export class SessionStatsService {
         for (const entry of p) orderedEntries.push(entry);
       }
 
+      const fullAnchors = this.buildCanonicalAnchorsFromFull(orderedEntries, allRetirements, truncated);
+      watcher.lastCanonicalAnchors = fullAnchors;
+      const enrichment = await this.refreshWatcherLocalEnrichment(watcher, fullAnchors, {
+        capturedProjectionVersion: startProjVer,
+        capturedArchiveGen: capturedArchiveGen,
+        capturedResetGen: capturedResetGen,
+        capturedConfigGen: capturedConfigGen,
+        readOnlyInspection: true,
+      });
+      assertActive();
+      if (watcher.projectionVersion !== startProjVer || !enrichment) continue;
+      const capturedEnrichVer = watcher.enrichmentVersion;
+
+      // Zero-truncation local recovery: when Paseo paged refetch hit 32 pages / 12 MiB truncation
+      // AND local log enrichment succeeded on a confirmed active path, project full history from local offset index!
+      const useLocalFullHistory = Boolean(
+        truncated &&
+          enrichment &&
+          enrichment.status.mode === "local" &&
+          enrichment.localEntries.length > orderedEntries.length,
+      );
+      const effectiveEntries = useLocalFullHistory && enrichment ? enrichment.localEntries : orderedEntries;
+      const effectiveRetirements = useLocalFullHistory ? [] : allRetirements;
+      const effectiveTruncated = useLocalFullHistory ? false : truncated;
+
       const calibration = recomputeCalibration(watcher.turns, watcher.agentMeta.provider);
       const liveTurn = watcher.liveTracker.getSnapshot(this.now(), calibration.factor);
       const epoch = resolvedEpoch ?? watcher.epoch;
@@ -2028,29 +2852,36 @@ export class SessionStatsService {
         epoch,
         incarnation: watcher.incarnation,
         projectionVersion: startProjVer,
-        entries: orderedEntries,
-        retirements: allRetirements,
+        enrichmentVersion: capturedEnrichVer,
+        entries: effectiveEntries,
+        retirements: effectiveRetirements,
         persistedTurns: watcher.turns,
         liveTurn,
         latestUsage: watcher.latestUsage,
         latestUsageSeq: watcher.latestUsageSeq,
         latestUsageAligned: watcher.historyLoaded ? this.isWatcherUsageAligned(watcher) : undefined,
         calibrationFactor: calibration.factor,
-        truncated,
+        truncated: effectiveTruncated,
+        localBacked: useLocalFullHistory,
+        enrichment,
         now: this.now(),
       });
 
       assertActive();
-      if (watcher.projectionVersion !== startProjVer) continue;
+      if (watcher.projectionVersion !== startProjVer || watcher.enrichmentVersion !== capturedEnrichVer) continue;
 
       const cacheEntry = {
         resetGeneration: capturedResetGen,
+        enrichmentConfigGen: capturedConfigGen,
         projectionVersion: startProjVer,
+        enrichmentVersion: capturedEnrichVer,
         epoch,
         highSeq,
-        truncated,
-        entries: orderedEntries,
-        retirements: allRetirements,
+        truncated: effectiveTruncated,
+        localBacked: useLocalFullHistory,
+        entries: effectiveEntries,
+        retirements: effectiveRetirements,
+        enrichment,
         full,
       };
       this.putInspectionCache(watcher.agentId, cacheEntry);
@@ -2066,13 +2897,25 @@ export class SessionStatsService {
     const watcher = this.ensureWatcher(agentId);
     this.cancelIdleRelease(watcher);
     const capturedResetGen = watcher.resetGeneration;
+    const capturedConfigGen = this.enrichmentConfigGen;
+    const capturedArchiveGen = this.archiveGenByAgent.get(agentId) ?? 0;
     try {
-      const cached = await this.loadOrFetchInspectionCache(watcher, capturedResetGen);
+      const cached = await this.loadOrFetchInspectionCache(
+        watcher,
+        capturedResetGen,
+        capturedConfigGen,
+        capturedArchiveGen,
+      );
       if (this.disposed || this.watchers.get(agentId) !== watcher) {
         throw new Error("会话洞察 未启用或已停止。");
       }
-      if (watcher.resetGeneration !== capturedResetGen || watcher.projectionVersion !== cached.projectionVersion) {
-        throw new Error("会话视图在读取期间已变更或重置，请重新刷新。");
+      if (
+        watcher.resetGeneration !== capturedResetGen ||
+        this.enrichmentConfigGen !== capturedConfigGen ||
+        watcher.projectionVersion !== cached.projectionVersion ||
+        (this.archiveGenByAgent.get(agentId) ?? 0) !== capturedArchiveGen
+      ) {
+        throw new Error("会话视图在读取期间已变更、重置或归档，请重新刷新。");
       }
       if (revision && cached.full.revision === revision) {
         return { mode: "unchanged", revision: cached.full.revision };
@@ -2094,6 +2937,7 @@ export class SessionStatsService {
       seqEnd: number;
       callId?: string | null;
       expandFull?: boolean;
+      charOffset?: number;
     },
     paseo?: PaseoApi,
   ): Promise<ActionDetailPayload> {
@@ -2102,13 +2946,26 @@ export class SessionStatsService {
     const watcher = this.ensureWatcher(input.agentId);
     this.cancelIdleRelease(watcher);
     const capturedResetGen = watcher.resetGeneration;
+    const capturedConfigGen = this.enrichmentConfigGen;
+    const capturedArchiveGen = this.archiveGenByAgent.get(input.agentId) ?? 0;
     try {
-      const cached = await this.loadOrFetchInspectionCache(watcher, capturedResetGen);
+      const cached = await this.loadOrFetchInspectionCache(
+        watcher,
+        capturedResetGen,
+        capturedConfigGen,
+        capturedArchiveGen,
+      );
       if (this.disposed || this.watchers.get(input.agentId) !== watcher) {
         throw new Error("会话洞察 未启用或已停止。");
       }
-      if (watcher.resetGeneration !== capturedResetGen || watcher.projectionVersion !== cached.projectionVersion) {
-        throw new Error("会话实测记录或快照已重置，请刷新后重试。");
+      if (
+        watcher.resetGeneration !== capturedResetGen ||
+        this.enrichmentConfigGen !== capturedConfigGen ||
+        watcher.projectionVersion !== cached.projectionVersion ||
+        watcher.enrichmentVersion !== cached.enrichmentVersion ||
+        (this.archiveGenByAgent.get(input.agentId) ?? 0) !== capturedArchiveGen
+      ) {
+        throw new Error("会话实测记录、配置、快照已变更或会话已归档，请刷新后重试。");
       }
       if (cached.full.snapshotToken !== input.snapshotToken) {
         throw new Error("视图快照已过期或会话已回退，请刷新后重新选择动作。");
@@ -2126,6 +2983,44 @@ export class SessionStatsService {
       if (input.callId !== undefined && input.callId !== null && node.callId !== input.callId) {
         throw new Error("目标动作调用标识与当前快照不一致，请刷新时间轴。");
       }
+
+      // Zero-copy validated slice read from local log (supports callId, apiStepId for assistant/reasoning, AND localSeq!)
+      let overrideFullRecord: Record<string, unknown> | null = null;
+      const enrichment = cached.enrichment;
+      if (enrichment && enrichment.status.mode === "local") {
+        const binding =
+          (node.callId ? enrichment.offsetByCallId.get(node.callId) : undefined) ??
+          (node.apiStepId ? enrichment.offsetByApiStepId?.get(node.apiStepId) : undefined) ??
+          (cached.localBacked ? enrichment.offsetByLocalSeq.get(node.seqStart) : undefined);
+        const preferredRef =
+          binding && (input.expandFull || (input.charOffset ?? 0) > 0 || cached.localBacked)
+            ? (binding.fullRef ?? binding.primaryRef)
+            : (binding?.fullRef ?? null);
+        if (preferredRef) {
+          const slice = await this.localEnricher.readValidatedRecord(preferredRef);
+          if (
+            this.disposed ||
+            this.watchers.get(input.agentId) !== watcher ||
+            watcher.resetGeneration !== capturedResetGen ||
+            this.enrichmentConfigGen !== capturedConfigGen ||
+            watcher.projectionVersion !== cached.projectionVersion ||
+            watcher.enrichmentVersion !== cached.enrichmentVersion ||
+            (this.archiveGenByAgent.get(input.agentId) ?? 0) !== capturedArchiveGen
+          ) {
+            throw new Error("会话实测记录、配置、快照已变更或会话已归档，请刷新后重试。");
+          }
+          if (!slice.ok) {
+            if (slice.stale) {
+              this.invalidateInspectionCache(input.agentId);
+              watcher.projectionVersion += 1;
+              throw new Error(slice.reason);
+            }
+          } else {
+            overrideFullRecord = slice.record;
+          }
+        }
+      }
+
       return buildActionDetailFromEntries({
         agentId: input.agentId,
         snapshotToken: cached.full.snapshotToken,
@@ -2133,6 +3028,8 @@ export class SessionStatsService {
         entries: cached.entries,
         retirements: cached.retirements,
         expandFull: input.expandFull,
+        charOffset: input.charOffset,
+        overrideFullRecord,
       });
     } finally {
       if (!this.disposed && this.watchers.get(input.agentId) === watcher) {

@@ -4,7 +4,19 @@ import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { DatabaseSync } from "node:sqlite";
 import type { AgentMetric, AgentUsage } from "@getpaseo/protocol/agent-types";
-import type { AgentMeta, SessionCounts } from "../shared/contracts";
+import type {
+  AgentMeta,
+  BranchSummary,
+  CacheDropDiagnostic,
+  CheckHistoryEntry,
+  CostBreakdown,
+  EnrichmentStatus,
+  ErrorCluster,
+  FileChurnEntry,
+  SessionCounts,
+  SubagentTree,
+} from "../shared/contracts";
+import type { FileIdentity } from "./local-enricher-types";
 import {
   emptyUsageBaseline,
   mergeTurnRecords,
@@ -15,7 +27,7 @@ import {
   type UsageBaseline,
 } from "./metrics-engine";
 
-const SCHEMA_VERSION = "1";
+const SCHEMA_VERSION = "2";
 
 export function resolveStatsDbPath(env: NodeJS.ProcessEnv = process.env): string {
   let home = env.PASEO_HOME?.trim() || "~/.paseo";
@@ -61,9 +73,68 @@ export interface PersistedAgentRecord {
   updatedAt: number;
 }
 
+export interface PersistedApiStepUsage {
+  apiStepId: string;
+  stepOrder: number;
+  turnIndexHint: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  costUsd: number | null;
+}
+
+export interface PersistedInsightsMeta {
+  agentId: string;
+  enrichmentStatus: EnrichmentStatus | null;
+  diagnosticsOrigin?: "sdk" | "local";
+  fileChurn: FileChurnEntry[];
+  errorClusters: ErrorCluster[];
+  checkHistory: CheckHistoryEntry[];
+  cacheDiagnostics: CacheDropDiagnostic[];
+  branchSummary: BranchSummary | null;
+  subagentTree: SubagentTree | null;
+  apiStepUsageSummary?: PersistedApiStepUsage[];
+  prefixHashes?: { systemHash: string | null; toolsHash: string | null } | null;
+  sessionUsageOverride: {
+    inputTokens: number;
+    cachedInputTokens: number;
+    cacheWriteTokens: number | null;
+    outputTokens: number;
+    reasoningTokens: number | null;
+    totalCostUsd: number | null;
+    costBreakdown: CostBreakdown | null;
+    latestContextWindowUsedTokens: number | null;
+  } | null;
+  updatedAt: number;
+}
+
+export interface PersistedOffsetEntry {
+  localSeq: number;
+  localId: string;
+  byteStart: number;
+  byteLength: number;
+  lineSha256?: string | null;
+  fullByteStart?: number | null;
+  fullByteLength?: number | null;
+  fullLineSha256?: string | null;
+  callId?: string | null;
+}
+
+export interface PersistedOffsetCacheRecord {
+  agentId: string;
+  provider: string;
+  sourcePath: string;
+  fileIdentity: FileIdentity;
+  fullIdentity: FileIdentity | null;
+  offsets: PersistedOffsetEntry[];
+  updatedAt: number;
+}
+
 export interface LoadedAgentState {
   record: PersistedAgentRecord;
   turns: PersistedTurnRecord[];
+  insightsMeta?: PersistedInsightsMeta | null;
 }
 
 export interface ReconcileResult {
@@ -122,51 +193,83 @@ export class StatsStore {
     const versionRow = this.db.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get() as
       | { value?: unknown }
       | undefined;
-    if (versionRow && String(versionRow.value) !== SCHEMA_VERSION) {
+    const prevVersion = versionRow ? String(versionRow.value) : null;
+    // Lossless v1 -> v2 upgrade: NEVER drop `agent_records` or `turn_records` when migrating from v1!
+    if (prevVersion !== null && prevVersion !== "1" && prevVersion !== SCHEMA_VERSION) {
       this.db.exec(`
+        DROP TABLE IF EXISTS local_offset_cache;
+        DROP TABLE IF EXISTS agent_insights_meta;
         DROP TABLE IF EXISTS turn_records;
         DROP TABLE IF EXISTS agent_records;
       `);
     }
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS agent_records (
-        agent_id TEXT PRIMARY KEY,
-        provider TEXT,
-        model TEXT,
-        thinking_option_id TEXT,
-        status TEXT,
-        last_epoch TEXT,
-        counts_json TEXT NOT NULL,
-        latest_usage_json TEXT,
-        usage_baseline_json TEXT NOT NULL,
-        session_metrics_json TEXT NOT NULL,
-        canonical_tools_json TEXT NOT NULL,
-        partial INTEGER NOT NULL DEFAULT 0,
-        updated_at INTEGER NOT NULL
-      );
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS agent_records (
+          agent_id TEXT PRIMARY KEY,
+          provider TEXT,
+          model TEXT,
+          thinking_option_id TEXT,
+          status TEXT,
+          last_epoch TEXT,
+          counts_json TEXT NOT NULL,
+          latest_usage_json TEXT,
+          usage_baseline_json TEXT NOT NULL,
+          session_metrics_json TEXT NOT NULL,
+          canonical_tools_json TEXT NOT NULL,
+          partial INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL
+        );
 
-      CREATE TABLE IF NOT EXISTS turn_records (
-        agent_id TEXT NOT NULL,
-        turn_key TEXT NOT NULL,
-        turn_index INTEGER NOT NULL,
-        epoch TEXT,
-        seq_start INTEGER,
-        seq_end INTEGER,
-        turn_id TEXT,
-        user_message_key TEXT,
-        payload_json TEXT NOT NULL,
-        PRIMARY KEY (agent_id, turn_key)
-      );
+        CREATE TABLE IF NOT EXISTS turn_records (
+          agent_id TEXT NOT NULL,
+          turn_key TEXT NOT NULL,
+          turn_index INTEGER NOT NULL,
+          epoch TEXT,
+          seq_start INTEGER,
+          seq_end INTEGER,
+          turn_id TEXT,
+          user_message_key TEXT,
+          payload_json TEXT NOT NULL,
+          PRIMARY KEY (agent_id, turn_key)
+        );
 
-      CREATE INDEX IF NOT EXISTS idx_turn_records_order
-        ON turn_records (agent_id, turn_index);
+        CREATE INDEX IF NOT EXISTS idx_turn_records_order
+          ON turn_records (agent_id, turn_index);
 
-      CREATE INDEX IF NOT EXISTS idx_turn_records_epoch_seq
-        ON turn_records (agent_id, epoch, seq_start);
-    `);
-    this.db
-      .prepare("INSERT INTO schema_meta (key, value) VALUES ('version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-      .run(SCHEMA_VERSION);
+        CREATE INDEX IF NOT EXISTS idx_turn_records_epoch_seq
+          ON turn_records (agent_id, epoch, seq_start);
+
+        CREATE TABLE IF NOT EXISTS agent_insights_meta (
+          agent_id TEXT PRIMARY KEY,
+          enrichment_status_json TEXT,
+          light_meta_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS local_offset_cache (
+          agent_id TEXT PRIMARY KEY,
+          provider TEXT NOT NULL,
+          source_path TEXT NOT NULL,
+          file_identity_json TEXT NOT NULL,
+          full_identity_json TEXT,
+          offsets_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      this.db
+        .prepare("INSERT INTO schema_meta (key, value) VALUES ('version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(SCHEMA_VERSION);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure
+      }
+      throw error;
+    }
   }
 
   close(): void {
@@ -237,7 +340,138 @@ export class StatsStore {
           partial: false,
           updatedAt: 0,
         };
-    return { record, turns };
+    const insightsMeta = this.loadInsightsMeta(agentId);
+    return { record, turns, insightsMeta };
+  }
+
+  loadInsightsMeta(agentId: string): PersistedInsightsMeta | null {
+    this.assertOpen();
+    const row = this.db
+      .prepare("SELECT enrichment_status_json, light_meta_json, updated_at FROM agent_insights_meta WHERE agent_id = ?")
+      .get(agentId) as { enrichment_status_json?: unknown; light_meta_json?: unknown; updated_at?: unknown } | undefined;
+    if (!row) return null;
+    const enrichmentStatus = parseJsonOr<EnrichmentStatus | null>(row.enrichment_status_json, null);
+    const meta = parseJsonOr<Partial<PersistedInsightsMeta>>(row.light_meta_json, {});
+    const resolvedOrigin: "sdk" | "local" | undefined =
+      meta.diagnosticsOrigin === "sdk"
+        ? "sdk"
+        : meta.diagnosticsOrigin === "local"
+          ? "local"
+          : enrichmentStatus?.mode === "local"
+            ? "local"
+            : undefined;
+    return {
+      agentId,
+      enrichmentStatus,
+      ...(resolvedOrigin ? { diagnosticsOrigin: resolvedOrigin } : {}),
+      fileChurn: Array.isArray(meta.fileChurn) ? meta.fileChurn : [],
+      errorClusters: Array.isArray(meta.errorClusters) ? meta.errorClusters : [],
+      checkHistory: Array.isArray(meta.checkHistory) ? meta.checkHistory : [],
+      cacheDiagnostics: Array.isArray(meta.cacheDiagnostics) ? meta.cacheDiagnostics : [],
+      branchSummary: meta.branchSummary ?? null,
+      subagentTree: meta.subagentTree ?? null,
+      apiStepUsageSummary: Array.isArray(meta.apiStepUsageSummary) ? meta.apiStepUsageSummary : [],
+      prefixHashes: meta.prefixHashes ?? null,
+      sessionUsageOverride: meta.sessionUsageOverride ?? null,
+      updatedAt: Number(row.updated_at) || 0,
+    };
+  }
+
+  saveInsightsMeta(meta: PersistedInsightsMeta): void {
+    this.assertOpen();
+    const boundedErrorClusters = meta.errorClusters.slice(0, 12).map((c) => ({
+      ...c,
+      sampleMessage: c.sampleMessage.slice(0, 240),
+    }));
+    const boundedChecks = meta.checkHistory.slice(-20).map((c) => ({
+      ...c,
+      commandSummary: c.commandSummary.slice(0, 140),
+    }));
+    const lightPayload = {
+      ...(meta.diagnosticsOrigin ? { diagnosticsOrigin: meta.diagnosticsOrigin } : {}),
+      fileChurn: meta.fileChurn.slice(0, 20),
+      errorClusters: boundedErrorClusters,
+      checkHistory: boundedChecks,
+      cacheDiagnostics: meta.cacheDiagnostics.slice(-24),
+      branchSummary: meta.branchSummary,
+      subagentTree: meta.subagentTree,
+      apiStepUsageSummary: (meta.apiStepUsageSummary ?? []).slice(-200),
+      prefixHashes: meta.prefixHashes ?? null,
+      sessionUsageOverride: meta.sessionUsageOverride,
+    };
+    this.db
+      .prepare(
+        `INSERT INTO agent_insights_meta (agent_id, enrichment_status_json, light_meta_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(agent_id) DO UPDATE SET
+           enrichment_status_json = excluded.enrichment_status_json,
+           light_meta_json = excluded.light_meta_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        meta.agentId,
+        meta.enrichmentStatus ? JSON.stringify(meta.enrichmentStatus) : null,
+        JSON.stringify(lightPayload),
+        meta.updatedAt,
+      );
+  }
+
+  loadOffsetCache(agentId: string): PersistedOffsetCacheRecord | null {
+    this.assertOpen();
+    const row = this.db
+      .prepare(
+        `SELECT provider, source_path, file_identity_json, full_identity_json, offsets_json, updated_at
+         FROM local_offset_cache WHERE agent_id = ?`,
+      )
+      .get(agentId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const fileIdentity = parseJsonOr<FileIdentity | null>(row.file_identity_json, null);
+    if (!fileIdentity) return null;
+    return {
+      agentId,
+      provider: String(row.provider ?? ""),
+      sourcePath: String(row.source_path ?? ""),
+      fileIdentity,
+      fullIdentity: parseJsonOr<FileIdentity | null>(row.full_identity_json, null),
+      offsets: parseJsonOr<PersistedOffsetEntry[]>(row.offsets_json, []),
+      updatedAt: Number(row.updated_at) || 0,
+    };
+  }
+
+  saveOffsetCache(record: PersistedOffsetCacheRecord): void {
+    this.assertOpen();
+    this.db
+      .prepare(
+        `INSERT INTO local_offset_cache (
+          agent_id, provider, source_path, file_identity_json, full_identity_json, offsets_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(agent_id) DO UPDATE SET
+          provider = excluded.provider,
+          source_path = excluded.source_path,
+          file_identity_json = excluded.file_identity_json,
+          full_identity_json = excluded.full_identity_json,
+          offsets_json = excluded.offsets_json,
+          updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.agentId,
+        record.provider,
+        record.sourcePath,
+        JSON.stringify(record.fileIdentity),
+        record.fullIdentity ? JSON.stringify(record.fullIdentity) : null,
+        JSON.stringify(record.offsets),
+        record.updatedAt,
+      );
+  }
+
+  clearOffsetCache(agentId: string): void {
+    this.assertOpen();
+    this.db.prepare("DELETE FROM local_offset_cache WHERE agent_id = ?").run(agentId);
+  }
+
+  clearInsightsMeta(agentId: string): void {
+    this.assertOpen();
+    this.db.prepare("DELETE FROM agent_insights_meta WHERE agent_id = ?").run(agentId);
   }
 
   listTurns(agentId: string): PersistedTurnRecord[] {
@@ -511,6 +745,8 @@ export class StatsStore {
   resetAgent(agentId: string, now: number): void {
     this.runInTransaction(() => {
       this.db.prepare("DELETE FROM turn_records WHERE agent_id = ?").run(agentId);
+      this.db.prepare("DELETE FROM agent_insights_meta WHERE agent_id = ?").run(agentId);
+      this.db.prepare("DELETE FROM local_offset_cache WHERE agent_id = ?").run(agentId);
       this.db
         .prepare(
           `UPDATE agent_records

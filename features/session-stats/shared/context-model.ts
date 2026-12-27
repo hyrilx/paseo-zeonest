@@ -18,10 +18,35 @@ export interface ReconstructedContextSnapshot {
   totalTokens: number;
 }
 
+export function resolveItemStateAtOrder(
+  item: ContextBrowserItem,
+  order: number,
+): { archived: boolean; tokens: number } {
+  if (item.estimatedCompactedAtOrder !== null && item.estimatedCompactedAtOrder <= order) {
+    return { archived: true, tokens: 0 };
+  }
+  const edits = item.contextEdits;
+  if (edits && edits.length > 0) {
+    let applied: { tokensAfter: number; removed: boolean } | null = null;
+    for (const edit of edits) {
+      if (edit.editActionOrder <= order) {
+        applied = edit;
+      }
+    }
+    if (applied) {
+      if (applied.removed) return { archived: true, tokens: 0 };
+      return { archived: false, tokens: applied.tokensAfter };
+    }
+  }
+  return { archived: false, tokens: item.tokens };
+}
+
 /**
  * Pure client/server reconstruction of the active context window at any historical `actionOrder`.
- * - Active items: introduced on or before `targetOrder` AND not yet compacted at `targetOrder`.
- * - Archived items: introduced before `targetOrder` AND separated by an estimated compaction boundary <= `targetOrder`.
+ * - Active items: introduced on or before `targetOrder`, not compacted, and not removed by an earlier `context_edit`.
+ * - Archived items: compacted at/before `targetOrder` OR removed by a `context_edit` at/before `targetOrder`.
+ * - Context edits: replays only the latest `context_edit` with `editActionOrder <= targetOrder` so final edits
+ *   never retroactively overwrite earlier historical snapshots.
  * - Baseline: included ONLY when viewing the latest step and `projection.baselineTokens !== null`
  *   (never retroactively fabricated onto historical steps!).
  */
@@ -42,10 +67,11 @@ export function reconstructContextAtOrder(
     const activeItems: ContextBrowserItem[] = [];
     const archivedItems: ContextBrowserItem[] = [];
     for (const item of projection.items) {
-      if (item.estimatedCompactedAtOrder !== null && item.estimatedCompactedAtOrder <= effectiveOrder) {
+      const state = resolveItemStateAtOrder(item, effectiveOrder);
+      if (state.archived) {
         archivedItems.push(item);
       } else {
-        activeItems.push(item);
+        activeItems.push(state.tokens === item.tokens ? item : { ...item, tokens: state.tokens });
       }
     }
     const totalTokens = projection.currentComposition.reduce((sum, row) => sum + row.tokens, 0);
@@ -101,19 +127,19 @@ export function reconstructContextAtOrder(
 
   for (const item of projection.items) {
     if (item.actionOrder <= prevOrder) {
-      const compactedAtPrev = item.estimatedCompactedAtOrder !== null && item.estimatedCompactedAtOrder <= prevOrder;
-      if (!compactedAtPrev) {
-        prevBucketTokens[item.category] += item.tokens;
+      const prevState = resolveItemStateAtOrder(item, prevOrder);
+      if (!prevState.archived) {
+        prevBucketTokens[item.category] += prevState.tokens;
         prevBucketCounts[item.category] += 1;
       }
     }
     if (item.actionOrder > effectiveOrder) continue;
-    const compacted = item.estimatedCompactedAtOrder !== null && item.estimatedCompactedAtOrder <= effectiveOrder;
-    if (compacted) {
+    const state = resolveItemStateAtOrder(item, effectiveOrder);
+    if (state.archived) {
       archivedItems.push(item);
     } else {
-      activeItems.push(item);
-      bucketTokens[item.category] += item.tokens;
+      activeItems.push(state.tokens === item.tokens ? item : { ...item, tokens: state.tokens });
+      bucketTokens[item.category] += state.tokens;
       bucketCounts[item.category] += 1;
     }
   }

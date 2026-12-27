@@ -552,6 +552,13 @@ export function PopoverCategoriesSummary({
   );
 }
 
+function shortenDisplayPath(raw: string): string {
+  const normalized = raw.replace(/\\/g, "/").trim();
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.length <= 2) return normalized;
+  return `…/${parts.slice(-2).join("/")}`;
+}
+
 /**
  * Full 4-category detailed overview sections for the Sidebar Panel's `总览` tab.
  */
@@ -906,6 +913,47 @@ export function OverviewCategoriesView({
             ) : null}
           </View>
 
+          {(usage.cacheWriteTokens !== null && usage.cacheWriteTokens !== undefined && usage.cacheWriteTokens > 0) ||
+          (usage.reasoningTokens !== null && usage.reasoningTokens !== undefined && usage.reasoningTokens > 0) ? (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+              {usage.cacheWriteTokens !== null && usage.cacheWriteTokens !== undefined && usage.cacheWriteTokens > 0 ? (
+                <Text selectable style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                  {`缓存写入 ${formatTokens(usage.cacheWriteTokens)}`}
+                </Text>
+              ) : null}
+              {usage.reasoningTokens !== null && usage.reasoningTokens !== undefined && usage.reasoningTokens > 0 ? (
+                <Text selectable style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                  {`推理思考 ${formatTokens(usage.reasoningTokens)}（含于输出）`}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+
+          {usage.costBreakdown ? (
+            <View
+              style={{
+                paddingHorizontal: 8,
+                paddingVertical: 5,
+                borderRadius: 5,
+                backgroundColor: colors.surface0,
+                flexDirection: "row",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
+            >
+              <Text selectable style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                {[
+                  `输入 ${formatCost(usage.costBreakdown.input)}`,
+                  usage.costBreakdown.cacheRead > 0 ? `缓存读 ${formatCost(usage.costBreakdown.cacheRead)}` : null,
+                  usage.costBreakdown.cacheWrite > 0 ? `缓存写 ${formatCost(usage.costBreakdown.cacheWrite)}` : null,
+                  `输出 ${formatCost(usage.costBreakdown.output)}`,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </Text>
+            </View>
+          ) : null}
+
           {nativeMetrics.length > 0 ? (
             <View style={{ paddingTop: 6, borderTopWidth: 1, borderTopColor: colors.border, gap: 4 }}>
               <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
@@ -1005,6 +1053,170 @@ export function OverviewCategoriesView({
             </View>
           ) : null}
 
+          {execution.fileChurn && execution.fileChurn.length > 0 ? (
+            <View style={{ paddingTop: 6, borderTopWidth: 1, borderTopColor: colors.border, gap: 5 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
+                文件返工与重复读取
+              </Text>
+              {execution.fileChurn.slice(0, 6).map((file) => (
+                <View
+                  key={file.path}
+                  style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                    <Text
+                      numberOfLines={1}
+                      style={{ color: colors.foreground, fontSize: 11, lineHeight: 16, flexShrink: 1 }}
+                    >
+                      {shortenDisplayPath(file.path)}
+                    </Text>
+                    {file.repeatReadCount > 0 ? (
+                      <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: colors.surface2 }}>
+                        <Text
+                          style={{
+                            color: colors.statusWarning,
+                            fontSize: 10,
+                            lineHeight: 14,
+                            fontWeight: "600",
+                            fontVariant: ["tabular-nums"],
+                          }}
+                        >
+                          {`重复读 ${file.repeatReadCount} 次 · 浪费 ~${formatTokens(file.estimatedWastedReadTokens)}`}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text
+                    selectable
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: 11,
+                      lineHeight: 16,
+                      fontVariant: ["tabular-nums"],
+                      flexShrink: 0,
+                    }}
+                  >
+                    {[
+                      file.reads > 0 ? `读 ${file.reads}` : null,
+                      file.edits + file.writes > 0 ? `改 ${file.edits + file.writes}` : null,
+                      file.linesAdded > 0 || file.linesRemoved > 0 ? `+${file.linesAdded}/-${file.linesRemoved}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {execution.errorClusters && execution.errorClusters.length > 0 ? (
+            <View style={{ paddingTop: 6, borderTopWidth: 1, borderTopColor: colors.border, gap: 5 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
+                报错指纹聚类
+              </Text>
+              {execution.errorClusters.slice(0, 5).map((cluster) => {
+                const statusText = cluster.isThrashing
+                  ? "同错打转"
+                  : cluster.resolved
+                    ? "已解决"
+                    : "未闭环";
+                const statusColor = cluster.isThrashing
+                  ? colors.statusDanger
+                  : cluster.resolved
+                    ? colors.statusSuccess
+                    : colors.statusWarning;
+                return (
+                  <Pressable
+                    key={cluster.fingerprint}
+                    accessibilityRole="button"
+                    accessibilityLabel={`定位报错聚类：${cluster.toolName}`}
+                    onPress={() =>
+                      onSelectJump({
+                        tab: "timeline",
+                        turnIndex: cluster.lastTurnIndex,
+                        actionId: cluster.lastActionId ?? null,
+                        seqStart: cluster.lastSeqStart ?? null,
+                      })
+                    }
+                    style={{
+                      paddingHorizontal: 8,
+                      paddingVertical: 6,
+                      borderRadius: 5,
+                      backgroundColor: colors.surface0,
+                      borderLeftWidth: 2,
+                      borderLeftColor: statusColor,
+                      gap: 2,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
+                        <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
+                          {cluster.toolName}
+                        </Text>
+                        <Text style={{ color: statusColor, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
+                          {statusText}
+                        </Text>
+                      </View>
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                        {`${cluster.count} 次 · #${cluster.firstTurnIndex}${cluster.lastTurnIndex !== cluster.firstTurnIndex ? `→#${cluster.lastTurnIndex}` : ""}`}
+                      </Text>
+                    </View>
+                    <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+                      {cluster.sampleMessage}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {execution.checkHistory && execution.checkHistory.length > 0 ? (
+            <View style={{ paddingTop: 6, borderTopWidth: 1, borderTopColor: colors.border, gap: 4 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
+                验证检查轨迹
+              </Text>
+              {execution.checkHistory.slice(-5).map((chk, idx) => {
+                const chkColor =
+                  chk.status === "passed"
+                    ? colors.statusSuccess
+                    : chk.status === "failed"
+                      ? colors.statusDanger
+                      : colors.statusWarning;
+                return (
+                  <Pressable
+                    key={`${chk.kind}:${chk.turnIndex}:${idx}`}
+                    accessibilityRole="button"
+                    accessibilityLabel={`定位检查：${CHECK_KIND_LABELS[chk.kind]}`}
+                    onPress={() =>
+                      onSelectJump({
+                        tab: "timeline",
+                        turnIndex: chk.turnIndex,
+                        actionId: chk.actionId ?? null,
+                        seqStart: chk.seqStart ?? null,
+                      })
+                    }
+                    style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                      <Text style={{ color: chkColor, fontSize: 11, lineHeight: 16, fontWeight: "700" }}>
+                        {chk.status === "passed" ? "✓" : chk.status === "failed" ? "✗" : "○"}
+                      </Text>
+                      <Text style={{ color: colors.foreground, fontSize: 11, lineHeight: 16, fontWeight: "500" }}>
+                        {CHECK_KIND_LABELS[chk.kind]}
+                      </Text>
+                      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, flex: 1 }}>
+                        {chk.commandSummary}
+                      </Text>
+                    </View>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                      {`#${chk.turnIndex}`}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="前往时间轴页签定位执行动作"
@@ -1017,6 +1229,122 @@ export function OverviewCategoriesView({
             <Icon name="ArrowRight" size={11} color={colors.accent} />
           </Pressable>
         </CategoryCardShell>
+      ) : null}
+
+      {snapshot.branchSummary && snapshot.branchSummary.abandonedBranchCount > 0 ? (
+        <View
+          style={{
+            padding: 11,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.surface1,
+            gap: 8,
+          }}
+        >
+          <SectionHeader
+            title="Pi 分支探索与沉没成本"
+            icon="GitBranch"
+            trailing={`废弃 ${snapshot.branchSummary.abandonedBranchCount} 支 · ${snapshot.branchSummary.abandonedEntries} 节点`}
+            theme={theme}
+          />
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+            <MetricCell
+              label="废弃分支沉没 Token"
+              value={formatTokens(snapshot.branchSummary.sunkInputTokens + snapshot.branchSummary.sunkOutputTokens)}
+              sub={`输入 ${formatTokens(snapshot.branchSummary.sunkInputTokens)} / 输出 ${formatTokens(snapshot.branchSummary.sunkOutputTokens)}`}
+              tone="warning"
+              theme={theme}
+            />
+            <MetricCell
+              label="废弃分支沉没成本"
+              value={snapshot.branchSummary.sunkCostUsd !== null ? formatCost(snapshot.branchSummary.sunkCostUsd) : "未计价"}
+              sub={`活跃分支 ${snapshot.branchSummary.activeBranchEntries} / 总 ${snapshot.branchSummary.totalEntries} 节点`}
+              theme={theme}
+            />
+          </View>
+        </View>
+      ) : null}
+
+      {snapshot.subagentTree && (snapshot.subagentTree.totalDescendants > 0 || snapshot.subagentTree.degradedReason) ? (
+        <View
+          style={{
+            padding: 11,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: colors.border,
+            backgroundColor: colors.surface1,
+            gap: 8,
+          }}
+        >
+          <SectionHeader
+            title="子 Agent / Swarm 树聚合"
+            icon="Network"
+            trailing={
+              snapshot.subagentTree.totalDescendants > 0
+                ? `${snapshot.subagentTree.totalDescendants} 个子会话 · ${snapshot.subagentTree.aggregateSteps} 步`
+                : "降级"
+            }
+            theme={theme}
+          />
+          {snapshot.subagentTree.degradedReason ? (
+            <Text style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 16 }}>
+              {snapshot.subagentTree.degradedReason}
+            </Text>
+          ) : null}
+          {snapshot.subagentTree.totalDescendants > 0 ? (
+            <>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+                <MetricCell
+                  label="子树总输入（含缓存读）"
+                  value={formatTokens(snapshot.subagentTree.aggregateInputTokens + snapshot.subagentTree.aggregateCacheReadTokens)}
+                  sub={`缓存命中 ${formatTokens(snapshot.subagentTree.aggregateCacheReadTokens)}`}
+                  theme={theme}
+                />
+                <MetricCell
+                  label="子树总输出与深度"
+                  value={formatTokens(snapshot.subagentTree.aggregateOutputTokens)}
+                  sub={`最大层级 ${snapshot.subagentTree.maxDepth} 层`}
+                  theme={theme}
+                />
+              </View>
+              <View style={{ gap: 4 }}>
+                {snapshot.subagentTree.nodes.slice(0, 8).map((node) => (
+                  <View
+                    key={node.conversationId}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      paddingLeft: Math.min(3, Math.max(0, node.depth - 1)) * 10,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+                      <View
+                        style={{
+                          width: 6,
+                          height: 6,
+                          borderRadius: 3,
+                          backgroundColor: node.coordinator ? axisColor("agent", theme) : axisColor("thinking", theme),
+                        }}
+                      />
+                      <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11, lineHeight: 16, flexShrink: 1 }}>
+                        {node.title || node.agentName}
+                      </Text>
+                      <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>
+                        {node.status}
+                      </Text>
+                    </View>
+                    <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                      {`${node.stepCount} 步 · ${formatTokens(node.inputTokens + node.cacheReadTokens + node.outputTokens)}`}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            </>
+          ) : null}
+        </View>
       ) : null}
     </View>
   );

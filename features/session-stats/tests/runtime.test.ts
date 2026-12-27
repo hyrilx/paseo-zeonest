@@ -10,6 +10,7 @@ import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { startSessionStatsServer } from "../server/index";
 import contributeRpc from "../server/rpc";
 import { SessionStatsService } from "../server/service";
+import { StatsStore } from "../server/stats-store";
 import {
   getAgentActionDetailRpc,
   inspectAgentSessionRpc,
@@ -1225,7 +1226,8 @@ test("inspect and action-detail RPCs enforce revision delta, cross-page rewind c
   assert.equal(detail.overview.axis, "read");
   assert.ok(detail.result.body.text.includes(secretOut));
 
-  // Verify SQLite + WAL on disk contain ZERO prose, paths, tool args, or rogue sessionMetrics commands!
+  // Verify SQLite + WAL on disk contain ZERO chat prose, tool outputs, non-check commands, or rogue sessionMetrics!
+  // Light structured file-churn metadata (`credentials.ts`) lives ONLY in `agent_insights_meta`, NEVER in `agent_records`/`turn_records`.
   let dbBytes = readFileSync(dbPath, "utf8");
   try {
     dbBytes += readFileSync(`${dbPath}-wal`, "utf8");
@@ -1234,10 +1236,8 @@ test("inspect and action-detail RPCs enforce revision delta, cross-page rewind c
   }
   for (const forbidden of [
     secretUser,
-    secretPath,
     secretCmd,
     secretOut,
-    "credentials.ts",
     "LEAK_CMD_777",
     "private.txt",
     "private_turn.txt",
@@ -1251,6 +1251,16 @@ test("inspect and action-detail RPCs enforce revision delta, cross-page rewind c
     "secret.pem",
   ]) {
     assert.equal(dbBytes.includes(forbidden), false, `SQLite must NOT contain ${forbidden}`);
+  }
+  const verifyStore = new StatsStore(dbPath);
+  try {
+    const loaded = verifyStore.loadAgent("a-sec");
+    assert.ok(loaded);
+    assert.equal(JSON.stringify(loaded.record).includes(secretPath), false);
+    assert.equal(JSON.stringify(loaded.turns).includes(secretPath), false);
+    assert.ok(loaded.insightsMeta?.fileChurn.some((f) => f.path === secretPath));
+  } finally {
+    verifyStore.close();
   }
 
   // Mismatched `actionId` MUST NOT silently fall back to `callId` of a different action!
