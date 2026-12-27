@@ -10,7 +10,11 @@ import {
   buildSessionInspection,
   reconstructContextAtOrder,
 } from "../server/projection-engine";
-import { buildSwimlaneLayout, reconstructContextDeltaAtPoint } from "../shared/context-model";
+import {
+  buildSwimlaneLayout,
+  computeSwimlaneLaneMetrics,
+  reconstructContextDeltaAtPoint,
+} from "../shared/context-model";
 import type { ContextProjection } from "../shared/contracts";
 
 function makeTurnRecord(overrides: Partial<PersistedTurnRecord> & { turnKey: string; turnIndex: number }): PersistedTurnRecord {
@@ -988,9 +992,9 @@ test("buildSwimlaneLayout connects sequential canonical steps head-to-tail witho
 
   const parLayout = buildSwimlaneLayout(parInsp.timeline.turns, parInsp.timeline.actions, 360);
   assert.equal(parLayout.subRowsByAxis.read, 2, "two concurrent read_file calls must stack into 2 non-overlapping sub-rows");
-  assert.equal(parLayout.laneHeightByAxis.read, 44);
+  assert.equal(parLayout.laneHeightByAxis.read, 24);
   assert.equal(parLayout.subRowsByAxis.shell, 1);
-  assert.equal(parLayout.laneHeightByAxis.shell, 24);
+  assert.equal(parLayout.laneHeightByAxis.shell, 18);
   assert.equal(parLayout.breaks.length, 1, "120s inter-turn idle pause folds into 1 break column");
   assert.equal(parLayout.breaks[0]!.width, 16);
 
@@ -1191,6 +1195,337 @@ test("buildSwimlaneLayout connects sequential canonical steps head-to-tail witho
   assert.equal(sidebandTimedLayout.blocksByActionId["e1:rd0_5"]!.subRow, 0);
   assert.equal(sidebandTimedLayout.blocksByActionId["e1:rd5_10"]!.subRow, 0);
   assert.equal(sidebandTimedLayout.blocksByActionId["e1:rd0_5"]!.touchesNextSameAxis, true);
+});
+
+test("buildSwimlaneLayout applies B2 adaptive sub-row packing with comfortable bar height, centers isolated steps on multi-row lanes, and tracks concurrent sibling groups", () => {
+  // 1. Verify B2 adaptive curve across 1..12 concurrent sub-rows: generous 7-12px bars for 1..7, soft 60px cap for 8..11, >=4px floor without clipping for >=12
+  const expected: Array<[number, number, number]> = [
+    [1, 18, 12],
+    [2, 24, 9],
+    [3, 32, 8],
+    [4, 39, 8],
+    [5, 43, 7],
+    [6, 51, 7],
+    [7, 59, 7],
+    [8, 60, 6],
+    [9, 60, 5],
+    [10, 60, 4.5],
+    [11, 60, 4],
+    [12, 63, 4],
+  ];
+  for (const [count, laneH, barH] of expected) {
+    const m = computeSwimlaneLaneMetrics(count);
+    assert.equal(m.laneHeight, laneH, `subRowCount=${count} laneHeight`);
+    assert.equal(m.barHeight, barH, `subRowCount=${count} barHeight`);
+    const stackBottom = m.padY + count * m.barHeight + (count - 1) * m.gap;
+    assert.ok(
+      stackBottom <= m.laneHeight - m.padY + 1e-6,
+      `subRowCount=${count} stacked bars (${stackBottom}) must fit symmetrically within laneHeight (${m.laneHeight})`,
+    );
+  }
+
+  // 2. Build a 2-turn multi-stage session on the `read` axis:
+  //    - Turn 1 Stage 1: 7 concurrent read_file calls (all overlapping in [1000..2000])
+  //    - Turn 2 Stage 2: 1 isolated read_file call (no concurrency in this stage!)
+  //    - Turn 2 Stage 3: 2 concurrent read_file calls
+  const baseAction = {
+    turnKey: "turn:t1",
+    turnIndex: 1,
+    itemType: "tool_call",
+    axis: "read" as const,
+    name: "read_file",
+    target: "sample.ts",
+    status: "completed" as const,
+    summary: "read sample",
+    previewExcerpt: "",
+    ttftMs: null,
+    tps: null,
+    tpsSource: null,
+    timingSource: "observed" as const,
+    callId: null,
+    linesAdded: 0,
+    linesRemoved: 0,
+    exitCode: null,
+    checkKind: null,
+    estimatedTokens: 120,
+    attachmentCount: 0,
+    hasDetail: true,
+  };
+  const turns = [
+    {
+      turnKey: "turn:t1",
+      turnIndex: 1,
+      outcome: "completed" as const,
+      promptExcerpt: "t1",
+      replyExcerpt: "r1",
+      startedAt: 1000,
+      endedAt: 2000,
+      durationMs: 1000,
+      actionCount: 7,
+      toolCount: 7,
+      failedCount: 0,
+      outputTokens: 120,
+      costUsd: null,
+    },
+    {
+      turnKey: "turn:t2",
+      turnIndex: 2,
+      outcome: "completed" as const,
+      promptExcerpt: "t2",
+      replyExcerpt: "r2",
+      startedAt: 3000,
+      endedAt: 5000,
+      durationMs: 2000,
+      actionCount: 3,
+      toolCount: 3,
+      failedCount: 0,
+      outputTokens: 80,
+      costUsd: null,
+    },
+  ];
+  const actions = [
+    // 7 concurrent reads in Turn 1 (seqStart 1..7, all seqEnd 14)
+    ...Array.from({ length: 7 }, (_, i) => ({
+      ...baseAction,
+      actionId: `e1:r7-${i}`,
+      actionOrder: i + 1,
+      turnActionIndex: i + 1,
+      seqStart: i + 1,
+      seqEnd: 14,
+      startedAt: 1000 + i * 20,
+      endedAt: 1600 + i * 50,
+      durationMs: 600 + i * 30,
+    })),
+    // 1 isolated read in Turn 2
+    {
+      ...baseAction,
+      turnKey: "turn:t2",
+      turnIndex: 2,
+      actionId: "e1:r1-solo",
+      actionOrder: 8,
+      turnActionIndex: 1,
+      seqStart: 20,
+      seqEnd: 21,
+      startedAt: 3000,
+      endedAt: 3500,
+      durationMs: 500,
+    },
+    // 2 concurrent reads in Turn 2
+    {
+      ...baseAction,
+      turnKey: "turn:t2",
+      turnIndex: 2,
+      actionId: "e1:r2-a",
+      actionOrder: 9,
+      turnActionIndex: 2,
+      seqStart: 22,
+      seqEnd: 25,
+      startedAt: 4000,
+      endedAt: 4700,
+      durationMs: 700,
+    },
+    {
+      ...baseAction,
+      turnKey: "turn:t2",
+      turnIndex: 2,
+      actionId: "e1:r2-b",
+      actionOrder: 10,
+      turnActionIndex: 3,
+      seqStart: 23,
+      seqEnd: 26,
+      startedAt: 4100,
+      endedAt: 5000,
+      durationMs: 900,
+    },
+  ];
+
+  const layout = buildSwimlaneLayout(turns, actions, 420);
+  assert.equal(layout.subRowsByAxis.read, 7);
+  assert.equal(layout.laneHeightByAxis.read, 59);
+
+  // All 7 concurrent reads get 7px bars strictly separated without overlap and share a 7-member concurrentGroupIds list
+  const r7Blocks = Array.from({ length: 7 }, (_, i) => layout.blocksByActionId[`e1:r7-${i}`]!).sort(
+    (a, b) => a.top - b.top,
+  );
+  for (let i = 0; i < 7; i += 1) {
+    assert.equal(r7Blocks[i]!.height, 7);
+    assert.ok(r7Blocks[i]!.top >= 2 && r7Blocks[i]!.top + r7Blocks[i]!.height <= 57);
+    assert.equal(r7Blocks[i]!.concurrentGroupIds.length, 7);
+    if (i > 0) {
+      assert.ok(
+        r7Blocks[i - 1]!.top + r7Blocks[i - 1]!.height < r7Blocks[i]!.top,
+        `7-way concurrent bar ${i} must not overlap bar ${i - 1} vertically`,
+      );
+    }
+  }
+
+  // Isolated Turn-2 read on the 59px lane centers vertically with full 12px height (not shrunk to 7px!)
+  const soloBlock = layout.blocksByActionId["e1:r1-solo"]!;
+  assert.equal(soloBlock.height, 12);
+  assert.equal(soloBlock.top, Math.round((59 - 12) / 2));
+  assert.deepEqual(soloBlock.concurrentGroupIds, ["e1:r1-solo"]);
+
+  // 2-way concurrent Turn-2 reads on the 59px lane get 9px bars centered vertically as a 2-row stack (20px tall -> top 20 & 31)
+  const r2Blocks = [layout.blocksByActionId["e1:r2-a"]!, layout.blocksByActionId["e1:r2-b"]!].sort(
+    (a, b) => a.top - b.top,
+  );
+  assert.equal(r2Blocks[0]!.height, 9);
+  assert.equal(r2Blocks[1]!.height, 9);
+  assert.equal(r2Blocks[1]!.top - (r2Blocks[0]!.top + r2Blocks[0]!.height), 2);
+  assert.equal(r2Blocks[0]!.top, Math.round((59 - 20) / 2));
+  assert.deepEqual(r2Blocks[0]!.concurrentGroupIds, ["e1:r2-a", "e1:r2-b"]);
+
+  // Verify 1px horizontal seam separates solo centered block from overlapping-Y neighbor block in the adjacent stage
+  assert.equal(soloBlock.touchesNextSameAxis, true, "adjacent vertically-overlapping blocks on same axis must keep a 1px horizontal seam");
+  assert.equal(soloBlock.left + soloBlock.width, r2Blocks[0]!.left - 1, "1px horizontal seam leaves exact 1px separation");
+
+  // 3. Mixed-stage concurrency vs isolation (P1 #1): long shell (0..1000ms) keeps 3 reads in one stage:
+  //    A (100..300ms) & B (200..400ms) truly overlap; C (700..800ms) is isolated -> A/B get 9px + sibling group of 2, C gets 12px centered + singleton!
+  const mixedTurn = [
+    {
+      ...turns[0]!,
+      turnKey: "turn:mixed",
+      startedAt: 0,
+      endedAt: 1000,
+      durationMs: 1000,
+      actionCount: 4,
+      toolCount: 4,
+    },
+  ];
+  const mixedActions = [
+    {
+      ...baseAction,
+      turnKey: "turn:mixed",
+      axis: "shell" as const,
+      name: "bash",
+      actionId: "m:sh",
+      actionOrder: 1,
+      turnActionIndex: 1,
+      seqStart: 1,
+      seqEnd: 10,
+      startedAt: 0,
+      endedAt: 1000,
+      durationMs: 1000,
+    },
+    {
+      ...baseAction,
+      turnKey: "turn:mixed",
+      actionId: "m:rA",
+      actionOrder: 2,
+      turnActionIndex: 2,
+      seqStart: 2,
+      seqEnd: 4,
+      startedAt: 100,
+      endedAt: 300,
+      durationMs: 200,
+    },
+    {
+      ...baseAction,
+      turnKey: "turn:mixed",
+      actionId: "m:rB",
+      actionOrder: 3,
+      turnActionIndex: 3,
+      seqStart: 3,
+      seqEnd: 5,
+      startedAt: 200,
+      endedAt: 400,
+      durationMs: 200,
+    },
+    {
+      ...baseAction,
+      turnKey: "turn:mixed",
+      actionId: "m:rC",
+      actionOrder: 4,
+      turnActionIndex: 4,
+      seqStart: 6,
+      seqEnd: 7,
+      startedAt: 700,
+      endedAt: 800,
+      durationMs: 100,
+    },
+  ];
+  const mixedLayout = buildSwimlaneLayout(mixedTurn, mixedActions, 400);
+  const mA = mixedLayout.blocksByActionId["m:rA"]!;
+  const mB = mixedLayout.blocksByActionId["m:rB"]!;
+  const mC = mixedLayout.blocksByActionId["m:rC"]!;
+  assert.equal(mixedLayout.laneHeightByAxis.read, 24);
+  assert.equal(mA.height, 9);
+  assert.equal(mB.height, 9);
+  assert.deepEqual(mA.concurrentGroupIds, ["m:rA", "m:rB"]);
+  assert.deepEqual(mB.concurrentGroupIds, ["m:rA", "m:rB"]);
+  assert.equal(mC.height, 12, "isolated read inside a long shell stage must stay centered at 12px");
+  assert.equal(mC.top, Math.round((24 - 12) / 2));
+  assert.deepEqual(mC.concurrentGroupIds, ["m:rC"], "isolated read must NOT be lumped into earlier concurrent sibling group");
+
+  // 4. Pixel-only collision via minSubW inside a narrow stage must separate visually without faking semantic concurrency!
+  const narrowSeqActions = [
+    {
+      ...baseAction,
+      turnKey: "turn:mixed",
+      axis: "shell" as const,
+      name: "bash",
+      actionId: "n:sh",
+      actionOrder: 1,
+      turnActionIndex: 1,
+      seqStart: 1,
+      seqEnd: 10,
+      startedAt: 0,
+      endedAt: 1000,
+      durationMs: 1000,
+    },
+    {
+      ...baseAction,
+      turnKey: "turn:mixed",
+      actionId: "n:r1",
+      actionOrder: 2,
+      turnActionIndex: 2,
+      seqStart: 2,
+      seqEnd: 3,
+      startedAt: 0,
+      endedAt: 50,
+      durationMs: 50,
+    },
+    {
+      ...baseAction,
+      turnKey: "turn:mixed",
+      actionId: "n:r2",
+      actionOrder: 3,
+      turnActionIndex: 3,
+      seqStart: 4,
+      seqEnd: 5,
+      startedAt: 50,
+      endedAt: 100,
+      durationMs: 50,
+    },
+  ];
+  const narrowSeqLayout = buildSwimlaneLayout(mixedTurn, narrowSeqActions, 60);
+  const n1 = narrowSeqLayout.blocksByActionId["n:r1"]!;
+  const n2 = narrowSeqLayout.blocksByActionId["n:r2"]!;
+  assert.notEqual(n1.subRow, n2.subRow, "pixel-clamped sequential bars still separate vertically for visual legibility");
+  assert.ok(n1.top + n1.height < n2.top || n2.top + n2.height < n1.top);
+  assert.deepEqual(n1.concurrentGroupIds, ["n:r1"], "pixel-only collision must NOT mark sequential reads as semantic concurrent siblings");
+  assert.deepEqual(n2.concurrentGroupIds, ["n:r2"]);
+
+  // 5. Cross-subrow 1px seam test (P2 #4): 2 stacked reads in Stage 1 (subRow 0 [2..11] & subRow 1 [13..22]) immediately followed
+  //    by a centered solo read in Stage 2 (subRow 0 [6..18]) -> overlaps BOTH subRow 0 AND subRow 1 vertically -> BOTH get exact 1px seam!
+  const crossSeamTurns = [
+    { ...turns[0]!, turnKey: "turn:cs", startedAt: 0, endedAt: 2000, durationMs: 2000, actionCount: 3, toolCount: 3 },
+  ];
+  const crossSeamActions = [
+    { ...baseAction, turnKey: "turn:cs", actionId: "cs:a", actionOrder: 1, turnActionIndex: 1, seqStart: 1, seqEnd: 4, startedAt: 0, endedAt: 1000, durationMs: 1000 },
+    { ...baseAction, turnKey: "turn:cs", actionId: "cs:b", actionOrder: 2, turnActionIndex: 2, seqStart: 2, seqEnd: 4, startedAt: 0, endedAt: 1000, durationMs: 1000 },
+    { ...baseAction, turnKey: "turn:cs", actionId: "cs:solo", actionOrder: 3, turnActionIndex: 3, seqStart: 5, seqEnd: 6, startedAt: 1000, endedAt: 2000, durationMs: 1000 },
+  ];
+  const crossSeamLayout = buildSwimlaneLayout(crossSeamTurns, crossSeamActions, 300);
+  const csA = crossSeamLayout.blocksByActionId["cs:a"]!;
+  const csB = crossSeamLayout.blocksByActionId["cs:b"]!;
+  const csSolo = crossSeamLayout.blocksByActionId["cs:solo"]!;
+  assert.equal(csA.subRow, 0);
+  assert.equal(csB.subRow, 1);
+  assert.equal(csSolo.subRow, 0);
+  assert.equal(csB.touchesNextSameAxis, true, "subRow 1 block overlapping centered solo block vertically must get 1px seam");
+  assert.equal(csB.left + csB.width, csSolo.left - 1, "subRow 1 block ends exactly 1px before adjacent centered solo block");
+  assert.equal(csA.left + csA.width, csSolo.left - 1, "subRow 0 block also ends exactly 1px before adjacent centered solo block");
 });
 
 test("reconstructContextDeltaAtPoint computes exact added, edited, compacted, and removed entries with visible-token conservation across turn and step intervals", () => {

@@ -1433,8 +1433,8 @@ test("timeline tab renders auto-collapsed 9-axis swimlane, scrolls ledger on blo
 
   const selectedSwimBlock = findButton(root, "时间轴块 #4.2 bash");
   const unselectedSwimBlock = findButton(root, "时间轴块 #1.1 read_file");
-  assert.equal(selectedSwimBlock.props.style.height, 24, "selected swimlane block expands vertically");
-  assert.equal(selectedSwimBlock.props.style.borderWidth, 2, "selected swimlane block renders high-contrast dual frame");
+  assert.equal(selectedSwimBlock.props.style.height, 12, "selected single-row swimlane block stays within its 18px adaptive lane");
+  assert.equal(selectedSwimBlock.props.style.borderWidth, 1.5, "selected swimlane block renders high-contrast foreground frame");
   assert.equal(unselectedSwimBlock.props.style.opacity, 0.28, "unselected swimlane blocks dim during spotlight");
 
   const selectedLedgerRow = findButton(root, "动作行 #4.2 bash");
@@ -3626,7 +3626,7 @@ test("review regressions: granularity sync, independent change-event selection, 
     await act(async () => root.unmount());
   });
 
-  // 1. Timeline compact 560px height budget + dual-scroll (outer cockpit + inner swimlane) for lower 9th axis (`other`)!
+  // 1. Timeline compact 560px height budget + single outer cockpit scroll (NO inner nested swimlane vertical scroll!) for lower 9th axis (`other`)!
   await act(async () => {
     findButton(root, "切换到时间轴页签").props.onPress();
   });
@@ -3643,23 +3643,50 @@ test("review regressions: granularity sync, independent change-event selection, 
       n.props.style?.flex !== 1 &&
       n.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "执行泳道")).length > 0,
   )[0]!;
+  const innerVerticalSwimlaneScrolls = swimlaneCardView.findAll(
+    (n) => String(n.type) === "ScrollView" && n.props.horizontal !== true,
+  );
+  assert.equal(
+    innerVerticalSwimlaneScrolls.length,
+    0,
+    "swimlane card must NOT wrap axes in an inner vertical ScrollView",
+  );
+  const cockpitScrollView = tlRootView.findAll(
+    (n) => String(n.type) === "ScrollView" && typeof n.props.onScroll === "function" && n.props.horizontal !== true,
+  )[0]!;
   await act(async () => {
-    swimlaneCardView.props.onLayout({ nativeEvent: { layout: { x: 0, y: 188, width: 366, height: 135 } } });
+    cockpitScrollView.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 246 } } });
+    swimlaneCardView.props.onLayout({ nativeEvent: { layout: { x: 0, y: 140, width: 366, height: 248 } } });
   });
   const scrollBeforeLowerAxis = getScrollCalls().length;
   await act(async () => {
     findButton(root, "动作行 #1.7 custom_tool").props.onPress();
   });
   const tlScrolls = getScrollCalls().slice(scrollBeforeLowerAxis) as Array<{ kind?: string; y?: number }>;
-  // With locked cockpit height at 560px compact: cockpitMaxHeight = 246 -> 188 + 135 - 246 + 6 = 83
-  const outerCockpitScroll = tlScrolls.find((s) => s.kind === "scrollView" && s.y === 83);
+  // 9th axis (`other`, index 8): gridTop(28) + ruler(23) + 8*(18+3)=168 => axisTopInCard=219, block [222..234] -> cockpit [362..374]
+  // With viewportH=246, targetY = 374 - 246 + 12 = 140 -> [362..374] sits cleanly inside [140..386]!
+  const outerCockpitScroll = tlScrolls.find((s) => s.kind === "scrollView" && typeof s.y === "number");
+  assert.ok(outerCockpitScroll, `expected outer cockpit scroll to reveal 9th axis, got ${JSON.stringify(tlScrolls)}`);
   assert.ok(
-    outerCockpitScroll,
-    `selecting 9th lower axis on compact cockpit must scroll outer cockpit to reveal swimlane (y=83 so card [105..240] fits within 246px), got ${JSON.stringify(tlScrolls)}`,
+    outerCockpitScroll!.y! <= 362 && outerCockpitScroll!.y! + 246 >= 374,
+    `resulting cockpit viewport [${outerCockpitScroll!.y}..${outerCockpitScroll!.y! + 246}] must contain 9th axis block [362..374]`,
   );
-  assert.ok(
-    tlScrolls.some((s) => s.kind === "scrollView" && typeof s.y === "number" && s.y > 83),
-    `selecting 9th lower axis on compact swimlane must also vertically scroll inner swimlane viewport, got ${JSON.stringify(tlScrolls)}`,
+
+  // Now simulate cockpit staying at y=140 and selecting the 1st axis (`thinking`, block [194..206]) which is ALREADY visible inside [140..386] -> MUST NOT jump back to y=0!
+  await act(async () => {
+    cockpitScrollView.props.onScroll({ nativeEvent: { contentOffset: { y: outerCockpitScroll!.y! } } });
+  });
+  const scrollsBeforeVisibleFirstAxis = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "动作行 #1.1 read_file").props.onPress();
+  });
+  const visibleAxisCockpitScrolls = (
+    getScrollCalls().slice(scrollsBeforeVisibleFirstAxis) as Array<{ kind?: string; y?: number }>
+  ).filter((s) => s.kind === "scrollView" && typeof s.y === "number");
+  assert.equal(
+    visibleAxisCockpitScrolls.length,
+    0,
+    `selecting an already-visible axis at current cockpit scroll offset must NOT scroll back to y=0, got ${JSON.stringify(visibleAxisCockpitScrolls)}`,
   );
   // Verify Timeline root uses 2 locked-height flex panes (cockpit + budgeted ledger region) + 1 floating overlay drawer!
   const tlPaneViews = tlRootView.children
@@ -4735,5 +4762,243 @@ test("session-stats: round-2 gate-b regressions — whitebox latest agreement, m
     ).length,
     0,
     "manual user scroll must cancel active reveal so late drawer growth never hijacks scroll position",
+  );
+});
+
+test("session-stats: B2 adaptive swimlane eliminates inner vertical scroll, merges turn filter into ruler (with collapsed fallback), and renders concurrent sibling switcher in overlay drawer", async (t) => {
+  resetHostStubs();
+  setSettingsState(readySettings());
+
+  const baseInsp = makeRichInspection();
+  const baseTurn = baseInsp.timeline.turns[0]!;
+  const baseAct = {
+    ...baseInsp.timeline.actions[0]!,
+    itemType: "tool_call",
+    status: "completed" as const,
+    callId: null,
+    target: "",
+    previewExcerpt: "",
+    ttftMs: null,
+    tps: null,
+    tpsSource: null,
+    exitCode: null,
+    checkKind: null,
+    linesAdded: 0,
+    linesRemoved: 0,
+    estimatedTokens: 120,
+    timingSource: "observed" as const,
+    attachmentCount: 0,
+    hasDetail: true,
+  };
+  const b2Inspection: SessionInspectionFull = {
+    ...baseInsp,
+    agentId: "agent-b2-swimlane",
+    timeline: {
+      ...baseInsp.timeline,
+      highlights: [],
+      turns: [
+        { ...baseTurn, turnKey: "turn:t1", turnIndex: 1, startedAt: 1000, endedAt: 3000, durationMs: 2000, actionCount: 6, toolCount: 5, failedCount: 1 },
+        { ...baseTurn, turnKey: "turn:t2", turnIndex: 2, startedAt: 3200, endedAt: 5200, durationMs: 2000, actionCount: 2, toolCount: 2, failedCount: 0 },
+        // Empty turn with 0 actions (e.g., empty assistant chunk): must be excluded consistently across ruler, reset count, and collapsed strip!
+        { ...baseTurn, turnKey: "turn:t3-empty", turnIndex: 3, startedAt: 5300, endedAt: 5400, durationMs: 100, actionCount: 0, toolCount: 0, failedCount: 0 },
+      ],
+      actions: [
+        {
+          ...baseAct,
+          actionId: "e1:t1-think",
+          actionOrder: 1,
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          turnActionIndex: 1,
+          itemType: "thought",
+          axis: "thinking",
+          name: "模型思考",
+          summary: "规划并发读取",
+          startedAt: 1000,
+          endedAt: 1400,
+          durationMs: 400,
+          seqStart: 1,
+          seqEnd: 1,
+        },
+        ...Array.from({ length: 5 }, (_, i) => ({
+          ...baseAct,
+          actionId: `e1:t1-read-${i}`,
+          actionOrder: i + 2,
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          turnActionIndex: i + 2,
+          axis: "read" as const,
+          name: "read_file",
+          target: `src/file-${i}.ts`,
+          status: i === 2 ? ("failed" as const) : ("completed" as const),
+          summary: `src/file-${i}.ts`,
+          startedAt: 1500 + i * 20,
+          endedAt: 2400 + i * 60,
+          durationMs: 900 + i * 40,
+          seqStart: 2 + i,
+          seqEnd: 12,
+        })),
+        {
+          ...baseAct,
+          actionId: "e1:t2-edit-a",
+          actionOrder: 7,
+          turnKey: "turn:t2",
+          turnIndex: 2,
+          turnActionIndex: 1,
+          axis: "write",
+          name: "edit_file",
+          target: "src/a.ts",
+          summary: "src/a.ts",
+          startedAt: 3200,
+          endedAt: 4200,
+          durationMs: 1000,
+          seqStart: 13,
+          seqEnd: 16,
+        },
+        {
+          ...baseAct,
+          actionId: "e1:t2-edit-b",
+          actionOrder: 8,
+          turnKey: "turn:t2",
+          turnIndex: 2,
+          turnActionIndex: 2,
+          axis: "write",
+          name: "edit_file",
+          target: "src/b.ts",
+          summary: "src/b.ts",
+          startedAt: 3300,
+          endedAt: 4800,
+          durationMs: 1500,
+          seqStart: 14,
+          seqEnd: 17,
+        },
+      ],
+    },
+  };
+
+  setSubscriptionControl({ initialEvent: makeRichSnapshot() });
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => b2Inspection,
+    [getAgentActionDetailRpc.name]: async () => makeBashActionDetail(false),
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(<SessionStatsPanel {...panelProps} />);
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  await act(async () => {
+    findButton(root, "切换到时间轴页签").props.onPress();
+  });
+
+  // 1. Swimlane card has NO inner vertical ScrollView, and turn filter buttons live INSIDE the swimlane card ruler!
+  const swimlaneCard = root.root.findAll(
+    (n) =>
+      String(n.type) === "View" &&
+      typeof n.props.onLayout === "function" &&
+      n.props.style?.flex !== 1 &&
+      n.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "执行泳道")).length > 0,
+  )[0]!;
+  assert.equal(
+    swimlaneCard.findAll((n) => String(n.type) === "ScrollView" && n.props.horizontal !== true).length,
+    0,
+    "B2 swimlane must not render an inner vertical ScrollView",
+  );
+  const countButtonsByLabel = (scope: ReturnType<typeof findButton>, label: string) =>
+    scope.findAll((n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === label).length;
+
+  assert.equal(
+    countButtonsByLabel(swimlaneCard, "筛选轮次：全部"),
+    1,
+    "all-turns reset button must live inside swimlane ruler corner when expanded",
+  );
+  assert.ok(
+    countButtonsByLabel(swimlaneCard, "筛选轮次：第 1 轮") === 1 &&
+      countButtonsByLabel(swimlaneCard, "筛选轮次：第 2 轮") === 1,
+    "turn filter segments must live inside swimlane top ruler when expanded",
+  );
+  // Ensure there is NO duplicate standalone turn filter bar outside the swimlane while expanded
+  assert.equal(
+    countButtonsByLabel(root.root, "筛选轮次：第 1 轮"),
+    1,
+    "must not duplicate turn filter buttons above the expanded swimlane",
+  );
+
+  // 2. Verify B2 adaptive bar heights rendered directly from buildSwimlaneLayout:
+  //    thinking (1 row -> 12px bar), read (5 concurrent -> 7px bar), write (2 concurrent -> 9px bar)
+  assert.equal(findButton(root, "时间轴块 #1.1 模型思考").props.style.height, 12);
+  assert.equal(findButton(root, "时间轴块 #1.2 read_file").props.style.height, 7);
+  assert.equal(findButton(root, "时间轴块 #2.1 edit_file").props.style.height, 9);
+
+  // 3. Click Turn #2 directly in the swimlane ruler -> filters ledger to Turn #2 and shows active turn chip; re-click or click 全部 resets!
+  await act(async () => {
+    findButton(root, "筛选轮次：第 2 轮").props.onPress();
+  });
+  assert.equal(
+    countButtonsByLabel(root.root, "清除轮次筛选：第 2 轮"),
+    1,
+    "active turn filter chip must appear in filter bar when filtered via ruler",
+  );
+  assert.equal(
+    countButtonsByLabel(root.root, "动作行 #1.2 read_file"),
+    0,
+    "Turn #1 actions must be filtered out when Turn #2 is selected in ruler",
+  );
+  await act(async () => {
+    findButton(root, "筛选轮次：全部").props.onPress();
+  });
+  assert.equal(
+    countButtonsByLabel(root.root, "动作行 #1.2 read_file"),
+    1,
+    "clicking 筛选轮次：全部 in ruler corner restores all turns",
+  );
+
+  // 4. Collapsing the swimlane MUST still expose turn filter buttons via collapsed fallback strip, excluding empty turns consistently!
+  await act(async () => {
+    findButton(root, "切换折叠执行泳道").props.onPress();
+  });
+  assert.equal(
+    countButtonsByLabel(root.root, "筛选轮次：第 2 轮"),
+    1,
+    "collapsing swimlane must keep turn filter controls accessible via fallback strip",
+  );
+  assert.equal(
+    countButtonsByLabel(root.root, "筛选轮次：第 3 轮"),
+    0,
+    "empty turn with zero actions must be omitted consistently from collapsed fallback strip as well as expanded ruler",
+  );
+  assert.ok(strings(root).includes("全部轮次 (2)"), "collapsed reset count must match selectable non-empty turns (2)");
+  await act(async () => {
+    findButton(root, "切换折叠执行泳道").props.onPress();
+  });
+
+  // 5. Clicking one of the 5 concurrent read bars opens floating overlay drawer WITH a 「同组并行」 sibling switcher bar!
+  await act(async () => {
+    findButton(root, "时间轴块 #1.2 read_file").props.onPress();
+  });
+  assert.ok(
+    strings(root).includes("同组并行 (5)"),
+    "selecting a concurrent swimlane block must render the sibling switcher bar inside the overlay drawer",
+  );
+  // Switch to the failed sibling (#1.4, index 2) directly from the sibling switcher bar!
+  await act(async () => {
+    findButton(root, "切换同组并行动作：#1.4 read_file").props.onPress();
+  });
+  assert.equal(
+    findButton(root, "时间轴块 #1.4 read_file").props.accessibilityState?.selected,
+    true,
+    "clicking sibling chip in overlay drawer must switch selection to that concurrent action",
+  );
+  // Clicking the selected bar again deselects cleanly!
+  await act(async () => {
+    findButton(root, "时间轴块 #1.4 read_file").props.onPress();
+  });
+  assert.equal(
+    strings(root).includes("同组并行"),
+    false,
+    "re-clicking selected concurrent block must deselect and close overlay drawer",
   );
 });
