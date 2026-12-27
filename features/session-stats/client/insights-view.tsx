@@ -1,3 +1,4 @@
+import { useEffect, useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
@@ -27,6 +28,7 @@ import {
   formatTokens,
   pickLiveTps,
   precisionLabel,
+  sortByHealthSeverity,
   TIMELINE_AXIS_META,
 } from "../shared/format";
 import type { InsightCategoryId, Preferences } from "../shared/settings";
@@ -41,6 +43,55 @@ export interface DeepLinkJumpTarget {
   contextCategory?: ContextCategoryId | null;
   contextItemId?: string | null;
 }
+
+export interface DockedPaneBudget {
+  cockpitMaxHeight: number | `${number}%`;
+  inspectorMaxHeight: number | `${number}%`;
+  minBodyHeight: number;
+  swimlaneMaxHeight: number;
+}
+
+/**
+ * Reserves a guaranteed minimum viewport height for the scrollable ledger/browser between a
+ * docked top cockpit and an optional docked bottom inspector, even on short compact screens.
+ */
+export function computeDockedPaneBudget(
+  tabHeight: number,
+  compact: boolean,
+  hasInspector: boolean,
+): DockedPaneBudget {
+  if (!Number.isFinite(tabHeight) || tabHeight <= 0) {
+    return {
+      cockpitMaxHeight: hasInspector ? (compact ? "36%" : "40%") : compact ? "54%" : "58%",
+      inspectorMaxHeight: compact ? "38%" : "44%",
+      minBodyHeight: compact ? 120 : 150,
+      swimlaneMaxHeight: hasInspector ? (compact ? 92 : 132) : compact ? 128 : 186,
+    };
+  }
+  const minBodyHeight = Math.min(compact ? 140 : 170, Math.max(96, Math.floor(tabHeight * 0.28)));
+  if (!hasInspector) {
+    const cockpitMaxHeight = Math.max(120, Math.floor(tabHeight - minBodyHeight));
+    const swimlaneMaxHeight = Math.max(76, Math.min(compact ? 128 : 186, Math.floor(cockpitMaxHeight * 0.45)));
+    return { cockpitMaxHeight, inspectorMaxHeight: 0, minBodyHeight, swimlaneMaxHeight };
+  }
+  const availableNonBody = Math.max(160, tabHeight - minBodyHeight);
+  const inspectorMaxHeight = Math.min(
+    Math.floor(tabHeight * (compact ? 0.38 : 0.44)),
+    Math.floor(availableNonBody * 0.54),
+  );
+  const cockpitMaxHeight = Math.max(96, Math.floor(tabHeight - minBodyHeight - inspectorMaxHeight));
+  const swimlaneMaxHeight = Math.max(68, Math.min(compact ? 104 : 148, Math.floor(cockpitMaxHeight * 0.44)));
+  return { cockpitMaxHeight, inspectorMaxHeight, minBodyHeight, swimlaneMaxHeight };
+}
+
+const DEFAULT_POPOVER_HIGHLIGHTS = 2;
+const DEFAULT_OVERVIEW_HIGHLIGHTS = 3;
+const DEFAULT_TOOL_ROWS = 4;
+const DEFAULT_CHURN_ROWS = 3;
+const DEFAULT_ERROR_CLUSTER_ROWS = 3;
+const DEFAULT_CHECK_ROWS = 3;
+const DEFAULT_SUBAGENT_ROWS = 4;
+const DEFAULT_RECENT_TURNS = 5;
 
 export function isLightSurface(hexColor: string): boolean {
   const cleaned = hexColor.trim().replace(/^#/, "");
@@ -124,9 +175,28 @@ export function SectionHeader({
 }) {
   return (
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
-        {icon ? <Icon name={icon} size={13} color={theme.colors.foregroundMuted} /> : null}
-        <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "600" }}>{title}</Text>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexShrink: 1, minWidth: 0 }}>
+        {icon ? (
+          <View
+            style={{
+              width: 22,
+              height: 22,
+              borderRadius: 5,
+              backgroundColor: theme.colors.surface2,
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+            }}
+          >
+            <Icon name={icon} size={12} color={theme.colors.foreground} />
+          </View>
+        ) : null}
+        <Text
+          numberOfLines={1}
+          style={{ color: theme.colors.foreground, fontSize: 13, lineHeight: 18, fontWeight: "700", flexShrink: 1 }}
+        >
+          {title}
+        </Text>
       </View>
       {trailing ? (
         <Text
@@ -143,6 +213,51 @@ export function SectionHeader({
         </Text>
       ) : null}
     </View>
+  );
+}
+
+function ExpandListToggle({
+  expanded,
+  totalCount,
+  visibleCount,
+  unit,
+  accessibilityLabel,
+  onToggle,
+  theme,
+}: {
+  expanded: boolean;
+  totalCount: number;
+  visibleCount: number;
+  unit: string;
+  accessibilityLabel: string;
+  onToggle: () => void;
+  theme: PluginTheme;
+}) {
+  if (totalCount <= visibleCount) return null;
+  const hiddenCount = totalCount - visibleCount;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel}
+      onPress={onToggle}
+      style={{
+        minHeight: 28,
+        paddingHorizontal: 8,
+        borderRadius: 5,
+        backgroundColor: theme.colors.surface0,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 4,
+      }}
+    >
+      <Text style={{ color: theme.colors.accent, fontSize: 11, lineHeight: 15, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+        {expanded ? `收起（仅显示前 ${visibleCount} ${unit}）` : `展开其余 ${hiddenCount} ${unit}（共 ${totalCount}）`}
+      </Text>
+      <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={12} color={theme.colors.accent} />
+    </Pressable>
   );
 }
 
@@ -186,11 +301,13 @@ export function LivePhaseStrip({
         backgroundColor: theme.colors.surface1,
         borderWidth: 1,
         borderColor: theme.colors.border,
+        borderLeftWidth: 3,
+        borderLeftColor: dotColor,
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexShrink: 1, minWidth: 0 }}>
         <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: dotColor, flexShrink: 0 }} />
-        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
+        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "700" }}>
           {phase.label}
         </Text>
         {phase.detail ? (
@@ -199,7 +316,7 @@ export function LivePhaseStrip({
           </Text>
         ) : null}
       </View>
-      <Text style={{ color: dotColor, fontSize: 12, lineHeight: 16, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+      <Text style={{ color: dotColor, fontSize: 12, lineHeight: 16, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
         {trailingText}
       </Text>
     </View>
@@ -207,105 +324,281 @@ export function LivePhaseStrip({
 }
 
 function resolveDisplayHighlights(snapshot: AgentStatsSnapshot): InsightHighlight[] {
-  if (snapshot.highlights.length > 0) return snapshot.highlights;
-  return snapshot.alerts.map((alert) => ({
-    id: alert.id,
-    category: alert.category ?? "context",
-    tone: alert.tone,
-    title: alert.message,
-    detail: "",
-    badge: alert.tone === "danger" ? "告警" : "提示",
-    targetTab: alert.targetTab ?? "overview",
-    turnKey: alert.turnKey ?? null,
-    turnIndex: alert.turnIndex ?? null,
-    actionId: alert.actionId ?? null,
-    seqStart: alert.seqStart ?? null,
-  }));
+  const raw: InsightHighlight[] =
+    snapshot.highlights.length > 0
+      ? snapshot.highlights
+      : snapshot.alerts.map((alert) => ({
+          id: alert.id,
+          category: alert.category ?? "context",
+          tone: alert.tone,
+          title: alert.message,
+          detail: "",
+          badge: alert.tone === "danger" ? "告警" : "提示",
+          targetTab: alert.targetTab ?? "overview",
+          turnKey: alert.turnKey ?? null,
+          turnIndex: alert.turnIndex ?? null,
+          actionId: alert.actionId ?? null,
+          seqStart: alert.seqStart ?? null,
+        }));
+  return sortByHealthSeverity(raw);
 }
 
 export function PinnedHighlightsSection({
   snapshot,
   theme,
+  variant = "panel",
   maxItems,
   onSelectJump,
+  onOpenOverview,
 }: {
   snapshot: AgentStatsSnapshot;
   theme: PluginTheme;
+  variant?: "panel" | "popover";
   maxItems?: number;
   onSelectJump?: (target: DeepLinkJumpTarget) => void;
+  onOpenOverview?: () => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    setExpanded(false);
+  }, [snapshot.agentId]);
+
   const all = resolveDisplayHighlights(snapshot);
   if (all.length === 0) return null;
-  const displayed = maxItems === undefined ? all : all.slice(0, maxItems);
 
-  return (
-    <View style={{ gap: 6 }}>
-      {displayed.map((hl) => {
-        const accent = toneColor(theme, hl.tone);
-        const catMeta = CATEGORY_META[hl.category];
-        const content = (
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "flex-start",
-              justifyContent: "space-between",
-              gap: 8,
-              paddingHorizontal: 10,
-              paddingVertical: 7,
-              borderRadius: 6,
-              backgroundColor: theme.colors.surface1,
-              borderLeftWidth: 3,
-              borderLeftColor: accent,
-            }}
-          >
-            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "600" }}>
-                  {hl.title}
-                </Text>
+  const isPopover = variant === "popover";
+  const limit = maxItems ?? (isPopover ? DEFAULT_POPOVER_HIGHLIGHTS : DEFAULT_OVERVIEW_HIGHLIGHTS);
+  const hasOverflow = all.length > limit;
+  const displayed = expanded || !hasOverflow ? all : all.slice(0, limit);
+  const hiddenItems = hasOverflow ? all.slice(limit) : [];
+  const hiddenCount = hiddenItems.length;
+  const hiddenWarnCount = hiddenItems.filter((h) => h.tone === "danger" || h.tone === "warning").length;
+  const colors = theme.colors;
+
+  if (isPopover) {
+    return (
+      <View style={{ gap: 4 }}>
+        {displayed.map((hl) => {
+          const accent = toneColor(theme, hl.tone);
+          const row = (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                minHeight: 30,
+                paddingHorizontal: 9,
+                paddingVertical: 5,
+                borderRadius: 6,
+                backgroundColor: colors.surface1,
+                borderLeftWidth: 3,
+                borderLeftColor: accent,
+              }}
+            >
+              <Text
+                numberOfLines={1}
+                style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600", flex: 1, minWidth: 0 }}
+              >
+                {hl.title}
+              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
                 {hl.badge ? (
-                  <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: theme.colors.surface2 }}>
-                    <Text style={{ color: accent, fontSize: 10, lineHeight: 14, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                  <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: colors.surface2 }}>
+                    <Text style={{ color: accent, fontSize: 10, lineHeight: 14, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
                       {hl.badge}
                     </Text>
                   </View>
                 ) : null}
+                {onSelectJump ? <Icon name="ChevronRight" size={11} color={colors.foregroundMuted} /> : null}
               </View>
-              {hl.detail ? (
-                <Text numberOfLines={maxItems ? 2 : 3} style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>
-                  {hl.detail}
-                </Text>
-              ) : null}
             </View>
-            <View style={{ alignItems: "flex-end", justifyContent: "center", gap: 2, flexShrink: 0 }}>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>{catMeta.shortLabel}</Text>
-              {onSelectJump ? <Icon name="ChevronRight" size={12} color={theme.colors.foregroundMuted} /> : null}
-            </View>
-          </View>
-        );
+          );
 
-        if (!onSelectJump) {
-          return <View key={hl.id}>{content}</View>;
-        }
-        return (
-          <Pressable
-            key={hl.id}
-            accessibilityRole="button"
-            accessibilityLabel={`查看重点：${hl.title}`}
-            onPress={() =>
-              onSelectJump({
-                tab: hl.targetTab,
-                turnKey: hl.turnKey,
-                turnIndex: hl.turnIndex,
-                actionId: hl.actionId ?? null,
-                seqStart: hl.seqStart,
-              })
-            }
+          if (!onSelectJump) {
+            return <View key={hl.id}>{row}</View>;
+          }
+          return (
+            <Pressable
+              key={hl.id}
+              accessibilityRole="button"
+              accessibilityLabel={`查看重点：${hl.title}`}
+              onPress={() =>
+                onSelectJump({
+                  tab: hl.targetTab,
+                  turnKey: hl.turnKey,
+                  turnIndex: hl.turnIndex,
+                  actionId: hl.actionId ?? null,
+                  seqStart: hl.seqStart,
+                })
+              }
+            >
+              {row}
+            </Pressable>
+          );
+        })}
+
+        {hasOverflow ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              minHeight: 26,
+              paddingHorizontal: 8,
+              borderRadius: 5,
+              backgroundColor: colors.surface1,
+              borderWidth: 1,
+              borderColor: colors.border,
+            }}
           >
-            {content}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={expanded ? "收起其余洞察提醒" : "展开其余洞察提醒"}
+              onPress={() => setExpanded((prev) => !prev)}
+              style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, minWidth: 0, paddingVertical: 3 }}
+            >
+              <Text
+                numberOfLines={1}
+                style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}
+              >
+                {expanded
+                  ? `收起其余 ${hiddenCount} 条提醒`
+                  : hiddenWarnCount > 0
+                    ? `还有 ${hiddenCount} 条洞察提醒（含 ${hiddenWarnCount} 预警）· 展开`
+                    : `还有 ${hiddenCount} 条洞察提醒 · 展开`}
+              </Text>
+              <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={11} color={colors.foregroundMuted} />
+            </Pressable>
+            {onOpenOverview ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="在侧栏总览查看全部洞察提醒"
+                onPress={onOpenOverview}
+                style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0, paddingVertical: 3 }}
+              >
+                <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>去总览</Text>
+                <Icon name="ArrowUpRight" size={11} color={colors.accent} />
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+    );
+  }
+
+  const dangerCount = all.filter((h) => h.tone === "danger").length;
+  const warningCount = all.filter((h) => h.tone === "warning").length;
+  const summaryParts = [
+    dangerCount > 0 ? `${dangerCount} 严重` : null,
+    warningCount > 0 ? `${warningCount} 警告` : null,
+    `共 ${all.length} 条`,
+  ].filter(Boolean);
+
+  return (
+    <View style={{ gap: 6 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontWeight: "700" }}>
+            洞察提醒
+          </Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+            {summaryParts.join(" · ")}
+          </Text>
+        </View>
+        {hasOverflow ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={expanded ? "收起部分洞察提醒" : "展开全部洞察提醒"}
+            onPress={() => setExpanded((prev) => !prev)}
+            style={{ flexDirection: "row", alignItems: "center", gap: 3 }}
+          >
+            <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 15, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+              {expanded ? "收起部分提醒" : `展开其余 ${hiddenCount} 条`}
+            </Text>
+            <Icon name={expanded ? "ChevronUp" : "ChevronDown"} size={11} color={colors.accent} />
           </Pressable>
-        );
-      })}
+        ) : null}
+      </View>
+
+      <View
+        style={{
+          borderRadius: 8,
+          borderWidth: 1,
+          borderColor: colors.border,
+          backgroundColor: colors.surface1,
+          overflow: "hidden",
+        }}
+      >
+        {displayed.map((hl, idx) => {
+          const accent = toneColor(theme, hl.tone);
+          const catMeta = CATEGORY_META[hl.category];
+          const content = (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                borderTopWidth: idx > 0 ? 1 : 0,
+                borderTopColor: colors.border,
+                borderLeftWidth: 3,
+                borderLeftColor: accent,
+              }}
+            >
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                  <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600" }}>
+                    {hl.title}
+                  </Text>
+                  {hl.badge ? (
+                    <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: colors.surface2 }}>
+                      <Text style={{ color: accent, fontSize: 10, lineHeight: 14, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
+                        {hl.badge}
+                      </Text>
+                    </View>
+                  ) : null}
+                </View>
+                {hl.detail ? (
+                  <Text numberOfLines={2} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+                    {hl.detail}
+                  </Text>
+                ) : null}
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>{catMeta.shortLabel}</Text>
+                {onSelectJump ? <Icon name="ChevronRight" size={12} color={colors.foregroundMuted} /> : null}
+              </View>
+            </View>
+          );
+
+          if (!onSelectJump) {
+            return <View key={hl.id}>{content}</View>;
+          }
+          return (
+            <Pressable
+              key={hl.id}
+              accessibilityRole="button"
+              accessibilityLabel={`查看重点：${hl.title}`}
+              onPress={() =>
+                onSelectJump({
+                  tab: hl.targetTab,
+                  turnKey: hl.turnKey,
+                  turnIndex: hl.turnIndex,
+                  actionId: hl.actionId ?? null,
+                  seqStart: hl.seqStart,
+                })
+              }
+            >
+              {content}
+            </Pressable>
+          );
+        })}
+      </View>
     </View>
   );
 }
@@ -316,7 +609,7 @@ function PrecisionTag({ source, theme }: { source: PrecisionSource | null; theme
   const color = source === "exact" ? theme.colors.statusSuccess : theme.colors.foregroundMuted;
   return (
     <View style={{ paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, backgroundColor: theme.colors.surface2 }}>
-      <Text style={{ color, fontSize: 10, lineHeight: 14, fontWeight: "500" }}>{label}</Text>
+      <Text style={{ color, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>{label}</Text>
     </View>
   );
 }
@@ -330,21 +623,23 @@ function CategoryCardShell({
   category: InsightCategoryId;
   trailing?: string;
   theme: PluginTheme;
-  children: React.ReactNode;
+  children: ReactNode;
 }) {
   const meta = CATEGORY_META[category];
   return (
     <View
       style={{
-        padding: 11,
+        padding: 12,
         borderRadius: 8,
         borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface1,
-        gap: 8,
+        gap: 10,
       }}
     >
-      <SectionHeader title={meta.label} icon={meta.icon} trailing={trailing} theme={theme} />
+      <View style={{ paddingBottom: 8, borderBottomWidth: 1, borderBottomColor: theme.colors.border }}>
+        <SectionHeader title={meta.label} icon={meta.icon} trailing={trailing} theme={theme} />
+      </View>
       {children}
     </View>
   );
@@ -365,22 +660,28 @@ function MetricCell({
 }) {
   const valueColor = tone === "default" ? theme.colors.foreground : toneColor(theme, tone);
   return (
-    <View style={{ flex: 1, minWidth: 110, gap: 2 }}>
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>{label}</Text>
+    <View style={{ flex: 1, minWidth: 118, gap: 2 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
+        {label}
+      </Text>
       <Text
         selectable
         style={{
           color: value === "未采集" ? theme.colors.foregroundMuted : valueColor,
-          fontSize: 14,
-          lineHeight: 19,
-          fontWeight: "600",
+          fontSize: 17,
+          lineHeight: 22,
+          fontWeight: "700",
           fontVariant: ["tabular-nums"],
         }}
       >
         {value}
       </Text>
       {sub ? (
-        <Text selectable style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+        <Text
+          selectable
+          numberOfLines={2}
+          style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}
+        >
           {sub}
         </Text>
       ) : null}
@@ -388,32 +689,246 @@ function MetricCell({
   );
 }
 
+function resolvePrimarySpeed(snapshot: AgentStatsSnapshot, preferences: Preferences) {
+  const liveTps = pickLiveTps(snapshot, preferences.instantWindowSeconds);
+  const primaryTps = liveTps ?? snapshot.speed.lastTurnTps ?? snapshot.speed.averageTps;
+  let primaryTpsSource: PrecisionSource | null = snapshot.speed.averageSource;
+  let primaryTpsCaption = "会话均速";
+  if (liveTps !== null) {
+    primaryTpsSource = snapshot.calibration.samples > 0 ? "calibrated" : "estimated";
+    primaryTpsCaption = `实时 (${preferences.instantWindowSeconds}s)`;
+  } else if (snapshot.speed.lastTurnTps !== null) {
+    primaryTpsSource = snapshot.speed.lastTurnSource;
+    primaryTpsCaption = "最近一轮";
+  }
+  return { liveTps, primaryTps, primaryTpsSource, primaryTpsCaption };
+}
+
 /**
- * Compact 4-category summary cards specifically tailored for the 360px bounded Popover jumpboard.
+ * High-contrast 2x2 Hero KPI deck at the top of the Overview tab to provide immediate visual anchors.
+ */
+export function OverviewHeroStrip({
+  snapshot,
+  preferences,
+  theme,
+  onSelectJump,
+}: {
+  snapshot: AgentStatsSnapshot;
+  preferences: Preferences;
+  theme: PluginTheme;
+  onSelectJump: (target: DeepLinkJumpTarget) => void;
+}) {
+  const visible = preferences.visibleCategories;
+  if (visible.length === 0) return null;
+  const showMissing = preferences.missingValues === "label";
+  const colors = theme.colors;
+  const { primaryTps, primaryTpsSource } = resolvePrimarySpeed(snapshot, preferences);
+  const primaryTtft = snapshot.latency.lastTurnTtftMs ?? snapshot.latency.averageTtftMs;
+
+  const tiles: Array<{
+    id: InsightCategoryId;
+    label: string;
+    icon: string;
+    value: string;
+    sub: string;
+    accentColor: string;
+    valueColor: string;
+    targetTab?: PanelTabId;
+  }> = [];
+
+  if (visible.includes("speed") && (primaryTps !== null || primaryTtft !== null || snapshot.timeSplit.observedWallMs !== null || showMissing)) {
+    const degraded = snapshot.speed.tpsChangeRatio !== null && snapshot.speed.tpsChangeRatio <= -0.25;
+    tiles.push({
+      id: "speed",
+      label: "输出速度",
+      icon: CATEGORY_META.speed.icon,
+      value: primaryTps !== null ? formatSpeed(primaryTps, primaryTpsSource, true) : "未采集",
+      sub: [
+        primaryTtft !== null ? `首字 ${formatDuration(primaryTtft)}` : null,
+        snapshot.timeSplit.observedWallMs !== null ? `活跃 ${formatDuration(snapshot.timeSplit.observedWallMs)}` : null,
+      ]
+        .filter(Boolean)
+        .join(" · ") || "等待计时",
+      accentColor: degraded ? colors.statusWarning : axisColor("thinking", theme),
+      valueColor: degraded ? colors.statusWarning : colors.foreground,
+      targetTab: "timeline",
+    });
+  }
+
+  if (visible.includes("context") && (snapshot.context.percent !== null || snapshot.context.usedTokens !== null || snapshot.context.compactions > 0 || showMissing)) {
+    const ctxToneColor =
+      snapshot.context.tone === "danger"
+        ? colors.statusDanger
+        : snapshot.context.tone === "warning"
+          ? colors.statusWarning
+          : colors.accent;
+    tiles.push({
+      id: "context",
+      label: "上下文水位",
+      icon: CATEGORY_META.context.icon,
+      value:
+        snapshot.context.percent !== null
+          ? `${Math.round(snapshot.context.percent)}%`
+          : snapshot.context.usedTokens !== null
+            ? formatTokens(snapshot.context.usedTokens)
+            : "未采集",
+      sub:
+        snapshot.context.usedTokens !== null && snapshot.context.maxTokens !== null
+          ? `${formatTokens(snapshot.context.usedTokens)} / ${formatTokens(snapshot.context.maxTokens)}${snapshot.context.estimatedTurnsRemaining !== null ? ` · 余${snapshot.context.estimatedTurnsRemaining}轮` : ""}`
+          : snapshot.context.compactions > 0
+            ? `已压缩 ${snapshot.context.compactions} 次`
+            : "窗口未上报",
+      accentColor: ctxToneColor,
+      valueColor: snapshot.context.tone === "danger" || snapshot.context.tone === "warning" ? ctxToneColor : colors.foreground,
+      targetTab: "context",
+    });
+  }
+
+  if (visible.includes("usage") && (snapshot.cache.hitPercent !== null || snapshot.usage.totalCostUsd !== null || snapshot.usage.inputTokens !== null || showMissing)) {
+    const cacheColor =
+      snapshot.cache.tone === "danger"
+        ? colors.statusDanger
+        : snapshot.cache.tone === "warning"
+          ? colors.statusWarning
+          : colors.statusSuccess;
+    tiles.push({
+      id: "usage",
+      label: "缓存与费用",
+      icon: CATEGORY_META.usage.icon,
+      value:
+        snapshot.cache.hitPercent !== null
+          ? formatPercent(snapshot.cache.hitPercent, 0)
+          : snapshot.usage.totalCostUsd !== null
+            ? formatCost(snapshot.usage.totalCostUsd)
+            : "未采集",
+      sub: [
+        snapshot.usage.totalCostUsd !== null ? formatCost(snapshot.usage.totalCostUsd) : null,
+        snapshot.usage.inputTokens !== null || snapshot.usage.outputTokens !== null
+          ? `${formatTokens(snapshot.usage.inputTokens)}入/${formatTokens(snapshot.usage.outputTokens)}出`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · ") || "等待用量",
+      accentColor: cacheColor,
+      valueColor: snapshot.cache.tone === "danger" || snapshot.cache.tone === "warning" ? cacheColor : colors.foreground,
+    });
+  }
+
+  if (visible.includes("tools") && (snapshot.counts.tools > 0 || snapshot.execution.filesTouched > 0 || showMissing)) {
+    const hasFailures = snapshot.counts.toolsFailed > 0;
+    tiles.push({
+      id: "tools",
+      label: "工具执行",
+      icon: CATEGORY_META.tools.icon,
+      value:
+        snapshot.execution.toolSuccessPercent !== null
+          ? formatPercent(snapshot.execution.toolSuccessPercent, 0)
+          : `${snapshot.counts.tools} 次`,
+      sub: [
+        `${snapshot.counts.tools} 次${hasFailures ? ` (${snapshot.counts.toolsFailed} 败)` : ""}`,
+        snapshot.execution.filesTouched > 0 ? `${snapshot.execution.filesTouched} 文件` : null,
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      accentColor: hasFailures ? colors.statusDanger : colors.statusSuccess,
+      valueColor: hasFailures ? colors.statusDanger : colors.foreground,
+      targetTab: "timeline",
+    });
+  }
+
+  if (tiles.length === 0) return null;
+
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+      {tiles.map((tile) => {
+        const inner = (
+          <View
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 9,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: colors.border,
+              borderTopWidth: 2,
+              borderTopColor: tile.accentColor,
+              backgroundColor: colors.surface1,
+              gap: 3,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 1, minWidth: 0 }}>
+                <Icon name={tile.icon} size={11} color={tile.accentColor} />
+                <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
+                  {tile.label}
+                </Text>
+              </View>
+              {tile.targetTab ? <Icon name="ArrowUpRight" size={11} color={colors.foregroundMuted} /> : null}
+            </View>
+            <Text
+              numberOfLines={1}
+              style={{
+                color: tile.value === "未采集" ? colors.foregroundMuted : tile.valueColor,
+                fontSize: 19,
+                lineHeight: 24,
+                fontWeight: "700",
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              {tile.value}
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}
+            >
+              {tile.sub}
+            </Text>
+          </View>
+        );
+
+        const wrapStyle = { flexBasis: "47%" as const, flexGrow: 1, minWidth: 136 };
+        if (!tile.targetTab) {
+          return (
+            <View key={tile.id} style={wrapStyle}>
+              {inner}
+            </View>
+          );
+        }
+        return (
+          <Pressable
+            key={tile.id}
+            accessibilityRole="button"
+            accessibilityLabel={`快速跳转：${tile.label}`}
+            onPress={() => onSelectJump({ tab: tile.targetTab! })}
+            style={wrapStyle}
+          >
+            {inner}
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+/**
+ * Compact 2x2 KPI tile grid specifically tailored for the 360x440 bounded Popover jumpboard,
+ * keeping all 4 categories visible above the fold alongside compact highlights.
  */
 export function PopoverCategoriesSummary({
   snapshot,
   preferences,
   theme,
+  onSelectJump,
 }: {
   snapshot: AgentStatsSnapshot;
   preferences: Preferences;
   theme: PluginTheme;
+  onSelectJump?: (target: DeepLinkJumpTarget) => void;
 }) {
   const visible = preferences.visibleCategories;
   const showMissing = preferences.missingValues === "label";
   const colors = theme.colors;
 
-  const liveTps = pickLiveTps(snapshot, preferences.instantWindowSeconds);
-  const primaryTps = liveTps ?? snapshot.speed.lastTurnTps ?? snapshot.speed.averageTps;
-  const primaryTpsSource: PrecisionSource | null =
-    liveTps !== null
-      ? snapshot.calibration.samples > 0
-        ? "calibrated"
-        : "estimated"
-      : snapshot.speed.lastTurnTps !== null
-        ? snapshot.speed.lastTurnSource
-        : snapshot.speed.averageSource;
+  const { primaryTps, primaryTpsSource } = resolvePrimarySpeed(snapshot, preferences);
   const primaryTtft = snapshot.latency.lastTurnTtftMs ?? snapshot.latency.averageTtftMs;
 
   const hasSpeed = primaryTps !== null || primaryTtft !== null || snapshot.timeSplit.observedWallMs !== null;
@@ -429,125 +944,269 @@ export function PopoverCategoriesSummary({
     snapshot.nativeMetrics.length > 0;
   const hasTools = snapshot.counts.tools > 0 || snapshot.execution.filesTouched > 0;
 
-  return (
-    <View style={{ gap: 8 }}>
-      {visible.includes("speed") && (hasSpeed || showMissing) ? (
-        <CategoryCardShell
-          category="speed"
-          trailing={
-            snapshot.timeSplit.observedWallMs !== null
-              ? `活跃 ${formatDuration(snapshot.timeSplit.observedWallMs)}`
-              : undefined
-          }
-          theme={theme}
-        >
-          <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
-            <Text selectable style={{ color: colors.foreground, fontSize: 13, lineHeight: 18, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-              {primaryTps !== null ? formatSpeed(primaryTps, primaryTpsSource) : "未采集"}
-            </Text>
-            <Text selectable style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>
-              {`首字 ${formatDuration(primaryTtft)}`}
+  const tileWrapStyle = { flexBasis: "47%" as const, flexGrow: 1, minWidth: 144 };
+
+  const renderTile = (
+    category: InsightCategoryId,
+    targetTab: PanelTabId,
+    accentBarColor: string,
+    children: ReactNode,
+  ) => {
+    const meta = CATEGORY_META[category];
+    const card = (
+      <View
+        style={{
+          paddingHorizontal: 9,
+          paddingVertical: 8,
+          borderRadius: 7,
+          borderWidth: 1,
+          borderColor: colors.border,
+          borderTopWidth: 2,
+          borderTopColor: accentBarColor,
+          backgroundColor: colors.surface1,
+          gap: 4,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, minWidth: 0 }}>
+            <Icon name={meta.icon} size={11} color={accentBarColor} />
+            <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
+              {meta.label}
             </Text>
           </View>
-          {snapshot.timeSplit.observedWallMs !== null ? (
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
-              {`模型 ${Math.round((snapshot.timeSplit.modelShare ?? 0) * 100)}% · 工具 ${Math.round((snapshot.timeSplit.toolShare ?? 0) * 100)}%${(snapshot.timeSplit.permissionMs ?? 0) > 0 ? ` · 授权 ${Math.round((snapshot.timeSplit.permissionShare ?? 0) * 100)}%` : ""}${(snapshot.timeSplit.parallelSavedMs ?? 0) > 100 ? ` · 并发省 ${formatDuration(snapshot.timeSplit.parallelSavedMs)}` : ""}`}
-            </Text>
-          ) : null}
-        </CategoryCardShell>
-      ) : null}
+          {onSelectJump ? <Icon name="ArrowUpRight" size={10} color={colors.foregroundMuted} /> : null}
+        </View>
+        {children}
+      </View>
+    );
 
-      {visible.includes("context") && (hasContext || showMissing) ? (
-        <CategoryCardShell
-          category="context"
-          trailing={
-            snapshot.context.percent !== null && snapshot.context.usedTokens !== null && snapshot.context.maxTokens !== null
-              ? `${formatTokens(snapshot.context.usedTokens)} / ${formatTokens(snapshot.context.maxTokens)} · ${Math.round(snapshot.context.percent)}%`
-              : showMissing
-                ? "未采集"
-                : undefined
-          }
-          theme={theme}
-        >
-          {snapshot.context.percent !== null ? (
-            <View style={{ height: 5, borderRadius: 3, backgroundColor: colors.surface2, overflow: "hidden" }}>
-              <View
+    if (!onSelectJump) {
+      return (
+        <View key={category} style={tileWrapStyle}>
+          {card}
+        </View>
+      );
+    }
+    return (
+      <Pressable
+        key={category}
+        accessibilityRole="button"
+        accessibilityLabel={`查看${meta.label}`}
+        onPress={() => onSelectJump({ tab: targetTab })}
+        style={tileWrapStyle}
+      >
+        {card}
+      </Pressable>
+    );
+  };
+
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 7 }}>
+      {visible.includes("speed") && (hasSpeed || showMissing)
+        ? renderTile(
+            "speed",
+            "timeline",
+            axisColor("thinking", theme),
+            <>
+              <Text
+                selectable
+                numberOfLines={1}
                 style={{
-                  height: 5,
-                  width: `${Math.max(0, Math.min(100, snapshot.context.percent))}%`,
-                  backgroundColor:
+                  color: primaryTps !== null ? colors.foreground : colors.foregroundMuted,
+                  fontSize: 15,
+                  lineHeight: 19,
+                  fontWeight: "700",
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {primaryTps !== null ? formatSpeed(primaryTps, primaryTpsSource) : "未采集"}
+              </Text>
+              {snapshot.timeSplit.observedWallMs !== null && snapshot.timeSplit.observedWallMs > 0 ? (
+                <View style={{ flexDirection: "row", height: 3, borderRadius: 2, overflow: "hidden", backgroundColor: colors.surface2, gap: 1 }}>
+                  {(snapshot.timeSplit.modelMs ?? 0) > 0 ? (
+                    <View style={{ flex: snapshot.timeSplit.modelMs ?? 0, backgroundColor: colors.accent }} />
+                  ) : null}
+                  {(snapshot.timeSplit.toolWallMs ?? 0) > 0 ? (
+                    <View style={{ flex: snapshot.timeSplit.toolWallMs ?? 0, backgroundColor: axisColor("shell", theme) }} />
+                  ) : null}
+                  {(snapshot.timeSplit.permissionMs ?? 0) > 0 ? (
+                    <View style={{ flex: snapshot.timeSplit.permissionMs ?? 0, backgroundColor: colors.statusWarning }} />
+                  ) : null}
+                </View>
+              ) : null}
+              <Text
+                selectable
+                numberOfLines={1}
+                style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}
+              >
+                {[
+                  `首字 ${formatDuration(primaryTtft)}`,
+                  snapshot.timeSplit.observedWallMs !== null ? `活跃 ${formatDuration(snapshot.timeSplit.observedWallMs)}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </Text>
+            </>,
+          )
+        : null}
+
+      {visible.includes("context") && (hasContext || showMissing)
+        ? renderTile(
+            "context",
+            "context",
+            snapshot.context.tone === "danger"
+              ? colors.statusDanger
+              : snapshot.context.tone === "warning"
+                ? colors.statusWarning
+                : colors.accent,
+            <>
+              <Text
+                selectable
+                numberOfLines={1}
+                style={{
+                  color:
                     snapshot.context.tone === "danger"
                       ? colors.statusDanger
                       : snapshot.context.tone === "warning"
                         ? colors.statusWarning
-                        : colors.accent,
+                        : colors.foreground,
+                  fontSize: 15,
+                  lineHeight: 19,
+                  fontWeight: "700",
+                  fontVariant: ["tabular-nums"],
                 }}
-              />
-            </View>
-          ) : null}
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
-              {snapshot.context.estimatedTurnsRemaining !== null
-                ? `预计余 ${snapshot.context.estimatedTurnsRemaining} 轮`
-                : snapshot.context.remainingTokens !== null
-                  ? `余量 ${formatTokens(snapshot.context.remainingTokens)}`
-                  : "窗口余量未上报"}
-            </Text>
-            {snapshot.context.compactions > 0 ? (
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
-                {`已压缩 ${snapshot.context.compactions} 次`}
+              >
+                {snapshot.context.percent !== null
+                  ? `${Math.round(snapshot.context.percent)}%`
+                  : snapshot.context.usedTokens !== null
+                    ? formatTokens(snapshot.context.usedTokens)
+                    : "未采集"}
               </Text>
-            ) : null}
-          </View>
-        </CategoryCardShell>
-      ) : null}
+              {snapshot.context.percent !== null ? (
+                <View style={{ height: 4, borderRadius: 2, backgroundColor: colors.surface2, overflow: "hidden" }}>
+                  <View
+                    style={{
+                      height: 4,
+                      width: `${Math.max(0, Math.min(100, snapshot.context.percent))}%`,
+                      backgroundColor:
+                        snapshot.context.tone === "danger"
+                          ? colors.statusDanger
+                          : snapshot.context.tone === "warning"
+                            ? colors.statusWarning
+                            : colors.accent,
+                    }}
+                  />
+                </View>
+              ) : null}
+              <Text
+                selectable
+                numberOfLines={1}
+                style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}
+              >
+                {snapshot.context.usedTokens !== null && snapshot.context.maxTokens !== null
+                  ? `${formatTokens(snapshot.context.usedTokens)} / ${formatTokens(snapshot.context.maxTokens)}${snapshot.context.estimatedTurnsRemaining !== null ? ` · 余${snapshot.context.estimatedTurnsRemaining}轮` : ""}`
+                  : snapshot.context.compactions > 0
+                    ? `已压缩 ${snapshot.context.compactions} 次`
+                    : "窗口余量未上报"}
+              </Text>
+            </>,
+          )
+        : null}
 
-      {visible.includes("usage") && (hasUsage || showMissing) ? (
-        <CategoryCardShell
-          category="usage"
-          trailing={snapshot.usage.totalCostUsd !== null ? formatCost(snapshot.usage.totalCostUsd) : undefined}
-          theme={theme}
-        >
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontVariant: ["tabular-nums"] }}>
-              {`缓存命中 ${snapshot.cache.hitPercent !== null ? formatPercent(snapshot.cache.hitPercent, 0) : "未采集"}`}
-            </Text>
-            {snapshot.usage.inputTokens !== null || snapshot.usage.outputTokens !== null ? (
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
-                {`${formatTokens(snapshot.usage.inputTokens)} 入 / ${formatTokens(snapshot.usage.outputTokens)} 出`}
+      {visible.includes("usage") && (hasUsage || showMissing)
+        ? renderTile(
+            "usage",
+            "overview",
+            snapshot.cache.tone === "danger"
+              ? colors.statusDanger
+              : snapshot.cache.tone === "warning"
+                ? colors.statusWarning
+                : colors.statusSuccess,
+            <>
+              <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 4 }}>
+                <Text
+                  selectable
+                  numberOfLines={1}
+                  style={{
+                    color:
+                      snapshot.cache.tone === "danger"
+                        ? colors.statusDanger
+                        : snapshot.cache.tone === "warning"
+                          ? colors.statusWarning
+                          : colors.foreground,
+                    fontSize: 15,
+                    lineHeight: 19,
+                    fontWeight: "700",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {snapshot.cache.hitPercent !== null ? `缓存 ${formatPercent(snapshot.cache.hitPercent, 0)}` : "未采集"}
+                </Text>
+                {snapshot.usage.totalCostUsd !== null ? (
+                  <Text
+                    selectable
+                    numberOfLines={1}
+                    style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, fontWeight: "600", fontVariant: ["tabular-nums"] }}
+                  >
+                    {formatCost(snapshot.usage.totalCostUsd)}
+                  </Text>
+                ) : null}
+              </View>
+              <Text
+                selectable
+                numberOfLines={1}
+                style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}
+              >
+                {snapshot.usage.inputTokens !== null || snapshot.usage.outputTokens !== null
+                  ? `${formatTokens(snapshot.usage.inputTokens)} 入 / ${formatTokens(snapshot.usage.outputTokens)} 出`
+                  : "Token 用量未上报"}
               </Text>
-            ) : null}
-          </View>
-        </CategoryCardShell>
-      ) : null}
+            </>,
+          )
+        : null}
 
-      {visible.includes("tools") && (hasTools || showMissing) ? (
-        <CategoryCardShell
-          category="tools"
-          trailing={`${snapshot.counts.tools} 次调用`}
-          theme={theme}
-        >
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <Text
-              style={{
-                color: snapshot.counts.toolsFailed > 0 ? colors.statusDanger : colors.foreground,
-                fontSize: 12,
-                lineHeight: 17,
-                fontVariant: ["tabular-nums"],
-              }}
-            >
-              {snapshot.counts.toolsFailed > 0
-                ? `失败 ${snapshot.counts.toolsFailed} 次 · 成功率 ${formatPercent(snapshot.execution.toolSuccessPercent, 0)}`
-                : `成功率 ${formatPercent(snapshot.execution.toolSuccessPercent, 0)}`}
-            </Text>
-            {snapshot.execution.filesTouched > 0 ? (
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
-                {`${snapshot.execution.filesTouched} 文件 (+${snapshot.execution.linesAdded} / -${snapshot.execution.linesRemoved})`}
+      {visible.includes("tools") && (hasTools || showMissing)
+        ? renderTile(
+            "tools",
+            "timeline",
+            snapshot.counts.toolsFailed > 0 ? colors.statusDanger : colors.statusSuccess,
+            <>
+              <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 4 }}>
+                <Text
+                  selectable
+                  numberOfLines={1}
+                  style={{
+                    color: snapshot.counts.toolsFailed > 0 ? colors.statusDanger : colors.foreground,
+                    fontSize: 15,
+                    lineHeight: 19,
+                    fontWeight: "700",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {snapshot.execution.toolSuccessPercent !== null
+                    ? formatPercent(snapshot.execution.toolSuccessPercent, 0)
+                    : `${snapshot.counts.tools} 次`}
+                </Text>
+                <Text
+                  selectable
+                  numberOfLines={1}
+                  style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}
+                >
+                  {`${snapshot.counts.tools} 次${snapshot.counts.toolsFailed > 0 ? ` · ${snapshot.counts.toolsFailed} 败` : ""}`}
+                </Text>
+              </View>
+              <Text
+                selectable
+                numberOfLines={1}
+                style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}
+              >
+                {snapshot.execution.filesTouched > 0
+                  ? `${snapshot.execution.filesTouched} 文件 (+${snapshot.execution.linesAdded} / -${snapshot.execution.linesRemoved})`
+                  : `${snapshot.counts.toolsCompleted} 次成功`}
               </Text>
-            ) : null}
-          </View>
-        </CategoryCardShell>
-      ) : null}
+            </>,
+          )
+        : null}
     </View>
   );
 }
@@ -560,7 +1219,8 @@ function shortenDisplayPath(raw: string): string {
 }
 
 /**
- * Full 4-category detailed overview sections for the Sidebar Panel's `总览` tab.
+ * Full 4-category detailed overview sections for the Sidebar Panel's `总览` tab,
+ * with strong typographic anchors, clean hairline dividers, and bounded secondary lists.
  */
 export function OverviewCategoriesView({
   snapshot,
@@ -573,6 +1233,20 @@ export function OverviewCategoriesView({
   theme: PluginTheme;
   onSelectJump: (target: DeepLinkJumpTarget) => void;
 }) {
+  const [showAllTools, setShowAllTools] = useState(false);
+  const [showAllChurn, setShowAllChurn] = useState(false);
+  const [showAllErrors, setShowAllErrors] = useState(false);
+  const [showAllChecks, setShowAllChecks] = useState(false);
+  const [showAllSubagents, setShowAllSubagents] = useState(false);
+
+  useEffect(() => {
+    setShowAllTools(false);
+    setShowAllChurn(false);
+    setShowAllErrors(false);
+    setShowAllChecks(false);
+    setShowAllSubagents(false);
+  }, [snapshot.agentId]);
+
   const visible = preferences.visibleCategories;
   const showMissing = preferences.missingValues === "label";
   const colors = theme.colors;
@@ -586,18 +1260,7 @@ export function OverviewCategoriesView({
   }
 
   const { speed, latency, timeSplit, context, cache, usage, execution, counts, toolBreakdown, nativeMetrics } = snapshot;
-
-  const liveTps = pickLiveTps(snapshot, preferences.instantWindowSeconds);
-  const primaryTps = liveTps ?? speed.lastTurnTps ?? speed.averageTps;
-  let primaryTpsSource: PrecisionSource | null = speed.averageSource;
-  let primaryTpsCaption = "会话均速";
-  if (liveTps !== null) {
-    primaryTpsSource = snapshot.calibration.samples > 0 ? "calibrated" : "estimated";
-    primaryTpsCaption = `实时 (${preferences.instantWindowSeconds}s)`;
-  } else if (speed.lastTurnTps !== null) {
-    primaryTpsSource = speed.lastTurnSource;
-    primaryTpsCaption = "最近一轮";
-  }
+  const { primaryTps, primaryTpsSource, primaryTpsCaption } = resolvePrimarySpeed(snapshot, preferences);
 
   const speedDeltaText = formatSignedPercent(speed.tpsChangeRatio);
   const speedDegraded = speed.tpsChangeRatio !== null && speed.tpsChangeRatio <= -0.25;
@@ -626,8 +1289,18 @@ export function OverviewCategoriesView({
     execution.checksPassed + execution.checksFailed > 0 ||
     showMissing;
 
+  const displayedTools = showAllTools ? toolBreakdown : toolBreakdown.slice(0, DEFAULT_TOOL_ROWS);
+  const fileChurnList = execution.fileChurn ?? [];
+  const displayedChurn = showAllChurn ? fileChurnList : fileChurnList.slice(0, DEFAULT_CHURN_ROWS);
+  const errorClusterList = execution.errorClusters ?? [];
+  const displayedErrorClusters = showAllErrors ? errorClusterList : errorClusterList.slice(0, DEFAULT_ERROR_CLUSTER_ROWS);
+  const checkHistoryList = execution.checkHistory ?? [];
+  const displayedChecks = showAllChecks ? checkHistoryList : checkHistoryList.slice(-DEFAULT_CHECK_ROWS);
+  const subagentNodes = snapshot.subagentTree?.nodes ?? [];
+  const displayedSubagents = showAllSubagents ? subagentNodes : subagentNodes.slice(0, DEFAULT_SUBAGENT_ROWS);
+
   return (
-    <View style={{ gap: 14 }}>
+    <View style={{ gap: 12 }}>
       {visible.includes("speed") && hasSpeedSection ? (
         <CategoryCardShell
           category="speed"
@@ -635,9 +1308,9 @@ export function OverviewCategoriesView({
           theme={theme}
         >
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
-            <View style={{ flex: 1, minWidth: 130, gap: 3 }}>
+            <View style={{ flex: 1, minWidth: 130, gap: 2 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
                   {`输出速度 · ${primaryTpsCaption}`}
                 </Text>
                 <PrecisionTag source={primaryTpsSource} theme={theme} />
@@ -647,9 +1320,9 @@ export function OverviewCategoriesView({
                   selectable
                   style={{
                     color: speedDegraded ? colors.statusWarning : colors.foreground,
-                    fontSize: 16,
+                    fontSize: 17,
                     lineHeight: 22,
-                    fontWeight: "600",
+                    fontWeight: "700",
                     fontVariant: ["tabular-nums"],
                   }}
                 >
@@ -661,7 +1334,7 @@ export function OverviewCategoriesView({
                       color: speedDegraded ? colors.statusWarning : colors.foregroundMuted,
                       fontSize: 11,
                       lineHeight: 15,
-                      fontWeight: speedDegraded ? "600" : "400",
+                      fontWeight: speedDegraded ? "700" : "500",
                       fontVariant: ["tabular-nums"],
                     }}
                   >
@@ -679,17 +1352,17 @@ export function OverviewCategoriesView({
               </Text>
             </View>
 
-            <View style={{ flex: 1, minWidth: 130, gap: 3 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15 }}>
+            <View style={{ flex: 1, minWidth: 130, gap: 2 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
                 {`首字延迟 TTFT · ${latency.lastTurnTtftMs !== null ? "最近一轮" : "会话均值"}`}
               </Text>
               <Text
                 selectable
                 style={{
                   color: ttftSlow ? colors.statusWarning : colors.foreground,
-                  fontSize: 16,
+                  fontSize: 17,
                   lineHeight: 22,
-                  fontWeight: "600",
+                  fontWeight: "700",
                   fontVariant: ["tabular-nums"],
                 }}
               >
@@ -707,7 +1380,7 @@ export function OverviewCategoriesView({
           </View>
 
           {timeSplit.observedWallMs !== null && timeSplit.observedWallMs > 0 ? (
-            <View style={{ gap: 6 }}>
+            <View style={{ gap: 6, paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border }}>
               <View
                 style={{
                   flexDirection: "row",
@@ -752,7 +1425,7 @@ export function OverviewCategoriesView({
               </View>
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
                 {timeSplit.parallelSavedMs !== null && timeSplit.parallelSavedMs > 0 ? (
-                  <Text style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                  <Text style={{ color: colors.statusSuccess, fontSize: 11, lineHeight: 15, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
                     {`纯并发重叠节省 ${formatDuration(timeSplit.parallelSavedMs)}`}
                   </Text>
                 ) : null}
@@ -841,7 +1514,7 @@ export function OverviewCategoriesView({
             onPress={() => onSelectJump({ tab: "context" })}
             style={{ flexDirection: "row", alignItems: "center", gap: 4, alignSelf: "flex-start" }}
           >
-            <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 16, fontWeight: "500" }}>
+            <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 16, fontWeight: "600" }}>
               查看 7 类上下文组成与浏览器
             </Text>
             <Icon name="ArrowRight" size={11} color={colors.accent} />
@@ -894,56 +1567,46 @@ export function OverviewCategoriesView({
             />
           </View>
 
-          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontVariant: ["tabular-nums"] }}>
-              {`输入 ${formatTokens(usage.inputTokens)} / 输出 ${formatTokens(usage.outputTokens)}`}
-            </Text>
-            {usage.ioRatio !== null ? (
-              <Text
-                selectable
-                style={{
-                  color: usage.ioRatio >= 45 ? colors.statusWarning : colors.foregroundMuted,
-                  fontSize: 11,
-                  lineHeight: 16,
-                  fontVariant: ["tabular-nums"],
-                }}
-              >
-                {`读写放大比 ${formatRatio(usage.ioRatio)}`}
+          <View style={{ gap: 5, paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text selectable style={{ color: colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "500", fontVariant: ["tabular-nums"] }}>
+                {`输入 ${formatTokens(usage.inputTokens)} / 输出 ${formatTokens(usage.outputTokens)}`}
               </Text>
-            ) : null}
-          </View>
-
-          {(usage.cacheWriteTokens !== null && usage.cacheWriteTokens !== undefined && usage.cacheWriteTokens > 0) ||
-          (usage.reasoningTokens !== null && usage.reasoningTokens !== undefined && usage.reasoningTokens > 0) ? (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-              {usage.cacheWriteTokens !== null && usage.cacheWriteTokens !== undefined && usage.cacheWriteTokens > 0 ? (
-                <Text selectable style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
-                  {`缓存写入 ${formatTokens(usage.cacheWriteTokens)}`}
-                </Text>
-              ) : null}
-              {usage.reasoningTokens !== null && usage.reasoningTokens !== undefined && usage.reasoningTokens > 0 ? (
-                <Text selectable style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
-                  {`推理思考 ${formatTokens(usage.reasoningTokens)}（含于输出）`}
+              {usage.ioRatio !== null ? (
+                <Text
+                  selectable
+                  style={{
+                    color: usage.ioRatio >= 45 ? colors.statusWarning : colors.foregroundMuted,
+                    fontSize: 11,
+                    lineHeight: 16,
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {`读写放大比 ${formatRatio(usage.ioRatio)}`}
                 </Text>
               ) : null}
             </View>
-          ) : null}
 
-          {usage.costBreakdown ? (
-            <View
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 5,
-                borderRadius: 5,
-                backgroundColor: colors.surface0,
-                flexDirection: "row",
-                flexWrap: "wrap",
-                gap: 8,
-              }}
-            >
+            {(usage.cacheWriteTokens !== null && usage.cacheWriteTokens !== undefined && usage.cacheWriteTokens > 0) ||
+            (usage.reasoningTokens !== null && usage.reasoningTokens !== undefined && usage.reasoningTokens > 0) ? (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
+                {usage.cacheWriteTokens !== null && usage.cacheWriteTokens !== undefined && usage.cacheWriteTokens > 0 ? (
+                  <Text selectable style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                    {`缓存写入 ${formatTokens(usage.cacheWriteTokens)}`}
+                  </Text>
+                ) : null}
+                {usage.reasoningTokens !== null && usage.reasoningTokens !== undefined && usage.reasoningTokens > 0 ? (
+                  <Text selectable style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                    {`推理思考 ${formatTokens(usage.reasoningTokens)}（含于输出）`}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+
+            {usage.costBreakdown ? (
               <Text selectable style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
                 {[
-                  `输入 ${formatCost(usage.costBreakdown.input)}`,
+                  `分项成本：输入 ${formatCost(usage.costBreakdown.input)}`,
                   usage.costBreakdown.cacheRead > 0 ? `缓存读 ${formatCost(usage.costBreakdown.cacheRead)}` : null,
                   usage.costBreakdown.cacheWrite > 0 ? `缓存写 ${formatCost(usage.costBreakdown.cacheWrite)}` : null,
                   `输出 ${formatCost(usage.costBreakdown.output)}`,
@@ -951,12 +1614,12 @@ export function OverviewCategoriesView({
                   .filter(Boolean)
                   .join(" · ")}
               </Text>
-            </View>
-          ) : null}
+            ) : null}
+          </View>
 
           {nativeMetrics.length > 0 ? (
-            <View style={{ paddingTop: 6, borderTopWidth: 1, borderTopColor: colors.border, gap: 4 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
+            <View style={{ paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border, gap: 4 }}>
+              <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "700" }}>
                 提供方原生补充指标
               </Text>
               {nativeMetrics.map((metric) => (
@@ -973,6 +1636,7 @@ export function OverviewCategoriesView({
                       color: metric.tone && metric.tone !== "default" ? toneColor(theme, metric.tone) : colors.foreground,
                       fontSize: 11,
                       lineHeight: 16,
+                      fontWeight: "600",
                       fontVariant: ["tabular-nums"],
                     }}
                   >
@@ -1033,12 +1697,12 @@ export function OverviewCategoriesView({
               }}
             >
               {execution.maxFailStreak >= 2 ? (
-                <Text style={{ color: colors.statusDanger, fontSize: 11, lineHeight: 16, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                <Text style={{ color: colors.statusDanger, fontSize: 11, lineHeight: 16, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
                   {`最长连续失败 ${execution.maxFailStreak} 次`}
                 </Text>
               ) : null}
               {execution.repeatedFailTool ? (
-                <Text style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 16 }}>
+                <Text style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 16, fontWeight: "600" }}>
                   {`高频受阻工具：${execution.repeatedFailTool}`}
                 </Text>
               ) : null}
@@ -1046,22 +1710,54 @@ export function OverviewCategoriesView({
           ) : null}
 
           {toolBreakdown.length > 0 ? (
-            <View style={{ gap: 5 }}>
-              {toolBreakdown.map((tool) => (
-                <ToolBreakdownRow key={tool.name} tool={tool} theme={theme} />
-              ))}
+            <View style={{ paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border, gap: 6 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "700" }}>
+                  工具调用分布
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                  {`${toolBreakdown.length} 种工具`}
+                </Text>
+              </View>
+              <View style={{ gap: 5 }}>
+                {displayedTools.map((tool) => (
+                  <ToolBreakdownRow key={tool.name} tool={tool} theme={theme} />
+                ))}
+              </View>
+              <ExpandListToggle
+                expanded={showAllTools}
+                totalCount={toolBreakdown.length}
+                visibleCount={DEFAULT_TOOL_ROWS}
+                unit="个工具"
+                accessibilityLabel={showAllTools ? "收起工具调用分布" : "展开全部工具调用分布"}
+                onToggle={() => setShowAllTools((prev) => !prev)}
+                theme={theme}
+              />
             </View>
           ) : null}
 
-          {execution.fileChurn && execution.fileChurn.length > 0 ? (
-            <View style={{ paddingTop: 6, borderTopWidth: 1, borderTopColor: colors.border, gap: 5 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
-                文件返工与重复读取
-              </Text>
-              {execution.fileChurn.slice(0, 6).map((file) => (
+          {fileChurnList.length > 0 ? (
+            <View style={{ paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border, gap: 6 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "700" }}>
+                  文件返工与重复读取
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                  {`${fileChurnList.length} 个文件`}
+                </Text>
+              </View>
+              {displayedChurn.map((file, idx) => (
                 <View
                   key={file.path}
-                  style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    paddingTop: idx > 0 ? 4 : 0,
+                    borderTopWidth: idx > 0 ? 1 : 0,
+                    borderTopColor: colors.border,
+                  }}
                 >
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
                     <Text
@@ -1106,15 +1802,29 @@ export function OverviewCategoriesView({
                   </Text>
                 </View>
               ))}
+              <ExpandListToggle
+                expanded={showAllChurn}
+                totalCount={fileChurnList.length}
+                visibleCount={DEFAULT_CHURN_ROWS}
+                unit="个文件"
+                accessibilityLabel={showAllChurn ? "收起文件返工列表" : "展开全部文件返工列表"}
+                onToggle={() => setShowAllChurn((prev) => !prev)}
+                theme={theme}
+              />
             </View>
           ) : null}
 
-          {execution.errorClusters && execution.errorClusters.length > 0 ? (
-            <View style={{ paddingTop: 6, borderTopWidth: 1, borderTopColor: colors.border, gap: 5 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
-                报错指纹聚类
-              </Text>
-              {execution.errorClusters.slice(0, 5).map((cluster) => {
+          {errorClusterList.length > 0 ? (
+            <View style={{ paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border, gap: 6 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "700" }}>
+                  报错指纹聚类
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                  {`${errorClusterList.length} 类`}
+                </Text>
+              </View>
+              {displayedErrorClusters.map((cluster) => {
                 const statusText = cluster.isThrashing
                   ? "同错打转"
                   : cluster.resolved
@@ -1143,7 +1853,7 @@ export function OverviewCategoriesView({
                       paddingVertical: 6,
                       borderRadius: 5,
                       backgroundColor: colors.surface0,
-                      borderLeftWidth: 2,
+                      borderLeftWidth: 3,
                       borderLeftColor: statusColor,
                       gap: 2,
                     }}
@@ -1153,7 +1863,7 @@ export function OverviewCategoriesView({
                         <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
                           {cluster.toolName}
                         </Text>
-                        <Text style={{ color: statusColor, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
+                        <Text style={{ color: statusColor, fontSize: 10, lineHeight: 14, fontWeight: "700" }}>
                           {statusText}
                         </Text>
                       </View>
@@ -1167,15 +1877,29 @@ export function OverviewCategoriesView({
                   </Pressable>
                 );
               })}
+              <ExpandListToggle
+                expanded={showAllErrors}
+                totalCount={errorClusterList.length}
+                visibleCount={DEFAULT_ERROR_CLUSTER_ROWS}
+                unit="类报错"
+                accessibilityLabel={showAllErrors ? "收起报错指纹聚类" : "展开全部报错指纹聚类"}
+                onToggle={() => setShowAllErrors((prev) => !prev)}
+                theme={theme}
+              />
             </View>
           ) : null}
 
-          {execution.checkHistory && execution.checkHistory.length > 0 ? (
-            <View style={{ paddingTop: 6, borderTopWidth: 1, borderTopColor: colors.border, gap: 4 }}>
-              <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontWeight: "600" }}>
-                验证检查轨迹
-              </Text>
-              {execution.checkHistory.slice(-5).map((chk, idx) => {
+          {checkHistoryList.length > 0 ? (
+            <View style={{ paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border, gap: 5 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontWeight: "700" }}>
+                  验证检查轨迹
+                </Text>
+                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, fontVariant: ["tabular-nums"] }}>
+                  {`${checkHistoryList.length} 条`}
+                </Text>
+              </View>
+              {displayedChecks.map((chk, idx) => {
                 const chkColor =
                   chk.status === "passed"
                     ? colors.statusSuccess
@@ -1201,7 +1925,7 @@ export function OverviewCategoriesView({
                       <Text style={{ color: chkColor, fontSize: 11, lineHeight: 16, fontWeight: "700" }}>
                         {chk.status === "passed" ? "✓" : chk.status === "failed" ? "✗" : "○"}
                       </Text>
-                      <Text style={{ color: colors.foreground, fontSize: 11, lineHeight: 16, fontWeight: "500" }}>
+                      <Text style={{ color: colors.foreground, fontSize: 11, lineHeight: 16, fontWeight: "600" }}>
                         {CHECK_KIND_LABELS[chk.kind]}
                       </Text>
                       <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 16, flex: 1 }}>
@@ -1214,6 +1938,15 @@ export function OverviewCategoriesView({
                   </Pressable>
                 );
               })}
+              <ExpandListToggle
+                expanded={showAllChecks}
+                totalCount={checkHistoryList.length}
+                visibleCount={DEFAULT_CHECK_ROWS}
+                unit="条检查"
+                accessibilityLabel={showAllChecks ? "收起验证检查轨迹" : "展开全部验证检查轨迹"}
+                onToggle={() => setShowAllChecks((prev) => !prev)}
+                theme={theme}
+              />
             </View>
           ) : null}
 
@@ -1223,7 +1956,7 @@ export function OverviewCategoriesView({
             onPress={() => onSelectJump({ tab: "timeline" })}
             style={{ flexDirection: "row", alignItems: "center", gap: 4, alignSelf: "flex-start" }}
           >
-            <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 16, fontWeight: "500" }}>
+            <Text style={{ color: colors.accent, fontSize: 11, lineHeight: 16, fontWeight: "600" }}>
               在执行时间轴定位工具动作
             </Text>
             <Icon name="ArrowRight" size={11} color={colors.accent} />
@@ -1234,20 +1967,22 @@ export function OverviewCategoriesView({
       {snapshot.branchSummary && snapshot.branchSummary.abandonedBranchCount > 0 ? (
         <View
           style={{
-            padding: 11,
+            padding: 12,
             borderRadius: 8,
             borderWidth: 1,
             borderColor: colors.border,
             backgroundColor: colors.surface1,
-            gap: 8,
+            gap: 10,
           }}
         >
-          <SectionHeader
-            title="Pi 分支探索与沉没成本"
-            icon="GitBranch"
-            trailing={`废弃 ${snapshot.branchSummary.abandonedBranchCount} 支 · ${snapshot.branchSummary.abandonedEntries} 节点`}
-            theme={theme}
-          />
+          <View style={{ paddingBottom: 8, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+            <SectionHeader
+              title="Pi 分支探索与沉没成本"
+              icon="GitBranch"
+              trailing={`废弃 ${snapshot.branchSummary.abandonedBranchCount} 支 · ${snapshot.branchSummary.abandonedEntries} 节点`}
+              theme={theme}
+            />
+          </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
             <MetricCell
               label="废弃分支沉没 Token"
@@ -1269,24 +2004,26 @@ export function OverviewCategoriesView({
       {snapshot.subagentTree && (snapshot.subagentTree.totalDescendants > 0 || snapshot.subagentTree.degradedReason) ? (
         <View
           style={{
-            padding: 11,
+            padding: 12,
             borderRadius: 8,
             borderWidth: 1,
             borderColor: colors.border,
             backgroundColor: colors.surface1,
-            gap: 8,
+            gap: 10,
           }}
         >
-          <SectionHeader
-            title="子 Agent / Swarm 树聚合"
-            icon="Network"
-            trailing={
-              snapshot.subagentTree.totalDescendants > 0
-                ? `${snapshot.subagentTree.totalDescendants} 个子会话 · ${snapshot.subagentTree.aggregateSteps} 步`
-                : "降级"
-            }
-            theme={theme}
-          />
+          <View style={{ paddingBottom: 8, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+            <SectionHeader
+              title="子 Agent / Swarm 树聚合"
+              icon="Network"
+              trailing={
+                snapshot.subagentTree.totalDescendants > 0
+                  ? `${snapshot.subagentTree.totalDescendants} 个子会话 · ${snapshot.subagentTree.aggregateSteps} 步`
+                  : "降级"
+              }
+              theme={theme}
+            />
+          </View>
           {snapshot.subagentTree.degradedReason ? (
             <Text style={{ color: colors.statusWarning, fontSize: 11, lineHeight: 16 }}>
               {snapshot.subagentTree.degradedReason}
@@ -1308,8 +2045,8 @@ export function OverviewCategoriesView({
                   theme={theme}
                 />
               </View>
-              <View style={{ gap: 4 }}>
-                {snapshot.subagentTree.nodes.slice(0, 8).map((node) => (
+              <View style={{ gap: 4, paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border }}>
+                {displayedSubagents.map((node) => (
                   <View
                     key={node.conversationId}
                     style={{
@@ -1341,6 +2078,15 @@ export function OverviewCategoriesView({
                     </Text>
                   </View>
                 ))}
+                <ExpandListToggle
+                  expanded={showAllSubagents}
+                  totalCount={subagentNodes.length}
+                  visibleCount={DEFAULT_SUBAGENT_ROWS}
+                  unit="个子会话"
+                  accessibilityLabel={showAllSubagents ? "收起子 Agent 列表" : "展开全部子 Agent 列表"}
+                  onToggle={() => setShowAllSubagents((prev) => !prev)}
+                  theme={theme}
+                />
               </View>
             </>
           ) : null}
@@ -1358,7 +2104,7 @@ function ToolBreakdownRow({ tool, theme }: { tool: ToolStat; theme: PluginTheme 
     <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
         <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: axisColor(tool.axis, theme) }} />
-        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 17, flexShrink: 1 }}>
+        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 17, fontWeight: "500", flexShrink: 1 }}>
           {tool.name}
         </Text>
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>{axisMeta.shortLabel}</Text>
@@ -1366,7 +2112,7 @@ function ToolBreakdownRow({ tool, theme }: { tool: ToolStat; theme: PluginTheme 
           {`${tool.count} 次`}
         </Text>
         {tool.failed > 0 ? (
-          <Text style={{ color: theme.colors.statusDanger, fontSize: 11, lineHeight: 16, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 11, lineHeight: 16, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
             {`${tool.failed} 失败`}
           </Text>
         ) : null}
@@ -1396,7 +2142,7 @@ function LegendDot({
     <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
       <View style={{ width: 7, height: 7, borderRadius: 2, backgroundColor: color }} />
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 16 }}>{label}</Text>
-      <Text selectable style={{ color: theme.colors.foreground, fontSize: 11, lineHeight: 16, fontVariant: ["tabular-nums"] }}>
+      <Text selectable style={{ color: theme.colors.foreground, fontSize: 11, lineHeight: 16, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
         {value}
       </Text>
     </View>
@@ -1427,64 +2173,93 @@ export function RecentTurnsSection({
   theme: PluginTheme;
   onSelectJump?: (target: DeepLinkJumpTarget) => void;
 }) {
+  const [showAllTurns, setShowAllTurns] = useState(false);
+
+  useEffect(() => {
+    setShowAllTurns(false);
+  }, [snapshot.agentId]);
+
   if (snapshot.recentTurns.length === 0) return null;
+  const displayedTurns = showAllTurns
+    ? snapshot.recentTurns
+    : snapshot.recentTurns.slice(0, DEFAULT_RECENT_TURNS);
+  const colors = theme.colors;
+
   return (
-    <View style={{ gap: 8 }}>
-      <SectionHeader title="最近轮次明细" icon="History" trailing={`共 ${snapshot.recentTurns.length} 轮`} theme={theme} />
-      <View style={{ gap: 6 }}>
-        {snapshot.recentTurns.map((turn) => (
+    <View
+      style={{
+        padding: 12,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface1,
+        gap: 10,
+      }}
+    >
+      <View style={{ paddingBottom: 8, borderBottomWidth: 1, borderBottomColor: colors.border }}>
+        <SectionHeader
+          title="最近轮次明细"
+          icon="History"
+          trailing={
+            snapshot.recentTurns.length > DEFAULT_RECENT_TURNS && !showAllTurns
+              ? `近 ${DEFAULT_RECENT_TURNS} / 共 ${snapshot.recentTurns.length} 轮`
+              : `共 ${snapshot.recentTurns.length} 轮`
+          }
+          theme={theme}
+        />
+      </View>
+
+      <View style={{ gap: 0 }}>
+        {displayedTurns.map((turn, idx) => (
           <View
             key={turn.turnKey}
             style={{
-              paddingHorizontal: 10,
               paddingVertical: 8,
-              borderRadius: 6,
-              backgroundColor: theme.colors.surface1,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              gap: 5,
+              borderTopWidth: idx > 0 ? 1 : 0,
+              borderTopColor: colors.border,
+              gap: 4,
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
-                <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
                   {`#${turn.turnIndex}`}
                 </Text>
-                <Text style={{ color: outcomeColor(turn.outcome, theme), fontSize: 11, lineHeight: 15, fontWeight: "500" }}>
+                <Text style={{ color: outcomeColor(turn.outcome, theme), fontSize: 10, lineHeight: 14, fontWeight: "600" }}>
                   {outcomeLabel(turn.outcome)}
                 </Text>
                 {turn.model ? (
-                  <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15, flexShrink: 1 }}>
+                  <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, flexShrink: 1 }}>
                     {turn.model}
                   </Text>
                 ) : null}
               </View>
-              <Text style={{ color: theme.colors.foreground, fontSize: 12, lineHeight: 16, fontVariant: ["tabular-nums"] }}>
+              <Text style={{ color: colors.foreground, fontSize: 12, lineHeight: 16, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
                 {turn.tps === null ? formatDuration(turn.wallMs) : formatSpeed(turn.tps, turn.tpsSource, true)}
               </Text>
             </View>
 
             <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 9 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 {turn.wallMs === null ? null : (
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
                     {`耗时 ${formatDuration(turn.wallMs)}`}
                   </Text>
                 )}
                 {turn.ttftMs === null ? null : (
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
                     {`首字 ${formatDuration(turn.ttftMs)}`}
                   </Text>
                 )}
                 {turn.steps > 0 ? (
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
                     {`${turn.steps} 步`}
                   </Text>
                 ) : null}
                 {turn.toolCount > 0 ? (
                   <Text
                     style={{
-                      color: turn.toolFailedCount > 0 ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+                      color: turn.toolFailedCount > 0 ? colors.statusDanger : colors.foregroundMuted,
                       fontSize: 11,
                       lineHeight: 15,
                       fontVariant: ["tabular-nums"],
@@ -1494,37 +2269,39 @@ export function RecentTurnsSection({
                   </Text>
                 ) : null}
                 {turn.outputTokens === null ? null : (
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
                     {`${formatTokens(turn.outputTokens)} out`}
                   </Text>
                 )}
                 {turn.cacheHitPercent === null ? null : (
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
                     {`缓存 ${Math.round(turn.cacheHitPercent)}%`}
                   </Text>
                 )}
                 {turn.costUsd === null ? null : (
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
+                  <Text style={{ color: colors.foregroundMuted, fontSize: 11, lineHeight: 15, fontVariant: ["tabular-nums"] }}>
                     {formatCost(turn.costUsd)}
                   </Text>
                 )}
               </View>
 
               {onSelectJump ? (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`在时间轴查看第 ${turn.turnIndex} 轮`}
                     onPress={() => onSelectJump({ tab: "timeline", turnKey: turn.turnKey, turnIndex: turn.turnIndex })}
+                    style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: colors.surface2 }}
                   >
-                    <Text style={{ color: theme.colors.accent, fontSize: 11, lineHeight: 15 }}>时间轴</Text>
+                    <Text style={{ color: colors.accent, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>时间轴</Text>
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`在上下文查看第 ${turn.turnIndex} 轮`}
                     onPress={() => onSelectJump({ tab: "context", turnKey: turn.turnKey, turnIndex: turn.turnIndex })}
+                    style={{ paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4, backgroundColor: colors.surface2 }}
                   >
-                    <Text style={{ color: theme.colors.accent, fontSize: 11, lineHeight: 15 }}>上下文</Text>
+                    <Text style={{ color: colors.accent, fontSize: 10, lineHeight: 14, fontWeight: "600" }}>上下文</Text>
                   </Pressable>
                 </View>
               ) : null}
@@ -1532,6 +2309,16 @@ export function RecentTurnsSection({
           </View>
         ))}
       </View>
+
+      <ExpandListToggle
+        expanded={showAllTurns}
+        totalCount={snapshot.recentTurns.length}
+        visibleCount={DEFAULT_RECENT_TURNS}
+        unit="轮"
+        accessibilityLabel={showAllTurns ? "收起最近轮次明细" : "展开全部最近轮次明细"}
+        onToggle={() => setShowAllTurns((prev) => !prev)}
+        theme={theme}
+      />
     </View>
   );
 }

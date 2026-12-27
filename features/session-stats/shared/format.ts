@@ -164,6 +164,23 @@ export function formatClockTime(timestampMs: number | null, withSeconds = false)
   return `${hh}:${mm}:${ss}`;
 }
 
+export const HEALTH_TONE_SEVERITY_RANK: Record<HealthTone, number> = {
+  danger: 0,
+  warning: 1,
+  default: 2,
+  ok: 3,
+};
+
+/**
+ * Stably sorts highlight/alert items by severity: `danger > warning > default > ok`.
+ */
+export function sortByHealthSeverity<T extends { tone: HealthTone }>(items: readonly T[]): T[] {
+  return items
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => HEALTH_TONE_SEVERITY_RANK[a.item.tone] - HEALTH_TONE_SEVERITY_RANK[b.item.tone] || a.idx - b.idx)
+    .map((entry) => entry.item);
+}
+
 export function precisionLabel(source: PrecisionSource | null): string {
   if (source === "exact") return "精确";
   if (source === "calibrated") return "已校准";

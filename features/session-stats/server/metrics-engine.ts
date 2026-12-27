@@ -8,6 +8,7 @@ import {
   formatPercent,
   formatRatio,
   formatTokens,
+  sortByHealthSeverity,
 } from "../shared/format";
 import type {
   AgentMeta,
@@ -3505,7 +3506,7 @@ export function buildAgentStatsSnapshot(input: SnapshotBuildInput): AgentStatsSn
     recentTurns,
     nativeMetrics,
     alerts,
-    highlights,
+    highlights: sortByHealthSeverity(highlights),
     calibration,
     ...(effectiveEnrichmentStatus ? { enrichment: effectiveEnrichmentStatus } : {}),
     ...(activeBranchSummary ? { branchSummary: activeBranchSummary } : {}),

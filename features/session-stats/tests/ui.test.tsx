@@ -1086,16 +1086,17 @@ for (const compact of [false, true]) {
         "会话洞察",
         "gemini-4-neon · high",
         "4 轮 9 步",
-        // Top 3 highlights shown, 4th capped in popover
-        "上下文高水位 80%",
+        // Top 2 severity-sorted compact highlights shown (danger > warning), remaining 2 collapsed in popover
         "bash 连续失败 2 次",
-        "并行工具节省 1.7s",
-        // 4 orthogonal concise categories
+        "上下文高水位 80%",
+        "还有 2 条洞察提醒 · 展开",
+        // 4 orthogonal concise categories in 2x2 tile grid
         "速度与耗时",
         "88.4 tok/s",
         "420ms",
         "上下文与记忆",
-        "160.0K / 200.0K · 80%",
+        "160.0K / 200.0K",
+        "80%",
         "用量与缓存",
         "91%",
         "$0.04",
@@ -1108,7 +1109,23 @@ for (const compact of [false, true]) {
       ]) {
         assert.ok(content.includes(expected), `missing ${expected} in popover`);
       }
-      assert.equal(content.includes("仅侧栏完整展示第 4 条重点"), false, "popover must cap pinned highlights to top 3");
+      assert.equal(content.includes("并行工具节省 1.7s"), false, "popover must collapse 3rd+ highlights behind expand bar");
+      assert.equal(content.includes("仅侧栏完整展示第 4 条重点"), false, "popover must omit verbose detail prose");
+      assert.ok(
+        content.indexOf("bash 连续失败 2 次") < content.indexOf("上下文高水位 80%"),
+        "popover highlights must sort danger ahead of warning",
+      );
+
+      // Expanding overflow bar inside popover reveals collapsed items; collapsing hides them again
+      await act(async () => {
+        findButton(root, "展开其余洞察提醒").props.onPress();
+      });
+      assert.ok(strings(root).includes("并行工具节省 1.7s"));
+      assert.ok(strings(root).includes("缓存命中稳定 91%"));
+      await act(async () => {
+        findButton(root, "收起其余洞察提醒").props.onPress();
+      });
+      assert.equal(strings(root).includes("并行工具节省 1.7s"), false);
 
       const outerStyle = root.root.findAll((node) => String(node.type) === "View")[0]!.props.style;
       assert.equal(outerStyle.width, compact ? undefined : 360);
@@ -1522,14 +1539,32 @@ test("context tab renders 7-category composition, Total/Delta step & turn timeli
     "15.0K",
     "工具返回结果",
     "4.20K",
-    "变化原因",
-    "上下文自动压缩",
-    "未上报后置窗口锚点",
-    "加载技能规范 SKILL.md",
-    "MCP: codegraph",
+    "浏览与组成",
+    "变化与压缩",
+    "缓存与基座",
   ]) {
-    assert.ok(initialText.includes(expected), `missing ${expected} in context tab`);
+    assert.ok(initialText.includes(expected), `missing ${expected} in context tab browse subview`);
   }
+
+  // Sub-view 2: 变化与压缩 houses change reasons
+  await act(async () => {
+    findButton(root, "上下文子视图：变化与压缩").props.onPress();
+  });
+  const changesText = strings(root);
+  for (const expected of ["变化原因", "上下文自动压缩", "未上报后置窗口锚点", "加载技能规范 SKILL.md"]) {
+    assert.ok(changesText.includes(expected), `missing ${expected} in context changes subview`);
+  }
+
+  // Sub-view 3: 缓存与基座 houses observed tools / baseline catalog
+  await act(async () => {
+    findButton(root, "上下文子视图：缓存与基座").props.onPress();
+  });
+  assert.ok(strings(root).includes("MCP: codegraph"), "missing MCP: codegraph in context diagnostics subview");
+
+  // Return to browse sub-view
+  await act(async () => {
+    findButton(root, "上下文子视图：浏览与组成").props.onPress();
+  });
 
   // Switch Context Timeline to Step granularity + Delta mode, then pin historical Step S1 (before compaction!)
   await act(async () => {
@@ -1545,15 +1580,19 @@ test("context tab renders 7-category composition, Total/Delta step & turn timeli
   const pinnedText = strings(root);
   assert.ok(pinnedText.includes("正在回溯动作 #1"), "must show historical pin banner for S1");
   assert.ok(pinnedText.includes("读取契约 spec.md"), "pre-compaction item must be active when pinned at S1");
+  assert.ok(pinnedText.includes("新增"), "delta mode browser must tag newly added items");
   assert.equal(
     pinnedText.includes("15.0K"),
     false,
     "historical step S1 must NOT retroactively fabricate latest 15.0K baseline",
   );
 
-  // Return to latest context snapshot
+  // Return to latest context snapshot and switch back to Total mode -> restores 15.0K baseline composition
   await act(async () => {
     findButton(root, "回到最新上下文状态").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文浏览器口径：全集").props.onPress();
   });
   assert.ok(strings(root).includes("15.0K"));
 
@@ -1659,6 +1698,9 @@ test("context tab renders 7-category composition, Total/Delta step & turn timeli
   });
   assert.ok(strings(root).includes("TRUNCATED_SHELL_PREVIEW"));
   await act(async () => {
+    findButton(root, "上下文子视图：变化与压缩").props.onPress();
+  });
+  await act(async () => {
     findButton(root, "变化事件：上下文自动压缩").props.onPress();
   });
   assert.equal(
@@ -1672,8 +1714,17 @@ test("context tab renders 7-category composition, Total/Delta step & turn timeli
     selectedCompactionEventRow.findAll((c) => c.children.includes("当前选中")).length > 0,
     "selected Change Reason row must render its own inverted 当前选中 badge even when no browser card is selected",
   );
+  // Clicking the already-selected Change Reason row again toggles selection off!
   await act(async () => {
-    findButton(root, "回到最新上下文状态").props.onPress();
+    findButton(root, "变化事件：上下文自动压缩").props.onPress();
+  });
+  assert.equal(
+    findButton(root, "变化事件：上下文自动压缩").props.accessibilityState?.selected,
+    false,
+    "clicking an already-selected Change Reason row again must deselect it",
+  );
+  await act(async () => {
+    findButton(root, "上下文子视图：浏览与组成").props.onPress();
   });
   await act(async () => {
     findButton(root, "上下文条目：bash 返回结果").props.onPress();
@@ -1905,12 +1956,21 @@ test("parallel tool seqStart selects exact starting action, newly appended highl
   });
   assert.equal(requestedDetailIds.at(-1), "ep1:12", "must select exact seqStart=12 action, not overlapping [10,15] action");
 
-  // 3. Cross-tab step jump from `#4.2` (`actionOrder: 2`) to Context tab switches to step granularity & syncs Step Brief!
+  // 3. Cross-tab step jump from `#4.2` (`ep1:12` is already selected from step 2) to Context tab switches to step granularity & syncs Step Brief!
   const fullInsp = makeRichInspection();
   liveInsp = fullInsp;
   await act(async () => {
     for (const l of listeners) l(makeRichSnapshot({ updatedAt: 7500 }));
   });
+  // Clicking already-selected swimlane block toggles selection off; clicking again re-selects it cleanly!
+  await act(async () => {
+    findButton(root, "时间轴块 #4.2 bash").props.onPress();
+  });
+  assert.equal(
+    findButton(root, "时间轴块 #4.2 bash").props.accessibilityState?.selected,
+    false,
+    "clicking an already-selected timeline swimlane block must toggle selection off",
+  );
   await act(async () => {
     findButton(root, "时间轴块 #4.2 bash").props.onPress();
   });
@@ -2616,9 +2676,13 @@ test("selection spotlight and jump scrolling handle zero-offset grouped layout, 
     "visible Context Browser cards must not dim when the selected item is filtered out by search",
   );
 
-  // Click Change Reason targeting bashItem -> must auto-clear incompatible searchQuery and reveal bashItem!
+  // Switch to Changes sub-view and locate bashItem via Change Reason -> switches back to Browse,
+  // auto-clears incompatible searchQuery, and reveals bashItem!
   await act(async () => {
-    findButton(root, "变化事件：bash 大体积返回").props.onPress();
+    findButton(root, "上下文子视图：变化与压缩").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "在浏览器定位变化事件：bash 大体积返回").props.onPress();
   });
   assert.equal(
     root.root.findAll((n) => String(n.type) === "TextInput" && n.props.accessibilityLabel === "搜索上下文条目")[0]!.props.value,
@@ -2629,7 +2693,9 @@ test("selection spotlight and jump scrolling handle zero-offset grouped layout, 
   // Simulate distinct Grouped mode layout coordinates with `catY = 0` on the target category:
   // browserSection=400, groupedBody=80, toolOutputCategoryCard=0, toolOutputItemsWrap=30, bashItem=120 -> y = 400+80+0+30+120-56 = 574!
   const beforeGroupedLayoutScroll = getScrollCalls().length;
-  for (const viewNode of root.root.findAll((n) => String(n.type) === "View" && typeof n.props.onLayout === "function")) {
+  for (const viewNode of root.root.findAll(
+    (n) => String(n.type) === "View" && typeof n.props.onLayout === "function" && n.props.style?.flex !== 1,
+  )) {
     const hasTimelineSectionTitle =
       viewNode.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "上下文时间线与趋势")).length > 0;
     assert.equal(
@@ -2687,7 +2753,10 @@ test("selection spotlight and jump scrolling handle zero-offset grouped layout, 
   // 5. Collapsing the selected item's category in Grouped mode MUST NOT leave remaining visible cards dimmed,
   //    whereas DNA mode preserves sibling dimming; and navigating Context Timeline points within 85ms cancels item settle scrolling!
   await act(async () => {
-    findButton(root, "变化事件：bash 大体积返回").props.onPress();
+    findButton(root, "上下文子视图：变化与压缩").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "在浏览器定位变化事件：bash 大体积返回").props.onPress();
   });
   // Immediately click "回到最新上下文状态" within 85ms settle window -> cancels vertical item settle scroll!
   await act(async () => {
@@ -2703,7 +2772,10 @@ test("selection spotlight and jump scrolling handle zero-offset grouped layout, 
 
   // Trigger another jump, then immediately click a Context Timeline point within 85ms -> cancels vertical item settle scroll!
   await act(async () => {
-    findButton(root, "变化事件：bash 大体积返回").props.onPress();
+    findButton(root, "上下文子视图：变化与压缩").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "在浏览器定位变化事件：bash 大体积返回").props.onPress();
   });
   await act(async () => {
     findButton(root, "上下文时间线节点 S1").props.onPress();
@@ -3016,19 +3088,29 @@ test("Local enrichment UI: source badge, file churn, error clusters, Pi branch &
   });
   assert.match(JSON.stringify(root.toJSON()), /已绑定 session\.jsonl/);
 
-  // Switch to Context tab -> verify whitebox baseline sections, unused tool tax, KV Cache diagnostics & exact compaction
+  // Switch to Context tab -> verify sub-views cleanly isolate whitebox baseline sections, unused tool tax, KV Cache diagnostics & exact compaction
   await act(async () => {
     findButton(root, "切换到上下文页签").props.onPress();
   });
-  const contextJson = JSON.stringify(root.toJSON());
-  assert.match(contextJson, /Pi 本地日志白盒解析/);
-  assert.match(contextJson, /KV Cache 失效根因诊断/);
-  assert.match(contextJson, /工具 Schema 变更/);
-  assert.match(contextJson, /精确压缩边界与摘要/);
-  assert.match(contextJson, /Pi 系统提示白盒分段/);
-  assert.match(contextJson, /系统身份与约束/);
-  assert.match(contextJson, /unused_mcp_tool/);
-  assert.match(contextJson, /未调用隐性税/);
+  const contextBrowseJson = JSON.stringify(root.toJSON());
+  assert.match(contextBrowseJson, /Pi 本地日志白盒解析/);
+
+  await act(async () => {
+    findButton(root, "上下文子视图：变化与压缩").props.onPress();
+  });
+  const contextChangesJson = JSON.stringify(root.toJSON());
+  assert.match(contextChangesJson, /精确压缩边界与摘要/);
+
+  await act(async () => {
+    findButton(root, "上下文子视图：缓存与基座").props.onPress();
+  });
+  const contextDiagJson = JSON.stringify(root.toJSON());
+  assert.match(contextDiagJson, /KV Cache 失效根因诊断/);
+  assert.match(contextDiagJson, /工具 Schema 变更/);
+  assert.match(contextDiagJson, /Pi 系统提示白盒分段/);
+  assert.match(contextDiagJson, /系统身份与约束/);
+  assert.match(contextDiagJson, /unused_mcp_tool/);
+  assert.match(contextDiagJson, /未调用隐性税/);
 
   // Switch to Timeline tab -> verify zero-truncation local banner, subagent strip, local timingSource & >160K chunked continuation
   await act(async () => {
@@ -3062,4 +3144,1000 @@ test("Local enrichment UI: source badge, file churn, error clusters, Pi branch &
   assert.equal(afterChunk2Json.includes("已达单步展开安全上限"), false);
   assert.equal(afterChunk2Json.includes("加载下一段正文"), false);
   assert.equal(detailCalls.at(-1)?.charOffset, 160_000);
+});
+
+test("UX overhaul: timeline toggle-deselect & cockpit filters, synced context net-delta browser & sub-views, and overview highlight/list folding", async (t) => {
+  resetHostStubs();
+  setSettingsState(readySettings());
+
+  // Build long-session snapshot with 6 turns, 6 tools, 5 unsorted highlights -> verifies severity ordering & bounded folding!
+  const longSnapshot = makeRichSnapshot({
+    toolBreakdown: [
+      { name: "bash", axis: "shell", count: 8, completed: 6, failed: 2, canceled: 0, truncated: 0, totalMs: 4200, avgMs: 525, maxMs: 1200 },
+      { name: "edit", axis: "write", count: 5, completed: 5, failed: 0, canceled: 0, truncated: 0, totalMs: 900, avgMs: 180, maxMs: 300 },
+      { name: "read", axis: "read", count: 4, completed: 4, failed: 0, canceled: 0, truncated: 0, totalMs: 400, avgMs: 100, maxMs: 150 },
+      { name: "search", axis: "search", count: 3, completed: 3, failed: 0, canceled: 0, truncated: 0, totalMs: 300, avgMs: 100, maxMs: 120 },
+      { name: "mcp_extra_tool", axis: "other", count: 1, completed: 1, failed: 0, canceled: 0, truncated: 0, totalMs: 50, avgMs: 50, maxMs: 50 },
+    ],
+    recentTurns: Array.from({ length: 7 }, (_, i) => ({
+      turnKey: `turn:t${7 - i}`,
+      turnIndex: 7 - i,
+      outcome: "completed" as const,
+      model: "gemini-4-neon",
+      startedAt: 1000 * (7 - i),
+      endedAt: 1000 * (7 - i) + 800,
+      wallMs: 800,
+      modelMs: 500,
+      toolWallMs: 300,
+      permissionMs: 0,
+      ttftMs: 220,
+      tps: 82,
+      tpsSource: "exact" as const,
+      steps: 2,
+      toolCount: 1,
+      toolFailedCount: 0,
+      outputTokens: 180,
+      cacheHitPercent: 90,
+      costUsd: 0.01,
+      contextUsedTokens: 50_000,
+      source: "fused" as const,
+    })),
+    highlights: [
+      {
+        id: "hl-ok-first-raw",
+        category: "speed",
+        tone: "ok",
+        title: "正向亮点排在后面",
+        detail: "应排在 danger/warning 之后",
+        badge: "+1s",
+        targetTab: "timeline",
+        turnKey: null,
+        turnIndex: null,
+        seqStart: null,
+      },
+      {
+        id: "hl-def-raw",
+        category: "context",
+        tone: "default",
+        title: "普通信息排第三",
+        detail: "信息提示",
+        badge: "40%",
+        targetTab: "context",
+        turnKey: null,
+        turnIndex: null,
+        seqStart: null,
+      },
+      {
+        id: "hl-warn-raw",
+        category: "usage",
+        tone: "warning",
+        title: "警告提醒排第二",
+        detail: "缓存失温",
+        badge: "-35%",
+        targetTab: "context",
+        turnKey: null,
+        turnIndex: null,
+        seqStart: null,
+      },
+      {
+        id: "hl-danger-raw",
+        category: "tools",
+        tone: "danger",
+        title: "严重告警排第一",
+        detail: "连败 3 次",
+        badge: "3 败",
+        targetTab: "timeline",
+        turnKey: "turn:t4",
+        turnIndex: 4,
+        seqStart: 12,
+      },
+      {
+        id: "hl-ok-fifth",
+        category: "usage",
+        tone: "ok",
+        title: "第五条应默认折叠",
+        detail: "折叠态隐藏",
+        badge: "OK",
+        targetTab: "overview",
+        turnKey: null,
+        turnIndex: null,
+        seqStart: null,
+      },
+    ],
+  });
+
+  // Build inspection with added + edited + compacted items across Turn 1 -> Turn 4 so Net Delta browser exercises every kind!
+  const richInsp = makeRichInspection();
+  richInsp.context.items.push({
+    itemId: "item-edited-t1",
+    actionId: "ep1:2",
+    actionOrder: 1,
+    turnKey: "turn:t1",
+    turnIndex: 1,
+    seqStart: 2,
+    seqEnd: 2,
+    category: "tool_output",
+    assistantKind: null,
+    title: "被裁剪的旧工具输出",
+    subtitle: "src/big.ts",
+    excerpt: "trimmed in turn 4",
+    tokens: 3000,
+    attachmentCount: 0,
+    estimatedCompactedAtOrder: null,
+    contextEdits: [{ editActionOrder: 4, tokensAfter: 800, removed: false }],
+  });
+  richInsp.context.items.push({
+    itemId: "item-compacted-t4",
+    actionId: "ep1:2",
+    actionOrder: 1,
+    turnKey: "turn:t1",
+    turnIndex: 1,
+    seqStart: 3,
+    seqEnd: 3,
+    category: "injected",
+    assistantKind: null,
+    title: "第4轮压缩移除的旧条目",
+    subtitle: "old-rule.md",
+    excerpt: "compacted at order 4",
+    tokens: 1500,
+    attachmentCount: 0,
+    estimatedCompactedAtOrder: 4,
+  });
+  richInsp.context.toolSchemas = [
+    { name: "read_file", sourceKind: "builtin", sourceLabel: "内置工具", schemaTokens: 320, calledCount: 4, unused: false },
+    { name: "unused_heavy_mcp", sourceKind: "mcp", sourceLabel: "MCP 工具", schemaTokens: 2100, calledCount: 0, unused: true },
+  ];
+  richInsp.context.unusedToolSchemaTokens = 2100;
+
+  setSubscriptionControl({ initialEvent: longSnapshot });
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => richInsp,
+    [getAgentActionDetailRpc.name]: async () => makeBashActionDetail(false),
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(<SessionStatsPanel {...panelProps} />);
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  // 1. Overview: Hero KPI strip, severity-sorted top-3 highlights with expand toggle, bounded tools (4) & recent turns (5)
+  const ovInitial = strings(root);
+  assert.ok(ovInitial.indexOf("严重告警排第一") < ovInitial.indexOf("警告提醒排第二"));
+  assert.ok(ovInitial.indexOf("警告提醒排第二") < ovInitial.indexOf("普通信息排第三"));
+  assert.equal(ovInitial.includes("正向亮点排在后面"), false, "overview defaults to top 3 severity-sorted highlights");
+  assert.equal(ovInitial.includes("第五条应默认折叠"), false);
+  assert.equal(ovInitial.includes("mcp_extra_tool"), false, "tool breakdown collapses 5th+ tool by default");
+  assert.equal(ovInitial.includes("在时间轴查看第 1 轮"), false, "recent turns collapses 6th+ turn by default");
+
+  await act(async () => {
+    findButton(root, "展开全部洞察提醒").props.onPress();
+    findButton(root, "展开全部工具调用分布").props.onPress();
+    findButton(root, "展开全部最近轮次明细").props.onPress();
+  });
+  const ovExpanded = strings(root);
+  assert.ok(ovExpanded.includes("第五条应默认折叠"));
+  assert.ok(ovExpanded.includes("mcp_extra_tool"));
+  assert.ok(ovExpanded.includes("在时间轴查看第 1 轮"));
+
+  // 2. Timeline: toggle-deselect on BOTH ledger row & swimlane block, plus axis/status filtering & swimlane collapse
+  await act(async () => {
+    findButton(root, "切换到时间轴页签").props.onPress();
+  });
+
+  // Click ledger row -> opens inspector; click same ledger row AGAIN -> deselects and closes inspector!
+  await act(async () => {
+    findButton(root, "动作行 #4.2 bash").props.onPress();
+  });
+  assert.ok(strings(root).includes("Command exited with code 1"));
+  assert.equal(findButton(root, "动作行 #4.2 bash").props.accessibilityState?.selected, true);
+
+  await act(async () => {
+    findButton(root, "动作行 #4.2 bash").props.onPress();
+  });
+  assert.equal(strings(root).includes("Command exited with code 1"), false, "re-clicking selected timeline ledger row must close inspector");
+  assert.equal(findButton(root, "动作行 #4.2 bash").props.accessibilityState?.selected, false);
+
+  // Click swimlane block -> opens inspector; click highlight chip -> keeps it selected (non-toggling); click swimlane block AGAIN -> deselects!
+  await act(async () => {
+    findButton(root, "时间轴块 #4.2 bash").props.onPress();
+  });
+  assert.equal(findButton(root, "时间轴块 #4.2 bash").props.accessibilityState?.selected, true);
+  await act(async () => {
+    findButton(root, "时间轴重点：命令执行失败：bash").props.onPress();
+  });
+  assert.equal(findButton(root, "时间轴块 #4.2 bash").props.accessibilityState?.selected, true, "highlight jump must not accidentally toggle off");
+  await act(async () => {
+    findButton(root, "时间轴块 #4.2 bash").props.onPress();
+  });
+  assert.equal(findButton(root, "时间轴块 #4.2 bash").props.accessibilityState?.selected, false, "re-clicking selected swimlane block must deselect");
+
+  // Click left swimlane axis label to filter ledger to just `命令` (`shell`), then click again to clear!
+  await act(async () => {
+    findButton(root, "按泳道筛选：命令").props.onPress();
+  });
+  assert.ok(strings(root).includes("动作行 #4.2 bash"));
+  assert.equal(strings(root).includes("动作行 #1.1 read_file"), false, "axis label filter must narrow ledger rows");
+  await act(async () => {
+    findButton(root, "按泳道筛选：命令").props.onPress();
+  });
+  assert.ok(strings(root).includes("动作行 #1.1 read_file"));
+
+  // Status filter (`仅异常`) isolates failed action; swimlane collapse toggle hides/shows swimlane
+  await act(async () => {
+    findButton(root, "时间轴筛选：仅异常 (1)").props.onPress();
+  });
+  assert.ok(strings(root).includes("动作行 #4.2 bash"));
+  assert.equal(strings(root).includes("动作行 #1.1 read_file"), false);
+  await act(async () => {
+    findButton(root, "重置时间轴筛选条件").props.onPress();
+    findButton(root, "切换折叠执行泳道").props.onPress();
+  });
+  assert.equal(strings(root).includes("时间轴块 #4.2 bash"), false, "collapsing swimlane hides swimlane blocks");
+  await act(async () => {
+    findButton(root, "切换折叠执行泳道").props.onPress();
+  });
+  assert.ok(strings(root).includes("时间轴块 #4.2 bash"));
+
+  // 3. Context: synced Net Delta browser (added + edited + compacted), DNA toggle-deselect, category filter & 3 sub-views
+  await act(async () => {
+    findButton(root, "切换到上下文页签").props.onPress();
+  });
+
+  // Switch to Net Delta mode from Browser header -> syncs Timeline & Composition & Browser to Turn #4 delta!
+  await act(async () => {
+    findButton(root, "上下文浏览器口径：净变化").props.onPress();
+  });
+  const deltaText = strings(root);
+  assert.ok(deltaText.includes("类别净变化"), "composition must switch to signed net delta header");
+  assert.ok(deltaText.includes("第 4 轮净变化"), "browser must label active turn net delta scope");
+  assert.ok(deltaText.includes("bash 返回结果"), "added Turn 4 item appears in net delta browser");
+  assert.ok(deltaText.includes("被裁剪的旧工具输出"), "context_edit trimmed item appears in net delta browser");
+  assert.ok(deltaText.includes("第4轮压缩移除的旧条目"), "compacted item appears in net delta browser");
+  assert.ok(deltaText.includes("-2.20K"), "trimmed item shows signed -2.20K delta");
+  assert.ok(deltaText.includes("-1.50K"), "compacted item shows signed -1.50K delta");
+  assert.equal(deltaText.includes("读取契约 spec.md"), false, "already-archived Turn 1 item must not pollute Turn 4 net delta");
+
+  // Filter delta browser to `压缩/移除` only
+  await act(async () => {
+    findButton(root, "净变化筛选：压缩/移除 1 (-1.50K)").props.onPress();
+  });
+  assert.ok(strings(root).includes("第4轮压缩移除的旧条目"));
+  assert.equal(strings(root).includes("bash 返回结果"), false);
+
+  // Switch to DNA flat view in delta mode -> verify DNA segment toggle-deselect works!
+  await act(async () => {
+    findButton(root, "净变化筛选：全部变更 (8)").props.onPress();
+    findButton(root, "上下文浏览器视图：DNA 平铺").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "DNA 片段：bash 返回结果").props.onPress();
+  });
+  assert.equal(findButton(root, "DNA 片段：bash 返回结果").props.accessibilityState?.selected, true);
+  await act(async () => {
+    findButton(root, "DNA 片段：bash 返回结果").props.onPress();
+  });
+  assert.equal(
+    findButton(root, "DNA 片段：bash 返回结果").props.accessibilityState?.selected,
+    false,
+    "re-clicking an already-selected DNA segment must toggle selection off",
+  );
+
+  // Switch back to Total mode via Timeline switch -> verify clicking `系统与工具基座` jumps to `缓存与基座` & `仅未调用` filters tool schemas!
+  await act(async () => {
+    findButton(root, "上下文趋势：累计总量").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "查看系统与工具基座明细").props.onPress();
+  });
+  assert.ok(strings(root).includes("unused_heavy_mcp"));
+  assert.ok(strings(root).includes("read_file"));
+  await act(async () => {
+    findButton(root, "工具 Schema 筛选：仅未调用").props.onPress();
+  });
+  assert.ok(strings(root).includes("unused_heavy_mcp"));
+  assert.equal(strings(root).includes("read_file"), false, "unused-only filter isolates zero-call tool schemas");
+
+  // Collapse trend chart to maximize sub-view vertical space
+  await act(async () => {
+    findButton(root, "切换折叠上下文时间线").props.onPress();
+  });
+  assert.equal(strings(root).includes("上下文时间线节点 #4"), false);
+});
+
+test("review regressions: granularity sync, independent change-event selection, edit-removed reveal, mixed compaction precision, compact height reservation, vertical swimlane scroll & P2 filter/cap polish", async (t) => {
+  resetHostStubs();
+  setSettingsState(readySettings());
+
+  // Build 9-axis timeline + rich context with:
+  // - mixed compaction precision (compactionExact=true, item A exact, item B estimated)
+  // - two consecutive change events sharing itemId ("item-bash-out")
+  // - edit-removed item ("item-edit-removed") + event targeting it
+  // - 10 items in `tool_output` to verify category cap collapse on 9th/10th selected item
+  // - unmatched compaction summary (projectedActionOrder: null) vs verified summary
+  const baseInsp = makeRichInspection();
+  const nineAxisActions = [
+    ...baseInsp.timeline.actions,
+    { ...baseInsp.timeline.actions[0]!, actionId: "ep1:21", actionOrder: 6, turnActionIndex: 4, axis: "search" as const, name: "grep", seqStart: 21, seqEnd: 21 },
+    { ...baseInsp.timeline.actions[0]!, actionId: "ep1:22", actionOrder: 7, turnActionIndex: 5, axis: "web" as const, name: "fetch_url", seqStart: 22, seqEnd: 22 },
+    { ...baseInsp.timeline.actions[0]!, actionId: "ep1:23", actionOrder: 8, turnActionIndex: 6, axis: "agent" as const, name: "subagent", seqStart: 23, seqEnd: 23 },
+    { ...baseInsp.timeline.actions[0]!, actionId: "ep1:24", actionOrder: 9, turnActionIndex: 7, axis: "other" as const, name: "custom_tool", seqStart: 24, seqEnd: 24 },
+  ];
+
+  const extraToolOutputs = Array.from({ length: 9 }, (_, i) => ({
+    itemId: `item-extra-out-${i + 1}`,
+    actionId: "ep1:12",
+    actionOrder: 4,
+    turnKey: "turn:t4",
+    turnIndex: 4,
+    seqStart: 12,
+    seqEnd: 13,
+    category: "tool_output" as const,
+    assistantKind: null,
+    title: `额外输出条目 #${i + 1}`,
+    subtitle: `out-${i + 1}.log`,
+    excerpt: `extra output ${i + 1}`,
+    tokens: 120 + i,
+    attachmentCount: 0,
+    estimatedCompactedAtOrder: null,
+  }));
+
+  const reviewInsp: SessionInspectionFull = {
+    ...baseInsp,
+    timeline: {
+      ...baseInsp.timeline,
+      activeAxes: ["thinking", "read", "write", "search", "shell", "web", "agent", "system", "other"],
+      actions: nineAxisActions,
+    },
+    context: {
+      ...baseInsp.context,
+      compactionExact: true,
+      compactionSummaries: [
+        {
+          actionOrder: 2,
+          projectedActionOrder: null,
+          summary: "未对齐检查点摘要",
+          tokensBefore: 50_000,
+          tokensAfter: 18_000,
+          readFiles: [],
+          modifiedFiles: [],
+        },
+      ],
+      highlights: [
+        ...baseInsp.context.highlights,
+        {
+          id: "ctx-top-category",
+          tone: "warning",
+          title: "头号可见组成：工具结果",
+          detail: "当前占 58%",
+          badge: "58%",
+          targetCategory: "tool_output",
+          targetActionOrder: 5,
+          targetItemId: null,
+        },
+        {
+          id: "ctx-compactions",
+          tone: "ok",
+          title: "已压缩 1 次",
+          detail: "自动压缩完成",
+          badge: "1 次",
+          targetCategory: null,
+          targetActionOrder: 2,
+          targetItemId: null,
+        },
+      ],
+      events: [
+        ...baseInsp.context.events,
+        {
+          eventId: "ev-edit-bash-out",
+          kind: "context_edit",
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          actionOrder: 5,
+          actionId: "ep1:12",
+          itemId: "item-bash-out",
+          timestamp: 1_205_000,
+          title: "二次裁剪 bash 输出",
+          source: "Pi context_edit",
+          deltaTokens: -1200,
+          estimated: false,
+        },
+        {
+          eventId: "ev-remove-old",
+          kind: "context_edit",
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          actionOrder: 5,
+          actionId: "ep1:2",
+          itemId: "item-edit-removed",
+          timestamp: 1_205_000,
+          title: "移除旧工具输出",
+          source: "Pi context_edit",
+          deltaTokens: -900,
+          estimated: false,
+        },
+      ],
+      items: [
+        ...baseInsp.context.items.map((it) =>
+          it.itemId === "item-u1"
+            ? { ...it, compactionPrecision: "exact" as const }
+            : it.itemId === "item-archived-spec"
+              ? { ...it, compactionPrecision: "estimated" as const }
+              : it,
+        ),
+        {
+          itemId: "item-edit-removed",
+          actionId: "ep1:2",
+          actionOrder: 1,
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          seqStart: 2,
+          seqEnd: 3,
+          category: "tool_input",
+          assistantKind: "tool",
+          title: "仅被编辑移除的条目",
+          subtitle: "removed-by-edit.ts",
+          excerpt: "removed at order 5",
+          tokens: 900,
+          attachmentCount: 0,
+          estimatedCompactedAtOrder: null,
+          contextEdits: [{ editActionOrder: 5, tokensAfter: 0, removed: true }],
+        },
+        {
+          itemId: "item-edit-trimmed",
+          actionId: "ep1:2",
+          actionOrder: 1,
+          turnKey: "turn:t1",
+          turnIndex: 1,
+          seqStart: 2,
+          seqEnd: 3,
+          category: "tool_input",
+          assistantKind: "tool",
+          title: "被二次裁剪的旧条目",
+          subtitle: "trimmed-by-edit.ts",
+          excerpt: "trimmed at order 5",
+          tokens: 1200,
+          attachmentCount: 0,
+          estimatedCompactedAtOrder: null,
+          contextEdits: [{ editActionOrder: 5, tokensAfter: 400, removed: false }],
+        },
+        ...extraToolOutputs,
+      ],
+    },
+  };
+
+  setSubscriptionControl({ initialEvent: makeRichSnapshot() });
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => reviewInsp,
+    [getAgentActionDetailRpc.name]: async () => makeBashActionDetail(false),
+  });
+
+  const compactProps = {
+    ...panelProps,
+    layout: { compact: true, platform: "web" as const },
+  };
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(<SessionStatsPanel {...compactProps} />);
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  // 1. Timeline compact 560px height budget + dual-scroll (outer cockpit + inner swimlane) for lower 9th axis (`other`)!
+  await act(async () => {
+    findButton(root, "切换到时间轴页签").props.onPress();
+  });
+  const tlRootView = root.root.findAll(
+    (n) => String(n.type) === "View" && typeof n.props.onLayout === "function" && n.props.style?.flex === 1,
+  )[0]!;
+  await act(async () => {
+    tlRootView.props.onLayout({ nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 560 } } });
+  });
+  const swimlaneCardView = root.root.findAll(
+    (n) =>
+      String(n.type) === "View" &&
+      typeof n.props.onLayout === "function" &&
+      n.props.style?.flex !== 1 &&
+      n.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "执行泳道")).length > 0,
+  )[0]!;
+  await act(async () => {
+    swimlaneCardView.props.onLayout({ nativeEvent: { layout: { x: 0, y: 188, width: 366, height: 135 } } });
+  });
+  const scrollBeforeLowerAxis = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "动作行 #1.7 custom_tool").props.onPress();
+  });
+  const tlScrolls = getScrollCalls().slice(scrollBeforeLowerAxis) as Array<{ kind?: string; y?: number }>;
+  const outerCockpitScroll = tlScrolls.find((s) => s.kind === "scrollView" && s.y === 121);
+  assert.ok(
+    outerCockpitScroll,
+    `selecting 9th lower axis on compact cockpit must scroll outer cockpit to reveal swimlane (y=121 so card [67..202] fits within 208px), got ${JSON.stringify(tlScrolls)}`,
+  );
+  assert.ok(
+    tlScrolls.some((s) => s.kind === "scrollView" && typeof s.y === "number" && s.y > 121),
+    `selecting 9th lower axis on compact swimlane must also vertically scroll inner swimlane viewport, got ${JSON.stringify(tlScrolls)}`,
+  );
+  // Verify combined Timeline pane heights (cockpit + budgeted ledger region containing subheader & FlatList + inspector) <= 560px!
+  const tlPaneViews = tlRootView.children
+    .filter((ch): ch is ReturnType<typeof findButton> => typeof ch === "object" && ch !== null)
+    .map((ch) => (String(ch.type) === "View" ? ch : ch.findAll((n) => String(n.type) === "View")[0]!))
+    .filter(Boolean);
+  assert.equal(tlPaneViews.length, 3, "Timeline root must contain exactly 3 budgeted panes (cockpit, ledger region, inspector)");
+  const [cockpitPane, ledgerRegionPane, inspectorPane] = tlPaneViews;
+  assert.ok(
+    ledgerRegionPane!.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "按轮动作记录")).length > 0 &&
+      ledgerRegionPane!.findAll((c) => String(c.type) === "FlatList").length === 1,
+    "budgeted ledger region must contain BOTH the independent ledger subheader and FlatList",
+  );
+  const cockpitMaxH = Number(cockpitPane!.props.style.maxHeight);
+  const ledgerMinH = Number(ledgerRegionPane!.props.style.minHeight);
+  const inspectorMaxH = Number(inspectorPane!.props.style.maxHeight);
+  assert.ok(ledgerMinH >= 140, `expected compact ledger region minHeight >= 140, got ${ledgerMinH}`);
+  assert.ok(
+    cockpitMaxH + ledgerMinH + inspectorMaxH <= 560,
+    `combined Timeline panes (${cockpitMaxH} + ${ledgerMinH} + ${inspectorMaxH}) must not exceed 560px tab height`,
+  );
+
+  // 2. Context tab regressions
+  await act(async () => {
+    findButton(root, "切换到上下文页签").props.onPress();
+  });
+  // P1-1: Pin S1 (`按步`), switch to `按轮` -> pinnedOrder reconciles to Turn #1 (`actionOrder: 2`) AND clicking #1 deselects!
+  await act(async () => {
+    findButton(root, "上下文粒度：按步").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文时间线节点 S1").props.onPress();
+  });
+  assert.ok(strings(root).includes("正在回溯动作 #1"));
+  await act(async () => {
+    findButton(root, "上下文粒度：按轮").props.onPress();
+  });
+  assert.ok(strings(root).includes("正在回溯动作 #2"), "switching from step S1 to turn must reconcile pinned order to turn endpoint #2");
+  await act(async () => {
+    findButton(root, "上下文时间线节点 #1").props.onPress();
+  });
+  assert.equal(strings(root).includes("正在回溯动作"), false, "clicking visibly selected turn after granularity switch must deselect");
+
+  // P1-6: Mixed compaction precision renders exact vs estimated per item!
+  const collectText = (node: ReturnType<typeof findButton>): string =>
+    node
+      .findAll((c) => String(c.type) === "Text")
+      .flatMap((c) => c.children)
+      .filter((ch): ch is string => typeof ch === "string")
+      .join(" ");
+  await act(async () => {
+    findButton(root, "切换显示精确已压缩归档").props.onPress();
+  });
+  const exactCard = findButton(root, "上下文条目：用户消息 #1");
+  const estimatedCard = findButton(root, "上下文条目：读取契约 spec.md");
+  assert.ok(collectText(exactCard).includes("精确已压缩"), "exact item must render 精确已压缩");
+  assert.ok(collectText(estimatedCard).includes("估算已归档"), "estimated item in exact session must NOT claim 精确已压缩");
+  await act(async () => {
+    findButton(root, "切换显示精确已压缩归档").props.onPress();
+  });
+
+  // P1-3 & P1-2: Two Change Reason events sharing `itemId` stay independently selectable; unmatched compaction summary disables jump!
+  await act(async () => {
+    findButton(root, "上下文子视图：变化与压缩").props.onPress();
+  });
+  assert.ok(strings(root).includes("未对齐检查点摘要"));
+  assert.equal(
+    root.root.findAll((n) => String(n.type) === "Pressable" && String(n.props.accessibilityLabel ?? "").startsWith("回溯压缩动作")).length,
+    0,
+    "compaction summary with projectedActionOrder=null must disable precise jump",
+  );
+  await act(async () => {
+    findButton(root, "变化事件：bash 大体积测试输出").props.onPress();
+  });
+  assert.equal(findButton(root, "变化事件：bash 大体积测试输出").props.accessibilityState?.selected, true);
+  assert.equal(findButton(root, "变化事件：二次裁剪 bash 输出").props.accessibilityState?.selected, false);
+  await act(async () => {
+    findButton(root, "变化事件：二次裁剪 bash 输出").props.onPress();
+  });
+  assert.equal(
+    findButton(root, "变化事件：二次裁剪 bash 输出").props.accessibilityState?.selected,
+    true,
+    "clicking second event sharing itemId must select it instead of toggling off",
+  );
+
+  // P1-4: Clicking 浏览器定位 on an edit-removed item while showArchived=false reveals it!
+  await act(async () => {
+    findButton(root, "在浏览器定位变化事件：移除旧工具输出").props.onPress();
+  });
+  assert.ok(strings(root).includes("仅被编辑移除的条目"), "locating an edit-removed item must enable showArchived and reveal its card");
+
+  // P1-5: Context highlights clear conflicting filters (`大体积返回` on compaction highlight; `净变化`+search on dominant category highlight)
+  await act(async () => {
+    findButton(root, "上下文子视图：变化与压缩").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "筛选变化原因：大体积返回").props.onPress();
+  });
+  assert.equal(strings(root).includes("上下文自动压缩"), false);
+  await act(async () => {
+    findButton(root, "上下文重点：已压缩 1 次").props.onPress();
+  });
+  assert.ok(strings(root).includes("上下文自动压缩"), "compaction highlight must clear incompatible 大体积返回 event filter");
+
+  // Switch to Delta + incompatible search, then click dominant category highlight -> resets to Total & clears search!
+  await act(async () => {
+    findButton(root, "上下文子视图：浏览与组成").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文浏览器口径：净变化").props.onPress();
+  });
+  const searchBox = root.root.findAll(
+    (n) => String(n.type) === "TextInput" && n.props.accessibilityLabel === "搜索上下文条目",
+  )[0]!;
+  await act(async () => {
+    searchBox.props.onChangeText("不存在的关键字");
+  });
+  await act(async () => {
+    findButton(root, "上下文重点：头号可见组成：工具结果").props.onPress();
+  });
+  assert.ok(strings(root).includes("组成类别及比例"), "current-composition category highlight must switch back to Total mode");
+  assert.ok(strings(root).includes("bash 返回结果"), "category highlight must clear conflicting search query");
+
+  // P2-3: Category cap collapse honors explicit 收起 even when item #9/#10 is selected!
+  await act(async () => {
+    findButton(root, "展开类别全部条目：工具返回结果").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文条目：额外输出条目 #9").props.onPress();
+  });
+  assert.equal(findButton(root, "上下文条目：额外输出条目 #9").props.accessibilityState?.selected, true);
+  await act(async () => {
+    findButton(root, "收起类别条目：工具返回结果").props.onPress();
+  });
+  assert.equal(strings(root).includes("额外输出条目 #9"), false, "explicitly collapsing category cap must collapse even when an out-of-cap item was selected");
+
+  // P2-2 & P2-1: Direct DNA click preserves compatible delta filter (`压缩/移除`); `裁剪` filter stays visible at 0 edits!
+  await act(async () => {
+    findButton(root, "上下文粒度：按轮").props.onPress();
+    findButton(root, "清除类别筛选：工具返回结果").props.onPress();
+    findButton(root, "上下文浏览器口径：净变化").props.onPress();
+    findButton(root, "上下文浏览器视图：DNA 平铺").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "净变化筛选：压缩/移除 1 (-900)").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "DNA 片段：仅被编辑移除的条目").props.onPress();
+  });
+  assert.equal(
+    findButton(root, "净变化筛选：压缩/移除 1 (-900)").props.accessibilityState?.selected,
+    true,
+    "direct DNA selection must preserve compatible delta filter instead of resetting to 全部变更",
+  );
+  // P2-1: Select `裁剪` chip on Turn #4 (1 edit), then pin Turn #1 (0 edits) -> selected `裁剪 0` chip stays visible & clearable!
+  await act(async () => {
+    findButton(root, "净变化筛选：裁剪 1 (-800)").props.onPress();
+  });
+  await act(async () => {
+    findButton(root, "上下文时间线节点 #1").props.onPress();
+  });
+  assert.equal(
+    findButton(root, "净变化筛选：裁剪 0").props.accessibilityState?.selected,
+    true,
+    "active edit filter chip must remain visible and selected even on a zero-edit point",
+  );
+});
+
+test("session-stats: round-2 review regressions — highlight target scrolling and granularity layout preservation", async (t) => {
+  resetHostStubs();
+  const baseInsp = makeRichInspection();
+  const latestOrderItem = {
+    itemId: "item-turn4-end-largest",
+    actionId: "ep1:14",
+    actionOrder: 5,
+    turnKey: "turn:t4",
+    turnIndex: 4,
+    seqStart: 14,
+    seqEnd: 14,
+    category: "tool_output" as const,
+    assistantKind: null,
+    title: "轮末最大输出载荷",
+    subtitle: "turn4-end.log",
+    excerpt: "largest output at turn 4 endpoint order 5",
+    tokens: 9600,
+    attachmentCount: 0,
+    estimatedCompactedAtOrder: null,
+  };
+
+  const r2Insp: SessionInspectionFull = {
+    ...baseInsp,
+    context: {
+      ...baseInsp.context,
+      stepPoints: [
+        ...baseInsp.context.stepPoints,
+        {
+          ...baseInsp.context.turnPoints[1]!,
+          pointId: "step:5",
+          granularity: "step",
+          order: 3,
+          label: "S5",
+          actionOrder: 5,
+        },
+      ],
+      cacheDiagnostics: [
+        {
+          id: "cd-1",
+          apiStepId: "api-1",
+          stepOrder: 1,
+          turnIndex: 1,
+          timestamp: 1_001_000,
+          actionId: "ep1:2",
+          seqStart: 2,
+          prevHitPercent: 92,
+          currHitPercent: 18,
+          dropPercent: 74,
+          prevCacheReadTokens: 18_000,
+          currCacheReadTokens: 3_600,
+          reason: "model_switch",
+          estimatedExtraInputTokens: 12_000,
+          estimatedExtraCostUsd: 0.04,
+          detail: "第 1 轮切换模型导致 KV Cache 失效",
+        },
+        {
+          id: "cd-2",
+          apiStepId: "api-2",
+          stepOrder: 4,
+          turnIndex: 4,
+          timestamp: 1_204_000,
+          actionId: "ep1:12",
+          seqStart: 12,
+          prevHitPercent: 88,
+          currHitPercent: 21,
+          dropPercent: 67,
+          prevCacheReadTokens: 16_000,
+          currCacheReadTokens: 3_800,
+          reason: "ttl_or_eviction",
+          estimatedExtraInputTokens: 9_000,
+          estimatedExtraCostUsd: 0.03,
+          detail: "第 4 轮超过缓存 TTL 窗口",
+        },
+      ],
+      events: [
+        ...baseInsp.context.events,
+        {
+          eventId: "ev-extra-1",
+          kind: "heavy_output",
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          actionOrder: 4,
+          actionId: "ep1:12",
+          itemId: "item-bash-out",
+          timestamp: 1_204_950,
+          title: "前置大输出事件 A",
+          source: "bash",
+          deltaTokens: 4200,
+          estimated: true,
+        },
+        {
+          eventId: "ev-compact-latest",
+          kind: "compaction",
+          turnKey: "turn:t4",
+          turnIndex: 4,
+          actionOrder: 5,
+          actionId: "ep1:14",
+          itemId: null,
+          timestamp: 1_205_500,
+          title: "最新自动压缩",
+          source: "auto",
+          deltaTokens: -18_500,
+          estimated: false,
+        },
+      ],
+      items: [...baseInsp.context.items, latestOrderItem],
+      highlights: [
+        {
+          id: "ctx-largest-item",
+          tone: "warning",
+          title: "最大单条载荷：轮末最大输出载荷",
+          detail: "turn4-end.log",
+          badge: "9.6K",
+          targetCategory: "tool_output",
+          targetActionOrder: 5,
+          targetItemId: "item-turn4-end-largest",
+        },
+        {
+          id: "ctx-compactions",
+          tone: "ok",
+          title: "已压缩 2 次",
+          detail: "最近一次净变化 -18.5K",
+          badge: "-18.5K",
+          targetCategory: null,
+          targetActionOrder: 5,
+          targetItemId: null,
+        },
+        {
+          id: "ctx-baseline-share",
+          tone: "default",
+          title: "系统提示词与工具基座",
+          detail: "差值估算约 15.0K",
+          badge: "62%",
+          targetCategory: "baseline",
+          targetActionOrder: 5,
+          targetItemId: null,
+        },
+      ],
+    },
+  };
+
+  setSubscriptionControl({ initialEvent: makeRichSnapshot() });
+  setRpcHandlers({
+    [inspectAgentSessionRpc.name]: async () => r2Insp,
+    [getAgentActionDetailRpc.name]: async () => makeBashActionDetail(false),
+  });
+
+  let root!: ReactTestRenderer;
+  await act(async () => {
+    root = create(<SessionStatsPanel {...panelProps} />);
+  });
+  t.after(async () => {
+    await act(async () => root.unmount());
+  });
+
+  await act(async () => {
+    findButton(root, "切换到上下文页签").props.onPress();
+  });
+
+  // 1. R2-P1 #4: Locate largest item at turn #4 endpoint (order 5), emit layout once -> switch step -> turn
+  //    WITHOUT replaying unchanged onLayout events -> repeat largest-item highlight jump MUST hit exact item Y!
+  await act(async () => {
+    findButton(root, "上下文重点：最大单条载荷：轮末最大输出载荷").props.onPress();
+  });
+  const beforeInitialItemLayout = getScrollCalls().length;
+  for (const viewNode of root.root.findAll(
+    (n) => String(n.type) === "View" && typeof n.props.onLayout === "function" && n.props.style?.flex !== 1,
+  )) {
+    const hasBrowserSection =
+      viewNode.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "上下文浏览器")).length > 0;
+    const catHeaders = viewNode.findAll(
+      (c) => String(c.type) === "Pressable" && String(c.props.accessibilityLabel ?? "").startsWith("折叠或展开类别："),
+    );
+    const cardButtons = viewNode.findAll(
+      (c) => String(c.type) === "Pressable" && String(c.props.accessibilityLabel ?? "").startsWith("上下文条目："),
+    );
+    let y = 10;
+    if (hasBrowserSection) y = 300;
+    else if (catHeaders.length > 1) y = 60;
+    else if (catHeaders.length === 1) {
+      y = catHeaders[0]!.props.accessibilityLabel === "折叠或展开类别：工具返回结果" ? 20 : 210;
+    } else if (
+      cardButtons.some((b) => b.props.accessibilityLabel === "上下文条目：轮末最大输出载荷") &&
+      viewNode.findAll((child) => child !== viewNode && String(child.type) === "View" && typeof child.props.onLayout === "function").length > 0
+    ) {
+      y = 32;
+    } else if (cardButtons.length === 1 && cardButtons[0]!.props.accessibilityLabel === "上下文条目：轮末最大输出载荷") {
+      y = 110;
+    }
+    await act(async () => {
+      viewNode.props.onLayout({ nativeEvent: { layout: { x: 0, y, width: 360, height: 60 } } });
+    });
+  }
+  const initialItemScrolls = getScrollCalls().slice(beforeInitialItemLayout) as Array<{ kind?: string; y?: number }>;
+  // 300 + 60 + 20 + 32 + 110 - 56 = 466
+  assert.ok(
+    initialItemScrolls.some((s) => s.kind === "scrollView" && s.y === 466),
+    `expected initial item jump to y=466, got ${JSON.stringify(initialItemScrolls)}`,
+  );
+
+  // Switch granularity step -> turn (same endpoint order 5, unchanged DOM layout; do NOT replay onLayout!)
+  await act(async () => {
+    findButton(root, "上下文粒度：按轮").props.onPress();
+  });
+  const beforeRepeatItemJump = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "上下文重点：最大单条载荷：轮末最大输出载荷").props.onPress();
+  });
+  const repeatItemScrolls = getScrollCalls().slice(beforeRepeatItemJump) as Array<{ kind?: string; y?: number }>;
+  assert.ok(
+    repeatItemScrolls.some((s) => s.kind === "scrollView" && s.y === 466),
+    `repeat largest-item jump after step->turn switch must still scroll to exact item y=466 without replaying onLayout, got ${JSON.stringify(repeatItemScrolls)}`,
+  );
+
+  // 2. R2-P1 #3 (Compaction highlight): Targets the LATEST compaction event (order 5), selects it, and scrolls to its row!
+  await act(async () => {
+    findButton(root, "上下文重点：已压缩 2 次").props.onPress();
+  });
+  assert.equal(
+    findButton(root, "变化事件：最新自动压缩").props.accessibilityState?.selected,
+    true,
+    "compaction highlight must select the latest compaction event matching targetActionOrder",
+  );
+  assert.equal(
+    findButton(root, "变化事件：上下文自动压缩").props.accessibilityState?.selected,
+    false,
+    "earlier compaction event must NOT be selected by latest compaction highlight",
+  );
+  const beforeCompLayout = getScrollCalls().length;
+  for (const viewNode of root.root.findAll(
+    (n) => String(n.type) === "View" && typeof n.props.onLayout === "function" && n.props.style?.flex !== 1,
+  )) {
+    const hasEventsHeader =
+      viewNode.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "变化原因")).length > 0;
+    const eventButtons = viewNode.findAll(
+      (c) => String(c.type) === "Pressable" && String(c.props.accessibilityLabel ?? "").startsWith("变化事件："),
+    );
+    let y = 0;
+    if (hasEventsHeader) y = 20;
+    else if (eventButtons.length > 1) y = 84;
+    else if (eventButtons.length === 1 && eventButtons[0]!.props.accessibilityLabel === "变化事件：最新自动压缩") {
+      y = 260;
+    } else {
+      y = 40;
+    }
+    await act(async () => {
+      viewNode.props.onLayout({ nativeEvent: { layout: { x: 0, y, width: 360, height: 52 } } });
+    });
+  }
+  const compScrolls = getScrollCalls().slice(beforeCompLayout) as Array<{ kind?: string; y?: number }>;
+  // 20 + 84 + 260 - 36 = 328
+  assert.ok(
+    compScrolls.some((s) => s.kind === "scrollView" && s.y === 328),
+    `compaction highlight must scroll to measured latest compaction row y=328, got ${JSON.stringify(compScrolls)}`,
+  );
+  // Repeated compaction highlight click (without replaying onLayout) must scroll again to y=328 and keep selection!
+  const beforeRepeatCompJump = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "上下文重点：已压缩 2 次").props.onPress();
+  });
+  const repeatCompScrolls = getScrollCalls().slice(beforeRepeatCompJump) as Array<{ kind?: string; y?: number }>;
+  assert.ok(
+    repeatCompScrolls.some((s) => s.kind === "scrollView" && s.y === 328),
+    `repeated compaction highlight jump must scroll again to y=328, got ${JSON.stringify(repeatCompScrolls)}`,
+  );
+  assert.equal(findButton(root, "变化事件：最新自动压缩").props.accessibilityState?.selected, true);
+
+  // R3-P1: Switching to compatible `上下文压缩` filter and re-clicking compaction highlight without replaying onLayout must retain row offset!
+  await act(async () => {
+    findButton(root, "筛选变化原因：上下文压缩").props.onPress();
+  });
+  const beforeCompatFilterCompJump = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "上下文重点：已压缩 2 次").props.onPress();
+  });
+  const compatFilterCompScrolls = getScrollCalls().slice(beforeCompatFilterCompJump) as Array<{ kind?: string; y?: number }>;
+  assert.ok(
+    compatFilterCompScrolls.some((s) => s.kind === "scrollView" && s.y === 328),
+    `compaction highlight after compatible 上下文压缩 filter transition must preserve measured row offset y=328, got ${JSON.stringify(compatFilterCompScrolls)}`,
+  );
+
+  // 3. R2-P1 #3 (Baseline highlight): Scrolls past preceding KV Cache diagnostics directly to 系统与工具基座!
+  await act(async () => {
+    findButton(root, "上下文重点：系统提示词与工具基座").props.onPress();
+  });
+  assert.ok(strings(root).includes("KV Cache 失效根因诊断"));
+  const baselineCardView = root.root.findAll(
+    (n) =>
+      String(n.type) === "View" &&
+      typeof n.props.onLayout === "function" &&
+      n.props.style?.flex !== 1 &&
+      n.findAll((c) => c.children.some((ch) => typeof ch === "string" && ch === "系统与工具基座")).length > 0,
+  )[0]!;
+  const beforeBaselineLayout = getScrollCalls().length;
+  await act(async () => {
+    baselineCardView.props.onLayout({ nativeEvent: { layout: { x: 0, y: 420, width: 360, height: 220 } } });
+  });
+  const baselineScrolls = getScrollCalls().slice(beforeBaselineLayout) as Array<{ kind?: string; y?: number }>;
+  // 420 - 16 = 404
+  assert.ok(
+    baselineScrolls.some((s) => s.kind === "scrollView" && s.y === 404),
+    `baseline highlight must scroll past cache diagnostics to baseline section y=404, got ${JSON.stringify(baselineScrolls)}`,
+  );
+  // Repeated baseline highlight click without replaying onLayout must scroll again to y=404!
+  const beforeRepeatBaselineJump = getScrollCalls().length;
+  await act(async () => {
+    findButton(root, "上下文重点：系统提示词与工具基座").props.onPress();
+  });
+  const repeatBaselineScrolls = getScrollCalls().slice(beforeRepeatBaselineJump) as Array<{ kind?: string; y?: number }>;
+  assert.ok(
+    repeatBaselineScrolls.some((s) => s.kind === "scrollView" && s.y === 404),
+    `repeated baseline highlight jump must scroll again to y=404, got ${JSON.stringify(repeatBaselineScrolls)}`,
+  );
 });

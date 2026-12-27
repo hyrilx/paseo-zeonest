@@ -8,6 +8,7 @@ import { ContextTab } from "./context-tab";
 import {
   LivePhaseStrip,
   OverviewCategoriesView,
+  OverviewHeroStrip,
   PinnedHighlightsSection,
   RecentTurnsSection,
   type DeepLinkJumpTarget,
@@ -436,10 +437,23 @@ export function SessionStatsPanel({ params, tab, theme, layout }: PluginAgentPan
       </View>
 
       {activeTab === "overview" ? (
-        <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: pad, gap: 14 }}>
+        <ScrollView style={{ flex: 1, minHeight: 0 }} contentContainerStyle={{ padding: pad, gap: 12 }}>
           <LivePhaseStrip snapshot={snapshot} preferences={prefs.values} localDeltaMs={localDeltaMs} theme={theme} />
 
-          <PinnedHighlightsSection snapshot={snapshot} theme={theme} onSelectJump={navigateWithinPanel} />
+          <OverviewHeroStrip
+            snapshot={snapshot}
+            preferences={prefs.values}
+            theme={theme}
+            onSelectJump={navigateWithinPanel}
+          />
+
+          <PinnedHighlightsSection
+            snapshot={snapshot}
+            theme={theme}
+            variant="panel"
+            maxItems={3}
+            onSelectJump={navigateWithinPanel}
+          />
 
           {snapshot.status === "error" ? (
             <Pressable
@@ -509,6 +523,7 @@ export function SessionStatsPanel({ params, tab, theme, layout }: PluginAgentPan
           error={inspectionState.error}
           detailState={inspectionState.detailState}
           activeIntent={activeIntent}
+          compact={layout.compact}
           theme={theme}
           pad={pad}
           onReload={() => {

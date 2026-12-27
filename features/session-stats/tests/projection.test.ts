@@ -10,7 +10,8 @@ import {
   buildSessionInspection,
   reconstructContextAtOrder,
 } from "../server/projection-engine";
-import { buildSwimlaneLayout } from "../shared/context-model";
+import { buildSwimlaneLayout, reconstructContextDeltaAtPoint } from "../shared/context-model";
+import type { ContextProjection } from "../shared/contracts";
 
 function makeTurnRecord(overrides: Partial<PersistedTurnRecord> & { turnKey: string; turnIndex: number }): PersistedTurnRecord {
   return {
@@ -1190,4 +1191,590 @@ test("buildSwimlaneLayout connects sequential canonical steps head-to-tail witho
   assert.equal(sidebandTimedLayout.blocksByActionId["e1:rd0_5"]!.subRow, 0);
   assert.equal(sidebandTimedLayout.blocksByActionId["e1:rd5_10"]!.subRow, 0);
   assert.equal(sidebandTimedLayout.blocksByActionId["e1:rd0_5"]!.touchesNextSameAxis, true);
+});
+
+test("reconstructContextDeltaAtPoint computes exact added, edited, compacted, and removed entries with visible-token conservation across turn and step intervals", () => {
+  const projection: ContextProjection = {
+    windowMaxTokens: 200_000,
+    windowUsedTokens: 12_000,
+    remainingTokens: 188_000,
+    windowPercent: 6,
+    baselineTokens: 5000,
+    baselineReason: "whitebox_sections",
+    currentComposition: [],
+    turnPoints: [
+      {
+        pointId: "turn:1",
+        granularity: "turn",
+        order: 1,
+        turnKey: "turn:t1",
+        turnIndex: 1,
+        actionOrder: 2,
+        label: "#1",
+        timestamp: 1000,
+        totalVisibleTokens: 3000,
+        totalEstimatedWindowTokens: 8000,
+        netDeltaTokens: 3000,
+        compactedDropTokens: 0,
+        categories: { baseline: 5000, user: 500, tool_output: 2500, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 },
+        deltas: { baseline: 5000, user: 500, tool_output: 2500, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 },
+        flags: [],
+        brief: { user: "u1", incoming: "read", response: "ok", userItemId: "i-u1", incomingItemId: "i-read1", responseItemId: null },
+        reportedWindowUsedTokens: null,
+        reportedOutputTokens: null,
+        reportedCacheHitPercent: null,
+      },
+      {
+        pointId: "turn:2",
+        granularity: "turn",
+        order: 2,
+        turnKey: "turn:t2",
+        turnIndex: 2,
+        actionOrder: 5,
+        label: "#2",
+        timestamp: 2000,
+        totalVisibleTokens: 1900,
+        totalEstimatedWindowTokens: 6900,
+        netDeltaTokens: -1100,
+        compactedDropTokens: 500,
+        categories: { baseline: 5000, user: 0, tool_output: 900, tool_input: 0, assistant: 700, reasoning: 0, injected: 300 },
+        deltas: { baseline: 0, user: -500, tool_output: -1600, tool_input: 0, assistant: 700, reasoning: 0, injected: 300 },
+        flags: ["compaction", "context_edit"],
+        brief: { user: "u2", incoming: "trim", response: "ans", userItemId: null, incomingItemId: null, responseItemId: "i-ans2" },
+        reportedWindowUsedTokens: null,
+        reportedOutputTokens: null,
+        reportedCacheHitPercent: null,
+      },
+    ],
+    stepPoints: [
+      {
+        pointId: "step:1",
+        granularity: "step",
+        order: 1,
+        turnKey: "turn:t1",
+        turnIndex: 1,
+        actionOrder: 1,
+        label: "S1",
+        timestamp: 900,
+        totalVisibleTokens: 500,
+        totalEstimatedWindowTokens: null,
+        netDeltaTokens: 500,
+        compactedDropTokens: 0,
+        categories: { baseline: 0, user: 500, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 },
+        deltas: { baseline: 0, user: 500, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 },
+        flags: [],
+        brief: { user: "u1", incoming: "", response: "", userItemId: "i-u1", incomingItemId: null, responseItemId: null },
+        reportedWindowUsedTokens: null,
+        reportedOutputTokens: null,
+        reportedCacheHitPercent: null,
+      },
+      {
+        pointId: "step:2",
+        granularity: "step",
+        order: 2,
+        turnKey: "turn:t1",
+        turnIndex: 1,
+        actionOrder: 2,
+        label: "S2",
+        timestamp: 1000,
+        totalVisibleTokens: 3000,
+        totalEstimatedWindowTokens: null,
+        netDeltaTokens: 2500,
+        compactedDropTokens: 0,
+        categories: { baseline: 0, user: 500, tool_output: 2500, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 },
+        deltas: { baseline: 0, user: 0, tool_output: 2500, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 },
+        flags: [],
+        brief: { user: "u1", incoming: "read", response: "", userItemId: null, incomingItemId: "i-read1", responseItemId: null },
+        reportedWindowUsedTokens: null,
+        reportedOutputTokens: null,
+        reportedCacheHitPercent: null,
+      },
+      {
+        pointId: "step:3",
+        granularity: "step",
+        order: 3,
+        turnKey: "turn:t2",
+        turnIndex: 2,
+        actionOrder: 3,
+        label: "S3",
+        timestamp: 1500,
+        totalVisibleTokens: 1200,
+        totalEstimatedWindowTokens: null,
+        netDeltaTokens: -1800,
+        compactedDropTokens: 500,
+        categories: { baseline: 0, user: 0, tool_output: 900, tool_input: 0, assistant: 0, reasoning: 0, injected: 300 },
+        deltas: { baseline: 0, user: -500, tool_output: -1600, tool_input: 0, assistant: 0, reasoning: 0, injected: 300 },
+        flags: ["compaction", "context_edit"],
+        brief: { user: "—", incoming: "compact+edit", response: "", userItemId: null, incomingItemId: null, responseItemId: null },
+        reportedWindowUsedTokens: null,
+        reportedOutputTokens: null,
+        reportedCacheHitPercent: null,
+      },
+      {
+        pointId: "step:5",
+        granularity: "step",
+        order: 4,
+        turnKey: "turn:t2",
+        turnIndex: 2,
+        actionOrder: 5,
+        label: "S5",
+        timestamp: 2000,
+        totalVisibleTokens: 1900,
+        totalEstimatedWindowTokens: null,
+        netDeltaTokens: 700,
+        compactedDropTokens: 0,
+        categories: { baseline: 0, user: 0, tool_output: 900, tool_input: 0, assistant: 700, reasoning: 0, injected: 300 },
+        deltas: { baseline: 0, user: 0, tool_output: 0, tool_input: 0, assistant: 700, reasoning: 0, injected: 0 },
+        flags: [],
+        brief: { user: "—", incoming: "—", response: "ans", userItemId: null, incomingItemId: null, responseItemId: "i-ans2" },
+        reportedWindowUsedTokens: null,
+        reportedOutputTokens: null,
+        reportedCacheHitPercent: null,
+      },
+    ],
+    events: [],
+    items: [
+      {
+        itemId: "i-u1",
+        actionId: "a1",
+        actionOrder: 1,
+        turnKey: "turn:t1",
+        turnIndex: 1,
+        seqStart: 1,
+        seqEnd: 1,
+        category: "user",
+        assistantKind: null,
+        title: "用户消息 #1",
+        subtitle: "t1",
+        excerpt: "u1",
+        tokens: 500,
+        attachmentCount: 0,
+        estimatedCompactedAtOrder: 3,
+      },
+      {
+        itemId: "i-read1",
+        actionId: "a2",
+        actionOrder: 2,
+        turnKey: "turn:t1",
+        turnIndex: 1,
+        seqStart: 2,
+        seqEnd: 2,
+        category: "tool_output",
+        assistantKind: null,
+        title: "read_file 返回",
+        subtitle: "src/app.ts",
+        excerpt: "content",
+        tokens: 2000,
+        attachmentCount: 0,
+        estimatedCompactedAtOrder: null,
+        contextEdits: [{ editActionOrder: 3, tokensAfter: 900, removed: false }],
+      },
+      {
+        itemId: "i-removed1",
+        actionId: "a2",
+        actionOrder: 2,
+        turnKey: "turn:t1",
+        turnIndex: 1,
+        seqStart: 3,
+        seqEnd: 3,
+        category: "tool_output",
+        assistantKind: null,
+        title: "bash 冗长日志",
+        subtitle: "npm test",
+        excerpt: "logs",
+        tokens: 500,
+        attachmentCount: 0,
+        estimatedCompactedAtOrder: null,
+        contextEdits: [{ editActionOrder: 3, tokensAfter: 0, removed: true }],
+      },
+      {
+        itemId: "i-compact-summary",
+        actionId: "a3",
+        actionOrder: 3,
+        turnKey: "turn:t2",
+        turnIndex: 2,
+        seqStart: 4,
+        seqEnd: 4,
+        category: "injected",
+        assistantKind: null,
+        title: "压缩摘要",
+        subtitle: "compaction",
+        excerpt: "summary",
+        tokens: 300,
+        attachmentCount: 0,
+        estimatedCompactedAtOrder: null,
+      },
+      {
+        itemId: "i-ephemeral-t2",
+        actionId: "a4",
+        actionOrder: 4,
+        turnKey: "turn:t2",
+        turnIndex: 2,
+        seqStart: 5,
+        seqEnd: 5,
+        category: "tool_input",
+        assistantKind: "tool",
+        title: "同轮创建并移除",
+        subtitle: "tmp",
+        excerpt: "tmp",
+        tokens: 400,
+        attachmentCount: 0,
+        estimatedCompactedAtOrder: null,
+        contextEdits: [{ editActionOrder: 5, tokensAfter: 0, removed: true }],
+      },
+      {
+        itemId: "i-ans2",
+        actionId: "a5",
+        actionOrder: 5,
+        turnKey: "turn:t2",
+        turnIndex: 2,
+        seqStart: 6,
+        seqEnd: 6,
+        category: "assistant",
+        assistantKind: "answer",
+        title: "助手回复 #2",
+        subtitle: "t2",
+        excerpt: "done",
+        tokens: 700,
+        attachmentCount: 0,
+        estimatedCompactedAtOrder: null,
+      },
+    ],
+    observedTools: [],
+    highlights: [],
+  };
+
+  // Turn 1 delta: prevOrder=0 -> targetOrder=2 (3 added items, total +3000)
+  const turn1Delta = reconstructContextDeltaAtPoint(projection, "turn", projection.turnPoints[0]!);
+  assert.equal(turn1Delta.prevOrder, 0);
+  assert.equal(turn1Delta.targetOrder, 2);
+  assert.equal(turn1Delta.addedCount, 3);
+  assert.equal(turn1Delta.editedCount, 0);
+  assert.equal(turn1Delta.removedCount, 0);
+  assert.equal(turn1Delta.netVisibleDeltaTokens, 3000);
+  assert.equal(turn1Delta.baselineDeltaTokens, 5000);
+
+  // Turn 2 delta: prevOrder=2 -> targetOrder=5
+  // - i-u1 compacted (-500)
+  // - i-read1 edited (2000 -> 900, -1100)
+  // - i-removed1 edit-removed (-500)
+  // - i-compact-summary added (+300)
+  // - i-ephemeral-t2 added & removed inside Turn 2 (sameIntervalArchived=true, delta=0)
+  // - i-ans2 added (+700)
+  // Net visible delta: -500 - 1100 - 500 + 300 + 0 + 700 = -1100 (exact match to 1900 - 3000!)
+  const turn2Delta = reconstructContextDeltaAtPoint(projection, "turn", projection.turnPoints[1]!);
+  assert.equal(turn2Delta.prevOrder, 2);
+  assert.equal(turn2Delta.targetOrder, 5);
+  assert.equal(turn2Delta.addedCount, 2);
+  assert.equal(turn2Delta.editedCount, 1);
+  assert.equal(turn2Delta.removedCount, 3);
+  assert.equal(turn2Delta.netVisibleDeltaTokens, -1100);
+  const sumEntries = turn2Delta.entries.reduce((sum, e) => sum + e.deltaTokens, 0);
+  assert.equal(sumEntries, turn2Delta.netVisibleDeltaTokens, "sum of entry deltas must strictly conserve visible delta");
+
+  const byId = new Map(turn2Delta.entries.map((e) => [e.item.itemId, e]));
+  assert.equal(byId.get("i-u1")?.changeKind, "compacted");
+  assert.equal(byId.get("i-u1")?.deltaTokens, -500);
+  assert.equal(byId.get("i-read1")?.changeKind, "edited");
+  assert.equal(byId.get("i-read1")?.deltaTokens, -1100);
+  assert.equal(byId.get("i-removed1")?.changeKind, "removed");
+  assert.equal(byId.get("i-removed1")?.deltaTokens, -500);
+  assert.equal(byId.get("i-compact-summary")?.changeKind, "added");
+  assert.equal(byId.get("i-compact-summary")?.deltaTokens, 300);
+  assert.equal(byId.get("i-ephemeral-t2")?.changeKind, "removed");
+  assert.equal(byId.get("i-ephemeral-t2")?.sameIntervalArchived, true);
+  assert.equal(byId.get("i-ephemeral-t2")?.deltaTokens, 0);
+  assert.equal(byId.get("i-ans2")?.changeKind, "added");
+  assert.equal(byId.get("i-ans2")?.deltaTokens, 700);
+
+  const toolOutComp = turn2Delta.compositionDeltas.find((c) => c.category === "tool_output");
+  assert.equal(toolOutComp?.deltaTokens, -1600);
+  const userComp = turn2Delta.compositionDeltas.find((c) => c.category === "user");
+  assert.equal(userComp?.deltaTokens, -500);
+  const assistantComp = turn2Delta.compositionDeltas.find((c) => c.category === "assistant");
+  assert.equal(assistantComp?.deltaTokens, 700);
+
+  // Step 3 delta (prevOrder=2 -> targetOrder=3): isolates exact compaction + edit step without Turn 2's later assistant reply
+  const step3Delta = reconstructContextDeltaAtPoint(projection, "step", projection.stepPoints[2]!);
+  assert.equal(step3Delta.netVisibleDeltaTokens, -1800);
+  assert.equal(step3Delta.entries.some((e) => e.item.itemId === "i-ans2"), false);
+  assert.equal(step3Delta.entries.some((e) => e.item.itemId === "i-u1" && e.changeKind === "compacted"), true);
+
+  // P0 regression: remove at S2 -> restore with 100 tokens at S3 -> compact at S4
+  // Must emit +100 addition at S3, attribute S4 archival to "compacted" (NOT stale S2 "removed"),
+  // and conserve exact visible token deltas against independent `reconstructContextAtOrder` at every step!
+  const restoreProj: ContextProjection = {
+    ...projection,
+    baselineTokens: null,
+    turnPoints: [],
+    stepPoints: [1, 2, 3, 4].map((ord) => ({
+      pointId: `step:${ord}`,
+      granularity: "step" as const,
+      order: ord,
+      turnKey: "turn:t1",
+      turnIndex: 1,
+      actionOrder: ord,
+      label: `S${ord}`,
+      timestamp: ord * 1000,
+      totalVisibleTokens: 0,
+      totalEstimatedWindowTokens: null,
+      netDeltaTokens: 0,
+      compactedDropTokens: 0,
+      categories: { baseline: 0, user: 0, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 },
+      deltas: { baseline: 0, user: 0, tool_output: 0, tool_input: 0, assistant: 0, reasoning: 0, injected: 0 },
+      flags: [],
+      brief: { user: "", incoming: "", response: "", userItemId: null, incomingItemId: null, responseItemId: null },
+      reportedWindowUsedTokens: null,
+      reportedOutputTokens: null,
+      reportedCacheHitPercent: null,
+    })),
+    items: [
+      {
+        itemId: "i-restore",
+        actionId: "a1",
+        actionOrder: 1,
+        turnKey: "turn:t1",
+        turnIndex: 1,
+        seqStart: 1,
+        seqEnd: 1,
+        category: "tool_output",
+        assistantKind: null,
+        title: "先移除后恢复再压缩",
+        subtitle: "src/x.ts",
+        excerpt: "restored",
+        tokens: 200,
+        attachmentCount: 0,
+        estimatedCompactedAtOrder: 4,
+        contextEdits: [
+          { editActionOrder: 2, tokensAfter: 0, removed: true },
+          { editActionOrder: 3, tokensAfter: 100, removed: false },
+        ],
+      },
+    ],
+  };
+
+  let prevVisible = 0;
+  for (const pt of restoreProj.stepPoints) {
+    const delta = reconstructContextDeltaAtPoint(restoreProj, "step", pt);
+    const snap = reconstructContextAtOrder(restoreProj, pt.actionOrder);
+    const expectedNet = snap.totalTokens - prevVisible;
+    assert.equal(
+      delta.netVisibleDeltaTokens,
+      expectedNet,
+      `step ${pt.label} netVisibleDeltaTokens (${delta.netVisibleDeltaTokens}) must equal reconstructed diff (${expectedNet})`,
+    );
+    assert.equal(
+      delta.entries.reduce((sum, e) => sum + e.deltaTokens, 0),
+      expectedNet,
+    );
+    prevVisible = snap.totalTokens;
+  }
+
+  const s2Delta = reconstructContextDeltaAtPoint(restoreProj, "step", restoreProj.stepPoints[1]!);
+  assert.equal(s2Delta.entries[0]?.changeKind, "removed");
+  assert.equal(s2Delta.entries[0]?.deltaTokens, -200);
+
+  const s3Delta = reconstructContextDeltaAtPoint(restoreProj, "step", restoreProj.stepPoints[2]!);
+  assert.equal(s3Delta.addedCount, 1);
+  assert.equal(s3Delta.entries[0]?.changeKind, "added");
+  assert.equal(s3Delta.entries[0]?.deltaTokens, 100);
+
+  const s4Delta = reconstructContextDeltaAtPoint(restoreProj, "step", restoreProj.stepPoints[3]!);
+  assert.equal(s4Delta.removedCount, 1);
+  assert.equal(s4Delta.entries[0]?.changeKind, "compacted", "item restored before compaction must be attributed to compacted, not prior edit removal");
+  assert.equal(s4Delta.entries[0]?.deltaTokens, -100);
+
+  // P1 regression: buildSessionInspection aligns compactionSummaries to unified projected actionOrder
+  // when standalone context_edit steps shift projected orders, and sets projectedActionOrder=null when unmatched!
+  const entriesWithPreCompEdit: CanonicalTimelineEntry[] = [
+    {
+      provider: "pi",
+      turnId: "t1",
+      timestamp: "2026-12-27T00:00:01.000Z",
+      seqStart: 1,
+      seqEnd: 1,
+      item: { type: "user_message", messageId: "m-user-1", text: "analyze logs" },
+    },
+    {
+      provider: "pi",
+      turnId: "t1",
+      timestamp: "2026-12-27T00:00:03.000Z",
+      seqStart: 2,
+      seqEnd: 2,
+      item: { type: "compaction", status: "completed", trigger: "auto", preTokens: 40_000 },
+    },
+  ];
+  const alignedInsp = buildSessionInspection({
+    agentId: "a-comp-align",
+    provider: "pi",
+    epoch: "e1",
+    entries: entriesWithPreCompEdit,
+    retirements: [],
+    persistedTurns: [],
+    liveTurn: null,
+    latestUsage: null,
+    calibrationFactor: 1.0,
+    truncated: false,
+    now: Date.parse("2026-12-27T00:00:05.000Z"),
+    enrichment: {
+      status: { mode: "local", provider: "pi", label: "Pi 本地日志", detail: null, fileLabel: "s.jsonl", lastSyncedAt: 5000 },
+      fileIdentity: null,
+      usageComplete: false,
+      baseline: null,
+      apiSteps: [],
+      toolTimingsByCallId: new Map(),
+      compactions: [],
+      compactedEntryIds: new Set(),
+      compactionExact: false,
+      compactionSummaries: [
+        {
+          actionOrder: 2, // raw Pi seqCounter before standalone edit shifts projected compaction to order 3!
+          summary: "compacted after inline edit",
+          tokensBefore: 40_000,
+          tokensAfter: 12_000,
+          readFiles: [],
+          modifiedFiles: [],
+        },
+      ],
+      contextEditsByTargetId: new Map(),
+      contextEditTransitions: [
+        {
+          editId: "ed-1",
+          targetEntryId: "m-user-1",
+          targetCallId: null,
+          timestamp: Date.parse("2026-12-27T00:00:02.000Z"),
+          localSeq: 1,
+          tokensAfter: 20,
+          removed: false,
+        },
+      ],
+      cacheDiagnostics: [],
+      branchSummary: null,
+      subagentTree: null,
+      fileChurn: [],
+      errorClusters: [],
+      checkHistory: [],
+      sessionUsage: null,
+      localEntries: [],
+      offsetByLocalSeq: new Map(),
+      offsetByCallId: new Map(),
+    },
+  });
+  const projectedCompStep = alignedInsp.context.stepPoints.find((p) => p.flags.includes("compaction"));
+  assert.ok(projectedCompStep, "projected compaction step must exist");
+  assert.equal(projectedCompStep.actionOrder, 3, "standalone edit before compaction shifts compaction to projected order 3");
+  assert.equal(alignedInsp.context.compactionSummaries?.[0]?.actionOrder, 3);
+  assert.equal(alignedInsp.context.compactionSummaries?.[0]?.projectedActionOrder, 3);
+
+  const unmatchedInsp = buildSessionInspection({
+    agentId: "a-comp-unmatched",
+    provider: "antigravity",
+    epoch: "e1",
+    entries: [entriesWithPreCompEdit[0]!],
+    retirements: [],
+    persistedTurns: [],
+    liveTurn: null,
+    latestUsage: null,
+    calibrationFactor: 1.0,
+    truncated: false,
+    now: Date.parse("2026-12-27T00:00:05.000Z"),
+    enrichment: {
+      status: { mode: "local", provider: "antigravity", label: "Agy 本地日志", detail: null, fileLabel: "t.jsonl", lastSyncedAt: 5000 },
+      fileIdentity: null,
+      usageComplete: false,
+      baseline: null,
+      apiSteps: [],
+      toolTimingsByCallId: new Map(),
+      compactions: [],
+      compactedEntryIds: new Set(),
+      compactionExact: false,
+      compactionSummaries: [
+        { actionOrder: 1, summary: "checkpoint without canonical compaction", tokensBefore: null, tokensAfter: null, readFiles: [], modifiedFiles: [] },
+      ],
+      contextEditsByTargetId: new Map(),
+      contextEditTransitions: [],
+      cacheDiagnostics: [],
+      branchSummary: null,
+      subagentTree: null,
+      fileChurn: [],
+      errorClusters: [],
+      checkHistory: [],
+      sessionUsage: null,
+      localEntries: [],
+      offsetByLocalSeq: new Map(),
+      offsetByCallId: new Map(),
+    },
+  });
+  assert.equal(unmatchedInsp.context.compactionSummaries?.[0]?.projectedActionOrder, null);
+
+  // Preview E2E regression: unanchored Turn 1 (baseline=0) -> anchored Turn 2 (windowUsedTokens=27_700)
+  // must NOT fabricate a bogus +27K baseline delta on Turn 2!
+  const twoTurnEntries: CanonicalTimelineEntry[] = [
+    {
+      provider: "pi",
+      turnId: "t1",
+      timestamp: "2026-12-27T00:00:01.000Z",
+      seqStart: 1,
+      seqEnd: 1,
+      item: { type: "user_message", messageId: "u1", text: "read notes" },
+    },
+    {
+      provider: "pi",
+      turnId: "t1",
+      timestamp: "2026-12-27T00:00:02.000Z",
+      seqStart: 2,
+      seqEnd: 2,
+      item: { type: "assistant_message", messageId: "a1", text: "done turn 1" },
+    },
+    {
+      provider: "pi",
+      turnId: "t2",
+      timestamp: "2026-12-27T00:00:03.000Z",
+      seqStart: 3,
+      seqEnd: 3,
+      item: { type: "user_message", messageId: "u2", text: "add subtract" },
+    },
+    {
+      provider: "pi",
+      turnId: "t2",
+      timestamp: "2026-12-27T00:00:04.000Z",
+      seqStart: 4,
+      seqEnd: 4,
+      item: { type: "assistant_message", messageId: "a2", text: "done turn 2" },
+    },
+  ];
+  const twoTurnInsp = buildSessionInspection({
+    agentId: "a-baseline-guard",
+    provider: "pi",
+    epoch: "e1",
+    entries: twoTurnEntries,
+    retirements: [],
+    persistedTurns: [],
+    liveTurn: null,
+    latestUsage: {
+      inputTokens: 27_700,
+      cachedInputTokens: 24_000,
+      outputTokens: 120,
+      contextWindowMaxTokens: 1_000_000,
+      contextWindowUsedTokens: 27_700,
+    },
+    calibrationFactor: 1.0,
+    truncated: false,
+    now: Date.parse("2026-12-27T00:00:05.000Z"),
+  });
+  assert.equal(twoTurnInsp.context.turnPoints.length, 2);
+  assert.equal(twoTurnInsp.context.turnPoints[0]!.categories.baseline, 0);
+  assert.ok(twoTurnInsp.context.turnPoints[1]!.categories.baseline > 20_000);
+  assert.equal(
+    twoTurnInsp.context.turnPoints[1]!.deltas.baseline,
+    0,
+    "transitioning from unanchored turn 1 (baseline=0) to anchored turn 2 must NOT fabricate a +27K baseline delta",
+  );
+  const guardedTurn2Delta = reconstructContextDeltaAtPoint(
+    twoTurnInsp.context,
+    "turn",
+    twoTurnInsp.context.turnPoints[1]!,
+  );
+  assert.equal(guardedTurn2Delta.baselineDeltaTokens, 0);
+  assert.equal(guardedTurn2Delta.netVisibleDeltaTokens, twoTurnInsp.context.turnPoints[1]!.netDeltaTokens);
 });
