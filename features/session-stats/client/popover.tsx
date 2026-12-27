@@ -140,12 +140,19 @@ export function SessionStatsPopover({
         <PinnedHighlightsSection
           snapshot={snapshot}
           theme={theme}
-          maxItems={3}
+          variant="popover"
+          maxItems={2}
           onSelectJump={(target) => jumpToPanel(target)}
+          onOpenOverview={() => jumpToTab("overview")}
         />
 
         {categories.length > 0 ? (
-          <PopoverCategoriesSummary snapshot={snapshot} preferences={prefs.values} theme={theme} />
+          <PopoverCategoriesSummary
+            snapshot={snapshot}
+            preferences={prefs.values}
+            theme={theme}
+            onSelectJump={(target) => jumpToPanel(target)}
+          />
         ) : null}
 
         {!hasCategoryData && snapshot.status !== "error" ? (

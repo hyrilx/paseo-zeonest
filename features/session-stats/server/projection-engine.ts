@@ -9,6 +9,7 @@ import {
   formatPercent,
   formatSignedTokens,
   formatTokens,
+  sortByHealthSeverity,
   TIMELINE_AXIS_META,
 } from "../shared/format";
 import {
@@ -1411,7 +1412,7 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     parallelSavedMs: anyParallelSaved ? totalParallelSavedMs : null,
     turns: timelineTurns,
     actions: timelineActions,
-    highlights: timelineHighlights,
+    highlights: sortByHealthSeverity(timelineHighlights),
     ...(enrichment?.subagentTree ? { subagentTree: enrichment.subagentTree } : {}),
   };
 
@@ -2237,7 +2238,7 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     let turnBaseline = lastStep.categories.baseline;
     let estWindowTotal = lastStep.totalEstimatedWindowTokens;
     const validTurnPersistedUsed = getPostCompactionPersistedUsed(t.localOrd, persisted);
-    const turnReportedUsed = validTurnPersistedUsed ?? (isLastTurn ? windowUsedTokens : null);
+    const turnReportedUsed = validTurnPersistedUsed ?? lastStep.reportedWindowUsedTokens ?? (isLastTurn ? windowUsedTokens : null);
     if (!input.truncated && turnReportedUsed !== null) {
       turnBaseline = Math.max(0, Math.round(turnReportedUsed - lastStep.totalVisibleTokens));
       estWindowTotal = lastStep.totalVisibleTokens + turnBaseline;
@@ -2277,7 +2278,7 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
       compactedDropTokens: compactedDrop,
       categories: cats,
       deltas: {
-        baseline: cats.baseline - prevTurnCats.baseline,
+        baseline: prevTurnCats.baseline > 0 && cats.baseline > 0 ? cats.baseline - prevTurnCats.baseline : 0,
         user: cats.user - prevTurnCats.user,
         tool_output: cats.tool_output - prevTurnCats.tool_output,
         tool_input: cats.tool_input - prevTurnCats.tool_input,
@@ -2473,6 +2474,22 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     });
   }
 
+  const canAlignSummaries =
+    Boolean(enrichment?.compactionSummaries) &&
+    completedCompactionActions.length > 0 &&
+    enrichment!.compactionSummaries!.length === completedCompactionActions.length;
+  const projectedCompactionSummaries =
+    enrichment?.compactionSummaries && enrichment.compactionSummaries.length > 0
+      ? enrichment.compactionSummaries.map((comp, idx) => {
+          const matchedOrder = canAlignSummaries ? completedCompactionActions[idx]!.actionOrder : null;
+          return {
+            ...comp,
+            ...(matchedOrder !== null ? { actionOrder: matchedOrder } : {}),
+            projectedActionOrder: matchedOrder,
+          };
+        })
+      : undefined;
+
   const context: ContextProjection = {
     windowMaxTokens,
     windowUsedTokens,
@@ -2484,8 +2501,8 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     ...(toolSchemas && toolSchemas.length > 0 ? { toolSchemas } : {}),
     ...(unusedToolSchemaTokens !== undefined ? { unusedToolSchemaTokens } : {}),
     ...(compactionExact ? { compactionExact: true } : {}),
-    ...(enrichment?.compactionSummaries && enrichment.compactionSummaries.length > 0
-      ? { compactionSummaries: enrichment.compactionSummaries }
+    ...(projectedCompactionSummaries && projectedCompactionSummaries.length > 0
+      ? { compactionSummaries: projectedCompactionSummaries }
       : {}),
     ...(enrichment?.cacheDiagnostics && enrichment.cacheDiagnostics.length > 0
       ? { cacheDiagnostics: enrichment.cacheDiagnostics }
@@ -2496,7 +2513,7 @@ export function buildSessionInspection(input: BuildSessionInspectionInput): Sess
     events: contextEvents,
     items: contextItems,
     observedTools,
-    highlights: contextHighlights,
+    highlights: sortByHealthSeverity(contextHighlights),
   };
 
   const snapshotToken = buildSnapshotHash(

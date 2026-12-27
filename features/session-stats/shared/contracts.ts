@@ -207,6 +207,8 @@ export type ContextItemEdit = z.infer<typeof contextItemEditSchema>;
 
 export const compactionSummaryRecordSchema = z.object({
   actionOrder: z.number().int().positive(),
+  /** Verified unified projected actionOrder aligned with `stepPoints`; null when unmatched. */
+  projectedActionOrder: z.number().int().positive().nullable().optional(),
   summary: z.string(),
   tokensBefore: z.number().nonnegative().nullable(),
   tokensAfter: z.number().nonnegative().nullable(),

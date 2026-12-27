@@ -5,6 +5,7 @@ import {
   type ContextCategoryId,
   type ContextCompositionRow,
   type ContextProjection,
+  type ContextTimelinePoint,
   type TimelineActionNode,
   type TimelineAxisId,
   type TimelineTurnPartition,
@@ -41,18 +42,29 @@ export function resolveItemStateAtOrder(
   return { archived: false, tokens: item.tokens };
 }
 
+export interface ReconstructContextOptions {
+  /**
+   * Independent baseline token count anchored to the selected historical point (e.g. a turnPoint
+   * with its own measured `reportedWindowUsedTokens`). Never retroactively borrows the latest
+   * session baseline when null/undefined.
+   */
+  anchoredBaselineTokens?: number | null;
+}
+
 /**
  * Pure client/server reconstruction of the active context window at any historical `actionOrder`.
  * - Active items: introduced on or before `targetOrder`, not compacted, and not removed by an earlier `context_edit`.
  * - Archived items: compacted at/before `targetOrder` OR removed by a `context_edit` at/before `targetOrder`.
  * - Context edits: replays only the latest `context_edit` with `editActionOrder <= targetOrder` so final edits
  *   never retroactively overwrite earlier historical snapshots.
- * - Baseline: included ONLY when viewing the latest step and `projection.baselineTokens !== null`
- *   (never retroactively fabricated onto historical steps!).
+ * - Baseline: included when viewing the latest step (`projection.baselineTokens !== null`) OR when an
+ *   explicit per-point `anchoredBaselineTokens` measured for that historical point is supplied
+ *   (never retroactively fabricated onto unanchored historical steps!).
  */
 export function reconstructContextAtOrder(
   projection: ContextProjection,
   targetOrder?: number | null,
+  options?: ReconstructContextOptions,
 ): ReconstructedContextSnapshot {
   const maxOrder = Math.max(
     projection.items.reduce((max, item) => Math.max(max, item.actionOrder), 0),
@@ -86,8 +98,22 @@ export function reconstructContextAtOrder(
 
   const activeItems: ContextBrowserItem[] = [];
   const archivedItems: ContextBrowserItem[] = [];
+  const anchoredHistoricalBaseline =
+    !isLatest &&
+    options?.anchoredBaselineTokens !== undefined &&
+    options.anchoredBaselineTokens !== null &&
+    Number.isFinite(options.anchoredBaselineTokens) &&
+    options.anchoredBaselineTokens > 0
+      ? Math.round(options.anchoredBaselineTokens)
+      : 0;
+  const resolvedBaselineTokens =
+    isLatest && projection.baselineTokens !== null
+      ? projection.baselineTokens
+      : anchoredHistoricalBaseline;
+  const hasBaseline = resolvedBaselineTokens > 0 || (isLatest && projection.baselineTokens !== null);
+
   const bucketTokens: Record<ContextCategoryId, number> = {
-    baseline: isLatest && projection.baselineTokens !== null ? projection.baselineTokens : 0,
+    baseline: resolvedBaselineTokens,
     user: 0,
     tool_output: 0,
     tool_input: 0,
@@ -96,7 +122,7 @@ export function reconstructContextAtOrder(
     injected: 0,
   };
   const bucketCounts: Record<ContextCategoryId, number> = {
-    baseline: isLatest && projection.baselineTokens !== null ? 1 : 0,
+    baseline: hasBaseline ? 1 : 0,
     user: 0,
     tool_output: 0,
     tool_input: 0,
@@ -169,6 +195,278 @@ export function reconstructContextAtOrder(
     archivedItems,
     composition,
     totalTokens: Math.round(totalTokens),
+  };
+}
+
+export type ContextDeltaChangeKind = "added" | "edited" | "compacted" | "removed";
+
+export interface ContextDeltaBrowserEntry {
+  item: ContextBrowserItem;
+  changeKind: ContextDeltaChangeKind;
+  tokensBefore: number;
+  tokensAfter: number;
+  deltaTokens: number;
+  /** True when the item was introduced AND compacted/removed within the same interval (net delta = 0). */
+  sameIntervalArchived: boolean;
+}
+
+export interface ContextDeltaSnapshot {
+  prevOrder: number;
+  targetOrder: number;
+  pointId: string | null;
+  pointLabel: string;
+  turnIndex: number | null;
+  granularity: "turn" | "step";
+  entries: ContextDeltaBrowserEntry[];
+  addedCount: number;
+  editedCount: number;
+  removedCount: number;
+  addedTokens: number;
+  editedDeltaTokens: number;
+  removedTokens: number;
+  netVisibleDeltaTokens: number;
+  baselineDeltaTokens: number;
+  compositionDeltas: ContextCompositionRow[];
+}
+
+function resolveArchivalKindAtOrder(item: ContextBrowserItem, order: number): "compacted" | "removed" {
+  const compactedApplies = item.estimatedCompactedAtOrder !== null && item.estimatedCompactedAtOrder <= order;
+  const editCutoff = compactedApplies ? item.estimatedCompactedAtOrder! - 1 : order;
+  let effectiveEditRemoved = false;
+  if (item.contextEdits) {
+    for (const edit of item.contextEdits) {
+      if (edit.editActionOrder <= editCutoff) {
+        effectiveEditRemoved = edit.removed;
+      }
+    }
+  }
+  if (compactedApplies) {
+    // Only attribute archival to edit-removal if the item was STILL removed right before compaction;
+    // if an earlier removal was later restored before compaction, compaction is the archival cause.
+    return effectiveEditRemoved ? "removed" : "compacted";
+  }
+  return "removed";
+}
+
+/**
+ * Pure client/server reconstruction of item-level context net changes across `(prevOrder, targetOrder]`
+ * for any selected (or latest) turn/step timeline point:
+ * - Surfaces `added` (+tokens), `edited` (±delta), `compacted` (-tokens), and `removed` (-tokens) items.
+ * - Includes items both introduced and archived within the same interval (`sameIntervalArchived: true`, `deltaTokens: 0`).
+ * - Strictly conserves visible token delta: `sum(entries.deltaTokens) === visible(targetOrder) - visible(prevOrder)`.
+ */
+export function reconstructContextDeltaAtPoint(
+  projection: ContextProjection,
+  granularity: "turn" | "step",
+  targetPoint?: ContextTimelinePoint | null,
+): ContextDeltaSnapshot {
+  const points = granularity === "turn" ? projection.turnPoints : projection.stepPoints;
+  const maxOrder = Math.max(
+    projection.items.reduce((max, item) => Math.max(max, item.actionOrder), 0),
+    projection.stepPoints.reduce((max, pt) => Math.max(max, pt.actionOrder), 0),
+    projection.turnPoints.reduce((max, pt) => Math.max(max, pt.actionOrder), 0),
+    projection.events.reduce((max, ev) => Math.max(max, ev.actionOrder), 0),
+  );
+
+  let idx = -1;
+  if (targetPoint && points.length > 0) {
+    idx = points.findIndex((p) => p.pointId === targetPoint.pointId);
+    if (idx < 0) {
+      idx = points.findIndex((p) => p.actionOrder === targetPoint.actionOrder);
+    }
+    if (idx < 0) {
+      idx = points.findIndex((p) => p.actionOrder >= targetPoint.actionOrder);
+    }
+  }
+  if (idx < 0 && points.length > 0) {
+    idx = points.length - 1;
+  }
+
+  const resolvedPoint = idx >= 0 ? points[idx]! : targetPoint ?? null;
+  const prevOrder = idx > 0 ? points[idx - 1]!.actionOrder : 0;
+  const targetOrder = resolvedPoint?.actionOrder ?? maxOrder;
+
+  const prevPoint = idx > 0 ? points[idx - 1]! : null;
+  const rawBaselineDelta = resolvedPoint ? Math.round(resolvedPoint.deltas.baseline) : 0;
+  // Guard against synthetic 0 -> >0 baseline anchor jumps when a prior turn lacked a baseline anchor
+  const safeBaselineDelta =
+    prevPoint && prevPoint.categories.baseline === 0 && (resolvedPoint?.categories.baseline ?? 0) > 0
+      ? 0
+      : rawBaselineDelta;
+
+  const entries: ContextDeltaBrowserEntry[] = [];
+  const catDeltaTokens: Record<ContextCategoryId, number> = {
+    baseline: safeBaselineDelta,
+    user: 0,
+    tool_output: 0,
+    tool_input: 0,
+    assistant: 0,
+    reasoning: 0,
+    injected: 0,
+  };
+  const catItemCount: Record<ContextCategoryId, number> = {
+    baseline: safeBaselineDelta !== 0 ? 1 : 0,
+    user: 0,
+    tool_output: 0,
+    tool_input: 0,
+    assistant: 0,
+    reasoning: 0,
+    injected: 0,
+  };
+  const catDeltaItems: Record<ContextCategoryId, number> = {
+    baseline: safeBaselineDelta > 0 ? 1 : safeBaselineDelta < 0 ? -1 : 0,
+    user: 0,
+    tool_output: 0,
+    tool_input: 0,
+    assistant: 0,
+    reasoning: 0,
+    injected: 0,
+  };
+
+  let addedCount = 0;
+  let editedCount = 0;
+  let removedCount = 0;
+  let addedTokens = 0;
+  let editedDeltaTokens = 0;
+  let removedTokens = 0;
+  let netVisibleDeltaTokens = 0;
+
+  for (const item of projection.items) {
+    if (item.actionOrder > targetOrder) continue;
+    const after = resolveItemStateAtOrder(item, targetOrder);
+
+    if (item.actionOrder <= prevOrder) {
+      const before = resolveItemStateAtOrder(item, prevOrder);
+      if (before.archived) {
+        // Restore transition: previously edit-removed at `prevOrder`, restored to visible at `targetOrder`!
+        if (!after.archived) {
+          const delta = Math.round(after.tokens);
+          const displayItem = after.tokens === item.tokens ? item : { ...item, tokens: after.tokens };
+          entries.push({
+            item: displayItem,
+            changeKind: "added",
+            tokensBefore: 0,
+            tokensAfter: delta,
+            deltaTokens: delta,
+            sameIntervalArchived: false,
+          });
+          addedCount += 1;
+          addedTokens += delta;
+          netVisibleDeltaTokens += delta;
+          catDeltaTokens[item.category] += delta;
+          catItemCount[item.category] += 1;
+          catDeltaItems[item.category] += 1;
+        }
+        continue;
+      }
+
+      if (after.archived) {
+        const changeKind = resolveArchivalKindAtOrder(item, targetOrder);
+        const delta = -Math.round(before.tokens);
+        const displayItem = before.tokens === item.tokens ? item : { ...item, tokens: before.tokens };
+        entries.push({
+          item: displayItem,
+          changeKind,
+          tokensBefore: Math.round(before.tokens),
+          tokensAfter: 0,
+          deltaTokens: delta,
+          sameIntervalArchived: false,
+        });
+        removedCount += 1;
+        removedTokens += Math.round(before.tokens);
+        netVisibleDeltaTokens += delta;
+        catDeltaTokens[item.category] += delta;
+        catItemCount[item.category] += 1;
+        catDeltaItems[item.category] -= 1;
+      } else if (Math.round(after.tokens) !== Math.round(before.tokens)) {
+        const delta = Math.round(after.tokens) - Math.round(before.tokens);
+        const displayItem = after.tokens === item.tokens ? item : { ...item, tokens: after.tokens };
+        entries.push({
+          item: displayItem,
+          changeKind: "edited",
+          tokensBefore: Math.round(before.tokens),
+          tokensAfter: Math.round(after.tokens),
+          deltaTokens: delta,
+          sameIntervalArchived: false,
+        });
+        editedCount += 1;
+        editedDeltaTokens += delta;
+        netVisibleDeltaTokens += delta;
+        catDeltaTokens[item.category] += delta;
+        catItemCount[item.category] += 1;
+      }
+      continue;
+    }
+
+    // Introduced inside (prevOrder, targetOrder]
+    if (!after.archived) {
+      const delta = Math.round(after.tokens);
+      const displayItem = after.tokens === item.tokens ? item : { ...item, tokens: after.tokens };
+      entries.push({
+        item: displayItem,
+        changeKind: "added",
+        tokensBefore: 0,
+        tokensAfter: delta,
+        deltaTokens: delta,
+        sameIntervalArchived: false,
+      });
+      addedCount += 1;
+      addedTokens += delta;
+      netVisibleDeltaTokens += delta;
+      catDeltaTokens[item.category] += delta;
+      catItemCount[item.category] += 1;
+      catDeltaItems[item.category] += 1;
+    } else {
+      const changeKind = resolveArchivalKindAtOrder(item, targetOrder);
+      entries.push({
+        item,
+        changeKind,
+        tokensBefore: 0,
+        tokensAfter: 0,
+        deltaTokens: 0,
+        sameIntervalArchived: true,
+      });
+      removedCount += 1;
+      catItemCount[item.category] += 1;
+    }
+  }
+
+  const totalAbsDelta = CONTEXT_CATEGORIES.reduce((sum, cat) => sum + Math.abs(catDeltaTokens[cat]), 0);
+  const windowMax = projection.windowMaxTokens;
+  const compositionDeltas: ContextCompositionRow[] = CONTEXT_CATEGORIES.map((category) => {
+    const deltaTokens = Math.round(catDeltaTokens[category]);
+    const absTokens = Math.abs(deltaTokens);
+    const sharePercent = totalAbsDelta > 0 ? Math.min(100, (absTokens / totalAbsDelta) * 100) : 0;
+    const windowPercent = windowMax && windowMax > 0 ? (absTokens / windowMax) * 100 : null;
+    return {
+      category,
+      tokens: absTokens,
+      sharePercent,
+      windowPercent,
+      itemCount: catItemCount[category],
+      deltaTokens,
+      deltaItems: catDeltaItems[category],
+      estimated: true,
+    };
+  });
+
+  return {
+    prevOrder,
+    targetOrder,
+    pointId: resolvedPoint?.pointId ?? null,
+    pointLabel: resolvedPoint?.label ?? (granularity === "turn" ? "当前轮" : "当前步"),
+    turnIndex: resolvedPoint?.turnIndex ?? null,
+    granularity,
+    entries,
+    addedCount,
+    editedCount,
+    removedCount,
+    addedTokens: Math.round(addedTokens),
+    editedDeltaTokens: Math.round(editedDeltaTokens),
+    removedTokens: Math.round(removedTokens),
+    netVisibleDeltaTokens: Math.round(netVisibleDeltaTokens),
+    baselineDeltaTokens: Math.round(catDeltaTokens.baseline),
+    compositionDeltas,
   };
 }
 

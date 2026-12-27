@@ -33,6 +33,7 @@ import {
   formatDuration,
   formatSpeed,
   formatTokens,
+  sortByHealthSeverity,
 } from "../shared/format";
 import { preferencesSchema } from "../shared/settings";
 
@@ -1476,4 +1477,141 @@ test("strict native metric validation, per_turn session aggregation, unanchored 
   });
   assert.equal(sameTurnCompSnap.context.usedTokens, null);
   assert.equal(sameTurnCompSnap.context.reclaimedTokens, null);
+});
+
+test("sortByHealthSeverity and buildAgentStatsSnapshot order highlights strictly by danger > warning > default > ok while preserving relative order", () => {
+  const sorted = sortByHealthSeverity([
+    { id: "ok-1", tone: "ok" as const },
+    { id: "def-1", tone: "default" as const },
+    { id: "warn-1", tone: "warning" as const },
+    { id: "danger-1", tone: "danger" as const },
+    { id: "warn-2", tone: "warning" as const },
+    { id: "def-2", tone: "default" as const },
+    { id: "ok-2", tone: "ok" as const },
+  ]);
+  assert.deepEqual(
+    sorted.map((x) => x.id),
+    ["danger-1", "warn-1", "warn-2", "def-1", "def-2", "ok-1", "ok-2"],
+  );
+
+  // Verify buildAgentStatsSnapshot places late-added local diagnostic warnings ahead of earlier ok/default highlights!
+  const snap = buildAgentStatsSnapshot({
+    agentId: "a-hl-order",
+    status: "ready",
+    partial: false,
+    warning: "",
+    agentMeta: { provider: "pi", model: "claude-sonnet-4", thinkingOptionId: null, status: "idle" },
+    counts: { rounds: 2, steps: 6, tools: 4, toolsCompleted: 4, toolsFailed: 0, toolsCanceled: 0, compactions: 0 },
+    turns: [
+      {
+        turnKey: "turn:t1",
+        turnIndex: 1,
+        epoch: "e1",
+        seqStart: 1,
+        seqEnd: 10,
+        turnId: "t1",
+        userMessageKey: "u1",
+        provider: "pi",
+        outcome: "completed",
+        source: "fused",
+        model: "claude-sonnet-4",
+        startedAt: 1000,
+        endedAt: 5000,
+        completeObserved: true,
+        modelMs: 1500,
+        toolWallMs: 2500,
+        toolCumulativeMs: 4500,
+        parallelSavedMs: 2000,
+        permissionMs: 0,
+        ttftSumMs: 200,
+        ttftCount: 1,
+        decodeTokens: 100,
+        decodeMs: 1000,
+        fullEstimatedTokens: 100,
+        steps: 3,
+        toolCount: 4,
+        toolFailedCount: 0,
+        toolCanceledCount: 0,
+        tools: [],
+        nativeSpeedTps: null,
+        nativeModelMs: null,
+        nativeToolMs: null,
+        nativeTtftMs: null,
+        nativeSteps: null,
+        nativeInputTokens: 20_000,
+        nativeCachedInputTokens: 16_000,
+        nativeOutputTokens: 200,
+        nativeCacheHitPercent: 80,
+        nativeCostUsd: 0.05,
+        contextWindowUsedTokens: 185_000,
+        contextWindowMaxTokens: 200_000,
+        compactionPreTokens: null,
+      },
+    ],
+    liveTurn: null,
+    latestUsage: { contextWindowUsedTokens: 185_000, contextWindowMaxTokens: 200_000 },
+    latestUsageAligned: true,
+    sessionMetrics: [],
+    canonicalToolsByName: new Map(),
+    executionSummary: {
+      filesTouched: 1,
+      linesAdded: 10,
+      linesRemoved: 2,
+      checksPassed: 1,
+      checksFailed: 0,
+      lastFailedCheck: null,
+      lastFailedCheckActionId: null,
+      lastFailedCheckSeqStart: null,
+      lastFailedCheckTurnKey: null,
+      lastFailedCheckTurnIndex: null,
+      maxFailStreak: 0,
+      currentFailStreak: 0,
+      repeatedFailTool: null,
+      lastFailedToolActionId: null,
+      lastFailedToolSeqStart: null,
+      lastFailedToolTurnKey: null,
+      lastFailedToolTurnIndex: null,
+      fileChurn: [
+        {
+          path: "src/app.ts",
+          reads: 3,
+          writes: 0,
+          edits: 0,
+          totalTouches: 3,
+          linesAdded: 0,
+          linesRemoved: 0,
+          repeatReadCount: 2,
+          estimatedWastedReadTokens: 4000,
+        },
+      ],
+      errorClusters: [
+        {
+          fingerprint: "fp-thrash",
+          toolName: "bash",
+          sampleMessage: "same error",
+          count: 3,
+          firstTurnIndex: 1,
+          lastTurnIndex: 2,
+          resolved: false,
+          isThrashing: true,
+          lastActionId: "e1:8",
+          lastSeqStart: 8,
+        },
+      ],
+      checkHistory: [],
+    },
+    updatedAt: 9900,
+  });
+
+  const tones = snap.highlights.map((h) => h.tone);
+  const rank = { danger: 0, warning: 1, default: 2, ok: 3 } as const;
+  for (let i = 1; i < tones.length; i += 1) {
+    assert.ok(
+      rank[tones[i - 1]!] <= rank[tones[i]!],
+      `highlights must be non-decreasing by severity, got ${JSON.stringify(tones)}`,
+    );
+  }
+  const thrashIdx = snap.highlights.findIndex((h) => h.id === "error-cluster-thrashing");
+  const parallelIdx = snap.highlights.findIndex((h) => h.id === "parallel-saved");
+  assert.ok(thrashIdx >= 0 && parallelIdx >= 0 && thrashIdx < parallelIdx, "warning diagnostic must rank before ok highlight");
 });
