@@ -2,7 +2,7 @@
 feature: session-stats
 status: active
 sdkBaseline: 0.22.1
-updated: 2026-12-26
+updated: 2026-12-27
 ---
 
 # 会话洞察 规格契约
@@ -20,12 +20,12 @@ updated: 2026-12-26
   - 区分「**历史范围零截断**」与「**单条正文有界读取**」：长会话超过 Paseo `32 页 / 12 MiB` 限制时，服务端可由本地偏移索引支撑完整历史投影；单条动作详情默认/展开仍受有界字符上限保护（`24K` / `160K`），并通过 `action-detail` 的受限分块续读参数（`charOffset`）按字节偏移从已复核文件身份的原文件（及 Antigravity 按 `step_index` 关联的 `transcript_full.jsonl`）安全续读超限全文。
 - **API Step 一对多映射与替代而非累加口径**：
   - 本地日志中单次 LLM 请求具有独立稳定身份 `apiStepId`（Pi：`entry.id`；Antigravity：`step:<step_index>`），与时间轴逻辑动作呈**一对多映射**（单次请求可对应思考 + 正文 + 多条并行工具调用）。
-  - 已匹配的本地精确 usage **替代而非累加**同口径 SDK usage，绝不按数组下标对未匹配记录强配或伪造 canonical `seq`；单次请求 usage 仅锚定到该步主思考/输出节点，不向并行兄弟工具重复摊派。
+  - 采用两阶段可验证匹配（强锚点 `toolCallIds` 紧邻前置思考 / 明确 `textAnchor` 优先，纯工具步或文本不符绝不回退时间戳抢占后续回复）；已匹配的本地精确 usage **替代而非累加**同口径 SDK usage，且独立校验 Token 用量覆盖完整性（`usageComplete`）与成本覆盖完整性（`costComplete`），仅在全量覆盖且本地未落后于 canonical 活跃历史、无半行/坏行时替代会话总计；单次请求 usage 仅锚定到该步主思考/输出节点，不向并行兄弟工具重复摊派。
 - **四维正交指标体系（`InsightCategoryId`）**：
   - **`speed`（速度与耗时）**：实时/最近/均速/峰值 `TPS` 及退化比、`TTFT`、互斥墙钟（`权限等待 > 工具执行 > 模型推理`）、去权限污染 `parallelSavedMs`、轮均/最慢耗时；本地日志仅回填无实时观测值的历史工具耗时（统一 `timingSource` 为 `"observed" | "local" | "timeline" | "running"`）。
   - **`context`（上下文与记忆）**：窗口占用、7 类上下文组成、轮均净增与触顶余量、压缩与编辑边界：
     - **Pi 动态白盒基座与 `context_edit` 时点重放**：沿 canonical 确认的活跃路径顺序重放 `message/system`（处理 `sections` 覆盖/`null` 删除、`toolsAdded`/`toolsRemoved` 与 `compaction.systemMessage`）及全部 `context_edit` 生效/失效时点，确保历史快照只应用截至目标时点的有效编辑而不倒灌最终裁剪结果，同时完整统计未调用工具 Schema 隐性 Token 税；
-    - **精确压缩边界**：Pi 以 `compaction.firstKeptEntryId` 界定真实存活集并附摘要与读写文件清单；Antigravity 读取 `CHECKPOINT` 摘要与前后 token 锚点及 `SYSTEM_MESSAGE`；
+    - **精确压缩边界**：Pi 以 `compaction.firstKeptEntryId` 按每次压缩独立界定真实存活集（分离工具声明 `tool_input` 与返回 `tool_output`，并将助手/推理解耦于 `usage` 字段完成条目身份对齐，无法确认身份时不声称 `exact`）并附摘要与读写文件清单；所有内联与尾部 `context_edit` 统一分配有序独立时点供趋势条与浏览器一致重放；Antigravity 读取 `CHECKPOINT` 摘要与前后 token 锚点及 `SYSTEM_MESSAGE`；
     - **KV Cache 失效根因诊断（`cacheDiagnostics`）**：仅当相邻可比 API 步前步存在有效缓存读量（`prevCacheRead >= 500` 且 `prevHitPercent >= 25`）且出现真实骤降（命中率跌 ≥20 个百分点或 `currCacheRead` 较 `prevCacheRead` 缩水 ≥25%）时触发（持续冷缓存/稳定低命中零误报），按 `compaction > context_edit > model_switch > system_changed > tools_changed > ttl_or_eviction (>5min) > prefix_mutated`（仅在有前缀哈希差异实证时断言）`> unknown` 确定性归因。
   - **`usage`（用量与缓存）**：Prompt 缓存命中率、未缓存输入 / 缓存命中 / 缓存写入（Pi `cacheWrite`） / 输出与推理拆项（Pi `reasoning` 为 `output` 子集绝不双算）、读写放大比、累计/轮均/峰值及分项成本；Pi 在活跃叶经 canonical 历史唯一确认时输出 DAG 废弃分支**沉没成本（`branchSummary`）**；Antigravity 只读关联 `conversation_summaries.db` 与子会话 `transcript.jsonl` 呈现**子 Agent / Swarm 树聚合（`subagentTree`）**。
   - **`tools`（工具与执行）**：轮/步/工具成功率、**文件返工与重复读取浪费（`fileChurn`）**（追踪 `[offset, limit]` 读取区间，非重叠分段读不计浪费，写改或压缩后重置区间）、**报错指纹聚类（`errorClusters`）**（同指纹连续/高频标 `isThrashing`，仅在同目标路径/同 `checkKind`/同命令前缀后续成功时标 `resolved`）与验证检查历史（`checkHistory`）。
@@ -46,11 +46,11 @@ updated: 2026-12-26
 ### 分端入口与生命周期
 
 - **`server/settings.ts`（关闭态常驻）**：同步调用一次 `server.registerSettings(preferences)` 并将返回的 `PluginSettings` 句柄经 `server/runtime.ts` 共享给业务运行时。
-- **`server/rpc.ts`（同步预注册，遵循 [ADR-0002](../../../docs/adr/0002-sync-rpc-catalog-and-startup-snapshot-isolation.md)）**：同步声明 `watch`、`refresh`、`reset`、`inspect` 与 `action-detail`（支持有界 `charOffset` 分块续读，且 action 与 detail 共享统一 `timingSource` 四值枚举）；异步入口及每次 `await` 后均复验 `(service, watcher, resetGeneration, enrichmentConfigGen, projectionVersion)`。
+- **`server/rpc.ts`（同步预注册，遵循 [ADR-0002](../../../docs/adr/0002-sync-rpc-catalog-and-startup-snapshot-isolation.md)）**：同步声明 `watch`、`refresh`、`reset`、`inspect` 与 `action-detail`（支持有界 `charOffset` 分块续读，且 action 与 detail 共享统一 `timingSource` 四值枚举）；异步入口、重试循环及每次 `await` 后均贯穿复验 `(service, watcher, resetGeneration, enrichmentConfigGen, projectionVersion, enrichmentVersion, archiveGen)`，`snapshotToken` 绑定 `enrichmentVersion` 以在全文文件变更时同步失效客户端详情缓存。
 - **`server/index.ts` → `service.ts` + `stats-store.ts` + `projection-engine.ts` + `diagnostics.ts` + `local-enricher.ts` + `pi-enricher.ts` + `antigravity-enricher.ts`**：
-  - `server/index.ts` 先订阅共享 `PluginSettings` 再发起初始 `read()`，以单调事件序号防旧 `read()` 倒灌覆盖较新订阅变更；配置确认 `ready` 前或处于 `invalid` 时不启动本地文件读取；配置热切换同步推进 `enrichmentConfigGen` 与全 watcher `projectionVersion`、清缓存并阻断旧在途任务写库或回传旧详情。
-  - `stats.sqlite`（`v2`）保持 `0o700` 与防软链校验，事务内自 `v1` **无损原地升级**（保留 `agent_records` / `turn_records`），新增 `agent_insights_meta` 与 `local_offset_cache`；`reset` 清空三类数据；`agent.archive.after` 独立按 `agentId` 清理 `local_offset_cache`（不依赖 watcher 存活）并阻断归档前在途写回。
-  - 本地增强器严格只读安全边界：以字节 `Buffer` 仅提交完整行、绑定文件身份 `(dev, ino, prefixSha256, committedByteEnd)`；详情读回须检验非软链、`fstat` 文件身份一致及目标记录身份一致（不一致则失效重建/降级）；Antigravity `conversation_summaries.db` 固定 `{ readOnly: true }` + `PRAGMA query_only = ON` + `PRAGMA busy_timeout = 0`（主线程零阻塞立即失败，遇锁冲突仅降级子树摘要并立刻关闭连接，再读后代日志）。
+  - `server/index.ts` 先订阅共享 `PluginSettings` 再发起初始 `read()`，以单调事件序号防旧 `read()` 倒灌覆盖较新订阅变更；配置确认 `ready` 前或处于 `invalid` 时不启动本地文件读取；配置热切换与同代际并发增强通过 `enrichmentConfigGen`、`projectionVersion` 及 `enrichmentReqSeq` 阻断旧在途任务覆盖新结果；实时流消费水位 `lastSeq` 与 backfill 历史水位 `historyHighSeq` 严格解耦，只读 `inspect` 绝不触发无条件订阅重推。
+  - `stats.sqlite`（`v2`）保持 `0o700` 与防软链校验，事务内自 `v1` **无损原地升级**（保留 `agent_records` / `turn_records`），新增 `agent_insights_meta`（标记 `diagnosticsOrigin: "sdk" | "local"`，关闭增强时自动过滤本地来源持久化诊断）与 `local_offset_cache`；`reset` 清空三类数据；`agent.archive.after` 独立按 `agentId` 清理 `local_offset_cache`（不依赖 watcher 存活）并阻断归档前在途写回。
+  - 本地增强器严格只读安全边界：在受信任根目录内逐组件核验非软链常规文件，以字节 `Buffer` 仅提交完整行、绑定文件身份 `(dev, ino, sizeBytes, mtimeMs, prefixSha256, tailSha256, committedByteEnd)` 与单行内容哈希；详情读回须检验非软链、`fstat` 文件身份一致、行内容哈希及目标记录身份一致（不一致则失效重建/降级）；Antigravity `conversation_summaries.db` 固定 `{ readOnly: true }` + `PRAGMA query_only = ON` + `PRAGMA busy_timeout = 0`（主线程零阻塞立即失败，遇锁冲突仅降级子树摘要并立刻关闭连接，再读后代日志）。
 - **`client/`**：侧栏头部呈现轻量数据源徽标（常态显示来源，降级展示原因）；`总览` 呈现文件返工与重复读、报错指纹聚类、Pi 分支沉没成本与 Antigravity 子 Agent 聚合；`上下文` 呈现 Pi 动态白盒基座分段与全量工具 Schema（含未调用标记）、精确压缩/编辑时点回溯与 KV Cache 失效归因；宽屏与 `compact`（`390px`）自适应。
 
 ### 状态、持久化与配置契约
