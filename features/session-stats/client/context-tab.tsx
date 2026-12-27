@@ -1326,6 +1326,7 @@ export function ContextTab({
   const hasAnyMeasuredWindowCaption =
     trendMode === "total" &&
     timelinePoints.some((pt) => pointDisplayById.get(pt.pointId)?.windowCaption !== null);
+  const hasAnyMilestoneFlag = timelinePoints.some((pt) => Boolean(pt.flags[0]));
 
   const hasMeasuredHistoricalWindow = activePoint !== null && activePoint.reportedWindowUsedTokens !== null;
   const historicalWindowTokens = hasMeasuredHistoricalWindow ? activePoint!.reportedWindowUsedTokens : null;
@@ -1618,7 +1619,7 @@ export function ContextTab({
                   上下文时间线与趋势
                 </Text>
               </View>
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5, maxWidth: "100%", flexShrink: 1 }}>
                 <SegmentedTrack theme={theme}>
                   <SegmentButton
                     label="按轮"
@@ -1676,7 +1677,7 @@ export function ContextTab({
               ref={timelineScrollRef}
               horizontal
               showsHorizontalScrollIndicator
-              contentContainerStyle={{ gap: 8, paddingVertical: 2 }}
+              contentContainerStyle={{ gap: 8, paddingVertical: 2, alignItems: "stretch" }}
             >
               {timelinePoints.map((pt) => {
                 const isSelected = activePoint?.pointId === pt.pointId;
@@ -1711,8 +1712,9 @@ export function ContextTab({
                     }}
                     style={{
                       width: 54,
-                      paddingVertical: 5,
-                      paddingHorizontal: 3,
+                      // Compensate selected 2px border vs unselected 1px border so every bar baseline aligns identically
+                      paddingVertical: isSelected ? 4 : 5,
+                      paddingHorizontal: isSelected ? 2 : 3,
                       borderRadius: 6,
                       backgroundColor: isSelected ? colors.surface2 : colors.surface0,
                       borderWidth: isSelected ? 2 : 1,
@@ -1723,37 +1725,43 @@ export function ContextTab({
                     }}
                   >
                     {hasAnyMeasuredWindowCaption ? (
+                      <View style={{ height: 11, justifyContent: "center", alignItems: "center" }}>
+                        {windowCaption ? (
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              color: colors.foregroundMuted,
+                              fontSize: 8.5,
+                              lineHeight: 11,
+                              fontVariant: ["tabular-nums"],
+                            }}
+                          >
+                            {windowCaption}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : null}
+
+                    <View style={{ height: 12, justifyContent: "center", alignItems: "center" }}>
                       <Text
                         numberOfLines={1}
                         style={{
-                          color: colors.foregroundMuted,
-                          fontSize: 8.5,
-                          lineHeight: 11,
+                          color: isSelected
+                            ? colors.accent
+                            : trendMode === "delta"
+                              ? pt.netDeltaTokens < 0
+                                ? colors.statusSuccess
+                                : colors.foregroundMuted
+                              : colors.foregroundMuted,
+                          fontSize: 9,
+                          lineHeight: 12,
+                          fontWeight: isSelected ? "700" : "500",
                           fontVariant: ["tabular-nums"],
                         }}
                       >
-                        {windowCaption ?? " "}
+                        {trendMode === "total" ? formatTokens(barTotalValue) : formatSignedTokens(pt.netDeltaTokens)}
                       </Text>
-                    ) : null}
-
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        color: isSelected
-                          ? colors.accent
-                          : trendMode === "delta"
-                            ? pt.netDeltaTokens < 0
-                              ? colors.statusSuccess
-                              : colors.foregroundMuted
-                            : colors.foregroundMuted,
-                        fontSize: 9,
-                        lineHeight: 12,
-                        fontWeight: isSelected ? "700" : "500",
-                        fontVariant: ["tabular-nums"],
-                      }}
-                    >
-                      {trendMode === "total" ? formatTokens(barTotalValue) : formatSignedTokens(pt.netDeltaTokens)}
-                    </Text>
+                    </View>
 
                     <View style={{ height: 46, width: 22, justifyContent: "flex-end", borderRadius: 3, overflow: "hidden" }}>
                       {trendMode === "total" ? (
@@ -1790,16 +1798,14 @@ export function ContextTab({
                     </View>
 
                     <View
-                      style={
-                        isSelected
-                          ? {
-                              paddingHorizontal: 5,
-                              paddingVertical: 1,
-                              borderRadius: 4,
-                              backgroundColor: colors.accent,
-                            }
-                          : undefined
-                      }
+                      style={{
+                        height: 16,
+                        paddingHorizontal: 5,
+                        borderRadius: 4,
+                        justifyContent: "center",
+                        alignItems: "center",
+                        backgroundColor: isSelected ? colors.accent : "transparent",
+                      }}
                     >
                       <Text
                         style={{
@@ -1814,10 +1820,14 @@ export function ContextTab({
                       </Text>
                     </View>
 
-                    {pt.flags[0] ? (
-                      <Text numberOfLines={1} style={{ color: colors.accent, fontSize: 9, lineHeight: 11 }}>
-                        {MILESTONE_LABELS[pt.flags[0]]}
-                      </Text>
+                    {hasAnyMilestoneFlag ? (
+                      <View style={{ height: 12, justifyContent: "center", alignItems: "center" }}>
+                        {pt.flags[0] ? (
+                          <Text numberOfLines={1} style={{ color: colors.accent, fontSize: 9, lineHeight: 11 }}>
+                            {MILESTONE_LABELS[pt.flags[0]]}
+                          </Text>
+                        ) : null}
+                      </View>
                     ) : null}
                   </Pressable>
                 );

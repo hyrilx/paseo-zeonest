@@ -4551,11 +4551,13 @@ test("session-stats: round-2 gate-b regressions — whitebox latest agreement, m
     findButton(root, "上下文柱图口径：仅看对话").props.onPress();
     findButton(root, "上下文粒度：按步").props.onPress();
   });
-  const s1BarStrings = findButton(root, "上下文时间线节点 S1")
+  const s1BarNode = findButton(root, "上下文时间线节点 S1");
+  const s105BarNode = findButton(root, "上下文时间线节点 S105");
+  const s1BarStrings = s1BarNode
     .findAll((c) => String(c.type) === "Text")
     .flatMap((c) => c.children)
     .filter((ch): ch is string => typeof ch === "string");
-  const s105BarStrings = findButton(root, "上下文时间线节点 S105")
+  const s105BarStrings = s105BarNode
     .findAll((c) => String(c.type) === "Text")
     .flatMap((c) => c.children)
     .filter((ch): ch is string => typeof ch === "string");
@@ -4564,6 +4566,22 @@ test("session-stats: round-2 gate-b regressions — whitebox latest agreement, m
     s105BarStrings.some((s) => s.startsWith("窗 ")),
     false,
     `unreported estimate-only step S105 must NOT fabricate 窗 caption, got ${JSON.stringify(s105BarStrings)}`,
+  );
+  // Bar baseline alignment regression: cards with and without `窗` caption / selection / milestone flag must share identical vertical slot heights & top inset!
+  const getBarSlotHeights = (btn: ReturnType<typeof findButton>) =>
+    btn.children
+      .filter((ch): ch is ReturnType<typeof findButton> => typeof ch === "object" && ch !== null)
+      .map((ch) => (String(ch.type) === "View" ? ch : ch.findAll((n) => String(n.type) === "View")[0]!))
+      .map((v) => v?.props?.style?.height);
+  assert.equal(
+    s1BarNode.props.style.borderWidth + s1BarNode.props.style.paddingVertical,
+    s105BarNode.props.style.borderWidth + s105BarNode.props.style.paddingVertical,
+    "selected and unselected bar cards must have identical top border+padding inset so bar baselines align",
+  );
+  assert.deepEqual(
+    getBarSlotHeights(s1BarNode),
+    getBarSlotHeights(s105BarNode),
+    "cards with and without 窗 caption or milestone flags must reserve identical fixed vertical slot heights",
   );
   await act(async () => {
     findButton(root, "上下文时间线节点 S1").props.onPress();
