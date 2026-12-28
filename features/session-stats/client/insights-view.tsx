@@ -52,13 +52,12 @@ export interface DockedPaneBudget {
   /** Conservative initial estimate (px) for the overlay drawer height before its first onLayout measurement. */
   drawerEstimateHeight: number;
   minBodyHeight: number;
-  swimlaneMaxHeight: number;
 }
 
 /**
  * Computes a locked-height budget for the top cockpit + full-height scrollable body, while the
  * action detail inspector floats as a bottom overlay drawer.
- * `cockpitMaxHeight`, `minBodyHeight`, `swimlaneMaxHeight`, and `drawerClearance` NEVER vary with
+ * `cockpitMaxHeight`, `minBodyHeight`, and `drawerClearance` NEVER vary with
  * `hasInspector`, preventing vertical jumps or scroll-clamp snapback when opening/closing details.
  */
 export function computeDockedPaneBudget(
@@ -70,20 +69,19 @@ export function computeDockedPaneBudget(
     const drawerClearance = compact ? 220 : 280;
     const drawerEstimateHeight = compact ? 200 : 225;
     return {
-      cockpitMaxHeight: compact ? "44%" : "46%",
+      cockpitMaxHeight: compact ? "44%" : "52%",
       inspectorMaxHeight: hasInspector ? (compact ? "38%" : "38%") : 0,
       drawerClearance,
       drawerEstimateHeight,
       minBodyHeight: compact ? 140 : 170,
-      swimlaneMaxHeight: compact ? 108 : 156,
     };
   }
   const minBodyHeight = Math.min(compact ? 160 : 200, Math.max(110, Math.floor(tabHeight * 0.32)));
+  const cockpitRatio = compact ? 0.44 : tabHeight >= 720 ? 0.52 : 0.46;
   const cockpitMaxHeight = Math.max(
     110,
-    Math.min(Math.floor(tabHeight * (compact ? 0.44 : 0.46)), Math.floor(tabHeight - minBodyHeight)),
+    Math.min(Math.floor(tabHeight * cockpitRatio), Math.floor(tabHeight - minBodyHeight)),
   );
-  const swimlaneMaxHeight = Math.max(76, Math.min(compact ? 112 : 156, Math.floor(cockpitMaxHeight * 0.44)));
   const estimatedBodyH = Math.max(96, tabHeight - cockpitMaxHeight);
   // Reserve ~28px ledger subheader + at least 1 full action row (~64px) so unobscured physical height fits a full row even on short 400px screens
   const drawerMaxHeight = Math.max(
@@ -101,7 +99,6 @@ export function computeDockedPaneBudget(
     drawerClearance: drawerMaxHeight,
     drawerEstimateHeight,
     minBodyHeight,
-    swimlaneMaxHeight,
   };
 }
 

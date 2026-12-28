@@ -96,7 +96,9 @@ export function TimelineTab({
   const ledgerListRef = useRef<NativeFlatList<LedgerRow> | null>(null);
   const cockpitScrollRef = useRef<NativeScrollView | null>(null);
   const swimlaneScrollRef = useRef<NativeScrollView | null>(null);
-  const swimlaneVerticalScrollRef = useRef<NativeScrollView | null>(null);
+  const cockpitScrollYRef = useRef<number>(0);
+  const cockpitViewportHeightRef = useRef<number>(0);
+  const swimlaneGridTopInCardRef = useRef<number>(0);
   const ledgerScrollYRef = useRef<number>(0);
   const ledgerViewportHeightRef = useRef<number>(0);
   const inspectorHeightRef = useRef<number>(0);
@@ -512,7 +514,7 @@ export function TimelineTab({
 
   const collapsedEmptyAxes = Math.max(0, TIMELINE_AXES.length - activeAxes.length);
 
-  const labelColumnWidth = compact ? 64 : 82;
+  const labelColumnWidth = compact ? 74 : 84;
   const [measuredViewportWidth, setMeasuredViewportWidth] = useState<number>(0);
   const effectiveViewportWidth = measuredViewportWidth > 40 ? measuredViewportWidth : compact ? 250 : 340;
 
@@ -523,6 +525,29 @@ export function TimelineTab({
       now: fallbackNow,
     });
   }, [compact, effectiveViewportWidth, inspection?.generatedAt, turnScopedActions, turnScopedTurns]);
+
+  const selectedBlock = visibleSelectedAction
+    ? swimlaneLayout.blocksByActionId[visibleSelectedAction.actionId] ?? null
+    : null;
+
+  const concurrentSiblings = useMemo(() => {
+    if (!selectedBlock || selectedBlock.concurrentGroupIds.length < 2) return [] as TimelineActionNode[];
+    const byId = new Map(turnScopedActions.map((a) => [a.actionId, a]));
+    return selectedBlock.concurrentGroupIds
+      .map((id) => byId.get(id))
+      .filter((a): a is TimelineActionNode => Boolean(a));
+  }, [selectedBlock, turnScopedActions]);
+
+  const selectableTurns = useMemo(() => {
+    if (!timeline) return [];
+    const turnKeysWithActions = new Set(timeline.actions.map((a) => a.turnKey));
+    return timeline.turns.filter((t) => turnKeysWithActions.has(t.turnKey));
+  }, [timeline]);
+
+  const activeTurnMeta = useMemo(
+    () => (turnFilter === "all" ? null : selectableTurns.find((t) => t.turnKey === turnFilter) ?? null),
+    [selectableTurns, turnFilter],
+  );
 
   useEffect(() => {
     if (!visibleSelectedAction || swimlaneCollapsed) return;
@@ -538,38 +563,40 @@ export function TimelineTab({
       swimlaneScrollRef.current?.scrollTo({ x: targetX, animated: true });
     }
     const axisIdx = activeAxes.indexOf(visibleSelectedAction.axis);
-    if (axisIdx >= 0) {
-      const cockpitBudgetH = typeof paneBudget.cockpitMaxHeight === "number" ? paneBudget.cockpitMaxHeight : 0;
-      if (swimlaneCardLayout.y > 0) {
-        const cardBottom = swimlaneCardLayout.y + swimlaneCardLayout.height;
-        const needsOuterReveal =
-          cockpitBudgetH === 0 || swimlaneCardLayout.height === 0 || cardBottom > cockpitBudgetH;
-        if (needsOuterReveal) {
-          const targetCockpitY =
-            cockpitBudgetH > 0 && swimlaneCardLayout.height > 0 && swimlaneCardLayout.height <= cockpitBudgetH - 6
-              ? Math.max(0, cardBottom - cockpitBudgetH + 6)
-              : Math.max(0, swimlaneCardLayout.y - 6);
+    if (axisIdx >= 0 && blk) {
+      const cockpitBudgetH =
+        cockpitViewportHeightRef.current > 0
+          ? cockpitViewportHeightRef.current
+          : typeof paneBudget.cockpitMaxHeight === "number"
+            ? paneBudget.cockpitMaxHeight
+            : 0;
+      if (swimlaneCardLayout.y > 0 && cockpitBudgetH > 0) {
+        // Swimlane has no inner vertical scroll; check whether the selected block's exact vertical rectangle
+        // `[blockTop, blockBottom]` is already visible inside the outer cockpit viewport `[curY, curY + cockpitBudgetH]`.
+        const gridTopInCard = swimlaneGridTopInCardRef.current > 0 ? swimlaneGridTopInCardRef.current : 28;
+        let axisTopInCard = gridTopInCard + 20 + 3; // 20px turn ruler + 3px lane gap
+        for (let i = 0; i < axisIdx; i += 1) {
+          axisTopInCard += (swimlaneLayout.laneHeightByAxis[activeAxes[i]!] ?? 18) + 3;
+        }
+        const blockTop = swimlaneCardLayout.y + axisTopInCard + blk.top;
+        const blockBottom = blockTop + blk.height;
+        const curY = cockpitScrollYRef.current;
+        const padMargin = 6;
+        if (blockTop < curY + padMargin) {
+          const targetCockpitY = Math.max(0, Math.round(blockTop - 12));
+          cockpitScrollYRef.current = targetCockpitY;
+          cockpitScrollRef.current?.scrollTo({
+            y: targetCockpitY,
+            animated: true,
+          });
+        } else if (blockBottom > curY + cockpitBudgetH - padMargin) {
+          const targetCockpitY = Math.max(0, Math.round(blockBottom - cockpitBudgetH + 12));
+          cockpitScrollYRef.current = targetCockpitY;
           cockpitScrollRef.current?.scrollTo({
             y: targetCockpitY,
             animated: true,
           });
         }
-      }
-      let axisTop = 18 + 5; // turn header (18px) + gap (5px)
-      for (let i = 0; i < axisIdx; i += 1) {
-        axisTop += (swimlaneLayout.laneHeightByAxis[activeAxes[i]!] ?? 24) + 2 + 5;
-      }
-      const laneH = (swimlaneLayout.laneHeightByAxis[visibleSelectedAction.axis] ?? 24) + 2;
-      const totalSwimlaneH = activeAxes.reduce(
-        (sum, ax) => sum + (swimlaneLayout.laneHeightByAxis[ax] ?? 24) + 2 + 5,
-        18 + 5,
-      );
-      if (totalSwimlaneH > paneBudget.swimlaneMaxHeight) {
-        const subRowOffset = (blk?.subRow ?? 0) * 20;
-        const focusY = axisTop + Math.min(laneH - 12, subRowOffset + 12);
-        const maxScrollY = Math.max(0, totalSwimlaneH - paneBudget.swimlaneMaxHeight);
-        const targetY = Math.max(0, Math.min(maxScrollY, Math.round(focusY - paneBudget.swimlaneMaxHeight / 2)));
-        swimlaneVerticalScrollRef.current?.scrollTo({ y: targetY, animated: true });
       }
     }
   }, [
@@ -577,7 +604,6 @@ export function TimelineTab({
     effectiveViewportWidth,
     locateSeq,
     paneBudget.cockpitMaxHeight,
-    paneBudget.swimlaneMaxHeight,
     swimlaneCardLayout,
     swimlaneCollapsed,
     swimlaneLayout,
@@ -682,6 +708,14 @@ export function TimelineTab({
         <ScrollView
           ref={cockpitScrollRef}
           nestedScrollEnabled
+          onLayout={(e) => {
+            const nextH = Math.round(e.nativeEvent.layout.height);
+            if (nextH > 0) cockpitViewportHeightRef.current = nextH;
+          }}
+          onScroll={(e) => {
+            cockpitScrollYRef.current = Math.max(0, e.nativeEvent.contentOffset.y);
+          }}
+          scrollEventThrottle={16}
           showsVerticalScrollIndicator={false}
           contentContainerStyle={{
             paddingHorizontal: pad,
@@ -830,82 +864,85 @@ export function TimelineTab({
           </ScrollView>
         ) : null}
 
-        {/* Row 3: Turn Filter Pills */}
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 5 }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="筛选轮次：全部"
-            onPress={() => applyTurnFilter("all")}
-            style={{
-              minHeight: 26,
-              paddingHorizontal: 9,
-              borderRadius: 13,
-              backgroundColor: turnFilter === "all" ? colors.foreground : colors.surface1,
-              borderWidth: 1,
-              borderColor: turnFilter === "all" ? colors.foreground : colors.border,
-              justifyContent: "center",
-            }}
-          >
-            <Text
+        {/* Row 3 (Collapsed Fallback): Turn Filter Pills — when swimlane is expanded, turn filtering lives directly in the swimlane top ruler to save vertical space */}
+        {swimlaneCollapsed ? (
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 5 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="筛选轮次：全部"
+              onPress={() => applyTurnFilter("all")}
               style={{
-                color: turnFilter === "all" ? colors.surface0 : colors.foreground,
-                fontSize: 11,
-                lineHeight: 15,
-                fontWeight: "600",
+                minHeight: 24,
+                paddingHorizontal: 8,
+                borderRadius: 12,
+                backgroundColor: turnFilter === "all" ? colors.foreground : colors.surface1,
+                borderWidth: 1,
+                borderColor: turnFilter === "all" ? colors.foreground : colors.border,
+                justifyContent: "center",
               }}
             >
-              {`全部轮次 (${timeline.turns.length})`}
-            </Text>
-          </Pressable>
-          {timeline.turns.map((turn) => {
-            const active = turnFilter === turn.turnKey;
-            return (
-              <Pressable
-                key={turn.turnKey}
-                accessibilityRole="button"
-                accessibilityLabel={`筛选轮次：第 ${turn.turnIndex} 轮`}
-                onPress={() => applyTurnFilter(active ? "all" : turn.turnKey)}
+              <Text
                 style={{
-                  minHeight: 26,
-                  paddingHorizontal: 9,
-                  borderRadius: 13,
-                  backgroundColor: active ? colors.foreground : colors.surface1,
-                  borderWidth: 1,
-                  borderColor: turn.failedCount > 0 && !active ? colors.statusDanger : active ? colors.foreground : colors.border,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
+                  color: turnFilter === "all" ? colors.surface0 : colors.foreground,
+                  fontSize: 10.5,
+                  lineHeight: 14,
+                  fontWeight: "600",
                 }}
               >
-                <Text
+                {`全部轮次 (${selectableTurns.length})`}
+              </Text>
+            </Pressable>
+            {selectableTurns.map((turn) => {
+              const active = turnFilter === turn.turnKey;
+              return (
+                <Pressable
+                  key={turn.turnKey}
+                  accessibilityRole="button"
+                  accessibilityLabel={`筛选轮次：第 ${turn.turnIndex} 轮`}
+                  accessibilityState={{ selected: active }}
+                  onPress={() => applyTurnFilter(active ? "all" : turn.turnKey)}
                   style={{
-                    color: active ? colors.surface0 : colors.foreground,
-                    fontSize: 11,
-                    lineHeight: 15,
-                    fontWeight: "600",
-                    fontVariant: ["tabular-nums"],
+                    minHeight: 24,
+                    paddingHorizontal: 8,
+                    borderRadius: 12,
+                    backgroundColor: active ? colors.foreground : colors.surface1,
+                    borderWidth: 1,
+                    borderColor: turn.failedCount > 0 && !active ? colors.statusDanger : active ? colors.foreground : colors.border,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
                   }}
                 >
-                  {`#${turn.turnIndex}`}
-                </Text>
-                {turn.durationMs !== null ? (
                   <Text
                     style={{
-                      color: active ? colors.surface0 : colors.foregroundMuted,
-                      fontSize: 10,
+                      color: active ? colors.surface0 : colors.foreground,
+                      fontSize: 10.5,
                       lineHeight: 14,
+                      fontWeight: "600",
                       fontVariant: ["tabular-nums"],
                     }}
                   >
-                    {formatShortDuration(turn.durationMs)}
+                    {`#${turn.turnIndex}`}
                   </Text>
-                ) : null}
-              </Pressable>
-            );
-          })}
-        </ScrollView>
+                  {turn.durationMs !== null ? (
+                    <Text
+                      style={{
+                        color: active ? colors.surface0 : colors.foregroundMuted,
+                        fontSize: 9.5,
+                        lineHeight: 13,
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {formatShortDuration(turn.durationMs)}
+                    </Text>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        ) : null}
 
-        {/* Row 4: Quick Status/Kind Segmented Filter + Active Axis Pill + Swimlane Collapse Toggle */}
+        {/* Row 4: Quick Status/Kind Segmented Filter + Active Turn/Axis Pills + Swimlane Collapse Toggle */}
         <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
             <View
@@ -956,6 +993,30 @@ export function TimelineTab({
               })}
             </View>
 
+            {activeTurnMeta ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`清除轮次筛选：第 ${activeTurnMeta.turnIndex} 轮`}
+                onPress={() => applyTurnFilter("all")}
+                style={{
+                  minHeight: 24,
+                  paddingHorizontal: 7,
+                  borderRadius: 5,
+                  backgroundColor: colors.surface2,
+                  borderWidth: 1,
+                  borderColor: colors.accent,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                }}
+              >
+                <Text style={{ color: colors.accent, fontSize: 10, lineHeight: 14, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
+                  {`第 ${activeTurnMeta.turnIndex} 轮`}
+                </Text>
+                <Icon name="X" size={10} color={colors.accent} />
+              </Pressable>
+            ) : null}
+
             {axisFilter !== "all" ? (
               <Pressable
                 accessibilityRole="button"
@@ -988,7 +1049,10 @@ export function TimelineTab({
             onPress={() =>
               setSwimlaneCollapsed((prev) => {
                 const next = !prev;
-                if (next) setSwimlaneCardLayout({ y: 0, height: 0 });
+                if (next) {
+                  setSwimlaneCardLayout({ y: 0, height: 0 });
+                  swimlaneGridTopInCardRef.current = 0;
+                }
                 return next;
               })
             }
@@ -1012,7 +1076,7 @@ export function TimelineTab({
           </Pressable>
         </View>
 
-        {/* Row 5: Collapsible 9-Axis Swimlane Chart (stays docked above independent ledger list!) */}
+        {/* Row 5: Collapsible Adaptive B2 9-Axis Swimlane Chart (NO inner vertical scroll; clickable turn ruler!) */}
         {!swimlaneCollapsed ? (
           <View
             onLayout={(e) => {
@@ -1025,129 +1089,191 @@ export function TimelineTab({
               );
             }}
             style={{
-              padding: 9,
+              padding: 8,
               borderRadius: 8,
               borderWidth: 1,
               borderColor: colors.border,
               backgroundColor: colors.surface1,
-              gap: 6,
+              gap: 5,
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexShrink: 1, minWidth: 0 }}>
                 <Icon name="GanttChart" size={12} color={colors.foregroundMuted} />
-                <Text style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, fontWeight: "700" }}>
+                <Text numberOfLines={1} style={{ color: colors.foreground, fontSize: 11, lineHeight: 15, fontWeight: "700", flexShrink: 0 }}>
                   执行泳道
                 </Text>
-                <Text style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14 }}>
-                  点左轴可筛选 · 再点已选块可取消
-                </Text>
+                {!compact ? (
+                  <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, flexShrink: 1 }}>
+                    点轮次标尺/左轴筛选 · 再点已选块可取消
+                  </Text>
+                ) : null}
               </View>
-              <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, flexShrink: 1 }}>
+              <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 10, lineHeight: 14, flexShrink: 0 }}>
                 {collapsedEmptyAxes > 0 ? `已自动折叠 ${collapsedEmptyAxes} 条空轴` : "9 轴全活跃"}
               </Text>
             </View>
 
-            <ScrollView
-              ref={swimlaneVerticalScrollRef}
-              style={{ maxHeight: paneBudget.swimlaneMaxHeight }}
-              nestedScrollEnabled
+            <View
+              onLayout={(e) => {
+                const nextY = Math.max(0, Math.round(e.nativeEvent.layout.y));
+                if (nextY > 0) swimlaneGridTopInCardRef.current = nextY;
+              }}
+              style={{ flexDirection: "row", alignItems: "flex-start" }}
             >
-              <View style={{ flexDirection: "row", alignItems: "flex-start" }}>
-                <View style={{ width: labelColumnWidth, gap: 5, paddingRight: 8 }}>
-                  <View style={{ height: 18 }} />
-                  {activeAxes.map((axis) => {
-                    const meta = TIMELINE_AXIS_META[axis];
-                    const count = turnScopedActions.filter((a) => a.axis === axis).length;
-                    const rowHeight = (swimlaneLayout.laneHeightByAxis[axis] ?? 24) + 2;
-                    const isAxisFiltered = axisFilter === axis;
-                    const isAxisSelected = selectedAxis === axis || isAxisFiltered;
-                    return (
-                      <Pressable
-                        key={axis}
-                        accessibilityRole="button"
-                        accessibilityLabel={`按泳道筛选：${meta.shortLabel}`}
-                        accessibilityState={{ selected: isAxisFiltered }}
-                        onPress={() => applyAxisFilter(isAxisFiltered ? "all" : axis)}
-                        style={{
-                          height: rowHeight,
-                          flexDirection: "row",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 4,
-                          paddingHorizontal: isAxisSelected ? 5 : 2,
-                          borderRadius: 4,
-                          backgroundColor: isAxisFiltered ? colors.foreground : isAxisSelected ? colors.surface2 : undefined,
-                          borderLeftWidth: isAxisSelected && !isAxisFiltered ? 2 : 0,
-                          borderLeftColor: isAxisSelected && !isAxisFiltered ? colors.accent : undefined,
-                          opacity:
-                            axisFilter !== "all"
-                              ? isAxisFiltered
-                                ? 1
-                                : 0.45
-                              : hasSelection && !isAxisSelected
-                                ? 0.55
-                                : 1,
-                        }}
-                      >
+              <View style={{ width: labelColumnWidth, gap: 3, paddingRight: 7 }}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="筛选轮次：全部"
+                  accessibilityState={{ selected: turnFilter === "all" }}
+                  onPress={() => applyTurnFilter("all")}
+                  style={{
+                    height: 20,
+                    paddingHorizontal: 3,
+                    borderRadius: 4,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    backgroundColor: turnFilter !== "all" ? colors.surface2 : "transparent",
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: turnFilter !== "all" ? colors.accent : colors.foregroundMuted,
+                      fontSize: 10,
+                      lineHeight: 14,
+                      fontWeight: turnFilter !== "all" ? "700" : "600",
+                    }}
+                  >
+                    {turnFilter === "all" ? `全部 (${selectableTurns.length})` : "全部 ↺"}
+                  </Text>
+                </Pressable>
+                {activeAxes.map((axis) => {
+                  const meta = TIMELINE_AXIS_META[axis];
+                  const count = turnScopedActions.filter((a) => a.axis === axis).length;
+                  const rowHeight = swimlaneLayout.laneHeightByAxis[axis] ?? 18;
+                  const isAxisFiltered = axisFilter === axis;
+                  const isAxisSelected = selectedAxis === axis || isAxisFiltered;
+                  const dotColor = axisColor(axis, theme);
+                  return (
+                    <Pressable
+                      key={axis}
+                      accessibilityRole="button"
+                      accessibilityLabel={`按泳道筛选：${meta.shortLabel}`}
+                      accessibilityState={{ selected: isAxisFiltered }}
+                      onPress={() => applyAxisFilter(isAxisFiltered ? "all" : axis)}
+                      style={{
+                        height: rowHeight,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 3,
+                        paddingHorizontal: isAxisSelected ? 4 : 2,
+                        borderRadius: 4,
+                        backgroundColor: isAxisFiltered ? colors.foreground : isAxisSelected ? colors.surface2 : undefined,
+                        borderLeftWidth: isAxisSelected && !isAxisFiltered ? 2 : 0,
+                        borderLeftColor: isAxisSelected && !isAxisFiltered ? colors.accent : undefined,
+                        opacity:
+                          axisFilter !== "all"
+                            ? isAxisFiltered
+                              ? 1
+                              : 0.45
+                            : hasSelection && !isAxisSelected
+                              ? 0.55
+                              : 1,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 1, minWidth: 0 }}>
+                        <View
+                          style={{
+                            width: 5,
+                            height: 5,
+                            borderRadius: 2.5,
+                            backgroundColor: isAxisFiltered ? colors.surface0 : dotColor,
+                            flexShrink: 0,
+                          }}
+                        />
                         <Text
                           numberOfLines={1}
                           style={{
                             color: isAxisFiltered ? colors.surface0 : isAxisSelected ? colors.accent : colors.foreground,
-                            fontSize: 11,
-                            lineHeight: 15,
+                            fontSize: 10.5,
+                            lineHeight: 14,
                             fontWeight: isAxisSelected ? "700" : "500",
+                            flexShrink: 1,
                           }}
                         >
                           {meta.shortLabel}
                         </Text>
-                        <Text
-                          style={{
-                            color: isAxisFiltered ? colors.surface0 : isAxisSelected ? colors.accent : colors.foregroundMuted,
-                            fontSize: 10,
-                            lineHeight: 14,
-                            fontWeight: isAxisSelected ? "700" : "400",
-                            fontVariant: ["tabular-nums"],
-                          }}
-                        >
-                          {count}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-
-                <View
-                  style={{ flex: 1, minWidth: 0 }}
-                  onLayout={(e) => {
-                    const nextW = Math.floor(e.nativeEvent.layout.width);
-                    if (nextW > 0 && Math.abs(nextW - measuredViewportWidth) >= 2) {
-                      setMeasuredViewportWidth(nextW);
-                    }
-                  }}
-                >
-                  <ScrollView ref={swimlaneScrollRef} horizontal showsHorizontalScrollIndicator style={{ width: "100%" }}>
-                    <View style={{ width: swimlaneLayout.trackWidth, gap: 5 }}>
-                      <View
+                      </View>
+                      <Text
                         style={{
-                          height: 18,
-                          position: "relative",
-                          backgroundColor: colors.surface2,
-                          borderRadius: 4,
-                          overflow: "hidden",
+                          color: isAxisFiltered ? colors.surface0 : isAxisSelected ? colors.accent : colors.foregroundMuted,
+                          fontSize: 9.5,
+                          lineHeight: 13,
+                          fontWeight: isAxisSelected ? "700" : "400",
+                          fontVariant: ["tabular-nums"],
+                          flexShrink: 0,
                         }}
                       >
-                        {swimlaneLayout.turns.map((turnSpan, idx) => (
-                          <View
+                        {count}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <View
+                style={{ flex: 1, minWidth: 0 }}
+                onLayout={(e) => {
+                  const nextW = Math.floor(e.nativeEvent.layout.width);
+                  if (nextW > 0 && Math.abs(nextW - measuredViewportWidth) >= 2) {
+                    setMeasuredViewportWidth(nextW);
+                  }
+                }}
+              >
+                <ScrollView ref={swimlaneScrollRef} horizontal showsHorizontalScrollIndicator style={{ width: "100%" }}>
+                  <View style={{ width: swimlaneLayout.trackWidth, gap: 3 }}>
+                    <View
+                      style={{
+                        height: 20,
+                        position: "relative",
+                        backgroundColor: colors.surface2,
+                        borderRadius: 4,
+                        overflow: "hidden",
+                      }}
+                    >
+                      {swimlaneLayout.turns.map((turnSpan, idx) => {
+                        const isTurnActive = turnFilter === turnSpan.turnKey;
+                        const labelText = `#${turnSpan.turnIndex}`;
+                        const durationText =
+                          turnSpan.durationMs !== null ? formatShortDuration(turnSpan.durationMs) : null;
+                        const padX = turnSpan.width < 28 ? 2 : 5;
+                        const labelFontSize = turnSpan.width < 24 ? 8.5 : 10;
+                        const estimatedLabelWidth = labelText.length * (labelFontSize * 0.65);
+                        const estimatedDurationWidth = durationText ? durationText.length * 5.8 + 4 : 0;
+                        const showDuration =
+                          durationText !== null &&
+                          turnSpan.width >= padX * 2 + estimatedLabelWidth + estimatedDurationWidth + 4;
+                        return (
+                          <Pressable
                             key={turnSpan.turnKey}
+                            accessibilityRole="button"
+                            accessibilityLabel={`筛选轮次：第 ${turnSpan.turnIndex} 轮`}
+                            accessibilityState={{ selected: isTurnActive }}
+                            onPress={() => applyTurnFilter(isTurnActive ? "all" : turnSpan.turnKey)}
                             style={{
                               position: "absolute",
                               left: turnSpan.left,
                               top: 0,
                               bottom: 0,
                               width: turnSpan.width,
-                              paddingHorizontal: 5,
-                              justifyContent: "center",
+                              paddingHorizontal: padX,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 4,
+                              overflow: "hidden",
+                              backgroundColor: isTurnActive ? colors.foreground : "transparent",
                               borderLeftWidth: idx > 0 ? 1 : 0,
                               borderLeftColor: colors.border,
                             }}
@@ -1155,210 +1281,225 @@ export function TimelineTab({
                             <Text
                               numberOfLines={1}
                               style={{
-                                color: turnSpan.failedCount > 0 ? colors.statusDanger : colors.foregroundMuted,
-                                fontSize: 10,
+                                color: isTurnActive
+                                  ? colors.surface0
+                                  : turnSpan.failedCount > 0
+                                    ? colors.statusDanger
+                                    : colors.foreground,
+                                fontSize: labelFontSize,
                                 lineHeight: 14,
-                                fontWeight: "600",
+                                fontWeight: isTurnActive ? "700" : "600",
                                 fontVariant: ["tabular-nums"],
+                                flexShrink: 1,
                               }}
                             >
-                              {`#${turnSpan.turnIndex}`}
+                              {labelText}
                             </Text>
-                          </View>
-                        ))}
-                        {swimlaneLayout.breaks.map((brk, idx) => (
-                          <View
-                            key={`brk:${idx}`}
-                            style={{
-                              position: "absolute",
-                              left: brk.x,
-                              top: 0,
-                              bottom: 0,
-                              width: brk.width,
-                              backgroundColor: colors.surface0,
-                              alignItems: "center",
-                              justifyContent: "center",
-                            }}
-                          >
-                            <Text style={{ color: colors.foregroundMuted, fontSize: 9, lineHeight: 12 }}>‖</Text>
-                          </View>
-                        ))}
-                      </View>
+                            {showDuration ? (
+                              <Text
+                                numberOfLines={1}
+                                style={{
+                                  color: isTurnActive ? colors.surface0 : colors.foregroundMuted,
+                                  fontSize: 9.5,
+                                  lineHeight: 13,
+                                  fontVariant: ["tabular-nums"],
+                                  opacity: isTurnActive ? 0.85 : 1,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {durationText}
+                              </Text>
+                            ) : null}
+                          </Pressable>
+                        );
+                      })}
+                      {swimlaneLayout.breaks.map((brk, idx) => (
+                        <View
+                          key={`brk:${idx}`}
+                          style={{
+                            position: "absolute",
+                            left: brk.x,
+                            top: 0,
+                            bottom: 0,
+                            width: brk.width,
+                            backgroundColor: colors.surface0,
+                            alignItems: "center",
+                            justifyContent: "center",
+                          }}
+                        >
+                          <Text style={{ color: colors.foregroundMuted, fontSize: 9, lineHeight: 12 }}>‖</Text>
+                        </View>
+                      ))}
+                    </View>
 
-                      {activeAxes.map((axis) => {
-                        const laneActions = turnScopedActions.filter((a) => a.axis === axis);
-                        const tint = axisColor(axis, theme);
-                        const rowHeight = (swimlaneLayout.laneHeightByAxis[axis] ?? 24) + 2;
-                        const isAxisSelected = selectedAxis === axis || axisFilter === axis;
-                        return (
-                          <View
-                            key={axis}
-                            style={{
-                              height: rowHeight,
-                              position: "relative",
-                              borderRadius: 4,
-                              backgroundColor: isAxisSelected ? colors.surface2 : colors.surface0,
-                              borderWidth: isAxisSelected ? 1 : 0,
-                              borderColor: isAxisSelected ? colors.accent : undefined,
-                              overflow: "hidden",
-                            }}
-                          >
-                            {swimlaneLayout.turns.map((turnSpan, idx) =>
-                              idx > 0 ? (
-                                <View
-                                  key={`guide:${turnSpan.turnKey}`}
-                                  pointerEvents="none"
-                                  style={{
-                                    position: "absolute",
-                                    left: turnSpan.left,
-                                    top: 0,
-                                    bottom: 0,
-                                    width: 1,
-                                    backgroundColor: colors.border,
-                                    opacity: 0.65,
-                                  }}
-                                />
-                              ) : null,
-                            )}
-                            {swimlaneLayout.breaks.map((brk, idx) => (
+                    {activeAxes.map((axis) => {
+                      const laneActions = turnScopedActions.filter((a) => a.axis === axis);
+                      const tint = axisColor(axis, theme);
+                      const rowHeight = swimlaneLayout.laneHeightByAxis[axis] ?? 18;
+                      const isAxisSelected = selectedAxis === axis || axisFilter === axis;
+                      return (
+                        <View
+                          key={axis}
+                          style={{
+                            height: rowHeight,
+                            position: "relative",
+                            borderRadius: 4,
+                            backgroundColor: isAxisSelected ? colors.surface2 : colors.surface0,
+                            overflow: "hidden",
+                          }}
+                        >
+                          {isAxisSelected ? (
+                            <View
+                              pointerEvents="none"
+                              style={{
+                                position: "absolute",
+                                left: 0,
+                                right: 0,
+                                top: 0,
+                                bottom: 0,
+                                borderRadius: 4,
+                                borderWidth: 1,
+                                borderColor: colors.accent,
+                                zIndex: 12,
+                              }}
+                            />
+                          ) : null}
+                          {swimlaneLayout.turns.map((turnSpan, idx) =>
+                            idx > 0 ? (
                               <View
-                                key={`lanebrk:${idx}`}
+                                key={`guide:${turnSpan.turnKey}`}
                                 pointerEvents="none"
                                 style={{
                                   position: "absolute",
-                                  left: brk.x,
+                                  left: turnSpan.left,
                                   top: 0,
                                   bottom: 0,
-                                  width: brk.width,
-                                  backgroundColor: colors.surface1,
-                                  opacity: 0.7,
+                                  width: 1,
+                                  backgroundColor: colors.border,
+                                  opacity: 0.65,
                                 }}
                               />
-                            ))}
+                            ) : null,
+                          )}
+                          {swimlaneLayout.breaks.map((brk, idx) => (
+                            <View
+                              key={`lanebrk:${idx}`}
+                              pointerEvents="none"
+                              style={{
+                                position: "absolute",
+                                left: brk.x,
+                                top: 0,
+                                bottom: 0,
+                                width: brk.width,
+                                backgroundColor: colors.surface1,
+                                opacity: 0.7,
+                              }}
+                            />
+                          ))}
 
-                            {laneActions.map((action) => {
-                              const blk = swimlaneLayout.blocksByActionId[action.actionId];
-                              if (!blk) return null;
-                              const isSelected = selectedActionId === action.actionId;
-                              const passesLedgerFilters =
-                                matchesStatusFilter(action, statusFilter) &&
-                                (axisFilter === "all" || action.axis === axisFilter);
-                              const blockColor =
-                                action.status === "failed"
-                                  ? colors.statusDanger
-                                  : action.status === "canceled"
-                                    ? colors.statusWarning
-                                    : tint;
-                              const baseTop = 4 + blk.subRow * 20;
-                              const blockOpacity = isSelected
-                                ? 1
-                                : hasSelection
-                                  ? 0.28
-                                  : !passesLedgerFilters
-                                    ? 0.24
-                                    : action.status === "running"
-                                      ? 0.82
-                                      : 1;
+                          {laneActions.map((action) => {
+                            const blk = swimlaneLayout.blocksByActionId[action.actionId];
+                            if (!blk) return null;
+                            const isSelected = selectedActionId === action.actionId;
+                            const passesLedgerFilters =
+                              matchesStatusFilter(action, statusFilter) &&
+                              (axisFilter === "all" || action.axis === axisFilter);
+                            const blockColor =
+                              action.status === "failed"
+                                ? colors.statusDanger
+                                : action.status === "canceled"
+                                  ? colors.statusWarning
+                                  : tint;
+                            const blockOpacity = isSelected
+                              ? 1
+                              : hasSelection
+                                ? 0.28
+                                : !passesLedgerFilters
+                                  ? 0.24
+                                  : action.status === "running"
+                                    ? 0.82
+                                    : 1;
+                            const radius = blk.height >= 10 ? 3 : 2;
+                            const canShowDot = isSelected && blk.height >= 11 && blk.width >= 14;
+                            const canShowLabel = blk.height >= 12 && blk.width >= 44;
 
-                              return (
-                                <Pressable
-                                  key={action.actionId}
-                                  accessibilityRole="button"
-                                  accessibilityLabel={`时间轴块 #${action.turnIndex}.${action.turnActionIndex} ${action.name}`}
-                                  accessibilityState={{ selected: isSelected }}
-                                  onPress={() => selectAndLocateAction(action, { shouldScroll: true, toggle: true })}
-                                  style={
-                                    isSelected
-                                      ? {
-                                          position: "absolute",
-                                          left: blk.left,
-                                          top: Math.max(1, baseTop - 3),
-                                          height: 24,
-                                          width: blk.width,
-                                          zIndex: 10,
-                                          borderRadius: 5,
-                                          borderWidth: 2,
-                                          borderColor: colors.foreground,
-                                          backgroundColor: colors.surface0,
-                                          padding: 1,
-                                        }
-                                      : {
-                                          position: "absolute",
-                                          left: blk.left,
-                                          top: baseTop,
-                                          height: 18,
-                                          width: blk.width,
-                                          borderTopLeftRadius: blk.touchesPrevSameAxis ? 1 : 4,
-                                          borderBottomLeftRadius: blk.touchesPrevSameAxis ? 1 : 4,
-                                          borderTopRightRadius: blk.touchesNextSameAxis ? 1 : 4,
-                                          borderBottomRightRadius: blk.touchesNextSameAxis ? 1 : 4,
-                                          backgroundColor: blockColor,
-                                          opacity: blockOpacity,
-                                          justifyContent: "center",
-                                          paddingHorizontal: 4,
-                                        }
-                                  }
-                                >
-                                  {isSelected ? (
-                                    <View
-                                      style={{
-                                        flex: 1,
-                                        borderRadius: 3,
+                            return (
+                              <Pressable
+                                key={action.actionId}
+                                accessibilityRole="button"
+                                accessibilityLabel={`时间轴块 #${action.turnIndex}.${action.turnActionIndex} ${action.name}`}
+                                accessibilityState={{ selected: isSelected }}
+                                onPress={() => selectAndLocateAction(action, { shouldScroll: true, toggle: true })}
+                                style={
+                                  isSelected
+                                    ? {
+                                        position: "absolute",
+                                        left: blk.left,
+                                        top: blk.top,
+                                        height: blk.height,
+                                        width: blk.width,
+                                        zIndex: 10,
+                                        borderRadius: radius,
+                                        borderWidth: 1.5,
+                                        borderColor: colors.foreground,
                                         backgroundColor: blockColor,
                                         flexDirection: "row",
                                         alignItems: "center",
                                         justifyContent: "center",
-                                        paddingHorizontal: 4,
-                                        gap: 3,
-                                      }}
-                                    >
-                                      <View
-                                        style={{
-                                          width: 5,
-                                          height: 5,
-                                          borderRadius: 2.5,
-                                          backgroundColor: colors.surface0,
-                                          flexShrink: 0,
-                                        }}
-                                      />
-                                      {blk.width >= 38 ? (
-                                        <Text
-                                          numberOfLines={1}
-                                          style={{
-                                            color: colors.surface0,
-                                            fontSize: 9,
-                                            lineHeight: 12,
-                                            fontWeight: "800",
-                                          }}
-                                        >
-                                          {action.name}
-                                        </Text>
-                                      ) : null}
-                                    </View>
-                                  ) : blk.width >= 42 ? (
-                                    <Text
-                                      numberOfLines={1}
-                                      style={{
-                                        color: colors.surface0,
-                                        fontSize: 9,
-                                        lineHeight: 12,
-                                        fontWeight: "700",
-                                      }}
-                                    >
-                                      {action.name}
-                                    </Text>
-                                  ) : null}
-                                </Pressable>
-                              );
-                            })}
-                          </View>
-                        );
-                      })}
-                    </View>
-                  </ScrollView>
-                </View>
+                                        paddingHorizontal: canShowLabel ? 3 : 0,
+                                        gap: 2,
+                                      }
+                                    : {
+                                        position: "absolute",
+                                        left: blk.left,
+                                        top: blk.top,
+                                        height: blk.height,
+                                        width: blk.width,
+                                        borderTopLeftRadius: blk.touchesPrevSameAxis ? 1 : radius,
+                                        borderBottomLeftRadius: blk.touchesPrevSameAxis ? 1 : radius,
+                                        borderTopRightRadius: blk.touchesNextSameAxis ? 1 : radius,
+                                        borderBottomRightRadius: blk.touchesNextSameAxis ? 1 : radius,
+                                        backgroundColor: blockColor,
+                                        opacity: blockOpacity,
+                                        justifyContent: "center",
+                                        paddingHorizontal: canShowLabel ? 3 : 0,
+                                      }
+                                }
+                              >
+                                {canShowDot ? (
+                                  <View
+                                    style={{
+                                      width: 4,
+                                      height: 4,
+                                      borderRadius: 2,
+                                      backgroundColor: colors.surface0,
+                                      flexShrink: 0,
+                                    }}
+                                  />
+                                ) : null}
+                                {canShowLabel ? (
+                                  <Text
+                                    numberOfLines={1}
+                                    style={{
+                                      color: colors.surface0,
+                                      fontSize: 8.5,
+                                      lineHeight: 10,
+                                      fontWeight: isSelected ? "800" : "700",
+                                    }}
+                                  >
+                                    {action.name}
+                                  </Text>
+                                ) : null}
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      );
+                    })}
+                  </View>
+                </ScrollView>
               </View>
-            </ScrollView>
+            </View>
           </View>
         ) : null}
         </ScrollView>
@@ -1714,6 +1855,79 @@ export function TimelineTab({
             elevation: 8,
           }}
         >
+          {concurrentSiblings.length >= 2 ? (
+            <View
+              style={{
+                paddingHorizontal: pad,
+                paddingVertical: 6,
+                borderBottomWidth: 1,
+                borderBottomColor: colors.border,
+                backgroundColor: colors.surface1,
+                borderTopLeftRadius: 9,
+                borderTopRightRadius: 9,
+              }}
+            >
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ alignItems: "center", gap: 5 }}>
+                <Text
+                  style={{
+                    color: colors.accent,
+                    fontSize: 10,
+                    lineHeight: 14,
+                    fontWeight: "700",
+                    fontVariant: ["tabular-nums"],
+                    flexShrink: 0,
+                  }}
+                >
+                  {`同组并行 (${concurrentSiblings.length})`}
+                </Text>
+                {concurrentSiblings.map((sib) => {
+                  const isActiveSib = sib.actionId === visibleSelectedAction.actionId;
+                  const isFailedSib = sib.status === "failed";
+                  const shortTarget = sib.target ? sib.target.split("/").pop() ?? sib.target : sib.name;
+                  return (
+                    <Pressable
+                      key={sib.actionId}
+                      accessibilityRole="button"
+                      accessibilityLabel={`切换同组并行动作：#${sib.turnIndex}.${sib.turnActionIndex} ${sib.name}`}
+                      accessibilityState={{ selected: isActiveSib }}
+                      onPress={() => selectAndLocateAction(sib, { shouldScroll: true, toggle: false })}
+                      style={{
+                        minHeight: 22,
+                        paddingHorizontal: 7,
+                        borderRadius: 5,
+                        borderWidth: 1,
+                        borderColor: isActiveSib
+                          ? colors.accent
+                          : isFailedSib
+                            ? colors.statusDanger
+                            : colors.border,
+                        backgroundColor: isActiveSib ? colors.accent : colors.surface0,
+                        justifyContent: "center",
+                        maxWidth: 160,
+                      }}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: isActiveSib
+                            ? colors.surface0
+                            : isFailedSib
+                              ? colors.statusDanger
+                              : colors.foreground,
+                          fontSize: 10,
+                          lineHeight: 14,
+                          fontWeight: isActiveSib ? "700" : "500",
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {`#${sib.turnIndex}.${sib.turnActionIndex} ${shortTarget}${isFailedSib ? " ✕" : ""}`}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          ) : null}
           <ScrollView contentContainerStyle={{ padding: pad }}>
             <ActionDetailInspector
               action={visibleSelectedAction}

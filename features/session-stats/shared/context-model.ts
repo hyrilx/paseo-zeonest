@@ -480,8 +480,52 @@ export interface SwimlaneTurnSpan {
   turnKey: string;
   turnIndex: number;
   failedCount: number;
+  durationMs: number | null;
   left: number;
   width: number;
+}
+
+export interface SwimlaneLaneMetrics {
+  laneHeight: number;
+  barHeight: number;
+  gap: number;
+  padY: number;
+}
+
+/** Soft adaptive height ceiling (px) for 8..11 stacked concurrent sub-rows on a single axis. */
+export const SWIMLANE_MAX_ADAPTIVE_LANE_HEIGHT = 60;
+/** Minimum bar thickness (px) preserved even under extreme >=12-way same-axis concurrency. */
+export const SWIMLANE_MIN_BAR_HEIGHT = 4;
+
+/**
+ * Adaptive B2 lane metrics:
+ * - Single-row axes stay ultra-compact (`18px` lane, `12px` bar) so all 9 axes fit without vertical scrolling.
+ * - Multi-row concurrent bursts (2..7 rows) expand smoothly with comfortable `9px..7px` bars (`24px..59px`).
+ * - 8..11 concurrent rows pack softly under a `60px` ceiling (`6px..4px` bars); >=12 rows hold the `4px` floor without clipping.
+ */
+export function computeSwimlaneLaneMetrics(subRowCount: number): SwimlaneLaneMetrics {
+  const count = Math.max(1, Math.floor(subRowCount));
+  if (count === 1) return { laneHeight: 18, barHeight: 12, gap: 0, padY: 3 };
+  if (count === 2) return { laneHeight: 24, barHeight: 9, gap: 2, padY: 2 };
+  if (count === 3) return { laneHeight: 32, barHeight: 8, gap: 2, padY: 2 };
+  if (count === 4) return { laneHeight: 39, barHeight: 8, gap: 1, padY: 2 };
+  if (count === 5) return { laneHeight: 43, barHeight: 7, gap: 1, padY: 2 };
+  if (count === 6) return { laneHeight: 51, barHeight: 7, gap: 1, padY: 2 };
+  if (count === 7) return { laneHeight: 59, barHeight: 7, gap: 1, padY: 2 };
+
+  const gap = 1;
+  const minPadY = 2;
+  const avail = SWIMLANE_MAX_ADAPTIVE_LANE_HEIGHT - minPadY * 2 - (count - 1) * gap;
+  const rawBar = avail / count;
+  if (rawBar >= SWIMLANE_MIN_BAR_HEIGHT) {
+    const barHeight = Math.floor(rawBar * 2) / 2;
+    const used = count * barHeight + (count - 1) * gap;
+    const padY = Math.max(minPadY, Math.floor(((SWIMLANE_MAX_ADAPTIVE_LANE_HEIGHT - used) / 2) * 2) / 2);
+    return { laneHeight: SWIMLANE_MAX_ADAPTIVE_LANE_HEIGHT, barHeight, gap, padY };
+  }
+  const barHeight = SWIMLANE_MIN_BAR_HEIGHT;
+  const laneHeight = minPadY * 2 + count * barHeight + (count - 1) * gap;
+  return { laneHeight, barHeight, gap, padY: minPadY };
 }
 
 export interface SwimlaneActionBlock {
@@ -492,7 +536,13 @@ export interface SwimlaneActionBlock {
   width: number;
   /** Exact contiguous right boundary before same-axis 1px seam adjustment (`left .. endX`). */
   endX: number;
+  /** Vertical offset inside its axis lane (`0 <= top`, `top + height <= laneHeightByAxis[axis]`). */
+  top: number;
+  /** Adaptive bar height (px) computed from local stage concurrency and axis metrics. */
+  height: number;
   subRow: number;
+  /** Ordered sibling action IDs sharing overlapping concurrency on the same `(stage, axis)` (singleton if non-concurrent). */
+  concurrentGroupIds: string[];
   touchesPrevSameAxis: boolean;
   touchesNextSameAxis: boolean;
 }
@@ -565,9 +615,10 @@ export function buildSwimlaneLayout(
 
   const subRowsByAxis = {} as Record<TimelineAxisId, number>;
   const laneHeightByAxis = {} as Record<TimelineAxisId, number>;
+  const singleRowLaneHeight = computeSwimlaneLaneMetrics(1).laneHeight;
   for (const axis of TIMELINE_AXES) {
     subRowsByAxis[axis] = 1;
-    laneHeightByAxis[axis] = 24;
+    laneHeightByAxis[axis] = singleRowLaneHeight;
   }
 
   const safeViewport = Math.max(0, Math.floor(Number.isFinite(viewportWidth) ? viewportWidth : 0));
@@ -805,10 +856,19 @@ export function buildSwimlaneLayout(
     maxTimeEnd: number | null;
   }
 
+  interface InternalRawBlock extends SwimlaneActionBlock {
+    stageIdx: number;
+    seqStart: number;
+    seqEnd: number;
+    startedAt: number;
+    timedEnd: number | null;
+    isRunning: boolean;
+  }
+
   // Assign exact integer boundaries via cumulative rounding so `prev.endX === next.startX` and `last.endX === trackWidth`!
   const turnSpans: SwimlaneTurnSpan[] = [];
   const breaks: SwimlaneBreak[] = [];
-  const rawBlocks: SwimlaneActionBlock[] = [];
+  const rawBlocks: InternalRawBlock[] = [];
   const subRowSlotsByAxis = new Map<TimelineAxisId, SubRowSlot[]>();
 
   const allocateSubRow = (
@@ -875,10 +935,19 @@ export function buildSwimlaneLayout(
         rawBlocks.push({
           actionId: act.actionId,
           axis: act.axis,
+          stageIdx: globalStageIdx,
+          seqStart: act.seqStart,
+          seqEnd: act.seqEnd,
+          startedAt: act.startedAt,
+          timedEnd,
+          isRunning: act.status === "running",
           left: stageLeft,
           width: stageWidth,
           endX: stageRight,
+          top: 3,
+          height: 12,
           subRow,
+          concurrentGroupIds: [act.actionId],
           touchesPrevSameAxis: false,
           touchesNextSameAxis: false,
         });
@@ -920,10 +989,19 @@ export function buildSwimlaneLayout(
           rawBlocks.push({
             actionId: act.actionId,
             axis: act.axis,
+            stageIdx: globalStageIdx,
+            seqStart: act.seqStart,
+            seqEnd: act.seqEnd,
+            startedAt: act.startedAt,
+            timedEnd,
+            isRunning: act.status === "running",
             left: bLeft,
             width: Math.max(1, bRight - bLeft),
             endX: bRight,
+            top: 3,
+            height: 12,
             subRow,
+            concurrentGroupIds: [act.actionId],
             touchesPrevSameAxis: false,
             touchesNextSameAxis: false,
           });
@@ -936,6 +1014,7 @@ export function buildSwimlaneLayout(
       turnKey: tg.turnKey,
       turnIndex: tg.turnIndex,
       failedCount: tg.failedCount,
+      durationMs: tg.durationMs,
       left: turnLeft,
       width: Math.max(1, turnRight - turnLeft),
     });
@@ -954,37 +1033,156 @@ export function buildSwimlaneLayout(
     }
   }
 
-  // Detect same-(axis, subRow) head-to-tail neighbors and apply a 1px visual seam so adjacent blocks stay distinct
-  const blocksByLaneRow = new Map<string, SwimlaneActionBlock[]>();
-  for (const blk of rawBlocks) {
-    const key = `${blk.axis}:${blk.subRow}`;
-    const list = blocksByLaneRow.get(key) ?? [];
-    list.push(blk);
-    blocksByLaneRow.set(key, list);
+  for (const [axis, subRows] of subRowSlotsByAxis.entries()) {
+    const count = Math.max(1, subRows.length);
+    subRowsByAxis[axis] = count;
+    laneHeightByAxis[axis] = computeSwimlaneLaneMetrics(count).laneHeight;
   }
-  for (const list of blocksByLaneRow.values()) {
-    list.sort((a, b) => a.left - b.left);
-    for (let i = 0; i < list.length - 1; i += 1) {
-      const curr = list[i]!;
-      const next = list[i + 1]!;
-      if (curr.endX >= next.left) {
-        curr.endX = next.left;
-        curr.touchesNextSameAxis = true;
-        next.touchesPrevSameAxis = true;
-        const availableSpan = Math.max(1, next.left - curr.left);
-        curr.width = availableSpan > 2 ? availableSpan - 1 : availableSpan;
+
+  // Partition each `(axis, stageIdx)` into actual overlapping components BEFORE assigning local vertical packing
+  // and concurrent sibling IDs, keeping pure pixel-clamping collision avoidance separate from semantic concurrency:
+  // - Visual components (pixel overlap OR semantic overlap) govern `top`/`height` so bars never collide on screen,
+  //   while truly isolated blocks inside a long concurrent stage (e.g. a lone late read under a 1s shell) still center at 12px.
+  // - Semantic components (actual seq / wall-clock / running overlap) govern `concurrentGroupIds` so strictly sequential
+  //   blocks that only needed separate sub-rows for `minSubW` readability never falsely appear as concurrent siblings.
+  const semanticallyOverlaps = (a: InternalRawBlock, b: InternalRawBlock): boolean => {
+    if (a.seqStart < b.seqEnd && b.seqStart < a.seqEnd) return true;
+    if (a.timedEnd !== null && b.timedEnd !== null && a.startedAt < b.timedEnd && b.startedAt < a.timedEnd) {
+      return true;
+    }
+    if (a.isRunning && (b.isRunning || b.startedAt >= a.startedAt || b.seqStart >= a.seqStart)) return true;
+    if (b.isRunning && (a.startedAt >= b.startedAt || a.seqStart >= b.seqStart)) return true;
+    return false;
+  };
+
+  const partitionComponents = (
+    items: InternalRawBlock[],
+    connected: (a: InternalRawBlock, b: InternalRawBlock) => boolean,
+  ): InternalRawBlock[][] => {
+    const visited = new Array<boolean>(items.length).fill(false);
+    const comps: InternalRawBlock[][] = [];
+    for (let i = 0; i < items.length; i += 1) {
+      if (visited[i]) continue;
+      visited[i] = true;
+      const queue = [i];
+      const comp: InternalRawBlock[] = [];
+      while (queue.length > 0) {
+        const curIdx = queue.shift()!;
+        const cur = items[curIdx]!;
+        comp.push(cur);
+        for (let j = 0; j < items.length; j += 1) {
+          if (visited[j]) continue;
+          if (connected(cur, items[j]!)) {
+            visited[j] = true;
+            queue.push(j);
+          }
+        }
+      }
+      comps.push(comp);
+    }
+    return comps;
+  };
+
+  const blocksByAxisStage = new Map<string, InternalRawBlock[]>();
+  for (const blk of rawBlocks) {
+    const key = `${blk.axis}:${blk.stageIdx}`;
+    const list = blocksByAxisStage.get(key) ?? [];
+    list.push(blk);
+    blocksByAxisStage.set(key, list);
+  }
+  for (const group of blocksByAxisStage.values()) {
+    const axis = group[0]!.axis;
+    const axisSubRows = subRowsByAxis[axis] ?? 1;
+    const laneHeight = laneHeightByAxis[axis] ?? singleRowLaneHeight;
+
+    // 1. Visual packing components -> `top` & `height`
+    const visualComponents = partitionComponents(
+      group,
+      (a, b) => (a.left < b.endX && b.left < a.endX) || semanticallyOverlaps(a, b),
+    );
+    for (const comp of visualComponents) {
+      const distinctSubRows = Array.from(new Set(comp.map((b) => b.subRow))).sort((a, b) => a - b);
+      const compSubRows = distinctSubRows.length;
+      if (compSubRows <= 1) {
+        const barH = Math.min(12, Math.max(SWIMLANE_MIN_BAR_HEIGHT, laneHeight - 4));
+        const top = Math.round((laneHeight - barH) / 2);
+        for (const blk of comp) {
+          blk.height = barH;
+          blk.top = top;
+        }
+      } else {
+        const compMetrics = computeSwimlaneLaneMetrics(compSubRows);
+        const stackH = compSubRows * compMetrics.barHeight + (compSubRows - 1) * compMetrics.gap;
+        const startY =
+          compSubRows >= axisSubRows
+            ? compMetrics.padY
+            : Math.max(compMetrics.padY, Math.round((laneHeight - stackH) / 2));
+        for (const blk of comp) {
+          const localRow = distinctSubRows.indexOf(blk.subRow);
+          blk.height = compMetrics.barHeight;
+          blk.top = startY + localRow * (compMetrics.barHeight + compMetrics.gap);
+        }
+      }
+    }
+
+    // 2. Semantic concurrency components -> `concurrentGroupIds`
+    const semanticComponents = partitionComponents(group, semanticallyOverlaps);
+    for (const comp of semanticComponents) {
+      if (comp.length <= 1) {
+        for (const blk of comp) {
+          blk.concurrentGroupIds = [blk.actionId];
+        }
+      } else {
+        const orderedIds = [...comp]
+          .sort((a, b) => (a.top !== b.top ? a.top - b.top : a.left - b.left))
+          .map((b) => b.actionId);
+        for (const blk of comp) {
+          blk.concurrentGroupIds = orderedIds;
+        }
       }
     }
   }
 
-  for (const [axis, subRows] of subRowSlotsByAxis.entries()) {
-    const count = Math.max(1, subRows.length);
-    subRowsByAxis[axis] = count;
-    laneHeightByAxis[axis] = 6 + count * 18 + (count - 1) * 2;
+  // Detect same-axis vertically-overlapping head-to-tail neighbors and apply a 1px visual seam so adjacent blocks stay distinct
+  const blocksByAxis = new Map<TimelineAxisId, InternalRawBlock[]>();
+  for (const blk of rawBlocks) {
+    const list = blocksByAxis.get(blk.axis) ?? [];
+    list.push(blk);
+    blocksByAxis.set(blk.axis, list);
+  }
+  for (const list of blocksByAxis.values()) {
+    list.sort((a, b) => (a.left !== b.left ? a.left - b.left : a.top - b.top));
+    for (let i = 0; i < list.length; i += 1) {
+      const curr = list[i]!;
+      for (let j = i + 1; j < list.length; j += 1) {
+        const next = list[j]!;
+        if (next.left > curr.endX) break;
+        if (next.left < curr.left) continue;
+        // Skip blocks that overlap horizontally within the same concurrent stage (they live on distinct sub-rows)
+        if (curr.stageIdx === next.stageIdx && curr.subRow !== next.subRow) continue;
+        const verticallyOverlaps = curr.top < next.top + next.height && next.top < curr.top + curr.height;
+        if (!verticallyOverlaps) continue;
+        if (curr.endX >= next.left && next.left > curr.left) {
+          const availableSpan = Math.max(1, next.left - curr.left);
+          curr.endX = Math.min(curr.endX, next.left);
+          curr.touchesNextSameAxis = true;
+          next.touchesPrevSameAxis = true;
+          curr.width = Math.min(curr.width, availableSpan > 2 ? availableSpan - 1 : availableSpan);
+        }
+      }
+    }
   }
 
   const blocksByActionId: Record<string, SwimlaneActionBlock> = {};
-  for (const blk of rawBlocks) {
+  for (const {
+    stageIdx: _ignoredStageIdx,
+    seqStart: _ignoredSeqStart,
+    seqEnd: _ignoredSeqEnd,
+    startedAt: _ignoredStartedAt,
+    timedEnd: _ignoredTimedEnd,
+    isRunning: _ignoredIsRunning,
+    ...blk
+  } of rawBlocks) {
     blocksByActionId[blk.actionId] = blk;
   }
 
