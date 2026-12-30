@@ -283,6 +283,7 @@ test("actual feature RPCs exist in the frozen host catalog while disabled and re
       "zeonest.billion-context.logs",
       "zeonest.pi-status-bridge.list",
       "zeonest.pi-status-bridge.expand",
+      "zeonest.pi-status-bridge.reconnect",
     ]) {
       assert.ok(server.published.has(method), method);
       await assert.rejects(async () => server.invoke(method), /未启用或已停止/);

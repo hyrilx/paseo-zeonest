@@ -2,7 +2,7 @@
 feature: pi-status-bridge
 status: active
 sdkBaseline: 0.22.1
-updated: 2026-12-20
+updated: 2026-12-30
 ---
 
 # Pi 状态桥接 规格契约
@@ -11,90 +11,85 @@ updated: 2026-12-20
 
 ### 核心术语
 
-- **内容寻址预加载观察器（`observer-<hash>.mjs`）**：由服务端 bundle 内嵌静态源码（仅使用 Node 内建 `node:http`、`node:string_decoder`、`node:worker_threads`）按 SHA-256 前 `16` 位十六进制哈希原子发布至 `~/.zeonest/pi-status-bridge/observer-<hash>.mjs` 的 ESM 模块；经 `NODE_OPTIONS --import` 早于 Pi `takeOverStdout()` 介入，旁路观测 stdout 中的 `extension_ui_request`（`method: "setStatus"`）。
-- **真实会话握手门禁（`sessionReady`）**：观察器启动后先在内存收集 `setStatus`（如 `session_start` 首帧），直至观测到 stdout 写出顶层 `{ type: "response", command: "get_state", success: true }` 才开启 HTTP 发送，从而彻底隔离 Paseo 以相同启动环境拉起、仅请求 `get_commands` 的临时 MCP 能力探测进程。
-- **有界首部快跳解析（Bounded Header Fast-Skip）**：观察器单行解析缓冲上限为 `1,048,576` 个 JS 字符；超长行仅经 `Buffer.from` 独立拷贝前 `4,096` 字符（防大字符串切片驻留内存）并截取闭合最后一个完整顶层逗号前字段（绝不猜测载荷内嵌字段），既让无关大体积工具结果/图片/通知零误报透传并兼容超长 `get_state` 握手，又能在 `statusKey` 位于首部时识别超长 `setStatus`、隐藏旧值并记录绑定该 `key` 的可恢复告警。
-- **单桥接回环通道与会话租约（`Bridge` & `LEASE_MS`）**：每个启用周期在首个交互式 Pi 会话打开时于 `127.0.0.1:0` 惰性绑定单个随机回环端口（`POST /snapshot`），为每场会话签发独立 `256-bit` bearer token 与单调递增快照序号 `sequence`；超过 `16,000ms`（`16s`）无有效快照即判定租约到期，立即隐藏该会话旧状态并生成区分「尚未收到连接 / 通道已断开」的桥接告警。
-- **会话汇总胶囊与单独常驻胶囊（Summary vs Pinned Pill）**：客户端默认将同一 `(agentId, workspaceId)` 的未隐藏状态与桥接告警合并为单个 `Pi 状态 · N[ · M 异常]` 汇总胶囊；列入 `pinnedKeys` 的非告警状态脱离汇总渲染为独立正文胶囊（不计入汇总数，全常驻且无异常时自动移除空汇总），所有条目在 `StatusStore` 中严格按首次出现顺序原位更新。
+- **内容寻址预加载观察器（`observer-<hash>.mjs`）**：由服务端 bundle 内嵌模板结合 `shared/protocol.ts` 唯一常量源生成的独立 ESM 模块（仅用 Node 内建 `node:http`、`node:string_decoder`、`node:worker_threads`），按 SHA-256 前 `16` 位十六进制哈希原子发布至 `~/.zeonest/pi-status-bridge/observer-<hash>.mjs`；经 `NODE_OPTIONS --import` 早于 Pi `takeOverStdout()` 介入，旁路观测 stdout 中 `extension_ui_request` 的 `setStatus` 与字符串数组版 `setWidget`。
+- **双源条目模型（`status` vs `widget`）**：统一桥接 Pi RPC 的两类 Fire-and-Forget 持久状态帧——`setStatus`（`kind: "status"`）与字符串数组版 `setWidget`（`kind: "widget"`，默认 `placement: "aboveEditor"`，Pi RPC 本体已过滤 TUI 组件工厂）；以 `(kind, key)` 隔离存储防同名碰撞，并记录单条内容变更时间戳 `updatedAt`。
+- **真实会话门禁（`sessionReady`）**：观察器启动期先在内存缓冲状态与小组件，**仅在观测到明确的真实会话 RPC 成功响应**（`type: "response", success: true` 且 `command` 为 `get_state` / `prompt` / `new_session` / `switch_session`，绝不采信无请求归属的 `message_start` 等会话事件或 `get_commands`）后开闸并立即触发首推，彻底隔离仅请求 `get_commands` 的临时 MCP 能力探测进程。
+- **单向双阶段租约与幽灵会话回收（`Bridge`）**：每场会话维护显式状态机：`starting`（`30,000ms` 冷启动宽限期）→ `probing`（可选宿主存活探针）→ `unconnected`（未连接告警）；首个更高序号包可从上述任一状态跃迁至 `connected`（`16,000ms` 稳态租约）→ `disconnected`（可随新包恢复）。`snapshot()` 严格只读不修改状态；定时器在存在活跃会话时运行（`.unref()`）不依赖订阅者数量；异步探针返回时核验运行世代、当前 Session 对象引用与 `probing` 态，仅当宿主明确返回非存活（`false`，如启动被他插件否决）时回收，探针异常按未知保留告警。
+- **有界首部快跳与按 `(kind, key)` 独立告警自愈**：单行缓冲上限 `1,048,576` 字符，超长行经 `Buffer.from` 独立拷贝前 `4,096` 字符解析完整顶层路由字段（支持 `statusKey` 与 Pi `1.12.0` 先序输出的 `widgetKey`，首部无 key 不猜测）；观察器按 `(kind, key)` 独立追踪告警（上限 `16` 条，第 `17` 条起折叠入 `limit:overflow`），同 `(kind, key)` 有效更新或清除（含 `widgetLines` 缺失/`undefined`/`null`/`[]`）后精准撤销，总序列化预算（`500,000 B`）覆盖含告警在内的完整请求体。
+- **深模块运行时（`StatusBridgeRuntime`）**：单一服务端协调器替代旧版碎片化全局单例，统一托管 `PluginSettings` 缓存（仅在连续监听期间可信，最后解绑立即失效缓存；首次监听先挂订阅再读并受来源世代与事件序号双重保护；无监听的独立 RPC 重新读取；区分宿主 `invalid` 降级与瞬态读取异常）、激活世代守卫、会话互斥锁与 `Bridge` 引用。
 
 ### 职责范围（Scope）
 
-- 在 `agent.open.before` 为交互式 Node Pi RPC 会话无侵入注入预加载观察器，经本机回环 HTTP、`zeonest.pi-status-bridge.watch` 原生实时订阅与 `addComposerPill` 在输入框上方展示会话级状态胶囊及 `0.20.0+` 有界滚动详情浮层（支持全文选择、复制与桥接异常提示）。
-- 通过原生宿主设置 `pi-status-bridge-preferences`（`scope: "host"`, `version: 3`）管理隐藏列表 `hiddenKeys`、单独常驻列表 `pinnedKeys` 及 `key -> 单行 /命令` 展开映射 `actions`，保存后经 `settings.subscribe` 实时推送免重载生效，并在发送展开命令前执行双重会话空闲与命令加载校验。
+- 在 `agent.open.before` 为非后台、含 `workspaceId` 的交互式 `pi` RPC 会话无侵入注入观察器，经回环 HTTP、`zeonest.pi-status-bridge.watch` 实时订阅与 `addComposerPill` 呈现汇总/常驻胶囊及 `0.20.0+` 有界滚动浮层（全文查看、多条长文折叠展开、无损复制、原位常驻/隐藏/撤销/恢复隐藏、直达配置、显式空闲重连会话及显式调用映射 `/命令`）。
+- 通过原生宿主设置 `pi-status-bridge-preferences`（`scope: "host"`, `version: 4`）管理 `includeWidgets`、结构化 `hiddenKeys` / `pinnedKeys` 与 `actions`，配置页控件置顶并提供已发现 Key 快捷点选与订阅重连入口，保存实时推送免重载生效。
 
 ### 非目标（Non-Goals）
 
-- 不生成或要求配置启动包装器，不修改 `agents.providers.pi.command`、daemon 配置、Pi 本体或目标扩展源码；不拦截 `fs.writeSync(1)`、原生文件描述符直写或非 Node 编译版可执行文件。
-- 不拦截非 `pi` provider（亦不隐式推导自定义 `extends: pi`）、`history` 会话或无 `workspaceId` 会话；不对已运行进程热补注入，亦不在功能关闭、重载或退出时终止用户的 Pi 进程。
-- 不接管 Pi 原生 `select` / `confirm` / `input` / `editor` 对话框或伪造 `ctx.ui.custom()`、`setFooter`、`setWidget` 等终端 TUI 组件；不从会话历史恢复旧状态，不从插件状态正文猜测业务严重级别。
-- 不执行 shell、不将状态正文插值拼入 `/命令`、不提供任意客户端命令发送 RPC，且绝不在 Agent 运行或等待权限期间自动取消、排队或重载会话以强塞展开命令。
+- 不生成启动包装器，不修改 `agents.providers.pi.command`、daemon 配置、Pi 本体或扩展源码；不拦截 `fs.writeSync(1)`、原生 fd 直写或非 Node 可执行文件。
+- 不拦截非 `pi` provider、`history` 会话、`background: true` 后台助手或无 `workspaceId` 会话；不对已运行进程热补注入，亦不在停用/重载时终止用户 Pi 进程。
+- 不接管 `select` / `confirm` / `input` / `editor` 对话框或 `ctx.ui.custom()` / `setFooter` / TUI 组件工厂版 `setWidget`；不从历史恢复旧状态，不将状态正文落盘或外发。
+- 不执行 shell、不将状态正文插值拼入 `/命令`、不提供任意命令 RPC，不自动重载或排队打断运行中会话；明确披露 Paseo `0.22.1` 尚无跨客户端原子 idle-only 前置条件，故 `expand` 与 `reconnect` 均为显式用户操作 + 尽力空闲校验（拒 `running`/`activeTurn`/`nextTurnPending`/`pendingPermissions`）+ 本插件单会话互斥锁。
 
 ## 运行端与宿主契约
 
-### 分端入口与同步预注册分层
+### 分端入口与生命周期分层
 
 | 模块入口 | 注册项与核心职责 | 未启用 / 异常态边界 | Teardown / Cleanup 语义 |
 | --- | --- | --- | --- |
-| `server/settings.ts` + `configuration.ts` | 遵循 [ADR-0003](../../../docs/adr/0003-minimal-shell-and-autonomous-feature-settings.md) 同步 `registerSettings(preferences)`；仅当存在活跃 `watch` 订阅者时惰性挂载 `settings.subscribe` | 功能关闭态仍可读写设置；零文件准备、零端口监听、零设置类自定义 RPC | 解绑设置读取器与上游 `settings.subscribe` 监听 |
-| `server/rpc.ts` | 遵循 [ADR-0002](../../../docs/adr/0002-sync-rpc-catalog-and-startup-snapshot-isolation.md) 同步预注册 `zeonest.pi-status-bridge.{list,watch,expand}`；`watch` 建连即推首帧，后续 `50ms` 防抖合批与序列化去重 | 经 `activeBridge()` 守卫，未启用或已停止时同步抛错拒绝（零配置读取、零业务 IO） | 置 `closed = true`，主动以已停止错误闭合全部活跃订阅流并解绑监听 |
-| `server/index.ts` | 激活 `Bridge` 并挂载 `agent.open.before`、`agent.close.after`、`agent.archive.after`；合并 `NODE_OPTIONS` 后**显式返回含新 `env` 的完整请求对象** | 仅处理含 `workspaceId` 的交互式 `pi` 请求；任何准备或配置读取失败均回滚半开会话并 Fail-Open 降级，不阻断 Pi 启动 | 置 `stopped = true`，逆序注销 hooks/激活态，清空令牌/锁并 `closeAllConnections()` 关闭 HTTP |
-| `client/index.ts` + `runtime.tsx` | 单实例仅建一条 `client.subscribe(watchStatuses)`，按会话协调 `addComposerPill` 原位 `update`（正文变化零注册重建） | 订阅关闭或报错立即调 `source.fail()` 隐藏旧态转 `TriangleAlert`；终态停止错误不重连，瞬时错误 `1s → 30s`（最多 `8` 次）退避重连 | 取消重连定时器、`AbortController.abort()`、释放订阅句柄、移除全部胶囊并清空 store |
-| `client/settings.tsx` + `settings-page.tsx` | 注册 `pi-status-bridge-settings`，复用 `kit/client`（`useDraftSettings` / `SettingsStateGate` / `SettingsActionBar`） | 关闭态可配；过期 `revision` 锁定保存直至显式放弃，`invalid` 态支持显式重置默认 | 无后台常驻副作用，随宿主设置表面自然卸载 |
+| `shared/protocol.ts` | 全部容量、超时、环境变量与协议常量唯一真相源 | 纯常量与校验辅助，零端依赖 | 无运行时状态 |
+| `server/settings.ts` + `runtime.ts` | 遵循 [ADR-0003](../../../docs/adr/0003-minimal-shell-and-autonomous-feature-settings.md) 同步注册 `preferences`（`v4`）并绑定 `StatusBridgeRuntime`；连续监听期缓存最新配置，最后解绑废弃缓存；宿主 `invalid` 态降级默认偏好并附 `preferences_invalid` 告警不掐断实时流（读取异常与 `invalid` 区分） | 关闭态可读写配置；零文件准备、零端口监听、零设置类自定义 RPC | 解绑设置句柄与上游 `settings.subscribe`，清空缓存 |
+| `server/rpc.ts` | 遵循 [ADR-0002](../../../docs/adr/0002-sync-rpc-catalog-and-startup-snapshot-isolation.md) 同步预注册 `list`、`watch`、`expand`、`reconnect`；`watch` 建连即推首帧，后续 `50ms` 防抖合批与序列化去重 | 经 `runtime.requireActive()` 同步拒绝未启用/已停止调用（零配置读取与业务 IO）；`invalid` 配置放行 `watch`/`list` 降级推送但拒 `expand` | 置 `closed = true`，主动以已停止错误闭合全部活跃订阅并解绑监听 |
+| `server/index.ts` | 激活 `Bridge`、挂载 `agent.open.before` / `close.after` / `archive.after`，注入宿主存活探针，规范拼接无前导空格 `NODE_OPTIONS` 并显式返回新请求对象 | 仅处理非 `background` 且含 `workspaceId` 的交互式 `pi` 请求；异常/中止回滚半开会话并 Fail-Open 放行 Pi | 置 `stopped = true`，逆序注销 hooks 与激活态，清空令牌/锁并 `closeAllConnections()` 关闭 HTTP |
+| `client/index.ts` + `runtime.tsx` + `store.ts` | 单实例维持一条 `watchStatuses` 订阅，维护条目、隐藏摘要、独立 ID 多告警、跨浮层 `undoHide` 与连接态/手动重连出口，按会话协调主题着色汇总胶囊与常驻胶囊原位 `update` | 仅剩活跃隐藏项时保留可恢复锚点胶囊防丢失撤销/恢复入口；订阅异常隐藏旧态并保留手动重连（浮层 + 设置页无会话兜底）；终态停止不重连，瞬时错误 `1s → 30s`（最多 `8` 次）退避 | 取消重连定时器、`AbortController.abort()`、释放订阅、移除全部胶囊、重置连接态并清空 store |
+| `client/settings.tsx` + `settings-page.tsx` | 注册 `pi-status-bridge-settings`，复用 `kit/client` 控件置顶布局、结构化数组 key 芯片（无损承载含逗号/空格合法 key）、已发现 Key 快捷点选与订阅重连条 | 关闭态可手工编辑；过期 `revision` 锁保存，`invalid` 态可显式重置默认 | 无后台常驻副作用，随宿主设置页自然卸载 |
 
-### 公开 RPC 与实时订阅契约
+### 公开 RPC、实时订阅与数据结构契约
 
-- **`zeonest.pi-status-bridge.watch`（`defineSubscription`）**：输入 `{}`，事件载荷为 `BridgeSnapshot`（`{ statuses, warnings }`）；客户端唯一实时状态源，建连立即推送当前快照，后续在状态变更、会话移除、租约到期或偏好保存时经 `50ms` 防抖合批与 JSON 序列化去重推送。
-- **`zeonest.pi-status-bridge.list`（`defineRpc`）**：输入 `{}`，返回单次 `BridgeSnapshot`；保留契约向后兼容，与 `watch` 共享 `activeBridge()` 同步门禁。
-- **`zeonest.pi-status-bridge.expand`（`defineRpc`）**：输入 `{ agentId, key, command }`（均非空字符串），在服务端 `busy` 会话互斥锁与双重 `agent.refresh()` 空闲校验通过后调用 `agent.send(command)`，返回 `{ message }`。
+- **`zeonest.pi-status-bridge.watch`（`defineSubscription`）** / **`list`（`defineRpc`）**：输出 `BridgeSnapshot`：
+  - `statuses`：当前可见条目 `{ agentId, workspaceId, kind, key, text, placement?, updatedAt, command, pinned }`；
+  - `hiddenStatuses`：当前会话活跃隐藏项轻量摘要 `{ agentId, workspaceId, kind, key, preview, updatedAt }`（`preview <= 120` 字符，不回传隐藏全文）；
+  - `warnings`：结构化告警 `{ id, agentId, workspaceId, code, key, message }`（`code`: `channel_unconnected | channel_disconnected | status_limit | preferences_invalid | subscription_error`，独立 `id` 彻底杜绝多告警覆盖）；
+  - `discoveredKeys`：本周期内存态有界（`<= 128` LRU，`close()` 清空）已观测目录 `{ key, kind, sampleText, lastSeenAt, activeSessions }`；`sampleText <= 120` 字符，**隐藏 key 与已禁用 widget 的 `sampleText` 固定返回 `""`**，`lastSeenAt` 仅随内容或活跃会话集合变化更新（绝不因相同心跳刷新破坏去重）。
+- **`zeonest.pi-status-bridge.expand`（`defineRpc`）**：输入 `{ agentId, key, command, kind? }`（新客户端必传 `kind`，缺省仅兼容解释为 `"status"` 绝不跨类型任选）；受按 `agentId` `busy` 锁、有效配置、精确 `(kind, key)` 新鲜可见条目、`agent.commands()`（拒未加载与 `skill`）及发送前二次复核（运行世代、Session 引用、最新有效偏好、精确条目未变且会话仍 `idle` 无 `activeTurn`/`nextTurnPending`/`pendingPermissions`）保护后调用 `agent.send(command)`。
+- **`zeonest.pi-status-bridge.reconnect`（`defineRpc`）**：输入 `{ agentId, workspaceId }`；与 `expand` 共用按 `agentId` `busy` 锁，仅允许当前同工作区、确属桥接通道且仍处于 `channel_unconnected` / `channel_disconnected` 的 Session，经 `agent.refresh()` 后再次核验运行世代、Session 引用、仍处断连态及空闲条件（含 `!nextTurnPending`），放行后调用 `agent.reload()` 并返回「已触发重连，等待观察器连接」（不提前宣称已连通）。
 
 ### 观察器、回环通道与设置协议
 
-| 协议 / 状态载体 | 精确常量与容量上限 | 校验、容错与生命周期规则 |
+| 协议 / 状态载体 | 精确常量与容量上限（唯一源：`shared/protocol.ts`） | 校验、容错与生命周期规则 |
 | --- | --- | --- |
-| 观察器文件发布（`preload.ts`） | `~/.zeonest/pi-status-bridge/observer-<16hex>.mjs`；目录 `0o700`、临时文件 `wx` + `0o600` | `lstat` 拒目录/文件软链；同目录随机 `.tmp` 经 `link()` 硬链接原子发布（并发 `EEXIST` 幂等收敛）并 `unlink` 清理；全文比对防篡改（不符报错拒覆写），返回 `realpath` 匹配 `import.meta.url` |
-| 启动注入与环境剥离 | `ZEONEST_PI_STATUS_{URL,TOKEN,PRELOAD,BASE_NODE_OPTIONS}` | `NODE_OPTIONS` 优先级：会话 `request.env` > `config.providers.pi.env` > daemon `process.env`（重复 `--import` 幂等还原 `base`）；观察器在用户代码前恢复原 `NODE_OPTIONS` 并删净 4 个注入变量，仅主线程 `--mode rpc\|rpc-ui` 且无全局 Symbol 标记时挂载 |
-| `stdout.write` 旁路与状态容量 | 行上限 `1,048,576` 字符、首部 `4,096` 字符；每会话 `<= 128` 项、`key` `1..256`、`text <= 65,536`、总序列化 `<= 500,000 B` | `Reflect.apply` 原样透传后再以 `StringDecoder("utf8")` 解码；超长行/超长文本删该 `key` 旧值并告警，项数/总长超限跳过或回滚旧值并告警（**绝不静默截断**）；同 `key` 有效更新或 `null`/`undefined` 清除后撤销告警 |
-| 观察器 HTTP 发送 | `200ms` 脏合批、`5,000ms`（25 tick）心跳、请求超时 `2,000ms` | 定时器与 socket 均 `unref()`；快照含 `{ version: 1, sequence: 0.., statuses, warning }`；遇 `403`/`410` 立即 `stopTransport()`，其他故障 `200ms..2,000ms` 指数退避持续满 `16,000ms` 停发，`stderr` 每进程仅打印首条诊断 |
-| 服务端 HTTP 接收与租约（`bridge.ts`） | `POST http://127.0.0.1:<port>/snapshot`；`256-bit`（`32 B` hex）token；body `<= 524,288 B`（`512 KiB`）；`warning <= 1,024`；租约 `16,000ms` | 拒任意 `Origin` 头、非 `POST /snapshot`、未知或读包期间并发失效的 token（`403`）；body 超 `512 KiB` 返 `413` 毁连接；畸形/越界包返 `400`；仅 `packet.sequence > session.sequence` 采纳并经 `plainStatus` 剥离 OSC/CSI ANSI 与非 `\t\n` 控制字符；跳过无变化心跳通知 |
-| `pi-status-bridge-preferences` | `defineSettings`（`scope: "host"`, `version: 3`）；`hiddenKeys` / `pinnedKeys` / `actions` 各 `<= 128` | `{}` 解析为三空数组；`v1`/`v2` 自动迁移保留 `hiddenKeys` 与 `actions`、`pinnedKeys` 置 `[]`、丢弃 `v1` `labelLength`；过滤纯空白状态且 **`hiddenKeys` 优先于 `pinnedKeys`**；`action.key` 唯一，`command` 限 `<= 2,048` 字符且匹配单行 `/^\/[a-zA-Z0-9_.:-]+(?: [^\r\n\u0000]*)?$/` |
-| `/命令` 展开守卫（`actions.ts`） | `zeonest.pi-status-bridge.expand` + 服务端 `busy: Set<agentId>` + 浮层共享 `lock` | 校验新鲜快照存在且 `command` 未变 → `agent.refresh()` 核验同工作区未归档 `pi` 会话处于 `idle`、无 `activeTurn` 与 `pendingPermissions` → `agent.commands()` 确认已加载且 `kind !== "skill"`（`0.22.1` 仍不区分扩展命令与提示词模板）→ 二次 `refresh()` 防 TOCTOU → `agent.send` |
+| 观察器发布与环境净化 | `~/.zeonest/pi-status-bridge/observer-<16hex>.mjs`（目录 `0o700`、文件 `0o600`）；`ZEONEST_PI_STATUS_{URL,TOKEN,PRELOAD,BASE_NODE_OPTIONS}` | `lstat` 拒软链、`wx` 临时文件 `link()` 原子发布并全文验真防篡改、返回 `realpath`；无前导空格规范拼接且空/非空 `base` 连续注入均幂等去重；用户代码前恢复原 `NODE_OPTIONS` 并删净 4 变量，仅主线程 `--mode rpc\|rpc-ui` 挂载 |
+| `stdout.write` 旁路与状态/小组件容量 | 行上限 `1,048,576`、首部 `4,096`；每会话 `<= 128` 条、`key` `1..256`、`text <= 65,536`（含换行）、widget `<= 512` 行、整包 `<= 500,000 B`、告警 `<= 16` | `Reflect.apply` 原样透传后以 `StringDecoder("utf8")` 解码并按 LF 切帧（剥离可选尾 `\r`，不切 `U+2028/2029`）；超限隐藏旧值并按 `(kind, key)` 独立告警（超 15 条折入 `limit:overflow`，绝不静默截断）；整包字节检查防触发 HTTP `413` |
+| 回环 HTTP 与双阶段租约 | `POST http://127.0.0.1:<port>/snapshot`；`256-bit` token；body `<= 512 KiB`；冷启动 `30,000ms` / 稳态 `16,000ms`；`200ms` 脏合批 / `5,000ms` 心跳 | 拒 `Origin`、非 `POST /snapshot`、失效/未知 token（`403`）、超限体（`413`）、畸形包（`400`）；`sequence > session.sequence` 防旧态复活；`plainStatus` 归一化 `\r` 并剥离 OSC/CSI/2 字节 ESC/C1 与 C0 控制符；未变正文保留原 `updatedAt`，空闲同内容心跳免推送 |
+| `pi-status-bridge-preferences` | `scope: "host"`, `version: 4`；`includeWidgets: true`；`hiddenKeys` / `pinnedKeys` / `actions` 各 `<= 128` | `{}` 解析为 `{ includeWidgets: true, hiddenKeys: [], pinnedKeys: [], actions: [] }`；无损迁移 `v1`/`v2`/`v3 → v4`；全中文校验提示；`hiddenKeys` 优先于 `pinnedKeys`；原位隐藏不删 `pinnedKeys`（恢复保留原常驻），原位常驻自动移出 `hiddenKeys` |
 
 ### 界面与交互约束
 
-- **会话级胶囊收敛与原位刷新**：汇总胶囊按状态与异常数展示 `Pi 状态 · N`（`Activity` 图标）、`Pi 状态 · N · M 异常` 或 `Pi 状态 · M 异常`（`TriangleAlert` 图标），常驻胶囊经 `pillLabel` 折叠空白且不做字符数截断；`StatusStore` 更新保留既有 `entry.id` 首次出现位置，新增或移除后重现项排末尾，仅标签或告警态变化时调 `registration.update`，正文变化不重建胶囊或已打开浮层。
-- **Paseo `0.20.0` 原始有界 Popover 画布适配**：`StatusDetails` 不设不透明 `backgroundColor`（透明继承宿主弹层表面），根容器 `flex: 1, minHeight: 0`（宽屏 `width: 400`，compact 自适应底部面板），采用带底边框的固定顶栏 + 自管边距（宽屏 `14px` / compact `16px`）的内部 `<ScrollView>`，条目以细顶线分隔、全文 `selectable` 不限行数，操作按钮 `minHeight: 44` 并跨行共享互斥锁防连点。
-- **配置页草稿与冲突保护**：`StatusBridgeSettings` 支持英文逗号 `,`、中文逗号 `，` 与换行分隔 key 列表，常态「恢复默认」仅将空默认值填入本地草稿不自动落盘，不渲染重复顶层大标题或嵌套外层 `ScrollView`。
+- **胶囊视觉与稳定性**：汇总胶囊保持稳定紧凑文案（`Pi 状态 · N` / `Pi 状态 · N · M 异常` / `Pi 状态 · M 异常` / 仅剩活跃隐藏项时 `Pi 状态 · N 已隐藏` 静音锚点），经主题着色 `PluginButtonIcon` 区分告警态（`statusWarning`）、静音隐藏态（`EyeOff`）与常态（`Activity`），`title` 保持简短摘要（兼顾桌面提示与 compact 底部面板标题栏，不在 compact 重复主标题）；常驻胶囊取首非空行并按码点限宽 `36` 字符（`…`）防挤爆胶囊栏，`title` 为 `Pi 状态/Pi 小组件 · <key>`；正文变更零重建胶囊。
+- **Paseo `0.20.0+` 原始有界 Popover 画布与原位管理**：`StatusDetails` 根容器与 `<ScrollView>` 零不透明 `backgroundColor`（透明继承画布，宽屏 `400px` / compact 自适应），顶栏含图标、摘要与 `openSettings` 快捷按钮；条目卡分栏展示 `key`、类型徽标（`小组件`/`常驻`/`异常`）、相对更新时间与紧凑操作（桌面 `minHeight: 30` / compact `44`）：原位常驻/隐藏（直连 `useSettings`，仅 `ready && !saving` 时携所见 `revision` 写整文档，校验 `save()` 返回 `true` 才示成功与写入 `StatusStore` 跨浮层 `undoHide`，撤销基于最新配置仅逆转目标 key 隐藏态；冲突提示重读不盲重试）、无损复制（1.8s 瞬态反馈、与展开锁解耦）、多条长文（>8 行）折叠展开及展开命令条；告警卡按 `code` 提供「空闲时重连会话 / 重新连接订阅 / 打开配置修复」；有隐藏项时底栏呈现可展开「已隐藏 N 项」一键恢复抽屉。
+- **配置页无损数组草稿与控件前置**：首屏直达小组件开关、已发现 Key 快捷点选区、结构化数组芯片列表（逗号/空格 key 往返零破坏，手输框单独支持 `,`/`，`/`\n` 批量新增并自动去重与重叠提示）、展开命令映射、`SettingsActionBar` 及无会话兜底的订阅重连条；不重复大标题或嵌套外层 `ScrollView`。
 
 ### 公开测试接缝（Test Seams）
 
-- **回环桥接与租约状态机接缝**：通过 `createBridge`（注入可控时钟与短 `leaseMs`）驱动真实本机 HTTP 请求验证鉴权、`Origin` 封禁、单调序号防复活、`16s` 租约隐藏/恢复、心跳去重与设置过滤。
-- **真实 Node 子进程预加载与可选 Pi CLI 接缝**：通过 `child_process.spawn` 运行 `fake-pi.mjs`（及本机配置 `ZEONEST_TEST_PI_ENTRY` 或 `PATH` `pi` 时在隔离 `PI_CODING_AGENT_DIR` 下启动真实 Pi RPC）验证 `agent.open.before` 返回环境、`stdout.write` 全保真透传、分片 UTF-8、超长行首部快跳自愈、子进程/worker 凭据剥离、MCP 探测隔离及 `unref` 自然退出。
-- **服务端契约与 esbuild 客户端宿主桩接缝**：通过 `server/{settings,rpc,index}`、`executeExpansion` 及 esbuild 内存编译客户端组件树验证同步预注册、Fail-Open 降级、双重 `refresh` 展开守卫、有界退避重连、原位顺序、`0.20.0` 浮层 `ScrollView` 边距与 `kit/client` 冲突保护（真实浏览器多视口像素排版在独立预览宿主 `~/.paseo-zeonest-preview` 实测）。
+- **协议、设置迁移与回环状态机接缝**：通过 `shared/{protocol,settings,text}` 与 `createBridge` 验证 `v1–v3 → v4` 迁移、中文校验、`plainStatus`、`pillLabel`、双阶段租约与只读 `snapshot()`、可控 Promise 异步探针竞态、`(kind, key)` 隔离、`discoveredKeys` 隐私与心跳去重。
+- **真实 Node 子进程与可选真实 Pi CLI 接缝**：通过 `spawn` 驱动 `fake-pi.mjs` 与真实 Pi RPC 验证 `setStatus`+`setWidget`、多 key 独立告警及 `limit:overflow`、严格 RPC 响应 `sessionReady`（含启动期 `message_start` 探测隔离）、CRLF 帧、首部快跳、凭据剥离与 `unref` 退出。
+- **服务端运行时、动作守卫与 esbuild 客户端桩接缝**：通过 `server/{settings,rpc,index,actions}`、根 `tests/tooling.test.ts` 与 esbuild 客户端组件验证配置空窗失效与 `invalid` 降级、跳过 `background`、空 `base` 幂等 `NODE_OPTIONS`、`expand`/`reconnect` 异步复核与 `nextTurnPending` 拦截、多告警不撞 ID、隐藏末项保留锚点与跨浮层撤销、并发 `save()` 返回值处理、逗号 key 无损往返及设置页订阅重连（多视口明暗像素排布在独立预览宿主实测）。
 
 ## 核心不变量
 
-- **同步预注册与未启用/停机零业务逃逸**：`server/rpc.ts` 必须在读取壳开关前同步声明 `list`、`watch` 与 `expand`，未启用或停用后同步拒绝调用且零配置读取；功能停用或 `rpc.ts` cleanup 必须主动闭合所有活跃订阅并解绑惰性 `settings.subscribe`（验证：[server.test.ts](../tests/server.test.ts)）。
-- **`agent.open.before` 返回新请求副本、精确作用域与 Fail-Open 容错**：仅对含 `workspaceId` 的交互式 `pi` 请求合并既有 `NODE_OPTIONS`（幂等去重自身 `--import`）并**显式返回新 `PluginSessionOpenRequest`**（跨 IPC 原地改副本无效）；非 `pi`、`history` 或无工作区请求原样跳过，文件准备/配置读取失败、信号中止或中途卸载必须回滚半开会话并保持 Pi 正常启动（验证：[preload.test.ts](../tests/preload.test.ts)、[server.test.ts](../tests/server.test.ts)）。
-- **观察器原子防软链防篡改发布与并发幂等**：`observer-<hash>.mjs` 准备阶段必须经 `lstat` 拒绝符号链接目录与文件，以同目录排他临时文件硬链接原子收敛并发创建并校验全文一致，遇同名文件被篡改必须直接抛错绝不覆盖（验证：[server.test.ts](../tests/server.test.ts)）。
-- **用户代码前凭据剥离与子进程/Worker/MCP 探测三重隔离**：观察器必须在应用代码执行前恢复原始 `NODE_OPTIONS` 并删净 4 个 `ZEONEST_PI_STATUS_*` 变量（确保子进程、嵌套 Pi 与 `worker_threads` 保留用户选项但零凭据继承，非 RPC 进程不改写 `stdout.write`），且在首个成功 `get_state` 响应前严禁向正式会话通道发包（验证：[preload.test.ts](../tests/preload.test.ts)）。
-- **`process.stdout.write` 语义全保真与非阻塞自然退出**：观察器必须原样保留 `stdout.write` 的 receiver、重载参数、编码、回调引用、同步异常及 `false` 背压返回值，支持分片多字节 UTF-8；HTTP 超时/断连/`403` 停发不得污染 RPC 字节流，心跳计时器与套接字必须 `unref()` 绝不拖住已结束的 Pi 进程（验证：[preload.test.ts](../tests/preload.test.ts)）。
-- **超长 RPC 行有界首部快跳、超限禁截断与按 Key 告警自愈**：超 `1,048,576` 字符的无关工具/通知输出（含载荷内嵌同名字段或 `statusKey` 落在前 `4,096` 字符外的自定义输出）必须零告警完整透传，超长 `get_state` 仍须完成握手；状态本身超限时必须隐藏旧文本并告警（**严禁静默截断充当全文**），无关 key 更新不得误消告警，待同一 `key` 发布有效状态或清除后自动撤销告警（验证：[preload.test.ts](../tests/preload.test.ts)）。
-- **回环鉴权、`Origin` 封禁与单调序号防旧态复活**：HTTP 端点仅绑定 `127.0.0.1`，必须拒绝任意 `Origin` 头、错误令牌、重开轮换后的旧令牌与会话移除后令牌（`403`）以及畸形/超长文本载荷（`400`）；`packet.sequence <= session.sequence` 的迟到乱序包严禁复活已清除状态（验证：[bridge.test.ts](../tests/bridge.test.ts)）。
-- **16 秒租约断流与订阅中断隐藏旧态及受控退避**：会话超 `16,000ms` 无有效快照或客户端 `watch` 订阅异常/关闭时，必须立即隐藏旧状态并在原胶囊入口转为明确告警（空闲同内容心跳跳过冗余推送）；客户端遇终态停止错误严禁重连死循环，瞬时错误须受限于有界指数退避并在 cleanup 时彻底取消（验证：[bridge.test.ts](../tests/bridge.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
-- **展开命令双重 `refresh` 空闲门禁、禁 `skill` 与双端互斥锁**：`expand` 必须核验状态新鲜且命令映射未变，在 `agent.commands()`（拒绝未加载命令与 `kind === "skill"`）前后执行两次 `agent.refresh()` 确认同工作区未归档 `pi` 会话处于 `idle` 且无活跃轮次或待批权限，并由客户端跨行共享锁与服务端 `agentId` `busy` 锁双重防并发重入（验证：[server.test.ts](../tests/server.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
-- **首次出现顺序原位刷新、按需常驻分流与全文无损复制**：条目更新必须保持首次出现顺序且正文变化零胶囊重建，常驻项脱离汇总、全常驻且无异常时不留空汇总胶囊，浮层全文 `selectable` 不截断且复制完整原文（验证：[ui.test.tsx](../tests/ui.test.tsx)）。
-- **`v1`/`v2 → v3` 无损设置迁移、`hiddenKeys` 优先与 `kit/client` 实时联动**：`pi-status-bridge-preferences` 须无损迁移 `v1`/`v2` 至 `v3`（丢弃 `labelLength`）、保证 `hiddenKeys` 优先于 `pinnedKeys`、经 `kit/client` 拦截非法命令与过期 `revision` 冲突并保留草稿，保存后实时触发订阅推送（验证：[bridge.test.ts](../tests/bridge.test.ts)、[server.test.ts](../tests/server.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
-- **Paseo `0.20.0` 原始有界 Popover 自管边距滚动与主题透明继承**：`StatusDetails` 严禁覆写不透明 `backgroundColor`，必须在宽屏（`400px`）与 compact 底部面板下自管内边距、固定顶栏、内部 `<ScrollView>` 及 `44px` 最小触控高度（验证：[ui.test.tsx](../tests/ui.test.tsx)）。
+- **同步预注册、连续监听缓存语义与配置损坏优雅降级**：`server/rpc.ts` 同步声明 `list`、`watch`、`expand`、`reconnect`，未启用或停用后同步拒绝且零业务 IO；`StatusBridgeRuntime` 仅在连续订阅期缓存配置（末订阅退出即废弃缓存，首订阅先挂监听再读并受世代与序号双重守卫，无监听独立调用重读），宿主 `invalid` 态降级默认偏好并附 `preferences_invalid` 告警不掐断订阅，同时 `expand` 拒绝执行（验证：[server.test.ts](../tests/server.test.ts)、[tooling.test.ts](../../../tests/tooling.test.ts)）。
+- **`agent.open.before` 返回新副本、跳过后台会话、空 `base` 幂等注入与 Fail-Open**：仅处理非 `background` 且含 `workspaceId` 的交互式 `pi` 请求，无前导空格规范拼接并在空/非空 `base` 下连续注入幂等去重自身 `--import`，返回新请求对象；异常/中止/停机回滚半开会话并放行 Pi（验证：[preload.test.ts](../tests/preload.test.ts)、[server.test.ts](../tests/server.test.ts)）。
+- **观察器防软链防篡改发布与严格 RPC 响应握手隔离**：`observer-<hash>.mjs` 经 `lstat` 拒软链、`wx` + `link()` 原子发布并全文验真；用户代码前恢复原 `NODE_OPTIONS` 并删净 4 变量隔离嵌套子进程与 worker；仅在真实会话 RPC 成功响应开闸（绝不因启动期 `message_start` 或 `get_commands` 误放行 MCP 探测进程）（验证：[preload.test.ts](../tests/preload.test.ts)、[server.test.ts](../tests/server.test.ts)）。
+- **`stdout.write` 全保真、`setStatus`/`setWidget` 隔离、按 Key 独立告警与整包预算**：零篡改透传 `stdout.write` 参数/回调/异常/背压，按 LF（去可选 `\r`）切帧与 `unref` 退出；超长无关行零告警透传，状态/小组件超限隐藏旧值并按 `(kind, key)` 独立记录与精准撤销（超 15 条折入 `limit:overflow`），`500,000 B` 预算覆盖含告警整包防 HTTP `413`（验证：[preload.test.ts](../tests/preload.test.ts)、[bridge.test.ts](../tests/bridge.test.ts)）。
+- **回环鉴权、只读快照、单向双阶段租约与竞态安全幽灵回收**：仅监听 `127.0.0.1`，拒 `Origin`/无效令牌（`403`）与超限/畸形包（`413`/`400`），`sequence` 防旧态复活、`updatedAt` 随正文变化保留；`snapshot()` 严格只读，冷启动 `30s` 异步探针返回前核验运行世代、Session 引用与 `probing` 态，仅确认非存活时回收，探针异常绝不误删；`discoveredKeys` 对隐藏项与禁用 widget 隐藏样本且不随相同心跳刷新时间（验证：[bridge.test.ts](../tests/bridge.test.ts)、[server.test.ts](../tests/server.test.ts)）。
+- **展开命令与空闲重连双检守卫（含 `nextTurnPending` 与断连归属）**：两动作共用按 `agentId` `busy` 锁并拒 `running`/`activeTurn`/`nextTurnPending`/`pendingPermissions`；`expand` 缺省 `kind` 仅解释为 `"status"` 并在发送前复核运行世代、Session 引用、有效偏好与精确 `(kind, key)` 条目命令未变；`reconnect` 仅允许同工作区确属桥接且仍处断连态的 Session，刷新后二次复核仍断连且空闲才调用 `agent.reload()`（验证：[server.test.ts](../tests/server.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
+- **多告警独立 ID、隐藏末项保锚点、跨浮层撤销与全场景手动重连**：`StatusStore` 为每条告警分配独立 ID 绝不覆盖丢弃，保持条目首次出现顺序且正文变更零重建；仅剩活跃隐藏项时保留静音锚点胶囊且 `undoHide` 驻留 store 跨浮层可用；订阅断连/耗尽退避后于浮层与配置页均提供可重置退避的手动重连出口（验证：[bridge.test.ts](../tests/bridge.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
+- **有界 Popover 透明继承、原生设置并发安全写回与无损数组草稿 `v1–v3 → v4`**：`StatusDetails` 根与 `<ScrollView>` 零不透明底色并自管边距滚动，原位常驻/隐藏/撤销仅在 `ready && !saving` 携所见 `revision` 校验 `save()` 布尔返回（冲突提示重读不盲重试，隐藏保留 `pinnedKeys`，撤销基于最新值仅逆转隐藏）；配置页以结构化数组承载已存与快捷点选 key（含逗号/空格往返无损），无损迁移 `v1`/`v2`/`v3 → v4` 并经 `kit/client` 保护未保存草稿（验证：[bridge.test.ts](../tests/bridge.test.ts)、[server.test.ts](../tests/server.test.ts)、[ui.test.tsx](../tests/ui.test.tsx)）。
 
 ## 决策与否决记录
 
 | 日期 | 决策结论 | 否决的备选方案与原因 | 重评条件 |
 | --- | --- | --- | --- |
-| 2026-11-15 | 采用 `key -> 单行 /命令` 显式映射 + 执行前双重 `refresh()` 空闲与命令加载校验来桥接 Pi 侧展开能力 | 否决自动捕获点击回调或通用桥接 `ctx.ui.custom()`（Pi `setStatus` 仅含 key/文本无回调协议，TUI 组件无跨端协议）；否决状态正文插值、shell 执行、任意命令 RPC 或打断运行中轮次 | 待 Paseo SDK 区分 Pi 扩展命令与提示词模板（`0.20.0`～`0.22.1` 仍同为 `kind: "command"`）并提供不触发模型轮次的原子扩展回调 API 后收紧校验 |
-| 2026-11-16 | 弃用首版启动包装器与 `labelLength`（12–120 字符截断），改为 `agent.open.before` 返回新请求注入 `NODE_OPTIONS --import` 内容寻址观察器 + `get_state` 握手门禁，胶囊省略统一交 Paseo 布局 | 否决手动生成包装器并改 `agents.providers.pi.command`（侵入宿主配置、升级易失配且多一层子进程信号代理）；否决在 Pi 扩展内 patch `ctx.ui.setStatus`（晚于早加载扩展首帧且受 `/reload` UI 上下文替换影响）；否决原地改 `request.env` 不返回（跨 IPC 副本被丢弃）及插件侧双重字符截断 | 若 Paseo 内置 Pi provider 原生消费并向插件 SDK 暴露 `setStatus` 状态流，可整体退役预加载观察器与回环 HTTP |
-| 2026-11-16 | 拆出 `server/rpc.ts` 在读取壳开关前同步预注册业务 RPC（后含 `watch` 订阅），未启用时由 `activeBridge()` 同步拒绝 | 否决在 `server/index.ts` 等待异步开关读取后再调 `server.handle`：宿主在同步入口返回瞬间即冻结方法目录，迟到注册会导致客户端报方法不存在 | 待 Paseo SDK 支持异步初始化阶段动态注册 RPC/订阅后随 [ADR-0002](../../../docs/adr/0002-sync-rpc-catalog-and-startup-snapshot-isolation.md) 统一重评 |
-| 2026-11-16 | 观察器设 `1,048,576` 行缓冲上限，超长行仅拷贝解析前 `4,096` 字符内完整顶层路由字段，并对状态超限按 `key` 绑定自愈告警 | 否决无上限缓冲整行（大图片/工具结果易撑爆内存）或把所有超长 RPC 行一律记为不可恢复的粘滞桥接告警 | 无（内存有界与零误报底线） |
-| 2026-11-16 | 默认按会话合并为单个 `Pi 状态 · N` 汇总胶囊，新增 `pinnedKeys`（`v3`）按需独立常驻、首次出现顺序原位刷新，并去除浮层双层白底 | 否决无条件每 key 一胶囊（Paseo 胶囊栏不换行不横滑，多插件状态会严重挤压所有胶囊）与按字典序重排条目造成跳动 | 待 Paseo 宿主为胶囊栏提供原生横向滚动或溢出折叠容器后再评估多胶囊默认策略 |
-| 2026-11-26 | 保持功能内部显式校验 `provider === "pi"`，后配合 `feature.json` 三维度受控标签 `["对话展示", "Pi", "输入框胶囊"]` 标注生态归属 | 否决在 `feature.json` 增设 `providers` 由壳包装原生 Context 自动禁用非 Pi 逻辑：同宿主多 provider 会话常并存、服务端启动期无 `server.paseo` 且壳拦截无法覆盖所有扩展面，易致双端状态割裂 | 无（遵循 [ADR-0003](../../../docs/adr/0003-minimal-shell-and-autonomous-feature-settings.md) 极简壳边界） |
-| 2026-12-05 | 配置页迁入 `kit/client`；新增 `watchStatuses`（`defineSubscription`）+ 惰性 `settings.subscribe` 实时推送，替代客户端 `1s` `listStatuses` 轮询 | 否决手写设置表单状态机（易漏判 `save()` 布尔返回值与 revision 冲突）及无活跃 Pi 会话时仍每秒空转的客户端定时轮询（保留 `listStatuses` 仅作契约兼容） | 无 |
-| 2026-12-08 | 升级 Paseo `0.20.0` 时为 `StatusDetails` 补齐自管边距、固定顶栏与内部 `<ScrollView>`，并保留命令式 `addComposerPill` 与 `NODE_OPTIONS --import` 注入 | 否决强迁 `0.20.0` 声明式 `addComposerPillItem`：本功能本无 `agents.list` 目录轮询、仅维护单条全局 `watchStatuses` 订阅，且单会话需同时挂载汇总胶囊与多个 `pinned` 独立胶囊，而 `ComposerPillProps` 无多实例标识与独立浮层锚点；同时 `0.20.0` `wrap` 仅限 `launchWrap: true` provider，不替代 `--import` | 待 `addComposerPillItem` 原生支持单贡献按动态 key 列表渲染多枚独立锚点胶囊后再重评 |
+| 2026-11-16 | 经 `agent.open.before` 返回新请求注入 `NODE_OPTIONS --import` 内容寻址观察器，配合 `server/rpc.ts` 同步预注册与 `1,048,576`/`4,096` 有界首部快跳 | 否决启动包装器改 `providers.pi.command`（侵入宿主且增加信号代理）、否决异步注册 RPC（0.22.1 目录快照已冻结）、否决无上限行缓冲（大图片撑爆内存） | Paseo 内置 Pi provider 原生消费并暴露状态/小组件流，或 SDK 支持动态 RPC 目录后重评 |
+| 2026-12-08 | 保持命令式 `addComposerPill`（配合单条全局 `watchStatuses` 订阅）与 `0.20.0+` 自管边距/滚动 Popover | 否决强迁 `addComposerPillItem`：`ComposerPillProps` 尚无单贡献动态多锚点能力，无法同时承载汇总胶囊与多个独立常驻胶囊 | 待 `addComposerPillItem` 支持单贡献渲染多枚独立锚点胶囊后重评 |
+| 2026-12-30 | 一等支持 Pi RPC 字符串数组版 `setWidget`（`includeWidgets` 默认开启、`v4` 迁移），以 `(kind, key)` 隔离，合并为深模块 `StatusBridgeRuntime`（仅连续监听期缓存），抽 `shared/protocol.ts` 唯一常量源；`sessionReady` 严格只认真实会话 RPC 成功响应 | 否决继续忽略 `setWidget`（真实扩展广泛使用且 Pi RPC 已过滤 TUI 工厂）；否决将 `message_start` 等事件纳入 `sessionReady`（扩展 `session_start` 调 `pi.sendMessage` 会让 MCP 探测进程抢占首包）；否决在 `invalid` 配置时抛错掐断订阅 | 若 Pi RPC 协议新增需双向响应的组件类型再另行评估 |
+| 2026-12-30 | 弹窗直连原生 `useSettings` 实现原位常驻/隐藏/撤销/已隐藏抽屉与 `openSettings` 直达（仅剩隐藏项保静音锚点，配置页用结构化数组防逗号 key 破坏）；新增 `reconnect` 显式重连 RPC（归属+断连+含 `nextTurnPending` 尽力空闲双检）；双阶段租约 + Session 引用核验的幽灵回收；常驻胶囊限首行 `36` 字符 | 否决新增服务端偏好写 RPC（破坏原生 `useSettings` 乐观锁与 ADR-0003）；否决逗号拼接现有 key 列表（破坏合法含逗号 key）；否决宣称 0.22.1 具备跨客户端原子不打断保证（SDK 无条件式 idle-only 执行接口）；否决常驻胶囊塞入整段多行正文撑爆胶囊栏 | 待 Paseo SDK 提供条件式 `idle-only` `send`/`reload` 或胶囊栏原生横滑后再重评 |
