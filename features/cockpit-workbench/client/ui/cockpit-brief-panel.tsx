@@ -1544,7 +1544,7 @@ export function createCockpitBriefPanel({
                   </Pressable>
                 </View>
                 <View style={styles.rowBetween}>
-                  <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>
+                  <Text style={{ color: p.fgMuted, fontSize: p.fontSm, flex: 1, minWidth: 0 }}>
                     {typeof visibleCompanionStats?.execution?.filesTouched === "number" &&
                     visibleCompanionStats.execution.filesTouched > 0
                       ? `本会话已涉及 ${visibleCompanionStats.execution.filesTouched} 个文件`
@@ -1552,7 +1552,7 @@ export function createCockpitBriefPanel({
                   </Text>
                   {workspace?.diffStat &&
                   (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0) ? (
-                    <View style={styles.rowGap}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
                       <Text style={{ color: p.success, fontSize: p.fontSm, fontWeight: "600" }}>
                         +{workspace.diffStat.additions}
                       </Text>
