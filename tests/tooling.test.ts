@@ -4,7 +4,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "n
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { build } from "esbuild";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { loadFeatures, projectRoot, validateMetadata } from "../tools/features.mjs";
@@ -605,4 +605,107 @@ test("per-feature startup failure is attributed to the failing feature without t
     assert.equal(server.cleanups(), 1);
     assert.throws(() => server.invoke("alpha.ping"), /disabled/);
   } finally { console.error = original; }
+});
+
+test("paseo.json worktree.setup includes fault-tolerant skill-link --sync with PATH and fish fallback", async (t) => {
+  const raw = await readFile(path.join(projectRoot, "paseo.json"), "utf8");
+  const config = JSON.parse(raw) as { worktree?: { setup?: unknown } };
+  assert.ok(Array.isArray(config.worktree?.setup) && config.worktree.setup.length >= 2);
+  const setupCommands = config.worktree.setup as string[];
+  for (const cmd of setupCommands) {
+    assert.equal(typeof cmd, "string");
+    assert.ok(cmd.trim().length > 0);
+  }
+  const skillLinkCmd = setupCommands.find((cmd) => cmd.includes("skill-link") && cmd.includes("--sync"));
+  assert.ok(skillLinkCmd, "expected a worktree.setup command running skill-link --sync");
+
+  if (process.platform === "win32") return;
+
+  for (const cmd of setupCommands) {
+    for (const shell of ["sh", "bash"]) {
+      const check = spawnSync(shell, ["-n", "-c", cmd], { encoding: "utf8" });
+      assert.equal(check.status, 0, `${shell} syntax check failed for setup command: ${check.stderr}`);
+    }
+  }
+
+  const bashPath = execFileSync("/bin/sh", ["-c", "command -v bash"], { encoding: "utf8" }).trim();
+  assert.ok(bashPath, "expected bash in PATH on POSIX platform");
+  assert.match(skillLinkCmd, /\/opt\/homebrew\/bin\/fish/);
+  assert.match(skillLinkCmd, /\/usr\/local\/bin\/fish/);
+
+  const sandbox = await mkdtemp(path.join(tmpdir(), "zeonest-paseo-setup-"));
+  t.after(() => rm(sandbox, { recursive: true, force: true }));
+
+  const readArgv = async (fileName: string) =>
+    (await readFile(path.join(sandbox, fileName), "utf8")).split("\0").slice(0, -1);
+
+  const binWithSkillLink = path.join(sandbox, "bin-direct");
+  await mkdir(binWithSkillLink, { recursive: true });
+  await writeFile(
+    path.join(binWithSkillLink, "skill-link"),
+    "#!/bin/sh\nprintf '%s\\0' \"$@\" > ./direct.args\n",
+    { mode: 0o755 },
+  );
+  const directRun = spawnSync(bashPath, ["-euo", "pipefail", "-c", skillLinkCmd], {
+    cwd: sandbox,
+    encoding: "utf8",
+    env: { PATH: binWithSkillLink, HOME: sandbox },
+  });
+  assert.equal(directRun.status, 0, directRun.stderr);
+  assert.deepEqual(await readArgv("direct.args"), ["--sync"]);
+
+  const binWithFailingSkillLink = path.join(sandbox, "bin-fail");
+  await mkdir(binWithFailingSkillLink, { recursive: true });
+  await writeFile(
+    path.join(binWithFailingSkillLink, "skill-link"),
+    "#!/bin/sh\nexit 1\n",
+    { mode: 0o755 },
+  );
+  const failRun = spawnSync(bashPath, ["-euo", "pipefail", "-c", skillLinkCmd], {
+    cwd: sandbox,
+    encoding: "utf8",
+    env: { PATH: binWithFailingSkillLink, HOME: sandbox },
+  });
+  assert.equal(failRun.status, 0, "failing skill-link must not block worktree setup");
+
+  const binWithFish = path.join(sandbox, "bin-fish");
+  await mkdir(binWithFish, { recursive: true });
+  await writeFile(
+    path.join(binWithFish, "fish"),
+    "#!/bin/sh\nprintf '%s\\0' \"$@\" > ./fish.args\n",
+    { mode: 0o755 },
+  );
+  const fishRun = spawnSync(bashPath, ["-euo", "pipefail", "-c", skillLinkCmd], {
+    cwd: sandbox,
+    encoding: "utf8",
+    env: { PATH: binWithFish, HOME: sandbox },
+  });
+  assert.equal(fishRun.status, 0, fishRun.stderr);
+  assert.deepEqual(await readArgv("fish.args"), ["-c", "if type -q skill-link; skill-link --sync; end"]);
+
+  const binWithFailingFish = path.join(sandbox, "bin-fish-fail");
+  await mkdir(binWithFailingFish, { recursive: true });
+  await writeFile(
+    path.join(binWithFailingFish, "fish"),
+    "#!/bin/sh\nexit 1\n",
+    { mode: 0o755 },
+  );
+  const fishFailRun = spawnSync(bashPath, ["-euo", "pipefail", "-c", skillLinkCmd], {
+    cwd: sandbox,
+    encoding: "utf8",
+    env: { PATH: binWithFailingFish, HOME: sandbox },
+  });
+  assert.equal(fishFailRun.status, 0, "failing fish fallback must not block worktree setup");
+
+  const binMissing = path.join(sandbox, "bin-empty");
+  await mkdir(binMissing, { recursive: true });
+  const isolatedMissingCmd = skillLinkCmd
+    .replaceAll("/opt/homebrew/bin/fish", "./missing-homebrew-fish")
+    .replaceAll("/usr/local/bin/fish", "./missing-local-fish");
+  const missingRun = spawnSync(bashPath, ["-euo", "pipefail", "-c", isolatedMissingCmd], {
+    cwd: sandbox,
+    encoding: "utf8",
+    env: { PATH: binMissing, HOME: sandbox, XDG_CONFIG_HOME: path.join(sandbox, "xdg") },
+  });
+  assert.equal(missingRun.status, 0, missingRun.stderr);
 });
