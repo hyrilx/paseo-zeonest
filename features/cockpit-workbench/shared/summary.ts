@@ -3,6 +3,8 @@ import type {
   CockpitPersistedAgentRecord,
   CockpitPersistedState,
   DeterministicTurnSummary,
+  ProviderSubagentItem,
+  ProviderSubagentStatus,
   TouchedFile,
 } from "./contracts";
 
@@ -13,9 +15,11 @@ const MAX_REPLY_EXCERPT_CHARS = 280;
 const MAX_PROMPT_EXCERPT_CHARS = 160;
 const MAX_ERROR_EXCERPT_CHARS = 220;
 const MAX_TOUCHED_FILES = 20;
+export const MAX_PROVIDER_SUBAGENTS_PER_AGENT = 24;
 
 export interface TimelineEntryLike {
   turnId?: string | null;
+  timestamp?: string | null;
   item: {
     type: string;
     text?: string;
@@ -29,6 +33,14 @@ export interface TimelineEntryLike {
       filePath?: string;
       command?: string;
       query?: string;
+      subAgentType?: string;
+      description?: string;
+      childSessionId?: string;
+      actions?: ReadonlyArray<{
+        index?: number;
+        toolName?: string;
+        summary?: string;
+      }>;
     };
   };
 }
@@ -89,9 +101,19 @@ export function extractDeterministicTurnSummary(
     extractedAt?: string;
   },
 ): DeterministicTurnSummary | null {
+  let resolvedFilterTurnId = targetTurnId;
+  if (resolvedFilterTurnId === null) {
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const tid = entries[i]?.turnId;
+      if (typeof tid === "string" && tid.length > 0) {
+        resolvedFilterTurnId = tid;
+        break;
+      }
+    }
+  }
   const filtered =
-    targetTurnId !== null
-      ? entries.filter((entry) => entry.turnId === targetTurnId)
+    resolvedFilterTurnId !== null
+      ? entries.filter((entry) => entry.turnId === resolvedFilterTurnId)
       : entries;
 
   if (targetTurnId !== null && filtered.length === 0) {
@@ -159,6 +181,9 @@ export function extractDeterministicTurnSummary(
         lastToolSummary = `bash: ${truncateChars(detail.command, 80)}`;
       } else if (detail?.type === "search" && detail.query) {
         lastToolSummary = `search: ${truncateChars(detail.query, 60)}`;
+      } else if (detail?.type === "sub_agent") {
+        const subTitle = detail.subAgentType?.trim() || toolName;
+        lastToolSummary = `subagent: ${truncateChars(subTitle, 60)}`;
       } else {
         lastToolSummary = toolName;
       }
@@ -450,4 +475,185 @@ export function buildAiTurnSummaryRecord(
     model: meta.model,
     generatedAt: meta.generatedAt ?? new Date().toISOString(),
   };
+}
+
+function normalizeProviderSubagentStatus(raw: string | undefined): ProviderSubagentStatus {
+  if (raw === "completed" || raw === "failed" || raw === "canceled") return raw;
+  return "running";
+}
+
+function formatSubagentLastAction(
+  actions:
+    | ReadonlyArray<{
+        index?: number;
+        toolName?: string;
+        summary?: string;
+      }>
+    | undefined,
+): string | null {
+  if (!actions || actions.length === 0) return null;
+  const last = actions[actions.length - 1];
+  if (!last) return null;
+  const tool = typeof last.toolName === "string" ? last.toolName.trim() : "";
+  const summary = typeof last.summary === "string" ? truncateChars(last.summary, 64) : "";
+  if (tool && summary) return `${tool}: ${summary}`;
+  if (summary) return summary;
+  return tool || null;
+}
+
+export function extractTimelineProviderSubagents(
+  entries: readonly TimelineEntryLike[],
+  fallbackTimestamp = "1970-01-01T00:00:00.000Z",
+): ProviderSubagentItem[] {
+  const byKey = new Map<string, ProviderSubagentItem>();
+  let anonIdx = 0;
+
+  for (const entry of entries) {
+    const item = entry.item;
+    if (item.type !== "tool_call") continue;
+    const detail = item.detail;
+    if (!detail || detail.type !== "sub_agent") continue;
+
+    const callId = typeof item.callId === "string" && item.callId.trim() ? item.callId.trim() : null;
+    const childSessionId =
+      typeof detail.childSessionId === "string" && detail.childSessionId.trim()
+        ? detail.childSessionId.trim()
+        : null;
+    const id = childSessionId ?? callId ?? `subagent_${++anonIdx}`;
+    const key = callId ?? id;
+
+    const title = truncateChars(
+      (typeof detail.subAgentType === "string" && detail.subAgentType.trim()) ||
+        (typeof item.name === "string" && item.name.trim()) ||
+        "子智能体",
+      80,
+    );
+    const description =
+      typeof detail.description === "string" && detail.description.trim()
+        ? truncateChars(detail.description, 160)
+        : null;
+    const lastAction = formatSubagentLastAction(detail.actions);
+    const updatedAt =
+      typeof entry.timestamp === "string" && entry.timestamp.trim()
+        ? entry.timestamp.trim()
+        : fallbackTimestamp;
+
+    const prev = byKey.get(key);
+    byKey.set(key, {
+      id,
+      parentSubagentId: prev?.parentSubagentId ?? null,
+      provider: prev?.provider,
+      title: title || prev?.title || "子智能体",
+      description: description ?? prev?.description ?? null,
+      subtitle: prev?.subtitle ?? null,
+      status: normalizeProviderSubagentStatus(item.status),
+      toolCallId: callId ?? prev?.toolCallId ?? null,
+      updatedAt,
+      lastAction: lastAction ?? prev?.lastAction ?? null,
+      archived: false,
+    });
+  }
+
+  return sortAndBoundProviderSubagents(Array.from(byKey.values()));
+}
+
+function sortAndBoundProviderSubagents(
+  items: readonly ProviderSubagentItem[],
+): ProviderSubagentItem[] {
+  return [...items]
+    .sort((a, b) => {
+      const aRun = !a.archived && a.status === "running" ? 0 : 1;
+      const bRun = !b.archived && b.status === "running" ? 0 : 1;
+      if (aRun !== bRun) return aRun - bRun;
+      const aMs = Date.parse(a.updatedAt) || 0;
+      const bMs = Date.parse(b.updatedAt) || 0;
+      if (bMs !== aMs) return bMs - aMs;
+      return a.id.localeCompare(b.id);
+    })
+    .slice(0, MAX_PROVIDER_SUBAGENTS_PER_AGENT);
+}
+
+/**
+ * Authoritatively merges real-time `agent.provider_subagents.update` items with timeline-extracted
+ * `detail.type === "sub_agent"` entries. Live daemon updates always win on status/title/archived
+ * (including async background subagents whose parent tool call already returned), while timeline
+ * fills historical entries and descriptions/actions not yet present in live memory.
+ */
+export function mergeProviderSubagents(
+  live: readonly ProviderSubagentItem[],
+  timeline: readonly ProviderSubagentItem[],
+): ProviderSubagentItem[] {
+  if (live.length === 0 && timeline.length === 0) return [];
+
+  const merged: ProviderSubagentItem[] = [];
+  const byId = new Map<string, number>();
+  const byToolCallId = new Map<string, number>();
+
+  for (const item of live) {
+    const idx = merged.length;
+    merged.push({ ...item });
+    byId.set(item.id, idx);
+    if (item.toolCallId) byToolCallId.set(item.toolCallId, idx);
+  }
+
+  for (const tl of timeline) {
+    const matchIdx =
+      byId.get(tl.id) ??
+      (tl.toolCallId ? byToolCallId.get(tl.toolCallId) : undefined);
+    if (matchIdx !== undefined) {
+      const existing = merged[matchIdx]!;
+      merged[matchIdx] = {
+        ...existing,
+        description: existing.description ?? tl.description,
+        lastAction: existing.lastAction ?? tl.lastAction,
+        toolCallId: existing.toolCallId ?? tl.toolCallId,
+      };
+      if (tl.toolCallId && !byToolCallId.has(tl.toolCallId)) {
+        byToolCallId.set(tl.toolCallId, matchIdx);
+      }
+    } else {
+      const idx = merged.length;
+      merged.push({ ...tl });
+      byId.set(tl.id, idx);
+      if (tl.toolCallId) byToolCallId.set(tl.toolCallId, idx);
+    }
+  }
+
+  return sortAndBoundProviderSubagents(merged);
+}
+
+/**
+ * Compares business-significant fields of two deterministic turn summaries, ignoring `extractedAt`
+ * so idempotent brief refetches on unchanged timelines do not bump watch revisions or loop!
+ */
+export function isDeterministicSummaryContentEqual(
+  a: DeterministicTurnSummary | null,
+  b: DeterministicTurnSummary | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.turnId !== b.turnId ||
+    a.latestReplyExcerpt !== b.latestReplyExcerpt ||
+    a.latestUserPromptExcerpt !== b.latestUserPromptExcerpt ||
+    a.lastToolSummary !== b.lastToolSummary ||
+    a.outcome !== b.outcome ||
+    a.errorExcerpt !== b.errorExcerpt ||
+    a.toolStats.total !== b.toolStats.total ||
+    a.toolStats.failed !== b.toolStats.failed ||
+    a.toolStats.consecutiveErrorTool !== b.toolStats.consecutiveErrorTool ||
+    a.toolStats.consecutiveErrorCount !== b.toolStats.consecutiveErrorCount ||
+    a.touchedFiles.length !== b.touchedFiles.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.touchedFiles.length; i += 1) {
+    if (
+      a.touchedFiles[i]?.path !== b.touchedFiles[i]?.path ||
+      a.touchedFiles[i]?.kind !== b.touchedFiles[i]?.kind
+    ) {
+      return false;
+    }
+  }
+  return true;
 }

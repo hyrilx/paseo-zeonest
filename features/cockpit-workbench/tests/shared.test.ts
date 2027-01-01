@@ -7,6 +7,7 @@ import {
 } from "../shared/settings";
 import {
   buildCockpitTriage,
+  formatCompactCount,
   formatSnoozeRemainingZh,
   pickNextUrgentAgentId,
   type RosterAgent,
@@ -22,14 +23,17 @@ import {
 } from "../shared/questions";
 import {
   extractDeterministicTurnSummary,
+  extractTimelineProviderSubagents,
   fitStateToByteBudget,
+  mergeProviderSubagents,
   parseAiSummaryResponse,
   utf8ByteLength,
 } from "../shared/summary";
-import type {
-  CockpitAgentLedger,
-  CockpitPersistedState,
-  PendingPermissionItem,
+import {
+  DEFAULT_RECEIPT,
+  type CockpitAgentLedger,
+  type CockpitPersistedState,
+  type PendingPermissionItem,
 } from "../shared/contracts";
 
 function makeWorkspace(overrides: Partial<RosterWorkspace> = {}): RosterWorkspace {
@@ -902,4 +906,345 @@ test("dormant bucket, hybrid workspace aggregation, snooze countdown formatting,
   reverseSelected.add(0);
   const orderedAnswers = buildQuestionFormAnswers(fixedAndIsOther, { 0: new Set([0]), 1: reverseSelected }, {});
   assert.equal(orderedAnswers["兼容"], "次项, 首项", "multiSelect must preserve Set insertion order");
+});
+
+test("dual-layer subagent perception & unified workspace-first 7-bucket model (zero split workspaces)", () => {
+  const now = Date.parse("2027-01-20T12:00:00.000Z");
+
+  // 1. Timeline detail.type === "sub_agent" extraction & authoritative live merge
+  const extracted = extractTimelineProviderSubagents([
+    {
+      turnId: "t-1",
+      timestamp: "2027-01-20T11:50:00.000Z",
+      item: {
+        type: "tool_call",
+        callId: "call_sub_1",
+        name: "invoke_subagent",
+        status: "completed",
+        detail: {
+          type: "sub_agent",
+          subAgentType: "Dev Stack Researcher",
+          description: "调研本地环境与工具链",
+          childSessionId: "sub_1",
+          actions: [{ index: 0, toolName: "bash", summary: "sw_vers" }],
+        },
+      },
+    },
+    {
+      turnId: "t-2",
+      timestamp: "2027-01-20T11:58:00.000Z",
+      item: {
+        type: "tool_call",
+        callId: "call_sub_2",
+        name: "invoke_subagent",
+        status: "running",
+        detail: {
+          type: "sub_agent",
+          subAgentType: "System Health",
+          description: "系统负载分析",
+        },
+      },
+    },
+  ]);
+  assert.equal(extracted.length, 2);
+  assert.equal(extracted[0]?.title, "System Health", "running provider subagent MUST sort first");
+  assert.equal(extracted[0]?.status, "running");
+  assert.equal(extracted[1]?.lastAction, "bash: sw_vers");
+
+  // Live async provider_subagents.update wins on status even if parent tool_call already returned completed!
+  const merged = mergeProviderSubagents(
+    [
+      {
+        id: "sub_1",
+        parentSubagentId: null,
+        title: "Dev Stack Researcher",
+        description: null,
+        subtitle: "异步调研中",
+        status: "running",
+        toolCallId: "call_sub_1",
+        updatedAt: "2027-01-20T11:59:30.000Z",
+        lastAction: null,
+        archived: false,
+      },
+    ],
+    extracted,
+  );
+  assert.equal(merged.length, 2, "matching id/toolCallId MUST deduplicate");
+  const liveMerged = merged.find((s) => s.id === "sub_1");
+  assert.equal(liveMerged?.status, "running", "live daemon status MUST win over completed tool_call");
+  assert.equal(liveMerged?.lastAction, "bash: sw_vers", "timeline lastAction backfills missing live field");
+
+  // 2. Unified Workspace-first bucketing: multi-agent workspace where 1 agent runs & 1 is dormant NEVER splits!
+  const workspaces: RosterWorkspace[] = [
+    makeWorkspace({ id: "ws-multi", hostId: "host-a", title: "测试用", projectId: "p-1", projectDisplayName: "hyrilx" }),
+    makeWorkspace({ id: "ws-idle-wait", hostId: "host-a", title: "等待子任务空间", projectId: "p-1", projectDisplayName: "hyrilx" }),
+  ];
+  const projects: RosterProject[] = [{ id: "p-1", hostId: "host-a", displayName: "hyrilx", rootPath: "/hyrilx" }];
+  const agents: RosterAgent[] = [
+    makeAgent({
+      id: "a-running",
+      hostId: "host-a",
+      workspaceId: "ws-multi",
+      title: "🤖 测试提问",
+      status: "running",
+      lastActivityAt: "2027-01-20T11:50:00.000Z",
+    }),
+    makeAgent({
+      id: "a-sibling-old",
+      hostId: "host-a",
+      workspaceId: "ws-multi",
+      title: "测试用",
+      status: "closed",
+      lastActivityAt: "2027-01-01T12:00:00.000Z",
+    }),
+    makeAgent({
+      id: "a-idle-parent",
+      hostId: "host-a",
+      workspaceId: "ws-idle-wait",
+      title: "主控会话",
+      status: "idle",
+      lastActivityAt: "2027-01-20T11:55:00.000Z",
+    }),
+  ];
+
+  const ledgers: Record<string, CockpitAgentLedger> = {
+    "a-running": {
+      receipt: { ...DEFAULT_RECEIPT },
+      pendingPermissions: [],
+      activeTurn: {
+        turnId: "t-run",
+        startedAt: "2027-01-20T11:40:00.000Z",
+        lastProgressAt: "2027-01-20T11:40:00.000Z", // 20m silent, would be stuck EXCEPT running provider subagent pauses it!
+        consecutiveErrorTool: null,
+        consecutiveErrorCount: 0,
+      },
+      latestTurnId: "t-run",
+      latestTurnEndedAt: null,
+      lastError: null,
+      deterministicSummary: null,
+      aiSummary: null,
+      providerSubagents: [
+        {
+          id: "ps-1",
+          parentSubagentId: null,
+          title: "Deep Analyst",
+          description: "深度分析",
+          subtitle: null,
+          status: "running",
+          toolCallId: "c-ps-1",
+          updatedAt: "2027-01-20T11:59:00.000Z",
+          lastAction: "rg: search",
+          archived: false,
+        },
+      ],
+    },
+    "a-idle-parent": {
+      receipt: { ...DEFAULT_RECEIPT },
+      pendingPermissions: [],
+      activeTurn: null,
+      latestTurnId: null,
+      latestTurnEndedAt: null,
+      lastError: null,
+      deterministicSummary: null,
+      aiSummary: null,
+      providerSubagents: [
+        {
+          id: "ps-2",
+          parentSubagentId: null,
+          title: "Async Worker",
+          description: null,
+          subtitle: null,
+          status: "running",
+          toolCallId: "c-ps-2",
+          updatedAt: "2027-01-20T11:59:00.000Z",
+          lastAction: null,
+          archived: false,
+        },
+      ],
+    },
+  };
+
+  const triage = buildCockpitTriage({
+    agents,
+    workspaces,
+    projects,
+    ledgers,
+    preferences: { ...defaultCockpitPreferences, stuckMinutes: 5, staleInactiveDays: 7 },
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: true,
+    },
+  });
+
+  // Running provider subagent pauses silent_timeout stuck on parent & surfaces runningSubtaskCount even when parent is running!
+  const runningParent = triage.allNodesById.get("a-running");
+  assert.equal(runningParent?.bucket, "running", "running provider subagent MUST pause silent_timeout stuck alert");
+  assert.equal(runningParent?.runningSubtaskCount, 1);
+  assert.match(runningParent?.headline ?? "", /1 个子任务运行中/);
+
+  // Idle parent with running provider subagent promotes to running with waitingOnChildren = true!
+  const waitingParent = triage.allNodesById.get("a-idle-parent");
+  assert.equal(waitingParent?.bucket, "running");
+  assert.equal(waitingParent?.waitingOnChildren, true);
+  assert.match(waitingParent?.headline ?? "", /等待 1 个子任务/);
+
+  // Unified workspace bucketing: ws-multi rises WHOLE into running with BOTH members; ZERO split into dormant!
+  const runningBucket = triage.workspaceBuckets.find((b) => b.bucket === "running");
+  assert.equal(runningBucket?.workspaces.length, 2);
+  const wsMulti = runningBucket?.workspaces.find((w) => w.workspaceId === "ws-multi");
+  assert.ok(wsMulti);
+  assert.deepEqual(
+    wsMulti.members.map((m) => m.agent.id),
+    ["a-running", "a-sibling-old"],
+    "sibling agent in active workspace MUST stay attached inside the workspace card",
+  );
+  assert.equal(triage.dormantWorkspaces.length, 0, "sibling dormant agent MUST NOT split workspace into dormant");
+  assert.equal(triage.workspaceCounts.running, 2);
+
+  // formatCompactCount parity
+  assert.equal(formatCompactCount(46130), "46.1k");
+  assert.equal(formatCompactCount(950), "950");
+  assert.equal(formatCompactCount(120_400), "120k");
+
+  // [P1-3] Explicit ledger.waitingOn === 0 overrides coarse client backgroundWorkCount (heartbeat-only)
+  const heartbeatTriage = buildCockpitTriage({
+    agents: [
+      makeAgent({
+        id: "a-hb",
+        hostId: "host-a",
+        workspaceId: "ws-multi",
+        status: "idle",
+        backgroundWorkCount: 1,
+        lastActivityAt: "2027-01-20T11:55:00.000Z",
+      }),
+    ],
+    workspaces,
+    projects,
+    ledgers: {
+      "a-hb": {
+        receipt: { ...DEFAULT_RECEIPT },
+        pendingPermissions: [],
+        activeTurn: null,
+        latestTurnId: null,
+        latestTurnEndedAt: null,
+        lastError: null,
+        deterministicSummary: null,
+        aiSummary: null,
+        waitingOn: 0,
+      },
+    },
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: true,
+    },
+  });
+  assert.equal(heartbeatTriage.allNodesById.get("a-hb")?.bucket, "idle", "explicit waitingOn: 0 MUST override heartbeat backgroundWorkCount");
+
+  // [P1-6] Explicit showSnoozed:false removes snoozed members from mixed running+snoozed AND reveals idle sibling in snoozed+idle!
+  const snoozeMixed = buildCockpitTriage({
+    agents: [
+      makeAgent({ id: "a-m-run", hostId: "host-a", workspaceId: "ws-multi", status: "running", lastActivityAt: "2027-01-20T11:59:00.000Z" }),
+      makeAgent({ id: "a-m-snz", hostId: "host-a", workspaceId: "ws-multi", status: "idle", lastActivityAt: "2027-01-20T11:50:00.000Z" }),
+      makeAgent({ id: "a-s-snz", hostId: "host-a", workspaceId: "ws-idle-wait", status: "idle", lastActivityAt: "2027-01-20T11:52:00.000Z" }),
+      makeAgent({ id: "a-s-idl", hostId: "host-a", workspaceId: "ws-idle-wait", status: "idle", lastActivityAt: "2027-01-20T11:51:00.000Z" }),
+    ],
+    workspaces,
+    projects,
+    ledgers: {
+      "a-m-snz": {
+        receipt: { ...DEFAULT_RECEIPT, snoozedUntil: "2027-01-20T14:00:00.000Z" },
+        pendingPermissions: [],
+        activeTurn: null,
+        latestTurnId: null,
+        latestTurnEndedAt: null,
+        lastError: null,
+        deterministicSummary: null,
+        aiSummary: null,
+      },
+      "a-s-snz": {
+        receipt: { ...DEFAULT_RECEIPT, snoozedUntil: "2027-01-20T14:00:00.000Z" },
+        pendingPermissions: [],
+        activeTurn: null,
+        latestTurnId: null,
+        latestTurnEndedAt: null,
+        lastError: null,
+        deterministicSummary: null,
+        aiSummary: null,
+      },
+    },
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: false,
+    },
+  });
+  const wsRunFiltered = snoozeMixed.workspaceBuckets.find((b) => b.bucket === "running")?.workspaces[0];
+  assert.deepEqual(wsRunFiltered?.members.map((m) => m.agent.id), ["a-m-run"], "showSnoozed:false MUST exclude snoozed sibling from active workspace");
+  const wsIdleFiltered = snoozeMixed.workspaceBuckets.find((b) => b.bucket === "idle")?.workspaces[0];
+  assert.equal(wsIdleFiltered?.workspaceId, "ws-idle-wait", "showSnoozed:false MUST keep idle sibling visible when snoozed sibling is hidden");
+  assert.deepEqual(wsIdleFiltered?.members.map((m) => m.agent.id), ["a-s-idl"]);
+
+  // [P1-7 & P1-5] 3-level hierarchy A(running, silent 20m) -> B(idle) -> C(running):
+  // A's runningSubtaskCount MUST be 1 (<= totalSubagentCount 1, NEVER 2/1!) AND pauses A's silent_timeout!
+  const threeLevel = buildCockpitTriage({
+    agents: [
+      makeAgent({ id: "a-top", hostId: "host-a", workspaceId: "ws-multi", status: "running", lastActivityAt: "2027-01-20T11:40:00.000Z" }),
+      makeAgent({ id: "a-mid", hostId: "host-a", workspaceId: "ws-multi", parentAgentId: "a-top", status: "idle", lastActivityAt: "2027-01-20T11:50:00.000Z" }),
+      makeAgent({ id: "a-leaf", hostId: "host-a", workspaceId: "ws-multi", parentAgentId: "a-mid", status: "running", lastActivityAt: "2027-01-20T11:59:00.000Z" }),
+    ],
+    workspaces,
+    projects,
+    ledgers: {
+      "a-top": {
+        receipt: { ...DEFAULT_RECEIPT },
+        pendingPermissions: [],
+        activeTurn: {
+          turnId: "t-top",
+          startedAt: "2027-01-20T11:40:00.000Z",
+          lastProgressAt: "2027-01-20T11:40:00.000Z",
+          consecutiveErrorTool: null,
+          consecutiveErrorCount: 0,
+        },
+        latestTurnId: "t-top",
+        latestTurnEndedAt: null,
+        lastError: null,
+        deterministicSummary: null,
+        aiSummary: null,
+      },
+    },
+    preferences: { ...defaultCockpitPreferences, stuckMinutes: 5 },
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: true,
+    },
+  });
+  const topNode = threeLevel.allNodesById.get("a-top");
+  assert.equal(topNode?.runningSubtaskCount, 1, "direct child running count MUST NOT double-count grandchildren");
+  assert.equal(topNode?.totalSubagentCount, 1);
+  assert.equal(topNode?.bucket, "running", "running Paseo child branch MUST pause parent silent_timeout stuck");
 });

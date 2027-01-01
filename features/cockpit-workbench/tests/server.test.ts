@@ -1844,3 +1844,624 @@ test("review round-2 regressions (server): cold-start turn correction, conflicti
     await r3Svc.dispose();
   });
 });
+
+test("dual-layer subagent perception: observeEvents(provider_subagents + background_work), timeline sub_agent recovery & stuck pause", async () => {
+  await withTempDir(async (subDir) => {
+    let observedEvents: string[] = [];
+    const daemonEventBox: {
+      snapshot: (() => void) | null;
+      fn: ((msg: unknown) => void) | null;
+      error: ((err: unknown) => void) | null;
+    } = { snapshot: null, fn: null, error: null };
+    let observeCallCount = 0;
+    let releasedObservation = false;
+    let nowClock = Date.parse("2027-01-20T12:00:00.000Z");
+    const notifications: Array<{ title: string; body: string }> = [];
+    let tlRefetchCount = 0;
+    let tlSubStatus: "running" | "completed" = "completed";
+    let tlSubTimestamp = "2027-01-20T11:50:00.000Z";
+
+    const subSvc = new CockpitService({
+      dataDir: subDir,
+      getPreferences: () => ({ ...defaultCockpitPreferences, stuckMinutes: 5, soundEnabled: true }),
+      notify: async (n) => {
+        notifications.push({ title: n.title, body: n.body });
+        return { delivered: true } as unknown as Awaited<ReturnType<NonNullable<ConstructorParameters<typeof CockpitService>[0]["notify"]>>>;
+      },
+      nowFn: () => nowClock,
+    });
+    await subSvc.start();
+
+    const mockPaseo = {
+      hosts: { list: async () => ({ self: { serverId: "host-sub" } }) },
+      observeEvents: (events: string[]) => {
+        observeCallCount += 1;
+        observedEvents = [...events];
+        return {
+          ready: Promise.resolve({ subscriptionId: `sub-${observeCallCount}` }),
+          subscribe: (handlers: { snapshot?: () => void; update?: (msg: unknown) => void; error?: (e: unknown) => void }) => {
+            daemonEventBox.snapshot = handlers.snapshot ?? null;
+            daemonEventBox.fn = handlers.update ?? null;
+            daemonEventBox.error = handlers.error ?? null;
+          },
+          release: async () => {
+            releasedObservation = true;
+          },
+        };
+      },
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: (id: string) => ({
+          refresh: async () => ({
+            agent: {
+              id,
+              status: id === "a-parent" ? "running" : "idle",
+              title: "🤖 测试提问",
+              provider: "antigravity",
+              cwd: "/tmp",
+              waitingOn: id === "a-hb-srv" ? 0 : undefined,
+              backgroundWork: id === "a-hb-srv" ? { count: 1, runningCount: 0, heartbeatCount: 1 } : undefined,
+              pendingPermissions: [],
+            },
+          }),
+          queue: { list: async () => ({ items: [] }) },
+          backgroundWork: { list: async () => [] },
+          timeline: {
+            subscribe: () => () => {},
+            refetch: async () => {
+              tlRefetchCount += 1;
+              if (id === "a-plain") {
+                return {
+                  entries: [
+                    {
+                      turnId: "t-plain",
+                      timestamp: "2027-01-20T11:59:00.000Z",
+                      item: { type: "assistant_message", text: "普通会话无子任务回复" },
+                    },
+                  ],
+                };
+              }
+              return {
+                entries: [
+                  {
+                    turnId: "t-old",
+                    timestamp: tlSubTimestamp,
+                    item: {
+                      type: "tool_call",
+                      callId: "call_inv_1",
+                      name: "invoke_subagent",
+                      status: tlSubStatus,
+                      detail: {
+                        type: "sub_agent",
+                        subAgentType: "Workspace Inspector",
+                        description: "只读环境巡检",
+                        actions: [{ index: 0, toolName: "bash", summary: "ls -la" }],
+                      },
+                    },
+                  },
+                  {
+                    turnId: "t-latest",
+                    timestamp: "2027-01-20T11:59:00.000Z",
+                    item: {
+                      type: "assistant_message",
+                      text: "最新一轮总结回复",
+                    },
+                  },
+                ],
+              };
+            },
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+
+    subSvc.bindPaseo(mockPaseo);
+    daemonEventBox.snapshot?.();
+    assert.deepEqual(observedEvents, [
+      "agent.provider_subagents.update",
+      "agent.background_work.update",
+    ]);
+
+    // [P0-1] Ordinary agent with NO subagents: repeated getAgentBrief() MUST NOT refetch infinitely or bump watch revision!
+    await subSvc.getAgentBrief("a-plain");
+    const revAfterFirstPlain = subSvc.getSnapshot().revision;
+    const refetchAfterFirstPlain = tlRefetchCount;
+    await subSvc.getAgentBrief("a-plain");
+    await subSvc.getAgentBrief("a-plain");
+    assert.equal(tlRefetchCount, refetchAfterFirstPlain, "subsequent briefs on probed plain agent MUST NOT refetch timeline");
+    assert.equal(subSvc.getSnapshot().revision, revAfterFirstPlain, "subsequent briefs MUST NOT bump watch revision");
+    await subSvc.getAgentBrief("a-plain", true);
+    assert.equal(subSvc.getSnapshot().revision, revAfterFirstPlain, "forceRefresh with identical summary MUST NOT bump revision");
+
+    // [P2-2 positive control] Active turn WITHOUT subagent DOES fire stuck notification after 6m!
+    await subSvc.handleTurnBefore({
+      agent: { id: "a-ctrl", workspaceId: "ws-1", parentAgentId: null, provider: "pi", cwd: "/tmp", title: "对照会话", background: false, metadata: {} },
+      turnId: "t-ctrl",
+    });
+    nowClock += 6 * 60_000;
+    subSvc.scanStuckTurns();
+    assert.equal(notifications.length, 1, "positive control without subagent MUST fire stuck notification");
+    assert.ok(subSvc.getSnapshot().soundCue?.kind === "alert");
+
+    // 1. Live provider_subagents.update upsert & timeline action
+    await subSvc.handleTurnBefore({
+      agent: {
+        id: "a-parent",
+        workspaceId: "ws-1",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: "/tmp",
+        title: "🤖 测试提问",
+        background: false,
+        metadata: {},
+      },
+      turnId: "t-run",
+    });
+
+    daemonEventBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: {
+        kind: "upsert",
+        subagent: {
+          id: "ps-live-1",
+          parentAgentId: "a-parent",
+          provider: "antigravity",
+          title: "Dev Stack Researcher",
+          description: "五阶段调研",
+          status: "running",
+          createdAt: "2027-01-20T12:06:05.000Z",
+          updatedAt: "2027-01-20T12:06:05.000Z",
+          toolCallId: "call_inv_1",
+        },
+      },
+    });
+    daemonEventBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: {
+        kind: "timeline",
+        parentAgentId: "a-parent",
+        subagentId: "ps-live-1",
+        provider: "antigravity",
+        item: {
+          type: "tool_call",
+          name: "bash",
+          detail: { command: "system_profiler SPHardwareDataType" },
+        },
+      },
+    });
+
+    const snap1 = subSvc.getSnapshot();
+    const ledger1 = snap1.ledgers["a-parent"];
+    assert.equal(ledger1?.providerSubagents?.length, 1);
+    assert.equal(ledger1?.providerSubagents?.[0]?.title, "Dev Stack Researcher");
+    assert.equal(ledger1?.providerSubagents?.[0]?.status, "running");
+    assert.match(ledger1?.providerSubagents?.[0]?.lastAction ?? "", /system_profiler/);
+
+    // 2. [P1-5 & P2-2] Running provider subagent MUST pause silent-timeout stuck alarm at +10m,
+    // AND completing it MUST reset silence baseline (no alert at +2m, fires at +6m)!
+    const notifBefore = notifications.length;
+    nowClock += 10 * 60_000;
+    subSvc.scanStuckTurns();
+    assert.equal(notifications.length, notifBefore, "running provider subagent MUST pause stuck notification");
+
+    daemonEventBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: {
+        kind: "upsert",
+        subagent: {
+          id: "ps-live-1",
+          parentAgentId: "a-parent",
+          provider: "antigravity",
+          title: "Dev Stack Researcher",
+          status: "completed",
+          createdAt: "2027-01-20T12:06:05.000Z",
+          updatedAt: new Date(nowClock).toISOString(),
+          toolCallId: "call_inv_1",
+        },
+      },
+    });
+    nowClock += 2 * 60_000;
+    subSvc.scanStuckTurns();
+    assert.equal(notifications.length, notifBefore, "silence baseline MUST reset when last subagent finishes");
+    nowClock += 4 * 60_000;
+    subSvc.scanStuckTurns();
+    assert.equal(notifications.length, notifBefore + 1, "after baseline reset + threshold, stuck MUST fire");
+
+    // [P1-1] remove purges BOTH live and timeline caches and prevents resurrection on subsequent brief refetch!
+    const briefHist = await subSvc.getAgentBrief("a-hist", true);
+    assert.equal(briefHist.ledger.deterministicSummary?.turnId, "t-latest");
+    assert.match(briefHist.ledger.deterministicSummary?.latestReplyExcerpt ?? "", /最新一轮总结回复/);
+    assert.equal(briefHist.ledger.providerSubagents?.length, 1);
+    const histSubId = briefHist.ledger.providerSubagents![0]!.id;
+    daemonEventBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: { kind: "remove", parentAgentId: "a-hist", subagentId: histSubId },
+    });
+    assert.equal(subSvc.getSnapshot().ledgers["a-hist"]?.providerSubagents?.length, 0, "remove MUST clear timeline-discovered subagent too");
+    const briefHistAfterRemove = await subSvc.getAgentBrief("a-hist", true);
+    assert.equal(briefHistAfterRemove.ledger.providerSubagents?.length, 0, "tombstoned removed subagent MUST NOT resurrect on refetch");
+
+    // [R2/R3-P1-1a] Reconnect with OLDER completed parent tool_call (11:50) MUST NOT kill NEWER async live running subagent (12:22)
+    // EVEN WHEN timeline previously cached that tool_call as "running"!
+    tlSubStatus = "running";
+    tlSubTimestamp = "2027-01-20T11:40:00.000Z";
+    await subSvc.getAgentBrief("a-parent", true);
+    daemonEventBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: {
+        kind: "upsert",
+        subagent: {
+          id: "ps-async-survive",
+          parentAgentId: "a-parent",
+          provider: "antigravity",
+          title: "Async Background Sub",
+          status: "running",
+          createdAt: new Date(nowClock).toISOString(),
+          updatedAt: new Date(nowClock).toISOString(),
+          toolCallId: "call_inv_1",
+        },
+      },
+    });
+    tlSubStatus = "completed";
+    tlSubTimestamp = "2027-01-20T11:50:00.000Z";
+    daemonEventBox.snapshot?.();
+    await new Promise((r) => setTimeout(r, 25));
+    const afterAsyncReconnect = subSvc.getSnapshot().ledgers["a-parent"]?.providerSubagents?.find((s) => s.id === "ps-async-survive");
+    assert.equal(afterAsyncReconnect?.status, "running", "R3-P1-1: older parent tool_call completed (even after prev running) MUST NOT terminate newer async live running subagent");
+
+    // [R2-P1-1b] Reconnect when timeline has STRICTLY NEWER terminal evidence DOES reconcile stale live running subagent!
+    tlSubStatus = "completed";
+    tlSubTimestamp = new Date(nowClock + 30_000).toISOString();
+    daemonEventBox.snapshot?.();
+    await new Promise((r) => setTimeout(r, 25));
+    const afterTerminalReconnect = subSvc.getSnapshot().ledgers["a-parent"]?.providerSubagents?.find((s) => s.id === "ps-async-survive");
+    assert.equal(afterTerminalReconnect?.status, "completed", "R2-P1-1: strictly newer timeline terminal status MUST reconcile stale live running subagent");
+
+    // [P1-3] Authoritative waitingOn: 0 with heartbeat backgroundWork emits 0, and empty background_work.update converges 1 -> 0!
+    const hbBrief = await subSvc.getAgentBrief("a-hb-srv", true);
+    assert.equal(hbBrief.ledger.waitingOn, 0, "authoritative waitingOn: 0 MUST NOT be inflated by heartbeat backgroundWork.count");
+
+    daemonEventBox.fn?.({
+      type: "agent.background_work.update",
+      payload: {
+        agentId: "a-parent",
+        items: [{ id: "bg-1", kind: "shell", description: "dev server", startedAt: "2027-01-20T12:01:00.000Z" }],
+      },
+    });
+    assert.equal(subSvc.getSnapshot().ledgers["a-parent"]?.waitingOn, 1);
+    daemonEventBox.fn?.({
+      type: "agent.background_work.update",
+      payload: { agentId: "a-parent", items: [] },
+    });
+    assert.equal(subSvc.getSnapshot().ledgers["a-parent"]?.waitingOn, 0, "empty background_work.update MUST converge waitingOn to 0");
+
+    // [R2-P1-4] Async observation error -> re-bind same PaseoApi -> FIRST snapshot on new observation reconciles missed terminal subagent!
+    daemonEventBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: {
+        kind: "upsert",
+        subagent: {
+          id: "ps-remount",
+          parentAgentId: "a-parent",
+          provider: "antigravity",
+          title: "Remount Sub",
+          status: "running",
+          createdAt: new Date(nowClock).toISOString(),
+          updatedAt: new Date(nowClock).toISOString(),
+          toolCallId: "call_inv_1",
+        },
+      },
+    });
+    const obsBeforeErr = observeCallCount;
+    daemonEventBox.error?.(new Error("transport dropped"));
+    subSvc.bindPaseo(mockPaseo);
+    assert.equal(observeCallCount, obsBeforeErr + 1, "bindPaseo(sameApi) after observation error MUST re-mount observeEvents");
+    tlSubStatus = "completed";
+    tlSubTimestamp = new Date(nowClock + 60_000).toISOString();
+    daemonEventBox.snapshot?.();
+    await new Promise((r) => setTimeout(r, 25));
+    const afterRemount = subSvc.getSnapshot().ledgers["a-parent"]?.providerSubagents?.find((s) => s.id === "ps-remount");
+    assert.equal(afterRemount?.status, "completed", "R2-P1-4: first snapshot after error re-mount MUST reconcile missed terminal status");
+
+    await subSvc.dispose();
+    assert.equal(releasedObservation, true, "dispose() MUST release daemon event observation");
+  });
+});
+
+test("cold-start hydration race (P0-2) & out-of-order brief bgList/timeline concurrency barriers (P1-2)", async () => {
+  await withTempDir(async (raceDir) => {
+    // Seed persisted state with pinned + keepUnread + flowTag + snoozedUntil!
+    const store = new CockpitStateStore(raceDir);
+    const seeded = createEmptyPersistedState();
+    seeded.agents["a-seeded"] = {
+      updatedAt: "2027-01-20T10:00:00.000Z",
+      receipt: {
+        readAt: "2027-01-20T09:00:00.000Z",
+        readTurnId: "t-0",
+        unreadVersion: 3,
+        keepUnread: true,
+        snoozedUntil: "2027-01-20T18:00:00.000Z",
+        pinned: true,
+        flowTag: "blocked",
+        stuckDismissedTurnId: null,
+      },
+      latestTurnId: "t-0",
+      latestTurnEndedAt: "2027-01-20T09:50:00.000Z",
+      lastError: null,
+      deterministicSummary: null,
+      aiSummary: null,
+    };
+    await store.save(seeded);
+
+    // Block stateStore.load() while bindPaseo receives live daemon events & cold-start waitingOn!
+    let releaseLoad!: () => void;
+    const loadGate = new Promise<void>((r) => { releaseLoad = r; });
+    const delayedStore = new CockpitStateStore(raceDir);
+    const realLoad = delayedStore.load.bind(delayedStore);
+    delayedStore.load = async () => {
+      await loadGate;
+      return realLoad();
+    };
+
+    const daemonBox: { fn: ((msg: unknown) => void) | null } = { fn: null };
+    let resolveStaleBg!: (items: unknown[]) => void;
+    let bgCallNum = 0;
+
+    const svc = new CockpitService({
+      dataDir: raceDir,
+      stateStore: delayedStore,
+      getPreferences: () => defaultCockpitPreferences,
+    });
+    const startP = svc.start();
+
+    const mockApi = {
+      hosts: { list: async () => ({ self: { serverId: "host-race" } }) },
+      observeEvents: () => ({
+        ready: Promise.resolve({ subscriptionId: "sub-race" }),
+        subscribe: (h: { update?: (m: unknown) => void }) => { daemonBox.fn = h.update ?? null; },
+        release: async () => {},
+      }),
+      agents: {
+        list: async () => ({
+          entries: [{ agent: { id: "a-seeded", status: "idle", waitingOn: 1, background: false, pendingPermissions: [] } }],
+        }),
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, status: "idle", title: "Seeded", provider: "pi", cwd: "/tmp", pendingPermissions: [] } }),
+          queue: { list: async () => ({ items: [] }) },
+          backgroundWork: {
+            list: async () => {
+              bgCallNum += 1;
+              if (bgCallNum === 1) {
+                return new Promise((r) => { resolveStaleBg = r; });
+              }
+              return [];
+            },
+          },
+          timeline: {
+            subscribe: () => () => {},
+            refetch: async () => ({ entries: [] }),
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+
+    // Fire bindPaseo + live events BEFORE state.json hydration resolves!
+    svc.bindPaseo(mockApi);
+    daemonBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: {
+        kind: "upsert",
+        subagent: {
+          id: "ps-early",
+          parentAgentId: "a-seeded",
+          provider: "antigravity",
+          title: "Early Sub",
+          status: "running",
+          createdAt: "2027-01-20T12:00:00.000Z",
+          updatedAt: "2027-01-20T12:00:00.000Z",
+          toolCallId: null,
+        },
+      },
+    });
+    daemonBox.fn?.({
+      type: "agent.background_work.update",
+      payload: { agentId: "a-seeded", items: [] },
+    });
+
+    // Now unblock state.json hydration!
+    releaseLoad();
+    await startP;
+    await new Promise((r) => setTimeout(r, 20));
+
+    const hydrated = svc.getSnapshot().ledgers["a-seeded"];
+    assert.ok(hydrated);
+    assert.equal(hydrated.receipt.pinned, true, "P0-2: persisted pinned MUST survive early daemon events");
+    assert.equal(hydrated.receipt.keepUnread, true, "P0-2: persisted keepUnread MUST survive early daemon events");
+    assert.equal(hydrated.receipt.flowTag, "blocked", "P0-2: persisted flowTag MUST survive early daemon events");
+    assert.equal(hydrated.receipt.snoozedUntil, "2027-01-20T18:00:00.000Z");
+    assert.equal(hydrated.providerSubagents?.[0]?.id, "ps-early", "buffered daemon event MUST replay after hydration");
+
+    // [P1-2] Out-of-order brief A returns stale bgList=[bg-1] AFTER live empty background_work.update -> MUST NOT resurrect waitingOn!
+    const staleBriefP = svc.getAgentBrief("a-bg-race");
+    await new Promise((r) => setTimeout(r, 10));
+    daemonBox.fn?.({
+      type: "agent.background_work.update",
+      payload: { agentId: "a-bg-race", items: [] },
+    });
+    resolveStaleBg([{ id: "bg-stale", kind: "shell", description: "stale", startedAt: "2027-01-20T11:00:00.000Z" }]);
+    await staleBriefP;
+    assert.equal(svc.getSnapshot().ledgers["a-bg-race"]?.waitingOn, 0, "P1-2: stale bgList MUST NOT overwrite newer daemon background_work.update");
+
+    await svc.dispose();
+  });
+});
+
+test("R2 P1-2/3/5 regressions: close invalidates in-flight refresh, cold-start/fallback bgList barrier, and multi-level/detach native child stuck pause", async () => {
+  await withTempDir(async (r2Dir) => {
+    let clock = Date.parse("2027-01-20T12:00:00.000Z");
+    const notifTitles: string[] = [];
+    const daemonBox: { fn: ((msg: unknown) => void) | null } = { fn: null };
+    let releaseCloseRefresh!: () => void;
+    const closeRefreshGate = new Promise<void>((r) => { releaseCloseRefresh = r; });
+    let releaseColdList!: () => void;
+    const coldListGate = new Promise<void>((r) => { releaseColdList = r; });
+    let releaseSlowBriefBg!: (v: unknown[]) => void;
+    let fallbackBriefCall = 0;
+
+    const svc = new CockpitService({
+      dataDir: r2Dir,
+      getPreferences: () => ({ ...defaultCockpitPreferences, stuckMinutes: 5, soundEnabled: true }),
+      notify: async (n) => {
+        notifTitles.push(n.title);
+        return { delivered: true } as unknown as Awaited<ReturnType<NonNullable<ConstructorParameters<typeof CockpitService>[0]["notify"]>>>;
+      },
+      nowFn: () => clock,
+    });
+    await svc.start();
+
+    const mockApi = {
+      hosts: { list: async () => ({ self: { serverId: "host-r2" } }) },
+      observeEvents: () => ({
+        ready: Promise.resolve({ subscriptionId: "sub-r2" }),
+        subscribe: (h: { update?: (m: unknown) => void }) => { daemonBox.fn = h.update ?? null; },
+        release: async () => {},
+      }),
+      agents: {
+        list: async () => {
+          await coldListGate;
+          return {
+            entries: [
+              // R2-P1-3: cold list carries stale waitingOn: 1 for a-cold-bg, while live empty update already landed!
+              { agent: { id: "a-cold-bg", status: "idle", waitingOn: 1, background: false, pendingPermissions: [] } },
+              // R3-P1-3: cold list carries stale waitingOn: 0 for a-cold-brief, while a newer brief already adopted bgList=[bg-1]!
+              { agent: { id: "a-cold-brief", status: "idle", waitingOn: 0, background: false, pendingPermissions: [] } },
+            ],
+          };
+        },
+        ref: (id: string) => ({
+          refresh: async () => {
+            if (id === "a-closing") {
+              await closeRefreshGate;
+              return { agent: { id, status: "running", waitingOn: 1, title: "Closing", provider: "pi", cwd: "/tmp", pendingPermissions: [] } };
+            }
+            if (id === "a-fallback-bg" || id === "a-cold-brief") {
+              throw new Error("refresh temporarily unavailable");
+            }
+            if (id === "a-top") {
+              return { agent: { id, status: "running", title: "Top", provider: "pi", cwd: "/tmp", labels: {}, activeTurn: { turnId: "t-top", startedAt: new Date(clock).toISOString() }, pendingPermissions: [] } };
+            }
+            if (id === "a-mid") {
+              return { agent: { id, status: "idle", title: "Mid", provider: "pi", cwd: "/tmp", labels: { "paseo.parent-agent-id": "a-top" }, pendingPermissions: [] } };
+            }
+            if (id === "a-leaf") {
+              return { agent: { id, status: "running", title: "Leaf", provider: "pi", cwd: "/tmp", labels: { "paseo.parent-agent-id": "a-mid" }, activeTurn: { turnId: "t-leaf", startedAt: new Date(clock).toISOString() }, pendingPermissions: [] } };
+            }
+            return { agent: { id, status: "idle", title: id, provider: "pi", cwd: "/tmp", pendingPermissions: [] } };
+          },
+          queue: { list: async () => ({ items: [] }) },
+          backgroundWork: {
+            list: async () => {
+              if (id === "a-fallback-bg") {
+                fallbackBriefCall += 1;
+                if (fallbackBriefCall === 1) {
+                  return new Promise((r) => { releaseSlowBriefBg = r; });
+                }
+                return [];
+              }
+              if (id === "a-cold-brief") {
+                return [{ id: "bg-brief", kind: "shell", description: "active", startedAt: new Date(clock).toISOString() }];
+              }
+              return [];
+            },
+          },
+          timeline: {
+            subscribe: () => () => {},
+            refetch: async () => ({ entries: [] }),
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+
+    // 1. [R2/R3-P1-3a] Cold-start list in-flight while live empty update AND brief bgList=[bg-brief] arrive -> stale list MUST NOT overwrite either!
+    svc.bindPaseo(mockApi);
+    await new Promise((r) => setTimeout(r, 10));
+    daemonBox.fn?.({ type: "agent.background_work.update", payload: { agentId: "a-cold-bg", items: [] } });
+    await svc.getAgentBrief("a-cold-brief");
+    assert.equal(svc.getSnapshot().ledgers["a-cold-brief"]?.waitingOn, 1);
+    releaseColdList();
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(svc.getSnapshot().ledgers["a-cold-bg"]?.waitingOn, 0, "R2-P1-3: stale cold-start list waitingOn MUST NOT clobber live empty update");
+    assert.equal(svc.getSnapshot().ledgers["a-cold-brief"]?.waitingOn, 1, "R3-P1-3: stale cold-start list waitingOn:0 MUST NOT clobber newer brief bgList:1");
+
+    // 2. [R2-P1-3b] Concurrent fallback bgList briefs A (slow, [bg]) & B (fast, []): B commits readSeq so A cannot overwrite 0 with 1!
+    const briefA = svc.getAgentBrief("a-fallback-bg");
+    await new Promise((r) => setTimeout(r, 10));
+    await svc.getAgentBrief("a-fallback-bg");
+    assert.equal(svc.getSnapshot().ledgers["a-fallback-bg"]?.waitingOn, 0);
+    releaseSlowBriefBg([{ id: "bg-old", kind: "shell", description: "old", startedAt: new Date(clock).toISOString() }]);
+    await briefA;
+    assert.equal(svc.getSnapshot().ledgers["a-fallback-bg"]?.waitingOn, 0, "R2-P1-3: slower brief A fallback bgList MUST NOT overwrite newer brief B");
+
+    // 3. [R2-P1-2] handleAgentClosed bumps version so in-flight enrichAgents refresh returning running/waitingOn:1 CANNOT resurrect!
+    await svc.handleTurnBefore({
+      agent: { id: "a-closing", workspaceId: "ws-1", parentAgentId: null, provider: "pi", cwd: "/tmp", title: "Closing", background: false, metadata: {} },
+      turnId: "t-close",
+    });
+    const enrichP = svc.enrichAgents(["a-closing"]);
+    await new Promise((r) => setTimeout(r, 10));
+    await svc.handleAgentClosed({
+      agent: { id: "a-closing", workspaceId: "ws-1", parentAgentId: null, provider: "pi", cwd: "/tmp", title: "Closing", background: false, metadata: {} },
+    });
+    releaseCloseRefresh();
+    await enrichP;
+    const closedLedger = svc.getSnapshot().ledgers["a-closing"];
+    assert.equal(closedLedger?.activeTurn, null, "R2-P1-2: stale refresh MUST NOT resurrect activeTurn after close");
+    assert.equal(closedLedger?.waitingOn, 0, "R2-P1-2: stale refresh MUST NOT resurrect waitingOn after close");
+
+    // 4. [R2-P1-5] Cold-start/enrich multi-level chain A(running) -> B(idle) -> C(running) pauses A's stuck alert,
+    // AND detaching B (or C finishing) resets A's silence baseline cleanly!
+    await svc.enrichAgents(["a-top", "a-mid", "a-leaf"]);
+    clock += 10 * 60_000;
+    svc.scanStuckTurns();
+    assert.equal(notifTitles.filter((t) => t.includes("Top")).length, 0, "R2-P1-5: enriched multi-level running grandchild C MUST pause Top's stuck notification");
+
+    // Simulate C detached & finishing (parentAgentId: null) — B's link to A still holds until C finishes!
+    await svc.handleTurnAfter({
+      agent: { id: "a-leaf", workspaceId: "ws-1", parentAgentId: null, provider: "pi", cwd: "/tmp", title: "Leaf", background: false, metadata: {} },
+      turnId: "t-leaf",
+      outcome: { kind: "completed" },
+    });
+    // Baseline on Top MUST have reset at t=10m -> no alert at t=12m, fires at t=16m!
+    clock += 2 * 60_000;
+    svc.scanStuckTurns();
+    assert.equal(notifTitles.filter((t) => t.includes("Top")).length, 0, "R2-P1-5: Top silence baseline MUST reset when detached grandchild finishes");
+    clock += 4 * 60_000;
+    svc.scanStuckTurns();
+    assert.equal(notifTitles.filter((t) => t.includes("Top")).length, 1, "R2-P1-5: Top MUST fire stuck notification after baseline reset + threshold");
+
+    // 5. [R3-P1-5] Idle native child B with active background work (waitingOn: 1 -> 0) pauses Parent A's stuck alert and resets baseline on 0!
+    await svc.handleTurnBefore({
+      agent: { id: "a-bg-parent", workspaceId: "ws-1", parentAgentId: null, provider: "pi", cwd: "/tmp", title: "BgParent", background: false, metadata: {} },
+      turnId: "t-bgp",
+    });
+    await svc.handleAgentCreated({
+      agent: { id: "a-bg-child", workspaceId: "ws-1", parentAgentId: "a-bg-parent", provider: "pi", cwd: "/tmp", title: "BgChild", background: false, metadata: {} },
+    });
+    daemonBox.fn?.({
+      type: "agent.background_work.update",
+      payload: { agentId: "a-bg-child", items: [{ id: "c-bg-1", kind: "shell", description: "build", startedAt: new Date(clock).toISOString() }] },
+    });
+    clock += 10 * 60_000;
+    svc.scanStuckTurns();
+    assert.equal(notifTitles.filter((t) => t.includes("BgParent")).length, 0, "R3-P1-5: idle child waitingOn>0 MUST pause parent stuck notification");
+    daemonBox.fn?.({ type: "agent.background_work.update", payload: { agentId: "a-bg-child", items: [] } });
+    clock += 2 * 60_000;
+    svc.scanStuckTurns();
+    assert.equal(notifTitles.filter((t) => t.includes("BgParent")).length, 0, "R3-P1-5: parent baseline MUST reset when child waitingOn clears to 0");
+    clock += 4 * 60_000;
+    svc.scanStuckTurns();
+    assert.equal(notifTitles.filter((t) => t.includes("BgParent")).length, 1, "R3-P1-5: parent MUST fire stuck alert after baseline reset + threshold");
+
+    await svc.dispose();
+  });
+});

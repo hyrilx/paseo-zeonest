@@ -30,6 +30,7 @@ import {
   type DeterministicTurnSummary,
   type FlowTag,
   type PendingPermissionItem,
+  type ProviderSubagentItem,
   type QueueItemBrief,
   type QueueRecoveryItem,
   type SoundCueEvent,
@@ -39,6 +40,9 @@ import type { CockpitPreferences } from "../shared/settings";
 import {
   createEmptyPersistedState,
   extractDeterministicTurnSummary,
+  extractTimelineProviderSubagents,
+  isDeterministicSummaryContentEqual,
+  mergeProviderSubagents,
   truncateChars,
   type TimelineEntryLike,
 } from "../shared/summary";
@@ -70,11 +74,21 @@ interface RuntimeAgentRecord {
   authorityRefreshSeq: number;
   lastCommittedAuthoritySeq: number;
   liveProgressSeq: number;
+  daemonBgSeq: number;
+  lastBgEventGlobalSeq: number;
+  subagentLiveSeq: number;
   runtimeTurnConfirmed: boolean;
+  timelineSubagentsProbed: boolean;
   timelineDegradedTurnId: string | null;
   submittedPermissionSignatures: Map<string, string>;
   rawPermissionInputs: Map<string, Record<string, unknown>>;
   queueRecoveryItems: QueueRecoveryItem[];
+  liveProviderSubagents: Map<string, ProviderSubagentItem>;
+  timelineProviderSubagents: ProviderSubagentItem[];
+  liveSubagentsReconcilePending: Set<string>;
+  removedSubagentIds: Set<string>;
+  removedSubagentToolCallIds: Set<string>;
+  authoritativeWaitingOn: number | null;
   aiTaskVersion: number;
   aiInFlight: boolean;
   lastMetaTitle: string | null;
@@ -274,6 +288,11 @@ export class CockpitService {
 
   private paseo: PaseoApi | null = null;
   private hostId: string | null = null;
+  private eventObservationRelease: (() => void) | null = null;
+  private eventObservationGen = 0;
+  private eventObservationNeedsReconcile = false;
+  private daemonBgGlobalSeq = 0;
+  private pendingDaemonEvents: Record<string, unknown>[] = [];
   private coldStartCompensated = false;
   private startPromise: Promise<void> | null = null;
   private started = false;
@@ -343,11 +362,21 @@ export class CockpitService {
         authorityRefreshSeq: 0,
         lastCommittedAuthoritySeq: 0,
         liveProgressSeq: 0,
+        daemonBgSeq: 0,
+        lastBgEventGlobalSeq: 0,
+        subagentLiveSeq: 0,
         runtimeTurnConfirmed: false,
+        timelineSubagentsProbed: false,
         timelineDegradedTurnId: null,
         submittedPermissionSignatures: new Map(),
         rawPermissionInputs: new Map(),
         queueRecoveryItems: [],
+        liveProviderSubagents: new Map(),
+        timelineProviderSubagents: [],
+        liveSubagentsReconcilePending: new Set(),
+        removedSubagentIds: new Set(),
+        removedSubagentToolCallIds: new Set(),
+        authoritativeWaitingOn: null,
         aiTaskVersion: 0,
         aiInFlight: false,
         lastMetaTitle: null,
@@ -390,7 +419,226 @@ export class CockpitService {
     }
   }
 
+  private getMergedProviderSubagents(rec: RuntimeAgentRecord): ProviderSubagentItem[] {
+    return mergeProviderSubagents(
+      Array.from(rec.liveProviderSubagents.values()),
+      rec.timelineProviderSubagents,
+    );
+  }
+
+  private hasRunningSubtasks(
+    agentId: string,
+    rec: RuntimeAgentRecord,
+    visited: Set<string> = new Set(),
+  ): boolean {
+    if (visited.has(agentId)) return false;
+    visited.add(agentId);
+    if (
+      this.getMergedProviderSubagents(rec).some(
+        (sub) => !sub.archived && sub.status === "running",
+      )
+    ) {
+      return true;
+    }
+    // Graph-based native child/descendant check (covers cold-start, multi-level A->B->C, child waitingOn, and detach, R2/R3-P1-5)!
+    for (const [childId, childRec] of this.agents.entries()) {
+      if (childRec.lastMetaParentAgentId !== agentId || childRec.lastMetaBackground) continue;
+      if (
+        childRec.activeTurn !== null ||
+        (childRec.authoritativeWaitingOn ?? 0) > 0 ||
+        this.hasRunningSubtasks(childId, childRec, visited)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private setAuthoritativeWaitingOn(
+    rec: RuntimeAgentRecord,
+    nextValue: number,
+    options?: { bumpGlobalSeq?: boolean },
+  ): boolean {
+    const prevAncestors = this.collectAncestorRunningSnapshot(rec.lastMetaParentAgentId);
+    if (options?.bumpGlobalSeq !== false) {
+      rec.lastBgEventGlobalSeq = ++this.daemonBgGlobalSeq;
+    }
+    const changed = rec.authoritativeWaitingOn !== nextValue;
+    if (changed) {
+      rec.authoritativeWaitingOn = nextValue;
+      this.resetAncestorsAfterTransition(prevAncestors);
+    }
+    return changed;
+  }
+
+  private collectAncestorRunningSnapshot(startParentId: string | null): Map<string, boolean> {
+    const map = new Map<string, boolean>();
+    let cur = startParentId;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const rec = this.agents.get(cur);
+      if (!rec) break;
+      map.set(cur, this.hasRunningSubtasks(cur, rec));
+      cur = rec.lastMetaParentAgentId;
+    }
+    return map;
+  }
+
+  private resetSilenceIfSubtasksCleared(
+    agentId: string,
+    rec: RuntimeAgentRecord,
+    hadRunningSubtasks: boolean,
+  ): void {
+    if (!hadRunningSubtasks || this.hasRunningSubtasks(agentId, rec)) return;
+    if (rec.activeTurn) {
+      rec.activeTurn.lastProgressAt = this.nowIso();
+      rec.notifiedStuckKey = null;
+    }
+  }
+
+  private resetAncestorsAfterTransition(priorSnapshots: ReadonlyMap<string, boolean>): void {
+    for (const [ancestorId, hadRunning] of priorSnapshots.entries()) {
+      const rec = this.agents.get(ancestorId);
+      if (rec) {
+        this.resetSilenceIfSubtasksCleared(ancestorId, rec, hadRunning);
+      }
+    }
+  }
+
+  private touchAncestorsProgress(startParentId: string | null, now: string): void {
+    let cur = startParentId;
+    const seen = new Set<string>();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const rec = this.agents.get(cur);
+      if (!rec) break;
+      if (rec.activeTurn) {
+        rec.activeTurn.lastProgressAt = now;
+      }
+      cur = rec.lastMetaParentAgentId;
+    }
+  }
+
+  private extractParentAgentIdFromSnap(snap: unknown): string | null | undefined {
+    const obj = asRecord(snap);
+    if (typeof obj.parentAgentId === "string" && obj.parentAgentId.trim()) {
+      return obj.parentAgentId.trim();
+    }
+    const labels = asRecord(obj.labels);
+    const labelParent = labels["paseo.parent-agent-id"];
+    if (typeof labelParent === "string" && labelParent.trim()) {
+      return labelParent.trim();
+    }
+    // If `labels` or `parentAgentId` was explicitly supplied without a parent, record explicit detach (`null`)
+    if ("parentAgentId" in obj || "labels" in obj) {
+      return null;
+    }
+    return undefined;
+  }
+
+  private updateParentLink(rec: RuntimeAgentRecord, nextParentId: string | null): void {
+    const prevParentId = rec.lastMetaParentAgentId;
+    if (prevParentId === nextParentId) return;
+    const prevAncestors = this.collectAncestorRunningSnapshot(prevParentId);
+    rec.lastMetaParentAgentId = nextParentId;
+    this.resetAncestorsAfterTransition(prevAncestors);
+  }
+
+  private mergeTimelineSubagentsIntoRecord(
+    agentId: string,
+    rec: RuntimeAgentRecord,
+    entries: readonly TimelineEntryLike[],
+    mode: "incremental" | "authoritative",
+  ): boolean {
+    const rawExtracted = extractTimelineProviderSubagents(entries, this.nowIso());
+    const extracted = rawExtracted.filter(
+      (sub) =>
+        !rec.removedSubagentIds.has(sub.id) &&
+        (!sub.toolCallId || !rec.removedSubagentToolCallIds.has(sub.toolCallId)),
+    );
+    const prevMerged = this.getMergedProviderSubagents(rec);
+    const hadRunning = this.hasRunningSubtasks(agentId, rec);
+    const prevAncestors = this.collectAncestorRunningSnapshot(rec.lastMetaParentAgentId);
+    const prevTlStatusByCallId = new Map<string, ProviderSubagentItem["status"]>();
+    for (const prevItem of rec.timelineProviderSubagents) {
+      if (prevItem.toolCallId) prevTlStatusByCallId.set(prevItem.toolCallId, prevItem.status);
+    }
+    const prevSig = prevMerged
+      .map((s) => `${s.id}:${s.status}:${s.lastAction ?? ""}:${s.archived ? "1" : "0"}`)
+      .join("|");
+
+    if (mode === "authoritative") {
+      rec.timelineProviderSubagents = extracted;
+      // After a daemon event reconnect, reconcile ONLY if the parent toolCall actually transitioned
+      // running -> terminal OR has a terminal timestamp strictly newer than the live update (R2-P1-1)!
+      // This preserves async background subagents whose parent tool_call already completed earlier.
+      if (rec.liveSubagentsReconcilePending.size > 0) {
+        const tlByToolCallId = new Map<string, ProviderSubagentItem>();
+        for (const item of extracted) {
+          if (item.toolCallId) tlByToolCallId.set(item.toolCallId, item);
+        }
+        for (const subId of rec.liveSubagentsReconcilePending) {
+          const liveItem = rec.liveProviderSubagents.get(subId);
+          if (!liveItem || liveItem.status !== "running" || !liveItem.toolCallId) continue;
+          const tlItem = tlByToolCallId.get(liveItem.toolCallId);
+          if (!tlItem || tlItem.status === "running") continue;
+          const prevTlStatus = prevTlStatusByCallId.get(liveItem.toolCallId);
+          const tlMs = Date.parse(tlItem.updatedAt) || 0;
+          const liveMs = Date.parse(liveItem.updatedAt) || 0;
+          const bothTimed = tlMs > 0 && liveMs > 0;
+          // Never let an older parent tool_call completed timestamp override a newer async live running subagent (R3-P1-1)!
+          const timelineOlderOrEqual = bothTimed && tlMs <= liveMs;
+          const transitionedDuringDisconnect = prevTlStatus === "running" && !timelineOlderOrEqual;
+          const newerTerminalEvidence = bothTimed && tlMs > liveMs;
+          if (transitionedDuringDisconnect || newerTerminalEvidence) {
+            rec.liveProviderSubagents.set(subId, {
+              ...liveItem,
+              status: tlItem.status,
+              updatedAt: tlItem.updatedAt,
+            });
+          }
+        }
+        rec.liveSubagentsReconcilePending.clear();
+      }
+    } else if (extracted.length > 0) {
+      rec.timelineProviderSubagents = mergeProviderSubagents(
+        extracted,
+        rec.timelineProviderSubagents,
+      );
+    } else {
+      return false;
+    }
+
+    this.resetSilenceIfSubtasksCleared(agentId, rec, hadRunning);
+    this.resetAncestorsAfterTransition(prevAncestors);
+
+    const nextMerged = this.getMergedProviderSubagents(rec);
+    const nextSig = nextMerged
+      .map((s) => `${s.id}:${s.status}:${s.lastAction ?? ""}:${s.archived ? "1" : "0"}`)
+      .join("|");
+    return nextSig !== prevSig;
+  }
+
+  private extractWaitingOnFromAgentSnap(snap: unknown): number | null {
+    const obj = asRecord(snap);
+    // Strict Paseo SDK `getAgentWaitingOn` precedence:
+    // explicit `waitingOn` (including 0!) > `backgroundWork.runningCount` > `backgroundWork.count` (P1-3)
+    if (typeof obj.waitingOn === "number" && Number.isFinite(obj.waitingOn)) {
+      return Math.max(0, Math.floor(obj.waitingOn));
+    }
+    const bgObj = asRecord(obj.backgroundWork);
+    if (typeof bgObj.runningCount === "number" && Number.isFinite(bgObj.runningCount)) {
+      return Math.max(0, Math.floor(bgObj.runningCount));
+    }
+    if (typeof bgObj.count === "number" && Number.isFinite(bgObj.count)) {
+      return Math.max(0, Math.floor(bgObj.count));
+    }
+    return null;
+  }
+
   private toLedger(rec: RuntimeAgentRecord): CockpitAgentLedger {
+    const providerSubagents = this.getMergedProviderSubagents(rec);
     return {
       receipt: { ...rec.receipt },
       pendingPermissions: rec.pendingPermissions.map((p) => ({
@@ -409,6 +657,8 @@ export class CockpitService {
       lastError: rec.lastError,
       deterministicSummary: rec.deterministicSummary,
       aiSummary: rec.aiSummary,
+      providerSubagents,
+      ...(rec.authoritativeWaitingOn !== null ? { waitingOn: rec.authoritativeWaitingOn } : {}),
     };
   }
 
@@ -531,6 +781,14 @@ export class CockpitService {
         target.aiSummary = rec.aiSummary;
       }
       this.started = true;
+      // Replay any daemon events buffered while state.json was hydrating (P0-2)!
+      if (this.pendingDaemonEvents.length > 0) {
+        const queued = this.pendingDaemonEvents.splice(0, this.pendingDaemonEvents.length);
+        for (const msg of queued) {
+          if (this.disposed) break;
+          this.handleDaemonEvent(msg);
+        }
+      }
       this.stuckScanTimer = setInterval(() => {
         this.scanStuckTurns();
       }, this.stuckScanIntervalMs);
@@ -543,6 +801,7 @@ export class CockpitService {
 
   bindPaseo(paseo: PaseoApi): void {
     if (this.disposed) return;
+    const isNewApi = this.paseo !== paseo;
     this.paseo = paseo;
     if (!this.hostId && paseo.hosts && typeof paseo.hosts.list === "function") {
       void paseo.hosts
@@ -557,31 +816,312 @@ export class CockpitService {
         })
         .catch(() => {});
     }
+    if (isNewApi || !this.eventObservationRelease) {
+      this.attachLiveDaemonEvents(paseo);
+    }
     if (!this.coldStartCompensated) {
       this.coldStartCompensated = true;
       void this.compensateColdStart(paseo);
     }
   }
 
+  private attachLiveDaemonEvents(paseo: PaseoApi): void {
+    if (this.eventObservationRelease) {
+      try {
+        this.eventObservationRelease();
+      } catch {
+        // ignore prior observation release errors
+      }
+      this.eventObservationRelease = null;
+    }
+    if (typeof paseo.observeEvents !== "function") return;
+    const obsGen = ++this.eventObservationGen;
+    try {
+      const observation = paseo.observeEvents([
+        "agent.provider_subagents.update",
+        "agent.background_work.update",
+      ]);
+      let established = false;
+      const clearIfCurrent = () => {
+        if (this.eventObservationGen === obsGen) {
+          this.eventObservationRelease = null;
+          // Mark service-level reconcile flag so re-mounting after async failure reconciles missed events (R2-P1-4)!
+          this.eventObservationNeedsReconcile = true;
+        }
+      };
+      observation.subscribe({
+        snapshot: () => {
+          if (this.disposed || this.eventObservationGen !== obsGen) return;
+          if (established || this.eventObservationNeedsReconcile) {
+            this.eventObservationNeedsReconcile = false;
+            established = true;
+            // Reconnected after disconnect or re-mounted after error: reconcile active/subagent-bearing records (P1-4)!
+            void this.reconcileActiveAfterReconnect(paseo);
+          } else {
+            established = true;
+          }
+        },
+        update: (message) => {
+          if (this.disposed || this.eventObservationGen !== obsGen) return;
+          this.enqueueOrHandleDaemonEvent(message as Record<string, unknown>);
+        },
+        error: () => {
+          clearIfCurrent();
+        },
+      });
+      const maybeReady =
+        observation && typeof observation === "object" && "ready" in observation
+          ? (observation as { ready?: Promise<unknown> }).ready
+          : undefined;
+      if (maybeReady && typeof maybeReady.catch === "function") {
+        void maybeReady.catch(() => {
+          clearIfCurrent();
+        });
+      }
+      this.eventObservationRelease = () => {
+        if (this.eventObservationGen === obsGen) {
+          this.eventObservationGen += 1;
+        }
+        void observation.release().catch(() => {});
+      };
+    } catch {
+      // Older daemon or minimal test stub without observeEvents support
+    }
+  }
+
+  private enqueueOrHandleDaemonEvent(message: Record<string, unknown>): void {
+    if (this.disposed) return;
+    if (!this.started) {
+      // Buffer until state.json hydration completes so persisted receipts are NEVER clobbered (P0-2)!
+      if (this.pendingDaemonEvents.length >= 256) {
+        this.pendingDaemonEvents.shift();
+      }
+      this.pendingDaemonEvents.push(message);
+      return;
+    }
+    this.handleDaemonEvent(message);
+  }
+
+  private async reconcileActiveAfterReconnect(paseo: PaseoApi): Promise<void> {
+    await this.ensureReady();
+    if (this.disposed || this.paseo !== paseo) return;
+    const candidateIds: string[] = [];
+    for (const [id, rec] of this.agents.entries()) {
+      if (
+        rec.activeTurn !== null ||
+        this.hasRunningSubtasks(id, rec) ||
+        (rec.authoritativeWaitingOn ?? 0) > 0
+      ) {
+        rec.timelineSubagentsProbed = false;
+        for (const [subId, sub] of rec.liveProviderSubagents.entries()) {
+          if (sub.status === "running") rec.liveSubagentsReconcilePending.add(subId);
+        }
+        candidateIds.push(id);
+      }
+    }
+    if (candidateIds.length > 0) {
+      await this.enrichAgents(candidateIds.slice(0, 20), paseo);
+    }
+  }
+
+  private handleDaemonEvent(message: Record<string, unknown>): void {
+    const type = message.type;
+    const payload = asRecord(message.payload);
+
+    if (type === "agent.provider_subagents.update") {
+      const kind = payload.kind;
+      if (kind === "upsert") {
+        const sub = asRecord(payload.subagent);
+        const parentAgentId = typeof sub.parentAgentId === "string" ? sub.parentAgentId.trim() : "";
+        const subId = typeof sub.id === "string" ? sub.id.trim() : "";
+        if (!parentAgentId || !subId) return;
+        const rec = this.ensureRecord(parentAgentId);
+        const hadRunning = this.hasRunningSubtasks(parentAgentId, rec);
+        const prevAncestors = this.collectAncestorRunningSnapshot(rec.lastMetaParentAgentId);
+        const prev = rec.liveProviderSubagents.get(subId);
+        const statusRaw = typeof sub.status === "string" ? sub.status : "running";
+        const status: ProviderSubagentItem["status"] =
+          statusRaw === "completed" || statusRaw === "failed" || statusRaw === "canceled"
+            ? statusRaw
+            : "running";
+        const titleRaw =
+          (typeof sub.title === "string" && sub.title.trim()) ||
+          (typeof sub.subtitle === "string" && sub.subtitle.trim()) ||
+          (typeof sub.description === "string" && sub.description.trim()) ||
+          prev?.title ||
+          "子智能体";
+        const toolCallId =
+          typeof sub.toolCallId === "string" && sub.toolCallId.trim()
+            ? sub.toolCallId.trim()
+            : (prev?.toolCallId ?? null);
+        // Clear any prior tombstone if daemon re-upserts this subagent id
+        rec.removedSubagentIds.delete(subId);
+        if (toolCallId) rec.removedSubagentToolCallIds.delete(toolCallId);
+
+        const item: ProviderSubagentItem = {
+          id: subId,
+          parentSubagentId:
+            typeof sub.parentSubagentId === "string" && sub.parentSubagentId.trim()
+              ? sub.parentSubagentId.trim()
+              : null,
+          provider: typeof sub.provider === "string" ? sub.provider : prev?.provider,
+          title: truncateChars(titleRaw, 80),
+          description:
+            typeof sub.description === "string" && sub.description.trim()
+              ? truncateChars(sub.description, 160)
+              : (prev?.description ?? null),
+          subtitle:
+            typeof sub.subtitle === "string" && sub.subtitle.trim()
+              ? truncateChars(sub.subtitle, 80)
+              : (prev?.subtitle ?? null),
+          status,
+          toolCallId,
+          updatedAt:
+            typeof sub.updatedAt === "string" && sub.updatedAt.trim()
+              ? sub.updatedAt.trim()
+              : this.nowIso(),
+          lastAction: prev?.lastAction ?? null,
+          archived: typeof sub.archivedAt === "string" && sub.archivedAt.trim().length > 0,
+        };
+        rec.liveProviderSubagents.set(subId, item);
+        rec.liveSubagentsReconcilePending.delete(subId);
+        rec.subagentLiveSeq += 1;
+        if (status === "running" && !item.archived && rec.activeTurn) {
+          rec.activeTurn.lastProgressAt = this.nowIso();
+        }
+        // Reset silence baseline when the LAST running subagent finishes/cancels/archives (P1-5)!
+        this.resetSilenceIfSubtasksCleared(parentAgentId, rec, hadRunning);
+        this.resetAncestorsAfterTransition(prevAncestors);
+        rec.updatedAt = this.nowIso();
+        this.emitWatch();
+      } else if (kind === "timeline") {
+        const parentAgentId =
+          typeof payload.parentAgentId === "string" ? payload.parentAgentId.trim() : "";
+        const subId = typeof payload.subagentId === "string" ? payload.subagentId.trim() : "";
+        if (!parentAgentId || !subId) return;
+        const rec = this.agents.get(parentAgentId);
+        if (!rec) return;
+        const now = this.nowIso();
+        if (rec.activeTurn) {
+          rec.activeTurn.lastProgressAt = now;
+        }
+        const existing = rec.liveProviderSubagents.get(subId);
+        if (!existing) return;
+        const tlItem = asRecord(payload.item);
+        if (tlItem.type === "tool_call") {
+          const toolName = typeof tlItem.name === "string" && tlItem.name.trim() ? tlItem.name.trim() : "tool";
+          const detail = asRecord(tlItem.detail);
+          const rawSummary =
+            (typeof detail.command === "string" && detail.command) ||
+            (typeof detail.filePath === "string" && detail.filePath) ||
+            (typeof detail.query === "string" && detail.query) ||
+            "";
+          const nextAction = rawSummary ? `${toolName}: ${truncateChars(rawSummary, 60)}` : toolName;
+          if (existing.lastAction !== nextAction) {
+            rec.liveProviderSubagents.set(subId, {
+              ...existing,
+              lastAction: nextAction,
+              updatedAt: now,
+            });
+            rec.subagentLiveSeq += 1;
+            this.emitWatch();
+          }
+        }
+      } else if (kind === "remove") {
+        const parentAgentId =
+          typeof payload.parentAgentId === "string" ? payload.parentAgentId.trim() : "";
+        const subId = typeof payload.subagentId === "string" ? payload.subagentId.trim() : "";
+        if (!parentAgentId || !subId) return;
+        const rec = this.agents.get(parentAgentId);
+        if (!rec) return;
+        const hadRunning = this.hasRunningSubtasks(parentAgentId, rec);
+        const prevAncestors = this.collectAncestorRunningSnapshot(rec.lastMetaParentAgentId);
+        const liveMatch = rec.liveProviderSubagents.get(subId);
+        const tlMatch = rec.timelineProviderSubagents.find((s) => s.id === subId);
+        const linkedToolCallId = liveMatch?.toolCallId ?? tlMatch?.toolCallId ?? null;
+
+        rec.removedSubagentIds.add(subId);
+        if (linkedToolCallId) rec.removedSubagentToolCallIds.add(linkedToolCallId);
+
+        const removedLive = rec.liveProviderSubagents.delete(subId);
+        rec.liveSubagentsReconcilePending.delete(subId);
+        const prevTlLen = rec.timelineProviderSubagents.length;
+        rec.timelineProviderSubagents = rec.timelineProviderSubagents.filter(
+          (s) => s.id !== subId && (!linkedToolCallId || s.toolCallId !== linkedToolCallId),
+        );
+        const removedTimeline = rec.timelineProviderSubagents.length !== prevTlLen;
+
+        if (removedLive || removedTimeline) {
+          rec.subagentLiveSeq += 1;
+          this.resetSilenceIfSubtasksCleared(parentAgentId, rec, hadRunning);
+          this.resetAncestorsAfterTransition(prevAncestors);
+          rec.updatedAt = this.nowIso();
+          this.emitWatch();
+        }
+      }
+    } else if (type === "agent.background_work.update") {
+      const agentId = typeof payload.agentId === "string" ? payload.agentId.trim() : "";
+      if (!agentId) return;
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      const activeCount = items.filter((item) => asRecord(item).kind !== "heartbeat").length;
+      const rec = this.ensureRecord(agentId);
+      rec.daemonBgSeq += 1;
+      if (this.setAuthoritativeWaitingOn(rec, activeCount)) {
+        rec.updatedAt = this.nowIso();
+        this.emitWatch();
+      }
+    }
+  }
+
   private async compensateColdStart(paseo: PaseoApi): Promise<void> {
     try {
+      // Wait for state.json hydration BEFORE calling ensureRecord() so persisted receipts are NEVER overwritten (P0-2)!
+      await this.ensureReady();
+      if (this.disposed) return;
+      const bgGlobalSeqBeforeList = this.daemonBgGlobalSeq;
       const listed = await paseo.agents.list({ scope: "active" }).catch(() => null);
       if (this.disposed || !listed?.entries) return;
       const toRefresh: string[] = [];
+      let waitingChanged = false;
       for (const entry of listed.entries) {
         const snap = (entry as { agent?: Record<string, unknown> }).agent;
         if (!snap || typeof snap.id !== "string") continue;
         if (snap.background === true) continue;
+        const waitingOn = this.extractWaitingOnFromAgentSnap(snap);
+        const parentId = this.extractParentAgentIdFromSnap(snap);
         const status = snap.status;
+        const isLive = status === "running" || status === "initializing";
+        if (parentId || isLive || (waitingOn !== null && waitingOn > 0)) {
+          const rec = this.ensureRecord(snap.id);
+          if (parentId !== undefined) {
+            this.updateParentLink(rec, parentId);
+          }
+          // Guard cold-start waitingOn against ANY newer authoritative waitingOn write (live event, brief, refresh, close, R3-P1-3)!
+          if (waitingOn !== null && rec.lastBgEventGlobalSeq <= bgGlobalSeqBeforeList) {
+            if (this.setAuthoritativeWaitingOn(rec, waitingOn, { bumpGlobalSeq: false })) {
+              waitingChanged = true;
+            }
+          }
+        } else if (waitingOn !== null) {
+          const existing = this.agents.get(snap.id);
+          if (existing && existing.lastBgEventGlobalSeq <= bgGlobalSeqBeforeList) {
+            if (this.setAuthoritativeWaitingOn(existing, waitingOn, { bumpGlobalSeq: false })) {
+              waitingChanged = true;
+            }
+          }
+        }
         const needsRefresh =
-          status === "running" ||
-          status === "initializing" ||
+          isLive ||
+          (waitingOn !== null && waitingOn > 0) ||
           snap.requiresAttention === true ||
           snap.attentionReason === "permission" ||
           (Array.isArray(snap.pendingPermissions) && snap.pendingPermissions.length > 0);
         if (needsRefresh) {
           toRefresh.push(snap.id);
         }
+      }
+      if (waitingChanged && toRefresh.length === 0 && !this.disposed) {
+        this.emitWatch();
       }
       if (toRefresh.length > 0) {
         await this.enrichAgents(toRefresh.slice(0, 30), paseo);
@@ -701,7 +1241,16 @@ export class CockpitService {
           return;
         }
 
-        if (eventObj.type === "subscription_restored") {
+        if (eventObj.type === "subscription_restored" || eventObj.type === "replacement" || eventObj.type === "rewind") {
+          if (eventObj.type === "replacement" || eventObj.type === "rewind") {
+            const hadRunning = this.hasRunningSubtasks(agentId, rec);
+            const prevAncestors = this.collectAncestorRunningSnapshot(rec.lastMetaParentAgentId);
+            rec.timelineProviderSubagents = [];
+            rec.timelineSubagentsProbed = false;
+            rec.subagentLiveSeq += 1;
+            this.resetSilenceIfSubtasksCleared(agentId, rec, hadRunning);
+            this.resetAncestorsAfterTransition(prevAncestors);
+          }
           void this.refreshActiveTurnProgress(agentId);
           return;
         }
@@ -723,6 +1272,24 @@ export class CockpitService {
 
           const item = eventObj.item;
           if (item && item.type === "tool_call") {
+            if (item.detail?.type === "sub_agent") {
+              rec.subagentLiveSeq += 1;
+              const subChanged = this.mergeTimelineSubagentsIntoRecord(
+                agentId,
+                rec,
+                [
+                  {
+                    turnId: typeof eventObj.turnId === "string" ? eventObj.turnId : rec.activeTurn.turnId,
+                    timestamp: rec.activeTurn.lastProgressAt,
+                    item,
+                  },
+                ],
+                "incremental",
+              );
+              if (subChanged) {
+                this.emitWatch();
+              }
+            }
             const status = item.status;
             const callId = (item.callId ?? "").trim();
             const toolName = (item.name ?? "tool").trim() || "tool";
@@ -813,14 +1380,15 @@ export class CockpitService {
     const turnId = rec.activeTurn.turnId;
     const versionBefore = rec.snapshotVersion;
     const progressSeqBefore = rec.liveProgressSeq;
+    const subagentSeqBefore = rec.subagentLiveSeq;
     const prevSignature = `${rec.deterministicSummary?.toolStats.total ?? 0}:${rec.deterministicSummary?.latestReplyExcerpt ?? ""}:${rec.deterministicSummary?.lastToolSummary ?? ""}`;
     try {
       const tl = await this.paseo.agents
         .ref(agentId)
-        .timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+        .timeline.refetch({ direction: "tail", limit: 40, wholeTurns: true });
       if (this.disposed) return;
       const current = this.agents.get(agentId);
-      // Do NOT overwrite newer live timeline events that arrived while recovery refetch was in flight (R2-P1-6)!
+      // Do NOT overwrite newer live timeline events that arrived while recovery refetch was in flight (R2-P1-6 & P1-2)!
       if (
         !current ||
         current !== rec ||
@@ -846,14 +1414,23 @@ export class CockpitService {
         }
       }
       const extracted = extractDeterministicTurnSummary(entries, turnId, { outcome: "running" });
-      if (extracted) {
-        const nextSignature = `${extracted.toolStats.total}:${extracted.latestReplyExcerpt}:${extracted.lastToolSummary ?? ""}`;
-        if (nextSignature !== prevSignature) {
-          current.activeTurn.lastProgressAt = this.nowIso();
+      current.timelineSubagentsProbed = true;
+      const subChanged =
+        current.subagentLiveSeq === subagentSeqBefore
+          ? this.mergeTimelineSubagentsIntoRecord(agentId, current, entries, "authoritative")
+          : false;
+      const summaryChanged =
+        extracted !== null && !isDeterministicSummaryContentEqual(current.deterministicSummary, extracted);
+      if (summaryChanged || subChanged) {
+        if (extracted && summaryChanged) {
+          const nextSignature = `${extracted.toolStats.total}:${extracted.latestReplyExcerpt}:${extracted.lastToolSummary ?? ""}`;
+          if (nextSignature !== prevSignature) {
+            current.activeTurn.lastProgressAt = this.nowIso();
+          }
+          current.activeTurn.consecutiveErrorTool = extracted.toolStats.consecutiveErrorTool;
+          current.activeTurn.consecutiveErrorCount = extracted.toolStats.consecutiveErrorCount;
+          current.deterministicSummary = extracted;
         }
-        current.activeTurn.consecutiveErrorTool = extracted.toolStats.consecutiveErrorTool;
-        current.activeTurn.consecutiveErrorCount = extracted.toolStats.consecutiveErrorCount;
-        current.deterministicSummary = extracted;
         this.emitWatch();
       }
     } catch {
@@ -873,7 +1450,11 @@ export class CockpitService {
     const thresholdMs = prefs.stuckMinutes * 60_000;
     const lastProgressMs =
       Date.parse(rec.activeTurn.lastProgressAt) || Date.parse(rec.activeTurn.startedAt) || 0;
-    const isSilentStuck = lastProgressMs > 0 && now - lastProgressMs >= thresholdMs;
+    // Pause silent-timeout stuck alert while any provider subagent OR Paseo child branch is running (P1-5)!
+    const isSilentStuck =
+      !this.hasRunningSubtasks(agentId, rec) &&
+      lastProgressMs > 0 &&
+      now - lastProgressMs >= thresholdMs;
     const isLoopStuck = rec.activeTurn.consecutiveErrorCount >= prefs.toolErrorLoopThreshold;
 
     if (!isSilentStuck && !isLoopStuck) return false;
@@ -966,8 +1547,8 @@ export class CockpitService {
     rec.lastMetaTitle = agent.title;
     rec.lastMetaProvider = agent.provider;
     rec.lastMetaCwd = agent.cwd;
-    rec.lastMetaParentAgentId = agent.parentAgentId;
     rec.lastMetaBackground = agent.background;
+    this.updateParentLink(rec, agent.parentAgentId);
   }
 
   // === Lifecycle Hook Handlers ===
@@ -1013,6 +1594,7 @@ export class CockpitService {
     if (payload.turnId) {
       rec.latestTurnId = payload.turnId;
     }
+    this.touchAncestorsProgress(rec.lastMetaParentAgentId, now);
 
     this.ensureActiveTimelineWatch(agentId);
     this.emitWatch();
@@ -1028,15 +1610,20 @@ export class CockpitService {
     if (this.disposed) return;
     const agentId = payload.agent.id;
     const rec = this.ensureRecord(agentId);
+    const prevAncestorsBeforeMeta = this.collectAncestorRunningSnapshot(rec.lastMetaParentAgentId);
     this.updateAgentMeta(rec, payload.agent);
+    const nextAncestors = this.collectAncestorRunningSnapshot(rec.lastMetaParentAgentId);
     const now = this.nowIso();
     rec.snapshotVersion += 1;
     rec.liveProgressSeq += 1;
     rec.runtimeTurnConfirmed = true;
+    rec.timelineSubagentsProbed = false;
     rec.timelineDegradedTurnId = null;
     rec.activeTurn = null;
     rec.seenToolTerminal.clear();
     rec.notifiedStuckKey = null;
+    this.resetAncestorsAfterTransition(prevAncestorsBeforeMeta);
+    this.resetAncestorsAfterTransition(nextAncestors);
     // Clear activeTurn BEFORE stopping timeline watch so backfillActiveTimelineWatch() never re-subscribes this finished turn!
     this.stopActiveTimelineWatch(agentId);
     rec.latestTurnEndedAt = now;
@@ -1116,20 +1703,45 @@ export class CockpitService {
     outcome: PluginTurnOutcome["kind"],
   ): Promise<DeterministicTurnSummary | null> {
     if (this.disposed || !this.paseo) return null;
+    const recBefore = this.agents.get(agentId);
+    if (!recBefore) return null;
+    const versionBefore = recBefore.snapshotVersion;
+    const subagentSeqBefore = recBefore.subagentLiveSeq;
     try {
       const tl = await this.paseo.agents
         .ref(agentId)
-        .timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+        .timeline.refetch({ direction: "tail", limit: 40, wholeTurns: true });
       if (this.disposed) return null;
       const rec = this.agents.get(agentId);
-      if (!rec || rec.latestTurnId !== turnId) return null;
+      // Guard against close/archive/newer turn while turn-after refetch was in flight (R2-P1-2)!
+      if (
+        !rec ||
+        rec !== recBefore ||
+        rec.snapshotVersion !== versionBefore ||
+        rec.latestTurnId !== turnId
+      ) {
+        return null;
+      }
       const entries = ((tl as { entries?: TimelineEntryLike[] })?.entries ?? []);
+      rec.timelineSubagentsProbed = true;
+      const subChanged =
+        rec.subagentLiveSeq === subagentSeqBefore
+          ? this.mergeTimelineSubagentsIntoRecord(agentId, rec, entries, "authoritative")
+          : false;
       const extracted = extractDeterministicTurnSummary(entries, turnId, { outcome });
-      if (!extracted) return null;
+      if (!extracted) {
+        if (subChanged) {
+          this.emitWatch();
+        }
+        return null;
+      }
+      const summaryChanged = !isDeterministicSummaryContentEqual(rec.deterministicSummary, extracted);
       rec.deterministicSummary = extracted;
-      rec.updatedAt = this.nowIso();
-      this.schedulePersist();
-      this.emitWatch();
+      if (summaryChanged || subChanged) {
+        rec.updatedAt = this.nowIso();
+        if (summaryChanged) this.schedulePersist();
+        this.emitWatch();
+      }
       return extracted;
     } catch {
       return null;
@@ -1297,10 +1909,30 @@ export class CockpitService {
     if (this.disposed) return;
     const agentId = payload.agent.id;
     const rec = this.agents.get(agentId);
+    const now = this.nowIso();
+    const prevAncestors = this.collectAncestorRunningSnapshot(
+      rec?.lastMetaParentAgentId ?? payload.agent.parentAgentId,
+    );
     if (rec) {
+      // Bump all writeback generations so in-flight refresh/refetch started before close cannot resurrect state (R2-P1-2)!
+      rec.snapshotVersion += 1;
+      rec.liveProgressSeq += 1;
+      rec.daemonBgSeq += 1;
+      rec.subagentLiveSeq += 1;
       rec.activeTurn = null;
-      rec.updatedAt = this.nowIso();
+      this.setAuthoritativeWaitingOn(rec, 0);
+      rec.liveSubagentsReconcilePending.clear();
+      for (const [subId, sub] of rec.liveProviderSubagents.entries()) {
+        if (sub.status === "running") {
+          rec.liveProviderSubagents.set(subId, { ...sub, status: "canceled", updatedAt: now });
+        }
+      }
+      rec.timelineProviderSubagents = rec.timelineProviderSubagents.map((sub) =>
+        sub.status === "running" ? { ...sub, status: "canceled", updatedAt: now } : sub,
+      );
+      rec.updatedAt = now;
     }
+    this.resetAncestorsAfterTransition(prevAncestors);
     this.stopActiveTimelineWatch(agentId);
     if (rec) {
       this.emitWatch();
@@ -1312,7 +1944,12 @@ export class CockpitService {
     await this.ensureReady();
     if (this.disposed) return;
     const agentId = payload.agent.id;
+    const rec = this.agents.get(agentId);
+    const prevAncestors = this.collectAncestorRunningSnapshot(
+      rec?.lastMetaParentAgentId ?? payload.agent.parentAgentId,
+    );
     const deleted = this.agents.delete(agentId);
+    this.resetAncestorsAfterTransition(prevAncestors);
     this.stopActiveTimelineWatch(agentId);
     this.cancelAgentAiTask(agentId);
     if (deleted) {
@@ -1323,11 +1960,20 @@ export class CockpitService {
 
   // === Business RPC Implementations ===
 
-  private beginAuthorityRead(rec: RuntimeAgentRecord): { readSeq: number; hookVersion: number } {
+  private beginAuthorityRead(rec: RuntimeAgentRecord): {
+    readSeq: number;
+    hookVersion: number;
+    liveProgressSeq: number;
+    daemonBgSeq: number;
+    subagentLiveSeq: number;
+  } {
     rec.authorityRefreshSeq += 1;
     return {
       readSeq: rec.authorityRefreshSeq,
       hookVersion: rec.snapshotVersion,
+      liveProgressSeq: rec.liveProgressSeq,
+      daemonBgSeq: rec.daemonBgSeq,
+      subagentLiveSeq: rec.subagentLiveSeq,
     };
   }
 
@@ -1366,6 +2012,16 @@ export class CockpitService {
     const extracted = extractDeterministicTurnSummary(entries, strictTarget);
     if (!extracted) return false;
     const turnChanged = extracted.turnId !== null && extracted.turnId !== rec.latestTurnId;
+    const contentChanged =
+      turnChanged || !isDeterministicSummaryContentEqual(rec.deterministicSummary, extracted);
+    rec.runtimeTurnConfirmed = true;
+    if (!contentChanged) {
+      if (!rec.latestTurnId && extracted.turnId) {
+        rec.latestTurnId = extracted.turnId;
+        return true;
+      }
+      return false;
+    }
     rec.deterministicSummary = extracted;
     if (turnChanged) {
       rec.latestTurnId = extracted.turnId;
@@ -1375,7 +2031,6 @@ export class CockpitService {
     } else if (!rec.latestTurnId && extracted.turnId) {
       rec.latestTurnId = extracted.turnId;
     }
-    rec.runtimeTurnConfirmed = true;
     return true;
   }
 
@@ -1409,6 +2064,14 @@ export class CockpitService {
           rec.lastMetaModel = snap.runtimeInfo?.model ?? rec.lastMetaModel;
           rec.lastMetaCwd = snap.cwd ?? rec.lastMetaCwd;
           rec.lastMetaBackground = Boolean(snap.background);
+          const snapParentId = this.extractParentAgentIdFromSnap(snap);
+          if (snapParentId !== undefined) {
+            this.updateParentLink(rec, snapParentId);
+          }
+          const nextWaitingOn = this.extractWaitingOnFromAgentSnap(snap);
+          if (nextWaitingOn !== null && rec.daemonBgSeq === token.daemonBgSeq) {
+            this.setAuthoritativeWaitingOn(rec, nextWaitingOn);
+          }
 
           this.syncPendingPermissions(rec, snap.pendingPermissions ?? []);
 
@@ -1416,6 +2079,7 @@ export class CockpitService {
             rec.lastError = truncateChars(snap.lastError, 220);
           }
 
+          const prevAncestorsForTurn = this.collectAncestorRunningSnapshot(rec.lastMetaParentAgentId);
           if (snap.status === "running" || snap.status === "initializing") {
             const startedAt = snap.activeTurn?.startedAt ?? snap.updatedAt ?? this.nowIso();
             if (!rec.activeTurn) {
@@ -1431,25 +2095,38 @@ export class CockpitService {
           } else if (rec.activeTurn) {
             rec.activeTurn = null;
             this.stopActiveTimelineWatch(agentId);
+            this.resetAncestorsAfterTransition(prevAncestorsForTurn);
           }
 
           this.commitAuthorityRead(rec, token);
 
-          // Also refresh tail timeline on cold-loaded records (!runtimeTurnConfirmed) so stale persisted turn A is corrected (R2-P0)!
-          if ((!rec.deterministicSummary || !rec.runtimeTurnConfirmed) && snap.status !== "initializing") {
+          // Also refresh tail timeline on cold-loaded/running/waiting records so stale persisted turn A is corrected
+          // AND active/recent provider subagents (`detail.type === "sub_agent"`) are discovered immediately!
+          const shouldFetchTimeline =
+            !rec.deterministicSummary ||
+            !rec.runtimeTurnConfirmed ||
+            !rec.timelineSubagentsProbed ||
+            snap.status === "running" ||
+            (rec.authoritativeWaitingOn ?? 0) > 0;
+          if (shouldFetchTimeline && snap.status !== "initializing") {
             const tl = await api.agents
               .ref(agentId)
-              .timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true })
+              .timeline.refetch({ direction: "tail", limit: 40, wholeTurns: true })
               .catch(() => null);
             if (
               !this.disposed &&
               tl &&
               this.agents.get(agentId) === rec &&
               rec.snapshotVersion === token.hookVersion &&
+              rec.liveProgressSeq === token.liveProgressSeq &&
               token.readSeq >= rec.lastCommittedAuthoritySeq
             ) {
               const entries = ((tl as { entries?: TimelineEntryLike[] })?.entries ?? []);
+              rec.timelineSubagentsProbed = true;
               this.applyTailTimelineSummary(rec, entries);
+              if (rec.subagentLiveSeq === token.subagentLiveSeq) {
+                this.mergeTimelineSubagentsIntoRecord(agentId, rec, entries, "authoritative");
+              }
             }
           }
 
@@ -1573,18 +2250,22 @@ export class CockpitService {
       const handle = api.agents.ref(agentId);
       const token = this.beginAuthorityRead(rec);
       const shouldFetchTimeline =
-        forceRefresh || !rec.deterministicSummary || !rec.runtimeTurnConfirmed;
+        forceRefresh ||
+        !rec.deterministicSummary ||
+        !rec.runtimeTurnConfirmed ||
+        !rec.timelineSubagentsProbed;
       const [refreshed, qList, bgList, tl] = await Promise.all([
         handle.refresh().catch(() => null),
         handle.queue.list().catch(() => null),
         handle.backgroundWork.list().catch(() => null),
         shouldFetchTimeline
-          ? handle.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }).catch(() => null)
+          ? handle.timeline.refetch({ direction: "tail", limit: 40, wholeTurns: true }).catch(() => null)
           : Promise.resolve(null),
       ]);
 
       let authorityChanged = false;
       const canCommit = this.canCommitAuthorityRead(agentId, rec, token);
+      let snapWaiting: number | null = null;
       if (canCommit && refreshed?.agent) {
         const snap = refreshed.agent;
         lastUsage = snap.lastUsage ?? null;
@@ -1592,6 +2273,11 @@ export class CockpitService {
         rec.lastMetaProvider = snap.provider ?? rec.lastMetaProvider;
         rec.lastMetaModel = snap.runtimeInfo?.model ?? rec.lastMetaModel;
         rec.lastMetaCwd = snap.cwd ?? rec.lastMetaCwd;
+        const snapParentId = this.extractParentAgentIdFromSnap(snap);
+        if (snapParentId !== undefined) {
+          this.updateParentLink(rec, snapParentId);
+        }
+        snapWaiting = this.extractWaitingOnFromAgentSnap(snap);
         const prevPermIds = rec.pendingPermissions.map((p) => p.id).join(",");
         this.syncPendingPermissions(rec, snap.pendingPermissions ?? []);
         const nextPermIds = rec.pendingPermissions.map((p) => p.id).join(",");
@@ -1604,15 +2290,33 @@ export class CockpitService {
         lastUsage = refreshed.agent.lastUsage ?? null;
       }
 
-      // Guard timeline writeback with record identity, snapshotVersion & authority refresh generation (R2-P0 & R2-P1-4)!
+      // Guard waitingOn / bgList writeback under BOTH authority read barrier AND daemonBgSeq (P1-2 & P1-3 & R2/R3-P1-3)!
+      if (canCommit && rec.daemonBgSeq === token.daemonBgSeq) {
+        if (snapWaiting !== null) {
+          if (this.setAuthoritativeWaitingOn(rec, snapWaiting)) {
+            authorityChanged = true;
+          }
+        } else if (Array.isArray(bgList)) {
+          // Commit authority read generation & global bg seq when adopting fallback bgList so older cold-start/briefs cannot overwrite!
+          this.commitAuthorityRead(rec, token);
+          const activeBgCount = bgList.filter((item) => asRecord(item).kind !== "heartbeat").length;
+          if (this.setAuthoritativeWaitingOn(rec, activeBgCount)) {
+            authorityChanged = true;
+          }
+        }
+      }
+
+      // Guard timeline writeback with record identity, snapshotVersion, liveProgressSeq & authority generation (P0-1 & P1-2)!
       if (
         !this.disposed &&
         tl &&
         this.agents.get(agentId) === rec &&
         rec.snapshotVersion === token.hookVersion &&
+        rec.liveProgressSeq === token.liveProgressSeq &&
         token.readSeq >= rec.lastCommittedAuthoritySeq
       ) {
         const entries = ((tl as { entries?: TimelineEntryLike[] })?.entries ?? []);
+        rec.timelineSubagentsProbed = true;
         // On explicit forceRefresh when idle, allow discovering a newer completed turn as well
         if (forceRefresh && rec.activeTurn === null) {
           rec.runtimeTurnConfirmed = false;
@@ -1620,6 +2324,12 @@ export class CockpitService {
         if (this.applyTailTimelineSummary(rec, entries)) {
           this.commitAuthorityRead(rec, token);
           this.schedulePersist();
+          authorityChanged = true;
+        }
+        if (
+          rec.subagentLiveSeq === token.subagentLiveSeq &&
+          this.mergeTimelineSubagentsIntoRecord(agentId, rec, entries, "authoritative")
+        ) {
           authorityChanged = true;
         }
       }
@@ -2658,6 +3368,16 @@ export class CockpitService {
     this.activeBroadcasts.clear();
 
     // Phase 2
+    this.eventObservationGen += 1;
+    this.pendingDaemonEvents.length = 0;
+    if (this.eventObservationRelease) {
+      try {
+        this.eventObservationRelease();
+      } catch {
+        // ignore
+      }
+      this.eventObservationRelease = null;
+    }
     for (const timer of this.aiTimers.values()) {
       clearTimeout(timer);
     }

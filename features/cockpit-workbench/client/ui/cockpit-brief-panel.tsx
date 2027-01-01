@@ -44,6 +44,7 @@ import {
 } from "../../shared/settings";
 import {
   COCKPIT_BUCKET_LABELS,
+  PROJECTLESS_GROUP_LABEL,
   buildCockpitTriage,
   formatRelativeTimeZh,
   formatSnoozeRemainingZh,
@@ -164,22 +165,37 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   body: {
-    padding: 12,
-    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    gap: 4,
   },
   section: {
     borderWidth: 1,
     borderRadius: 8,
     padding: 10,
     gap: 8,
+    marginVertical: 4,
+  },
+  flatSection: {
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 7,
+  },
+  ghostIconBtn: {
+    paddingHorizontal: 5,
+    paddingVertical: 4,
+    borderRadius: 6,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
   },
   sectionTitle: {
     fontWeight: "600",
   },
   dot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
+    width: 6,
+    height: 6,
+    borderRadius: 3,
     flexShrink: 0,
   },
   badge: {
@@ -201,8 +217,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   pill: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
     borderRadius: 6,
     borderWidth: 1,
   },
@@ -230,20 +246,22 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 8,
     paddingVertical: 5,
-    borderTopWidth: 1,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   kpiGrid: {
+    gap: 6,
+  },
+  kpiRow: {
     flexDirection: "row",
-    flexWrap: "wrap",
     gap: 6,
   },
   kpiChip: {
-    borderWidth: 1,
+    flex: 1,
     borderRadius: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-    minWidth: 76,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
     gap: 2,
+    minWidth: 0,
   },
   questionOption: {
     flexDirection: "row",
@@ -992,10 +1010,22 @@ export function createCockpitBriefPanel({
         ? companionStats
         : null;
 
+    const wsDisplayTitle = workspace?.title || workspace?.name || null;
+    const cleanProjectLabel =
+      node.projectDisplayName &&
+      node.projectDisplayName !== PROJECTLESS_GROUP_LABEL &&
+      (!wsDisplayTitle ||
+        node.projectDisplayName.trim().toLowerCase() !== wsDisplayTitle.trim().toLowerCase())
+        ? node.projectDisplayName
+        : null;
+    const hasHeaderDiff = Boolean(
+      workspace?.diffStat && (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0),
+    );
+
     return (
       <View style={[styles.root, { backgroundColor: p.surface0 }]} testID="cockpit-brief-panel">
-        {/* Header & Agent Switcher */}
-        <View style={[styles.topBar, { borderBottomColor: p.border, backgroundColor: p.surface1 }]}>
+        {/* Compact Refined Header: Agent Switcher + Ghost Icon Toolbar + Quiet Single-Line Meta */}
+        <View style={[styles.topBar, { borderBottomColor: p.hairline, backgroundColor: p.surface0 }]}>
           <View style={styles.rowBetween}>
             <Pressable
               onPress={() => setShowAgentPicker((v) => !v)}
@@ -1005,65 +1035,171 @@ export function createCockpitBriefPanel({
               <ProviderIcon
                 provider={node.agent.provider}
                 hostId={host.id}
-                size={14}
+                size={13}
                 color={p.fgMuted}
               />
               <Text numberOfLines={1} style={{ color: p.fg, fontSize: p.fontBase, fontWeight: "600", flexShrink: 1 }}>
                 {agentTitle}
               </Text>
-              <Icon name="ChevronDown" size={12} color={p.fgMuted} />
+              {workspaceAgents.length > 1 ? (
+                <Icon name="ChevronDown" size={12} color={p.fgMuted} />
+              ) : null}
             </Pressable>
 
-            <View style={styles.rowGap}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
               {lockedAgentId ? (
                 <Pressable
                   onPress={() => setLockedAgentId(null)}
-                  style={[styles.pill, { borderColor: p.accent, backgroundColor: p.accentSoft }]}
+                  style={[styles.pill, { borderColor: p.accentBorder, backgroundColor: p.accentSoft }]}
                 >
-                  <Text style={{ color: p.accent, fontSize: p.fontSm, fontWeight: "600" }}>跟随当前</Text>
+                  <Text style={{ color: p.accent, fontSize: p.fontSm, fontWeight: "600" }}>跟随</Text>
                 </Pressable>
               ) : null}
+
+              {node.agent.status === "running" ? (
+                <Pressable
+                  accessibilityLabel="中断"
+                  onPress={async () => {
+                    try {
+                      await stopAgent({ agentId: node.agent.id });
+                      toast.show("已发送中断信号", { variant: "info" });
+                    } catch (err) {
+                      toast.error(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
+                  style={[styles.ghostIconBtn, { backgroundColor: p.dangerSoft }]}
+                >
+                  <Icon name="Square" size={11} color={p.danger} />
+                  <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>中断</Text>
+                </Pressable>
+              ) : null}
+
+              <Pressable
+                accessibilityLabel={node.isUnread ? "标已读" : "保持未读"}
+                onPress={() =>
+                  void handlePatchReceipt(
+                    node.isUnread
+                      ? { agentId: node.agent.id, markRead: true }
+                      : { agentId: node.agent.id, keepUnread: true },
+                  )
+                }
+                style={[
+                  styles.ghostIconBtn,
+                  node.isUnread ? { backgroundColor: p.accentSoft } : undefined,
+                ]}
+              >
+                <Icon
+                  name={node.isUnread ? "Check" : "EyeOff"}
+                  size={13}
+                  color={node.isUnread ? p.accent : p.fgMuted}
+                />
+              </Pressable>
+
+              <Pressable
+                accessibilityLabel={node.receipt.pinned ? "取消置顶" : "置顶"}
+                onPress={() =>
+                  void handlePatchReceipt({
+                    agentId: node.agent.id,
+                    pinned: !node.receipt.pinned,
+                  })
+                }
+                style={[
+                  styles.ghostIconBtn,
+                  node.receipt.pinned ? { backgroundColor: p.warningSoft } : undefined,
+                ]}
+              >
+                <Icon
+                  name="Pin"
+                  size={13}
+                  color={node.receipt.pinned ? p.warning : p.fgMuted}
+                />
+              </Pressable>
+
+              <Pressable
+                accessibilityLabel="改名"
+                onPress={() =>
+                  store.openModal({
+                    owner: "brief",
+                    kind: "rename",
+                    agentId: node.agent.id,
+                    agentTitle: node.agent.title ?? "",
+                  })
+                }
+                style={styles.ghostIconBtn}
+              >
+                <Icon name="Pencil" size={12} color={p.fgMuted} />
+              </Pressable>
+
+              <Pressable
+                accessibilityLabel="归档"
+                onPress={() =>
+                  store.openModal({
+                    owner: "brief",
+                    kind: "archive-agent",
+                    agentId: node.agent.id,
+                    agentTitle,
+                  })
+                }
+                style={styles.ghostIconBtn}
+              >
+                <Icon name="Archive" size={12} color={p.fgMuted} />
+              </Pressable>
+
               <Pressable
                 accessibilityLabel="刷新简报"
                 onPress={() => {
                   void fetchBrief(node.agent.id, true);
                   runCompanionProbe();
                 }}
-                style={[styles.pill, { borderColor: p.border, backgroundColor: p.surface0 }]}
+                style={styles.ghostIconBtn}
               >
                 <Icon name="RefreshCw" size={12} color={loadingBrief ? p.accent : p.fgMuted} />
               </Pressable>
             </View>
           </View>
 
-          {/* Compact Workspace Metadata Strip (Project + Branch + Colorized Diff) */}
+          {/* Quiet Single-Line Workspace Metadata (Deduplicated Workspace/Project + Branch + Compact Diff) */}
           <View style={styles.wrapRow}>
-            <View style={[styles.badge, { borderColor: p.border, backgroundColor: p.surface0 }]}>
-              <Icon name="Folder" size={10} color={p.fgMuted} />
-              <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>{node.projectDisplayName}</Text>
-            </View>
+            {wsDisplayTitle ? (
+              <Text numberOfLines={1} style={{ color: p.fgMuted, fontSize: p.fontSm }}>
+                {wsDisplayTitle}
+              </Text>
+            ) : null}
+            {wsDisplayTitle && cleanProjectLabel ? (
+              <Text style={{ color: p.fgSubtle, fontSize: p.fontSm }}>·</Text>
+            ) : null}
+            {cleanProjectLabel ? (
+              <Text numberOfLines={1} style={{ color: p.fgSubtle, fontSize: p.fontSm }}>
+                {cleanProjectLabel}
+              </Text>
+            ) : null}
+            {(wsDisplayTitle || cleanProjectLabel) && workspace?.branch ? (
+              <Text style={{ color: p.fgSubtle, fontSize: p.fontSm }}>·</Text>
+            ) : null}
             {workspace?.branch ? (
-              <View style={[styles.badge, { borderColor: p.infoBorder, backgroundColor: p.infoSoft }]}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
                 <Icon name="GitBranch" size={10} color={p.info} />
                 <Text style={{ color: p.info, fontSize: p.fontSm, fontWeight: "500" }}>
                   {workspace.branch}
                 </Text>
               </View>
             ) : null}
-            {workspace?.diffStat &&
-            (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0) ? (
-              <View style={[styles.badge, { borderColor: p.border, backgroundColor: p.surface0 }]}>
-                {workspace.diffStat.additions > 0 ? (
-                  <Text style={{ color: p.success, fontSize: p.fontSm, fontWeight: "600" }}>
-                    +{workspace.diffStat.additions}
-                  </Text>
-                ) : null}
-                {workspace.diffStat.deletions > 0 ? (
-                  <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
-                    -{workspace.diffStat.deletions}
-                  </Text>
-                ) : null}
-              </View>
+            {hasHeaderDiff && workspace?.diffStat ? (
+              <>
+                <Text style={{ color: p.fgSubtle, fontSize: p.fontSm }}>·</Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                  {workspace.diffStat.additions > 0 ? (
+                    <Text style={{ color: p.success, fontSize: p.fontSm, fontWeight: "600" }}>
+                      +{formatCompactCount(workspace.diffStat.additions)}
+                    </Text>
+                  ) : null}
+                  {workspace.diffStat.deletions > 0 ? (
+                    <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
+                      -{formatCompactCount(workspace.diffStat.deletions)}
+                    </Text>
+                  ) : null}
+                </View>
+              </>
             ) : null}
           </View>
 
@@ -1081,12 +1217,12 @@ export function createCockpitBriefPanel({
                     style={[
                       styles.pill,
                       {
-                        borderColor: selected ? p.accent : p.border,
-                        backgroundColor: selected ? p.accentSoft : p.surface0,
+                        borderColor: selected ? p.accentBorder : p.hairline,
+                        backgroundColor: selected ? p.accentSoft : p.surface1,
                       },
                     ]}
                   >
-                    <Text numberOfLines={1} style={{ color: p.fg, fontSize: p.fontSm }}>
+                    <Text numberOfLines={1} style={{ color: selected ? p.accent : p.fg, fontSize: p.fontSm }}>
                       {a.title?.trim() || a.id.slice(0, 8)}
                     </Text>
                   </Pressable>
@@ -1094,99 +1230,6 @@ export function createCockpitBriefPanel({
               })}
             </View>
           ) : null}
-
-          {/* Quick control toolbar */}
-          <View style={styles.wrapRow}>
-            {node.agent.status === "running" ? (
-              <Pressable
-                onPress={async () => {
-                  try {
-                    await stopAgent({ agentId: node.agent.id });
-                    toast.show("已发送中断信号", { variant: "info" });
-                  } catch (err) {
-                    toast.error(err instanceof Error ? err.message : String(err));
-                  }
-                }}
-                style={[styles.actionBtn, { borderColor: p.dangerBorder, backgroundColor: p.dangerSoft }]}
-              >
-                <Icon name="Square" size={11} color={p.danger} />
-                <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>中断</Text>
-              </Pressable>
-            ) : null}
-
-            <Pressable
-              onPress={() =>
-                void handlePatchReceipt(
-                  node.isUnread
-                    ? { agentId: node.agent.id, markRead: true }
-                    : { agentId: node.agent.id, keepUnread: true },
-                )
-              }
-              style={[
-                styles.actionBtn,
-                {
-                  borderColor: node.isUnread ? p.accentBorder : p.border,
-                  backgroundColor: node.isUnread ? p.accentSoft : p.surface0,
-                },
-              ]}
-            >
-              <Icon name={node.isUnread ? "Check" : "EyeOff"} size={11} color={node.isUnread ? p.accent : p.fg} />
-              <Text style={{ color: node.isUnread ? p.accent : p.fg, fontSize: p.fontSm }}>
-                {node.isUnread ? "标已读" : "保持未读"}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={() =>
-                void handlePatchReceipt({
-                  agentId: node.agent.id,
-                  pinned: !node.receipt.pinned,
-                })
-              }
-              style={[
-                styles.actionBtn,
-                {
-                  borderColor: node.receipt.pinned ? p.warningBorder : p.border,
-                  backgroundColor: node.receipt.pinned ? p.warningSoft : p.surface0,
-                },
-              ]}
-            >
-              <Icon name="Pin" size={11} color={node.receipt.pinned ? p.warning : p.fgMuted} />
-              <Text style={{ color: node.receipt.pinned ? p.warning : p.fg, fontSize: p.fontSm }}>
-                {node.receipt.pinned ? "取消置顶" : "置顶"}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              onPress={() =>
-                store.openModal({
-                  owner: "brief",
-                  kind: "rename",
-                  agentId: node.agent.id,
-                  agentTitle: node.agent.title ?? "",
-                })
-              }
-              style={[styles.actionBtn, { borderColor: p.border, backgroundColor: p.surface0 }]}
-            >
-              <Icon name="Pencil" size={11} color={p.fgMuted} />
-              <Text style={{ color: p.fg, fontSize: p.fontSm }}>改名</Text>
-            </Pressable>
-
-            <Pressable
-              onPress={() =>
-                store.openModal({
-                  owner: "brief",
-                  kind: "archive-agent",
-                  agentId: node.agent.id,
-                  agentTitle,
-                })
-              }
-              style={[styles.actionBtn, { borderColor: p.border, backgroundColor: p.surface0 }]}
-            >
-              <Icon name="Archive" size={11} color={p.fgMuted} />
-              <Text style={{ color: p.fg, fontSize: p.fontSm }}>归档</Text>
-            </Pressable>
-          </View>
         </View>
 
         <ScrollView style={{ flex: 1 }}>
@@ -1264,8 +1307,8 @@ export function createCockpitBriefPanel({
               </View>
             ) : null}
 
-            {/* 3. Latest Turn Output & Optional AI One-Liner (No duplicate tool/usage counters) */}
-            <View style={[styles.section, { borderColor: p.border, backgroundColor: p.surface1 }]}>
+            {/* 3. Latest Turn Output & Optional AI One-Liner (Flat hairline section) */}
+            <View style={[styles.flatSection, { borderBottomColor: p.hairline }]}>
               <View style={styles.rowBetween}>
                 <View style={styles.rowGap}>
                   <Icon name="FileText" size={13} color={p.accent} />
@@ -1277,10 +1320,10 @@ export function createCockpitBriefPanel({
                   disabled={generatingAi || validBrief?.aiSummaryInFlight}
                   onPress={() => void handleGenerateAi()}
                   style={[
-                    styles.actionBtn,
+                    styles.ghostIconBtn,
                     {
-                      borderColor: p.accentBorder,
                       backgroundColor: p.accentSoft,
+                      paddingHorizontal: 8,
                       opacity: generatingAi || validBrief?.aiSummaryInFlight ? 0.5 : 1,
                     },
                   ]}
@@ -1414,10 +1457,10 @@ export function createCockpitBriefPanel({
               </View>
             </View>
 
-            {/* 5. Companion Session Stats & File Activity (Shown ONLY when enabled, with honest error state!) */}
+            {/* 5. Companion Session Stats & File Activity (Balanced 2x2 grid + sleek single-line File Activity, no duplicate diffStat!) */}
             {sessionStatsStatus === "enabled" ? (
               <View
-                style={[styles.section, { borderColor: p.border, backgroundColor: p.surface1 }]}
+                style={[styles.flatSection, { borderBottomColor: p.hairline }]}
                 testID="cockpit-companion-session-stats"
               >
                 <View style={styles.rowBetween}>
@@ -1429,7 +1472,7 @@ export function createCockpitBriefPanel({
                   </View>
                   <Pressable
                     onPress={handleOpenSessionStats}
-                    style={[styles.actionBtn, { borderColor: p.infoBorder, backgroundColor: p.infoSoft }]}
+                    style={[styles.ghostIconBtn, { backgroundColor: p.infoSoft, paddingHorizontal: 8 }]}
                   >
                     <Text style={{ color: p.info, fontSize: p.fontSm, fontWeight: "600" }}>
                       打开洞察
@@ -1444,74 +1487,78 @@ export function createCockpitBriefPanel({
                     </Text>
                     <Pressable
                       onPress={() => void refreshCompanionSessionStats(node.agent.id)}
-                      style={[styles.pill, { borderColor: p.border, backgroundColor: p.surface0 }]}
+                      style={[styles.pill, { borderColor: p.hairline, backgroundColor: p.surface1 }]}
                     >
                       <Text style={{ color: p.accent, fontSize: p.fontSm }}>重试</Text>
                     </Pressable>
                   </View>
                 ) : visibleCompanionStats ? (
                   <View style={styles.kpiGrid}>
-                    <View style={[styles.kpiChip, { borderColor: p.border, backgroundColor: p.surface0 }]}>
-                      <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>工具调用</Text>
-                      <View style={styles.rowGap}>
-                        <Text style={{ color: p.fg, fontSize: p.fontBase, fontWeight: "600" }}>
-                          {visibleCompanionStats.counts?.tools ?? 0}
-                        </Text>
-                        {(visibleCompanionStats.counts?.toolsFailed ?? 0) > 0 ? (
-                          <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
-                            失败 {visibleCompanionStats.counts?.toolsFailed}
+                    <View style={styles.kpiRow}>
+                      <View style={[styles.kpiChip, { backgroundColor: p.surface1 }]}>
+                        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>工具调用</Text>
+                        <View style={styles.rowGap}>
+                          <Text style={{ color: p.fg, fontSize: p.fontBase, fontWeight: "600" }}>
+                            {visibleCompanionStats.counts?.tools ?? 0}
                           </Text>
-                        ) : null}
+                          {(visibleCompanionStats.counts?.toolsFailed ?? 0) > 0 ? (
+                            <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
+                              失败 {visibleCompanionStats.counts?.toolsFailed}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </View>
+
+                      <View style={[styles.kpiChip, { backgroundColor: p.surface1 }]}>
+                        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>上下文</Text>
+                        <Text
+                          style={{
+                            color:
+                              visibleCompanionStats.context?.tone === "danger"
+                                ? p.danger
+                                : visibleCompanionStats.context?.tone === "warning"
+                                  ? p.warning
+                                  : p.fg,
+                            fontSize: p.fontBase,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {typeof visibleCompanionStats.context?.percent === "number"
+                            ? `${Math.round(visibleCompanionStats.context.percent)}%`
+                            : "—"}
+                        </Text>
                       </View>
                     </View>
 
-                    <View style={[styles.kpiChip, { borderColor: p.border, backgroundColor: p.surface0 }]}>
-                      <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>上下文</Text>
-                      <Text
-                        style={{
-                          color:
-                            visibleCompanionStats.context?.tone === "danger"
-                              ? p.danger
-                              : visibleCompanionStats.context?.tone === "warning"
-                                ? p.warning
+                    <View style={styles.kpiRow}>
+                      <View style={[styles.kpiChip, { backgroundColor: p.surface1 }]}>
+                        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>缓存命中</Text>
+                        <Text
+                          style={{
+                            color:
+                              typeof visibleCompanionStats.cache?.hitPercent === "number" &&
+                              visibleCompanionStats.cache.hitPercent >= 50
+                                ? p.success
                                 : p.fg,
-                          fontSize: p.fontBase,
-                          fontWeight: "600",
-                        }}
-                      >
-                        {typeof visibleCompanionStats.context?.percent === "number"
-                          ? `${Math.round(visibleCompanionStats.context.percent)}%`
-                          : "—"}
-                      </Text>
-                    </View>
+                            fontSize: p.fontBase,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {typeof visibleCompanionStats.cache?.hitPercent === "number"
+                            ? `${Math.round(visibleCompanionStats.cache.hitPercent)}%`
+                            : "—"}
+                        </Text>
+                      </View>
 
-                    <View style={[styles.kpiChip, { borderColor: p.border, backgroundColor: p.surface0 }]}>
-                      <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>缓存命中</Text>
-                      <Text
-                        style={{
-                          color:
-                            typeof visibleCompanionStats.cache?.hitPercent === "number" &&
-                            visibleCompanionStats.cache.hitPercent >= 50
-                              ? p.success
-                              : p.fg,
-                          fontSize: p.fontBase,
-                          fontWeight: "600",
-                        }}
-                      >
-                        {typeof visibleCompanionStats.cache?.hitPercent === "number"
-                          ? `${Math.round(visibleCompanionStats.cache.hitPercent)}%`
-                          : "—"}
-                      </Text>
-                    </View>
-
-                    <View style={[styles.kpiChip, { borderColor: p.border, backgroundColor: p.surface0 }]}>
-                      <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>用量与费用</Text>
-                      <Text style={{ color: p.fg, fontSize: p.fontSm, fontWeight: "600" }}>
-                        {formatCompactCount(visibleCompanionStats.usage?.inputTokens)} / {formatCompactCount(visibleCompanionStats.usage?.outputTokens)}
-                        {typeof visibleCompanionStats.usage?.totalCostUsd === "number"
-                          ? ` · $${visibleCompanionStats.usage.totalCostUsd.toFixed(3)}`
-                          : ""}
-                      </Text>
+                      <View style={[styles.kpiChip, { backgroundColor: p.surface1 }]}>
+                        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>用量与费用</Text>
+                        <Text numberOfLines={1} style={{ color: p.fg, fontSize: p.fontSm, fontWeight: "600" }}>
+                          {formatCompactCount(visibleCompanionStats.usage?.inputTokens)} / {formatCompactCount(visibleCompanionStats.usage?.outputTokens)}
+                          {typeof visibleCompanionStats.usage?.totalCostUsd === "number"
+                            ? ` · $${visibleCompanionStats.usage.totalCostUsd.toFixed(3)}`
+                            : ""}
+                        </Text>
+                      </View>
                     </View>
                   </View>
                 ) : (
@@ -1524,50 +1571,39 @@ export function createCockpitBriefPanel({
 
             {fileActivityStatus === "enabled" ? (
               <View
-                style={[styles.section, { borderColor: p.border, backgroundColor: p.surface1 }]}
+                style={[styles.flatSection, { borderBottomColor: p.hairline }]}
                 testID="cockpit-companion-file-activity"
               >
                 <View style={styles.rowBetween}>
-                  <View style={styles.rowGap}>
-                    <Icon name="Files" size={13} color={p.accent} />
-                    <Text style={[styles.sectionTitle, { color: p.fg, fontSize: p.fontBase }]}>
-                      文件活动（联动）
+                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                    <View style={styles.rowGap}>
+                      <Icon name="Files" size={13} color={p.accent} />
+                      <Text style={[styles.sectionTitle, { color: p.fg, fontSize: p.fontBase }]}>
+                        文件活动（联动）
+                      </Text>
+                    </View>
+                    <Text numberOfLines={1} style={{ color: p.fgMuted, fontSize: p.fontSm }}>
+                      {typeof visibleCompanionStats?.execution?.filesTouched === "number" &&
+                      visibleCompanionStats.execution.filesTouched > 0
+                        ? `本会话已涉及 ${visibleCompanionStats.execution.filesTouched} 个文件`
+                        : "按需查看逐文件 Diff 与读写时间线"}
                     </Text>
                   </View>
                   <Pressable
                     onPress={handleOpenFileActivity}
-                    style={[styles.actionBtn, { borderColor: p.accentBorder, backgroundColor: p.accentSoft }]}
+                    style={[styles.ghostIconBtn, { backgroundColor: p.accentSoft, paddingHorizontal: 8, flexShrink: 0 }]}
                   >
                     <Text style={{ color: p.accent, fontSize: p.fontSm, fontWeight: "600" }}>
                       打开文件活动
                     </Text>
                   </Pressable>
                 </View>
-                <View style={styles.rowBetween}>
-                  <Text style={{ color: p.fgMuted, fontSize: p.fontSm, flex: 1, minWidth: 0 }}>
-                    {typeof visibleCompanionStats?.execution?.filesTouched === "number" &&
-                    visibleCompanionStats.execution.filesTouched > 0
-                      ? `本会话已涉及 ${visibleCompanionStats.execution.filesTouched} 个文件`
-                      : "按需打开「文件活动」面板查看逐文件 Diff 与读写时间线"}
-                  </Text>
-                  {workspace?.diffStat &&
-                  (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0) ? (
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                      <Text style={{ color: p.success, fontSize: p.fontSm, fontWeight: "600" }}>
-                        +{workspace.diffStat.additions}
-                      </Text>
-                      <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
-                        -{workspace.diffStat.deletions}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
               </View>
             ) : null}
 
-            {/* 6. Subagent & Parent-Child Hierarchy (ALWAYS VISIBLE!) */}
+            {/* 6. Dual-Layer Subagent & Parent-Child Hierarchy (Paseo child sessions + Provider subagents!) */}
             <View
-              style={[styles.section, { borderColor: p.border, backgroundColor: p.surface1 }]}
+              style={[styles.flatSection, { borderBottomColor: p.hairline }]}
               testID="cockpit-subagent-section"
             >
               <View style={styles.rowBetween}>
@@ -1577,10 +1613,26 @@ export function createCockpitBriefPanel({
                     父子 Agent 链路
                   </Text>
                 </View>
-                {node.children.length > 0 ? (
-                  <View style={[styles.badge, { borderColor: p.infoBorder, backgroundColor: p.infoSoft }]}>
-                    <Text style={{ color: p.info, fontSize: p.fontSm, fontWeight: "600" }}>
-                      {node.children.length} 个子任务
+                {node.totalSubagentCount > 0 ? (
+                  <View
+                    style={[
+                      styles.badge,
+                      {
+                        borderColor: node.runningSubtaskCount > 0 ? p.infoBorder : p.hairline,
+                        backgroundColor: node.runningSubtaskCount > 0 ? p.infoSoft : p.surface1,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: node.runningSubtaskCount > 0 ? p.info : p.fgMuted,
+                        fontSize: p.fontSm,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {node.runningSubtaskCount > 0
+                        ? `${node.runningSubtaskCount} 运行 / ${node.totalSubagentCount} 共`
+                        : `${node.totalSubagentCount} 个子任务`}
                     </Text>
                   </View>
                 ) : null}
@@ -1594,7 +1646,7 @@ export function createCockpitBriefPanel({
                       serverId: host.id,
                     })
                   }
-                  style={[styles.actionBtn, { borderColor: p.infoBorder, backgroundColor: p.infoSoft }]}
+                  style={[styles.actionBtn, { borderColor: p.infoBorder, backgroundColor: p.infoSoft, alignSelf: "flex-start" }]}
                 >
                   <Icon name="CornerLeftUp" size={12} color={p.info} />
                   <Text style={{ color: p.info, fontSize: p.fontSm, fontWeight: "600" }}>
@@ -1604,57 +1656,136 @@ export function createCockpitBriefPanel({
               ) : null}
 
               {node.children.length > 0 ? (
-                node.children.map((child) => {
-                  const childSoft = bucketSoftColors(child.bucket, p);
-                  return (
-                    <View
-                      key={child.agent.id}
-                      style={[styles.itemRow, { borderTopColor: p.border }]}
-                    >
-                      <Pressable
-                        onPress={() =>
-                          navigation?.openAgent({
-                            agentId: child.agent.id,
-                            serverId: host.id,
-                          })
-                        }
-                        style={styles.rowGap}
+                <View style={{ gap: 4 }}>
+                  {node.children.map((child) => {
+                    const childSoft = bucketSoftColors(child.bucket, p);
+                    return (
+                      <View
+                        key={child.agent.id}
+                        style={[styles.itemRow, { borderTopColor: p.hairline }]}
                       >
-                        <View
-                          style={[
-                            styles.dot,
-                            { backgroundColor: bucketToneColor(child.bucket, p) },
-                          ]}
-                        />
-                        <Text
-                          numberOfLines={1}
-                          style={{ color: p.fg, fontSize: p.fontSm, flexShrink: 1 }}
+                        <Pressable
+                          onPress={() =>
+                            navigation?.openAgent({
+                              agentId: child.agent.id,
+                              serverId: host.id,
+                            })
+                          }
+                          style={styles.rowGap}
                         >
-                          {child.agent.title?.trim() || child.agent.id.slice(0, 8)}
-                        </Text>
-                        <View
-                          style={[
-                            styles.badge,
-                            { borderColor: childSoft.border, backgroundColor: childSoft.bg },
-                          ]}
-                        >
-                          <Text style={{ color: childSoft.fg, fontSize: p.fontSm }}>
-                            {COCKPIT_BUCKET_LABELS[child.bucket]}
+                          <View
+                            style={[
+                              styles.dot,
+                              { backgroundColor: bucketToneColor(child.bucket, p) },
+                            ]}
+                          />
+                          <Text
+                            numberOfLines={1}
+                            style={{ color: p.fg, fontSize: p.fontSm, fontWeight: "500", flexShrink: 1 }}
+                          >
+                            {child.agent.title?.trim() || child.agent.id.slice(0, 8)}
                           </Text>
-                        </View>
-                      </Pressable>
-                      <Pressable
-                        onPress={() => void handleDetachChild(child.agent.id)}
-                        style={[styles.pill, { borderColor: p.border, backgroundColor: p.surface0 }]}
+                          <View
+                            style={[
+                              styles.badge,
+                              { borderColor: childSoft.border, backgroundColor: childSoft.bg },
+                            ]}
+                          >
+                            <Text style={{ color: childSoft.fg, fontSize: p.fontSm }}>
+                              {COCKPIT_BUCKET_LABELS[child.bucket]}
+                            </Text>
+                          </View>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => void handleDetachChild(child.agent.id)}
+                          style={[styles.pill, { borderColor: p.hairline, backgroundColor: p.surface1 }]}
+                        >
+                          <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>独立</Text>
+                        </Pressable>
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {node.providerSubagents.length > 0 ? (
+                <View style={{ gap: 4 }} testID="cockpit-provider-subagents">
+                  {node.providerSubagents.map((sub) => {
+                    const subColor =
+                      sub.status === "running"
+                        ? p.info
+                        : sub.status === "completed"
+                          ? p.success
+                          : sub.status === "failed"
+                            ? p.danger
+                            : p.fgMuted;
+                    const subBg =
+                      sub.status === "running"
+                        ? p.infoSoft
+                        : sub.status === "completed"
+                          ? p.successSoft
+                          : sub.status === "failed"
+                            ? p.dangerSoft
+                            : p.surface1;
+                    const subLabel =
+                      sub.status === "running"
+                        ? "运行中"
+                        : sub.status === "completed"
+                          ? "已完成"
+                          : sub.status === "failed"
+                            ? "失败"
+                            : "已取消";
+                    const detailLine = sub.lastAction || sub.subtitle || sub.description;
+                    return (
+                      <View
+                        key={sub.id}
+                        style={{
+                          paddingVertical: 5,
+                          borderTopWidth: StyleSheet.hairlineWidth,
+                          borderTopColor: p.hairline,
+                          gap: 2,
+                        }}
                       >
-                        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>独立</Text>
-                      </Pressable>
-                    </View>
-                  );
-                })
-              ) : !node.agent.parentAgentId ? (
+                        <View style={styles.rowBetween}>
+                          <View style={styles.rowGap}>
+                            <View style={[styles.dot, { backgroundColor: subColor }]} />
+                            <Text
+                              numberOfLines={1}
+                              style={{ color: p.fg, fontSize: p.fontSm, fontWeight: "500", flexShrink: 1 }}
+                            >
+                              {sub.title}
+                            </Text>
+                          </View>
+                          <View
+                            style={{
+                              paddingHorizontal: 6,
+                              paddingVertical: 1,
+                              borderRadius: 4,
+                              backgroundColor: subBg,
+                              flexShrink: 0,
+                            }}
+                          >
+                            <Text style={{ color: subColor, fontSize: p.fontSm, fontWeight: "600" }}>
+                              {subLabel}
+                            </Text>
+                          </View>
+                        </View>
+                        {detailLine ? (
+                          <Text numberOfLines={1} style={{ color: p.fgMuted, fontSize: p.fontSm, paddingLeft: 12 }}>
+                            {detailLine}
+                          </Text>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              ) : null}
+
+              {node.children.length === 0 &&
+              node.providerSubagents.length === 0 &&
+              !node.agent.parentAgentId ? (
                 <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>
-                  当前会话暂无关联的父/子 Agent。
+                  当前会话暂无关联的父/子 Agent 或内置子智能体。
                 </Text>
               ) : null}
             </View>
@@ -1769,7 +1900,7 @@ export function createCockpitBriefPanel({
 
             {/* 7. Queue Messages (with In-Place Order-Preserving Edit!) & Background Work */}
             {(validBrief?.queueItems.length ?? 0) > 0 || (validBrief?.backgroundWorkItems.length ?? 0) > 0 ? (
-              <View style={[styles.section, { borderColor: p.border, backgroundColor: p.surface1 }]}>
+              <View style={[styles.flatSection, { borderBottomColor: p.hairline }]}>
                 <View style={styles.rowBetween}>
                   <Text style={[styles.sectionTitle, { color: p.fg, fontSize: p.fontBase }]}>
                     排队消息与后台任务
@@ -2000,7 +2131,7 @@ export function createCockpitBriefPanel({
             ) : null}
 
             {/* 8. Flow Tag, Live-Countdown Snooze & Workspace Archive */}
-            <View style={[styles.section, { borderColor: p.border, backgroundColor: p.surface1 }]}>
+            <View style={[styles.flatSection, { borderBottomColor: p.hairline }]}>
               <Text style={[styles.sectionTitle, { color: p.fg, fontSize: p.fontBase }]}>
                 流程状态与稍后处理
               </Text>

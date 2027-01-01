@@ -101,6 +101,29 @@ export const AiTurnSummarySchema = z.object({
 });
 export type AiTurnSummary = z.infer<typeof AiTurnSummarySchema>;
 
+export const ProviderSubagentStatusSchema = z.enum([
+  "running",
+  "completed",
+  "failed",
+  "canceled",
+]);
+export type ProviderSubagentStatus = z.infer<typeof ProviderSubagentStatusSchema>;
+
+export const ProviderSubagentItemSchema = z.object({
+  id: z.string(),
+  parentSubagentId: z.string().nullable().default(null),
+  provider: z.string().optional(),
+  title: z.string(),
+  description: z.string().nullable().default(null),
+  subtitle: z.string().nullable().default(null),
+  status: ProviderSubagentStatusSchema,
+  toolCallId: z.string().nullable().default(null),
+  updatedAt: z.string(),
+  lastAction: z.string().nullable().default(null),
+  archived: z.boolean().default(false),
+});
+export type ProviderSubagentItem = z.infer<typeof ProviderSubagentItemSchema>;
+
 export const CockpitAgentLedgerSchema = z.object({
   receipt: CockpitReceiptSchema,
   pendingPermissions: z.array(PendingPermissionItemSchema),
@@ -110,6 +133,8 @@ export const CockpitAgentLedgerSchema = z.object({
   lastError: z.string().nullable(),
   deterministicSummary: DeterministicTurnSummarySchema.nullable(),
   aiSummary: AiTurnSummarySchema.nullable(),
+  providerSubagents: z.array(ProviderSubagentItemSchema).optional(),
+  waitingOn: z.number().int().min(0).optional(),
 });
 export type CockpitAgentLedger = z.infer<typeof CockpitAgentLedgerSchema>;
 

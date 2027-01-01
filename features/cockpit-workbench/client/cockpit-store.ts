@@ -34,6 +34,7 @@ export interface CockpitClientState {
   readonly collapsedBuckets: readonly CockpitBucket[];
   readonly expandedParentIds: readonly string[];
   readonly expandedWorkspaceIds: readonly string[];
+  readonly collapsedActiveWorkspaceIds: readonly string[];
   readonly sidebarMountedCount: number;
   readonly briefMountedCount: number;
   readonly sidebarViewActive: boolean;
@@ -60,6 +61,7 @@ export interface CockpitClientStore {
   toggleBucketCollapsed(bucket: CockpitBucket): void;
   toggleParentExpanded(parentId: string): void;
   toggleWorkspaceExpanded(workspaceId: string): void;
+  toggleActiveWorkspaceCollapsed(workspaceId: string): void;
   setSidebarViewActive(active: boolean): void;
   mountSidebarView(): () => void;
   mountBriefPanel(): () => void;
@@ -93,6 +95,7 @@ function createInitialState(): CockpitClientState {
     collapsedBuckets: ["snoozed", "dormant"],
     expandedParentIds: [],
     expandedWorkspaceIds: [],
+    collapsedActiveWorkspaceIds: [],
     sidebarMountedCount: 0,
     briefMountedCount: 0,
     sidebarViewActive: false,
@@ -230,6 +233,15 @@ export function createCockpitClientStore(): CockpitClientStore {
         expandedWorkspaceIds: exists
           ? state.expandedWorkspaceIds.filter((id) => id !== workspaceId)
           : [...state.expandedWorkspaceIds, workspaceId],
+      });
+    },
+    toggleActiveWorkspaceCollapsed(workspaceId) {
+      const exists = state.collapsedActiveWorkspaceIds.includes(workspaceId);
+      update({
+        ...state,
+        collapsedActiveWorkspaceIds: exists
+          ? state.collapsedActiveWorkspaceIds.filter((id) => id !== workspaceId)
+          : [...state.collapsedActiveWorkspaceIds, workspaceId],
       });
     },
     setSidebarViewActive(sidebarViewActive) {

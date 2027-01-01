@@ -232,11 +232,18 @@ const AgentEntityObserver = memo(function AgentEntityObserver({
       bus.upsertAgent(agentRef.id, null);
       return;
     }
+    const labelParentId =
+      typeof snap.labels?.["paseo.parent-agent-id"] === "string" &&
+      snap.labels["paseo.parent-agent-id"].trim().length > 0
+        ? snap.labels["paseo.parent-agent-id"].trim()
+        : null;
+    const resolvedParentAgentId = snap.parentAgentId ?? snap.parentAgent?.id ?? labelParentId;
+
     bus.upsertAgent(agentRef.id, {
       id: snap.id,
       hostId: snap.hostId,
       workspaceId: snap.workspaceId,
-      parentAgentId: snap.parentAgentId,
+      parentAgentId: resolvedParentAgentId,
       provider: snap.provider,
       model: snap.model,
       status: snap.status,

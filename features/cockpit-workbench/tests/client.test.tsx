@@ -1110,7 +1110,10 @@ test("review regressions (client): P0-5 per-agent reply isolation & out-of-order
   await act(async () => {
     watchCb?.({ instanceId: "srv-r", hostId: "host-local", revision: 1, ledgers: {}, soundCue: null });
   });
-  assert.match(collectText(sidebarRenderer!), /W1 · 会话A/, "null -> hostId transition must preserve discovered entities");
+  const textAfterHost = collectText(sidebarRenderer!);
+  assert.match(textAfterHost, /W1/, "null -> hostId transition must preserve discovered workspace");
+  assert.match(textAfterHost, /会话A/, "null -> hostId transition must preserve discovered entities");
+  assert.match(textAfterHost, /会话B/, "unified multi-agent workspace MUST display sibling sessions inline");
 });
 
 test("review round-2 regressions (client): same-agent turn-switch invalidates cached brief, split-pane unfocused agent skips auto-read, stale A refresh does not cancel B load, unclipped approval & next-urgent skips active A to B", async (t) => {
@@ -2138,4 +2141,254 @@ test("Astra R1 regressions (client): optional skip preserves answers, cross-agen
   const sidebarExpanded = collectText(sidebarRenderer!);
   assert.match(sidebarExpanded, /会话一/);
   assert.match(sidebarExpanded, /会话二/);
+});
+
+test("unified workspace-first card (no split on running), project dedup & dual-layer provider subagents UI", async (t) => {
+  const mod = await buildUiHarness(t);
+  mod.resetMockHost();
+
+  let SidebarView: React.ComponentType<Record<string, unknown>> | null = null;
+  let BriefPanel: React.ComponentType<Record<string, unknown>> | null = null;
+  let watchCb: ((ev: unknown) => void) | null = null;
+
+  const mockClient = {
+    subscribe: (_c: unknown, _i: unknown, onEvent: (ev: unknown) => void) => {
+      watchCb = onEvent;
+      return () => {};
+    },
+    rpc: async () => ({
+      instanceId: "srv-dual",
+      hostId: "host-local",
+      revision: 0,
+      ledgers: {},
+      soundCue: null,
+    }),
+    sidebarView: { isActive: () => true, select: async () => {}, selectDefault: async () => {}, toggle: async () => {}, subscribe: () => () => {} },
+    addSidebarView: (c: { Component: React.ComponentType<Record<string, unknown>> }) => { SidebarView = c.Component; return () => {}; },
+    addWorkspacePanel: (c: { Component: React.ComponentType<Record<string, unknown>> }) => { BriefPanel = c.Component; return () => {}; },
+    addSidebarHeaderItem: () => () => {},
+    addAction: () => () => {},
+    addKeybinding: () => () => {},
+    addCommandCenterItem: () => () => {},
+    onNotificationOpen: () => () => {},
+    openSettings: () => {},
+    workspaceLayout: () => ({ get: () => ({ explorer: { visible: true }, tabs: [], panes: [], focusedTabId: null, focusedPaneId: null }), open: () => {}, subscribe: () => () => {} }),
+  };
+
+  mod.setSettingsState({
+    status: "ready",
+    revision: "rev-dual-1",
+    values: {
+      autoMarkReadOnFocus: false,
+      autoReadDelayMs: 2000,
+      defaultSnoozeMinutes: 60,
+      staleInactiveDays: 7,
+      stuckMinutes: 5,
+      toolErrorLoopThreshold: 3,
+      autoOpenBriefMode: "urgent_only",
+      notifyOnPermission: true,
+      notifyOnErrorOrStuck: true,
+      notifyOnFinish: false,
+      soundEnabled: false,
+      aiSummaryEnabled: false,
+      aiSummaryEngine: "paseo",
+      aiDelaySeconds: 6,
+      paseoModelMode: "follow_agent",
+      paseoFixedModel: "",
+      httpProtocol: "openai",
+      httpBaseUrl: "https://api.openai.com/v1",
+      httpModel: "",
+      httpTimeoutMs: 20_000,
+    },
+  });
+
+  mod.setRpcResponder(async (name: string) => {
+    if (name === companionRuntimeProbeRpc.name) {
+      return { enabledIds: ["file-activity", "session-stats"] };
+    }
+    if (name === companionSessionStatsRefreshRpc.name) {
+      return {
+        agentId: "a-run",
+        status: "ready",
+        counts: { tools: 4, toolsFailed: 0 },
+        context: { percent: 12, tone: "default" },
+        cache: { hitPercent: 75, tone: "ok" },
+        usage: { inputTokens: 12000, outputTokens: 2000, totalCostUsd: 0.02 },
+        execution: { filesTouched: 2 },
+      };
+    }
+    if (name === getAgentBriefRpc.name) {
+      return {
+        agentId: "a-run",
+        ledger: {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 0, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-1",
+          latestTurnEndedAt: null,
+          lastError: null,
+          deterministicSummary: null,
+          aiSummary: null,
+          providerSubagents: [
+            {
+              id: "ps-1",
+              parentSubagentId: null,
+              title: "Dev Stack Researcher",
+              description: "本地环境深度调研",
+              subtitle: null,
+              status: "running",
+              toolCallId: "call_1",
+              updatedAt: "2027-01-20T12:00:00.000Z",
+              lastAction: "bash: system_profiler",
+              archived: false,
+            },
+          ],
+          waitingOn: 0,
+        },
+        queueItems: [],
+        queueRecoveryItems: [],
+        backgroundWorkItems: [],
+        lastUsage: null,
+        aiSummaryInFlight: false,
+      };
+    }
+    return {};
+  });
+
+  mod.setRosterData({
+    projects: [
+      { id: "p-hy", hostId: "host-local", displayName: "hyrilx", rootPath: "/hyrilx" },
+      { id: "p-same", hostId: "host-local", displayName: "same-name", rootPath: "/same" },
+    ],
+    workspaces: [
+      { id: "ws-active", hostId: "host-local", name: "测试用", title: "测试用", projectId: "p-hy", projectDisplayName: "hyrilx", branch: "main", directory: "/hyrilx", kind: "worktree", background: false, indicator: "running", diffStat: { additions: 46130, deletions: 5 }, pinnedAt: null, labels: [] },
+      { id: "ws-same", hostId: "host-local", name: "same-name", title: "same-name", projectId: "p-same", projectDisplayName: "same-name", branch: null, directory: "/same", kind: "directory", background: false, indicator: "done", diffStat: null, pinnedAt: null, labels: [] },
+    ],
+    agents: [
+      { id: "a-run", hostId: "host-local", workspaceId: "ws-active", parentAgentId: null, provider: "antigravity", model: "gemini", status: "running", background: false, backgroundWork: { count: 0 }, title: "🤖 测试提问", cwd: "/hyrilx", createdAt: "2027-01-20T10:00:00.000Z", updatedAt: "2027-01-20T12:00:00.000Z", lastActivityAt: "2027-01-20T12:00:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "a-sibling-idle", hostId: "host-local", workspaceId: "ws-active", parentAgentId: null, provider: "pi", model: "m", status: "closed", background: false, backgroundWork: { count: 0 }, title: "兄弟空闲会话", cwd: "/hyrilx", createdAt: "2026-12-01T10:00:00.000Z", updatedAt: "2026-12-01T10:00:00.000Z", lastActivityAt: "2026-12-01T10:00:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      // Child agent linked ONLY via labels["paseo.parent-agent-id"] fallback!
+      { id: "a-label-child", hostId: "host-local", workspaceId: "ws-active", parentAgentId: null, labels: { "paseo.parent-agent-id": "a-run" }, provider: "pi", model: "m", status: "running", background: false, backgroundWork: { count: 0 }, title: "标签派生子会话", cwd: "/hyrilx", createdAt: "2027-01-20T11:55:00.000Z", updatedAt: "2027-01-20T12:00:00.000Z", lastActivityAt: "2027-01-20T12:00:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "a-same", hostId: "host-local", workspaceId: "ws-same", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "单会话", cwd: "/same", createdAt: "2027-01-20T11:50:00.000Z", updatedAt: "2027-01-20T11:50:00.000Z", lastActivityAt: "2027-01-20T11:50:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+    ],
+  });
+
+  mod.setWorkspaceLayoutState("ws-active", {
+    focusedTabId: "tab-run",
+    focusedPaneId: "main-1",
+    tabs: [{ id: "tab-run", paneId: "main-1", panelId: "paseo/agent", params: { agentId: "a-run" }, locations: ["workspace"], title: "🤖 测试提问", modified: false }],
+    panes: [{ id: "main-1", kind: "main", tabIds: ["tab-run"], activeTabId: "tab-run" }],
+    explorer: { visible: true },
+  });
+
+  const stop = mod.contributeClient(mockClient);
+  assert.ok(SidebarView && BriefPanel);
+
+  let sidebarRenderer: ReactTestRenderer | null = null;
+  let briefRenderer: ReactTestRenderer | null = null;
+  t.after(async () => {
+    if (sidebarRenderer) await act(async () => { sidebarRenderer?.unmount(); });
+    if (briefRenderer) await act(async () => { briefRenderer?.unmount(); });
+    await stop();
+  });
+  await act(async () => {
+    sidebarRenderer = create(
+      React.createElement(SidebarView!, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: { workspace: null, agent: null },
+        navigation: { openAgent: () => {}, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
+        dismiss: () => {},
+      }),
+    );
+    briefRenderer = create(
+      React.createElement(BriefPanel!, {
+        theme: THEME,
+        host: { id: "host-local", name: "local" },
+        workspaceId: "ws-active",
+        tab: { id: "brief-1", setTitle: () => {}, setModified: () => {}, close: () => {} },
+        navigation: { openAgent: () => {}, openWorkspace: () => {} },
+      }),
+    );
+  });
+  await act(async () => {
+    watchCb?.({
+      instanceId: "srv-dual",
+      hostId: "host-local",
+      revision: 1,
+      ledgers: {
+        "a-run": {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 0, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-1",
+          latestTurnEndedAt: null,
+          lastError: null,
+          deterministicSummary: null,
+          aiSummary: null,
+          providerSubagents: [
+            {
+              id: "ps-1",
+              parentSubagentId: null,
+              title: "Dev Stack Researcher",
+              description: "本地环境深度调研",
+              subtitle: null,
+              status: "running",
+              toolCallId: "call_1",
+              updatedAt: "2027-01-20T12:00:00.000Z",
+              lastAction: "bash: system_profiler",
+              archived: false,
+            },
+          ],
+          waitingOn: 0,
+        },
+      },
+      soundCue: null,
+    });
+  });
+
+  const sidebarText = collectText(sidebarRenderer!);
+  assert.match(sidebarText, /运行中 · 1/);
+  assert.match(sidebarText, /测试用/);
+  assert.match(sidebarText, /🤖 测试提问/);
+  assert.match(sidebarText, /兄弟空闲会话/, "active multi-agent workspace MUST auto-expand and keep sibling idle agent visible inline");
+  assert.doesNotMatch(sidebarText, /沉睡（/, "dormant sibling MUST NOT split active workspace into dormant bucket");
+  assert.match(sidebarText, /2 子任务运行中/, "BOTH label-linked Paseo child AND running Provider subagent MUST count");
+  assert.match(sidebarText, /\+\s*46\.1k/, "large diffStat MUST render compactly");
+  // Same-name workspace deduplicates project name (appears once, not twice!)
+  assert.equal((sidebarText.match(/same-name/g) ?? []).length, 1, "identical workspace/project name MUST be deduplicated");
+
+  // Expand subtasks in sidebar -> shows BOTH Paseo child AND Provider subagent!
+  const subBtn = sidebarRenderer!.root.findAll((n) => String(n.type) === "Pressable" && instanceText(n).includes("2 子任务运行中"))[0];
+  assert.ok(subBtn);
+  await act(async () => { subBtn.props.onPress(); });
+  const sidebarSubText = collectText(sidebarRenderer!);
+  assert.match(sidebarSubText, /标签派生子会话/);
+  assert.match(sidebarSubText, /Dev Stack Researcher/);
+
+  // Right brief shows BOTH Paseo child AND Provider subagent under 父子 Agent 链路!
+  const briefText = collectText(briefRenderer!);
+  assert.match(briefText, /父子 Agent 链路/);
+  assert.match(briefText, /2 运行 \/ 2 共/);
+  assert.match(briefText, /标签派生子会话/);
+  assert.match(briefText, /Dev Stack Researcher/);
+  assert.match(briefText, /bash: system_profiler/);
+
+  // [P2-3] Multi-select + collapse multi-agent workspace surfaces `已选 1` indicator & expanded/checked a11y states!
+  const multiSelectBtn = sidebarRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "批量广播多选",
+  )[0];
+  assert.ok(multiSelectBtn);
+  await act(async () => { multiSelectBtn.props.onPress(); });
+  const runningMemberRow = sidebarRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityRole === "checkbox" && instanceText(n).includes("🤖 测试提问"),
+  )[0];
+  assert.ok(runningMemberRow);
+  await act(async () => { runningMemberRow.props.onPress(); });
+  const wsCollapseBtn = sidebarRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityState?.expanded === true && instanceText(n).includes("2 会话"),
+  )[0];
+  assert.ok(wsCollapseBtn);
+  await act(async () => { wsCollapseBtn.props.onPress(); });
+  assert.match(collectText(sidebarRenderer!), /已选 1/, "collapsed multi-agent workspace MUST display hidden selected count");
 });

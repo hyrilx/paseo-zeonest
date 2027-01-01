@@ -4,6 +4,7 @@ import {
   type CockpitReceipt,
   type FlowTag,
   type PendingPermissionItem,
+  type ProviderSubagentItem,
 } from "./contracts";
 import type { CockpitPreferences } from "./settings";
 
@@ -127,6 +128,11 @@ export interface TriagedAgentNode {
   readonly childDecisionCount: number;
   readonly childAlertCount: number;
   readonly runningChildCount: number;
+  readonly providerSubagents: readonly ProviderSubagentItem[];
+  readonly runningProviderSubagentCount: number;
+  readonly runningSubtaskCount: number;
+  readonly totalSubagentCount: number;
+  readonly waitingOnCount: number;
   readonly headline: string;
   readonly children: readonly TriagedAgentNode[];
 }
@@ -155,22 +161,39 @@ export interface TriagedWorkspaceGroup {
   readonly workspace: RosterWorkspace | null;
   readonly projectGroupKey: string;
   readonly projectDisplayName: string;
-  readonly bucket: "idle" | "dormant";
+  readonly bucket: CockpitBucket;
   readonly primaryNode: TriagedAgentNode;
   readonly members: readonly TriagedAgentNode[];
   readonly hasPinned: boolean;
   readonly latestActivityAt: string;
+  readonly decisionCount: number;
+  readonly alertCount: number;
+  readonly reviewCount: number;
+  readonly runningCount: number;
+  readonly snoozedCount: number;
+  readonly runningSubtaskCount: number;
+  readonly totalSubagentCount: number;
+  readonly hasPendingDecision: boolean;
+}
+
+export interface CockpitWorkspaceBucketGroup {
+  readonly bucket: CockpitBucket;
+  readonly label: string;
+  readonly workspaces: readonly TriagedWorkspaceGroup[];
 }
 
 export interface CockpitTriageResult {
   readonly roots: readonly TriagedAgentNode[];
   readonly visibleRoots: readonly TriagedAgentNode[];
   readonly buckets: readonly CockpitBucketGroup[];
+  readonly workspaceBuckets: readonly CockpitWorkspaceBucketGroup[];
   readonly idleWorkspaces: readonly TriagedWorkspaceGroup[];
   readonly dormantWorkspaces: readonly TriagedWorkspaceGroup[];
   readonly agentCountByWorkspaceId: ReadonlyMap<string, number>;
   readonly counts: CockpitBucketCounts;
   readonly filteredCounts: CockpitBucketCounts;
+  readonly workspaceCounts: CockpitBucketCounts;
+  readonly filteredWorkspaceCounts: CockpitBucketCounts;
   readonly allNodesById: ReadonlyMap<string, TriagedAgentNode>;
 }
 
@@ -183,6 +206,8 @@ const EMPTY_LEDGER: CockpitAgentLedger = {
   lastError: null,
   deterministicSummary: null,
   aiSummary: null,
+  providerSubagents: [],
+  waitingOn: 0,
 };
 
 function parseTimestamp(iso: string | null | undefined): number {
@@ -210,6 +235,9 @@ function computeOwnClassification(
   ledger: CockpitAgentLedger,
   preferences: CockpitPreferences,
   now: number,
+  runningSubtaskCount: number,
+  runningProviderSubagentCount: number,
+  waitingOnCount: number,
 ): {
   ownBucket: CockpitBucket;
   stuckReason: StuckReason;
@@ -224,7 +252,7 @@ function computeOwnClassification(
   const snoozedUntilMs = parseTimestamp(receipt.snoozedUntil);
   const isSnoozed = snoozedUntilMs > now;
 
-  // Stuck detection (paused strictly while waiting for human permission!)
+  // Stuck detection (paused strictly while waiting for human permission or running child/provider subagents!)
   let stuckReason: StuckReason = null;
   let silentMinutes = 0;
 
@@ -237,7 +265,7 @@ function computeOwnClassification(
     const toolErrors = ledger.activeTurn?.consecutiveErrorCount ?? 0;
     if (toolErrors >= preferences.toolErrorLoopThreshold) {
       stuckReason = "tool_error_loop";
-    } else {
+    } else if (runningSubtaskCount === 0) {
       const progressMs = Math.max(
         parseTimestamp(ledger.activeTurn?.lastProgressAt),
         parseTimestamp(ledger.activeTurn?.startedAt),
@@ -285,7 +313,7 @@ function computeOwnClassification(
   if (isSnoozed) {
     return { ownBucket: "snoozed", stuckReason: null, silentMinutes, isUnread, isSnoozed: true };
   }
-  if (isRunningTurn || agent.backgroundWorkCount > 0) {
+  if (isRunningTurn || waitingOnCount > 0 || runningProviderSubagentCount > 0) {
     return { ownBucket: "running", stuckReason: null, silentMinutes, isUnread, isSnoozed: false };
   }
   if (isUnread) {
@@ -309,7 +337,9 @@ function buildHeadline(input: {
   stuckReason: StuckReason;
   silentMinutes: number;
   waitingOnChildren: boolean;
-  runningChildCount: number;
+  runningSubtaskCount: number;
+  runningSubagentTitle: string | null;
+  waitingOnCount: number;
   childDecisionCount: number;
   childAlertCount: number;
 }): string {
@@ -320,7 +350,9 @@ function buildHeadline(input: {
     stuckReason,
     silentMinutes,
     waitingOnChildren,
-    runningChildCount,
+    runningSubtaskCount,
+    runningSubagentTitle,
+    waitingOnCount,
     childDecisionCount,
     childAlertCount,
   } = input;
@@ -357,7 +389,15 @@ function buildHeadline(input: {
     return ledger.lastError || ledger.deterministicSummary?.errorExcerpt || "本轮执行出错";
   }
   if (waitingOnChildren) {
-    return `等待 ${runningChildCount} 个子任务完成`;
+    const count = runningSubtaskCount > 0 ? runningSubtaskCount : waitingOnCount;
+    return runningSubagentTitle
+      ? `等待 ${count} 个子任务 · ${runningSubagentTitle}`
+      : `等待 ${count} 个子任务完成`;
+  }
+  if (runningSubtaskCount > 0) {
+    return runningSubagentTitle
+      ? `${runningSubtaskCount} 个子任务运行中 · ${runningSubagentTitle}`
+      : `${runningSubtaskCount} 个子任务运行中`;
   }
   const aiMatchesTurn =
     ledger.aiSummary !== null &&
@@ -375,7 +415,7 @@ function buildHeadline(input: {
     return `执行中 · ${ledger.deterministicSummary.lastToolSummary}`;
   }
   if (agent.status === "running") return "正在执行中…";
-  if (agent.backgroundWorkCount > 0) return `后台运行 ${agent.backgroundWorkCount} 项任务`;
+  if (waitingOnCount > 0) return `后台运行 ${waitingOnCount} 项任务`;
   return "等待新指令";
 }
 
@@ -414,6 +454,16 @@ function matchesSearch(node: TriagedAgentNode, needle: string): boolean {
   for (const text of haystacks) {
     if (text.toLowerCase().includes(needle)) return true;
   }
+  if (
+    node.providerSubagents.some(
+      (sub) =>
+        sub.title.toLowerCase().includes(needle) ||
+        (sub.description ?? "").toLowerCase().includes(needle) ||
+        (sub.lastAction ?? "").toLowerCase().includes(needle),
+    )
+  ) {
+    return true;
+  }
   return node.children.some((child) => matchesSearch(child, needle));
 }
 
@@ -421,7 +471,7 @@ function matchesFilters(
   node: TriagedAgentNode,
   filter: CockpitFilterState,
   needle: string,
-  workspaceEffectiveBucket: ReadonlyMap<string, "idle" | "dormant">,
+  workspaceAuthoritativeBucket: ReadonlyMap<string, CockpitBucket>,
 ): boolean {
   if (!filter.showBackground && (node.agent.background || node.workspace?.background)) {
     return false;
@@ -440,9 +490,7 @@ function matchesFilters(
   }
   if (filter.bucket !== "all") {
     const effectiveBucket =
-      node.bucket === "idle" || node.bucket === "dormant"
-        ? workspaceEffectiveBucket.get(node.agent.workspaceId) ?? node.bucket
-        : node.bucket;
+      workspaceAuthoritativeBucket.get(node.agent.workspaceId) ?? node.bucket;
     if (effectiveBucket !== filter.bucket) {
       return false;
     }
@@ -450,7 +498,9 @@ function matchesFilters(
   return matchesSearch(node, needle);
 }
 
-function countBuckets(nodes: readonly TriagedAgentNode[]): CockpitBucketCounts {
+function countBucketsBy<T extends { readonly bucket: CockpitBucket }>(
+  items: readonly T[],
+): CockpitBucketCounts {
   let decision = 0;
   let alert = 0;
   let review = 0;
@@ -458,8 +508,8 @@ function countBuckets(nodes: readonly TriagedAgentNode[]): CockpitBucketCounts {
   let snoozed = 0;
   let idle = 0;
   let dormant = 0;
-  for (const node of nodes) {
-    switch (node.bucket) {
+  for (const item of items) {
+    switch (item.bucket) {
       case "decision":
         decision += 1;
         break;
@@ -491,7 +541,7 @@ function countBuckets(nodes: readonly TriagedAgentNode[]): CockpitBucketCounts {
     snoozed,
     idle,
     dormant,
-    total: nodes.length,
+    total: items.length,
     urgent: decision + alert,
     unread: decision + alert + review,
   };
@@ -567,6 +617,11 @@ export function buildCockpitTriage(input: {
         childDecisionCount: 0,
         childAlertCount: 0,
         runningChildCount: 0,
+        providerSubagents: [],
+        runningProviderSubagentCount: 0,
+        runningSubtaskCount: 0,
+        totalSubagentCount: 0,
+        waitingOnCount: 0,
         headline: "等待新指令",
         children: [],
       };
@@ -582,26 +637,57 @@ export function buildCockpitTriage(input: {
       .map((child) => buildNode(child, false))
       .sort(compareNodes);
 
+    const activeProviderSubagents = (ledger.providerSubagents ?? []).filter((sub) => !sub.archived);
+    const runningProviderSubagents = activeProviderSubagents.filter(
+      (sub) => sub.status === "running",
+    );
+    const runningProviderSubagentCount = runningProviderSubagents.length;
+    // Follow Paseo SDK `getAgentWaitingOn` authority: explicit server `waitingOn` (including 0!)
+    // overrides coarse client `backgroundWork.count` (which includes heartbeats)! (P1-3)
+    const waitingOnCount =
+      typeof ledger.waitingOn === "number" ? ledger.waitingOn : agent.backgroundWorkCount;
+
     let childDecisionCount = 0;
     let childAlertCount = 0;
-    let runningChildCount = 0;
+    // Count DIRECT children that are running or waiting on descendants so `runningSubtaskCount`
+    // is ALWAYS <= `totalSubagentCount` (matches direct child list 1-to-1, P1-7)!
+    let directRunningChildCount = 0;
     for (const child of childNodes) {
       if (child.bucket === "decision") childDecisionCount += 1;
       if (child.bucket === "alert") childAlertCount += 1;
-      if (child.bucket === "running" || child.agent.status === "running" || child.agent.status === "initializing") {
-        runningChildCount += 1;
+      if (
+        child.bucket === "running" ||
+        child.agent.status === "running" ||
+        child.agent.status === "initializing" ||
+        child.runningSubtaskCount > 0
+      ) {
+        directRunningChildCount += 1;
       }
       childDecisionCount += child.childDecisionCount;
       childAlertCount += child.childAlertCount;
-      runningChildCount += child.runningChildCount;
     }
 
-    const own = computeOwnClassification(agent, ledger, preferences, now);
+    const runningSubtaskCount = directRunningChildCount + runningProviderSubagentCount;
+    const totalSubagentCount = childNodes.length + activeProviderSubagents.length;
 
-    // Waiting on children: parent is idle/dormant/review, not errored/decision, while children are still running
-    const waitingOnChildren =
-      runningChildCount > 0 &&
-      (own.ownBucket === "idle" || own.ownBucket === "dormant" || own.ownBucket === "review");
+    const own = computeOwnClassification(
+      agent,
+      ledger,
+      preferences,
+      now,
+      runningSubtaskCount,
+      runningProviderSubagentCount,
+      waitingOnCount,
+    );
+
+    // Waiting on children: parent itself is NOT running/decision/alert/snoozed, while children or provider subagents are running
+    const parentTurnIdleLike =
+      agent.status !== "running" &&
+      agent.status !== "initializing" &&
+      own.ownBucket !== "decision" &&
+      own.ownBucket !== "alert" &&
+      own.ownBucket !== "snoozed";
+    const waitingOnChildren = runningSubtaskCount > 0 && parentTurnIdleLike;
 
     // Bubble folded child urgency up so blocked/errored subagents are NEVER buried!
     let bucket: CockpitBucket = own.ownBucket;
@@ -616,6 +702,17 @@ export function buildCockpitTriage(input: {
       bucket = "running";
     }
 
+    const firstRunningChildTitle =
+      runningProviderSubagents[0]?.title ??
+      childNodes.find(
+        (c) =>
+          c.bucket === "running" ||
+          c.agent.status === "running" ||
+          c.agent.status === "initializing" ||
+          c.runningSubtaskCount > 0,
+      )?.agent.title ??
+      null;
+
     const headline = buildHeadline({
       agent,
       ledger,
@@ -623,7 +720,9 @@ export function buildCockpitTriage(input: {
       stuckReason,
       silentMinutes: own.silentMinutes,
       waitingOnChildren,
-      runningChildCount,
+      runningSubtaskCount,
+      runningSubagentTitle: firstRunningChildTitle,
+      waitingOnCount,
       childDecisionCount,
       childAlertCount,
     });
@@ -646,7 +745,12 @@ export function buildCockpitTriage(input: {
       pendingPermissions: ledger.pendingPermissions,
       childDecisionCount,
       childAlertCount,
-      runningChildCount,
+      runningChildCount: directRunningChildCount,
+      providerSubagents: activeProviderSubagents,
+      runningProviderSubagentCount,
+      runningSubtaskCount,
+      totalSubagentCount,
+      waitingOnCount,
       headline,
       children: childNodes,
     };
@@ -660,29 +764,166 @@ export function buildCockpitTriage(input: {
     .map(({ agent, isOrphanPromoted }) => buildNode(agent, isOrphanPromoted))
     .sort(compareNodes);
 
-  // Determine each workspace's authoritative inactive bucket (idle vs dormant) & pinned status
-  // BEFORE applying search or display filters so searching an older member never flips an
-  // active/mixed/pinned workspace into dormant (P1-6)!
-  const workspaceEffectiveBucket = new Map<string, "idle" | "dormant">();
-  const workspaceHasPinned = new Map<string, boolean>();
-  const allInactiveByWorkspace = new Map<string, TriagedAgentNode[]>();
+  // Build authoritative workspace groups across ALL 7 buckets BEFORE filtering so a workspace
+  // NEVER splits across buckets when one member becomes running/urgent, and searching an older
+  // member never flips an active/mixed/pinned workspace into dormant!
+  const allMembersByWorkspace = new Map<string, TriagedAgentNode[]>();
   for (const node of roots) {
-    if (node.bucket !== "idle" && node.bucket !== "dormant") continue;
     const wsId = node.agent.workspaceId;
-    const list = allInactiveByWorkspace.get(wsId);
+    const list = allMembersByWorkspace.get(wsId);
     if (list) list.push(node);
-    else allInactiveByWorkspace.set(wsId, [node]);
-  }
-  for (const [wsId, allMembers] of allInactiveByWorkspace.entries()) {
-    const pinnedAny = allMembers.some((m) => m.receipt.pinned);
-    const anyIdle = allMembers.some((m) => m.bucket === "idle" || m.receipt.pinned);
-    workspaceHasPinned.set(wsId, pinnedAny);
-    workspaceEffectiveBucket.set(wsId, anyIdle ? "idle" : "dormant");
+    else allMembersByWorkspace.set(wsId, [node]);
   }
 
+  const compareWorkspaceGroups = (a: TriagedWorkspaceGroup, b: TriagedWorkspaceGroup): number => {
+    const bucketDiff =
+      COCKPIT_BUCKET_ORDER.indexOf(a.bucket) - COCKPIT_BUCKET_ORDER.indexOf(b.bucket);
+    if (bucketDiff !== 0) return bucketDiff;
+    if (a.hasPinned !== b.hasPinned) return a.hasPinned ? -1 : 1;
+    const actDiff = parseTimestamp(b.latestActivityAt) - parseTimestamp(a.latestActivityAt);
+    if (actDiff !== 0) return actDiff;
+    return a.workspaceId.localeCompare(b.workspaceId);
+  };
+
+  const buildWorkspaceGroup = (
+    wsId: string,
+    membersInput: readonly TriagedAgentNode[],
+    preserveIdleBucketFromAll?: CockpitBucket,
+  ): TriagedWorkspaceGroup => {
+    const sortedMembers = [...membersInput].sort(compareNodes);
+    const primaryNode = sortedMembers[0]!;
+    const hasPinned = sortedMembers.some((m) => m.receipt.pinned);
+
+    let bestRank = COCKPIT_BUCKET_ORDER.length - 1;
+    let decisionCount = 0;
+    let alertCount = 0;
+    let reviewCount = 0;
+    let runningCount = 0;
+    let snoozedCount = 0;
+    let runningSubtaskCount = 0;
+    let totalSubagentCount = 0;
+    let latestMs = 0;
+    let latestActivityAt = primaryNode.agent.lastActivityAt;
+
+    for (const m of sortedMembers) {
+      const rank = COCKPIT_BUCKET_ORDER.indexOf(m.bucket);
+      if (rank >= 0 && rank < bestRank) bestRank = rank;
+      if (m.bucket === "decision") decisionCount += 1;
+      else if (m.bucket === "alert") alertCount += 1;
+      else if (m.bucket === "review") reviewCount += 1;
+      else if (m.bucket === "running") runningCount += 1;
+      else if (m.bucket === "snoozed") snoozedCount += 1;
+      runningSubtaskCount += m.runningSubtaskCount;
+      totalSubagentCount += m.totalSubagentCount;
+      const ms = parseTimestamp(m.agent.lastActivityAt);
+      if (ms > latestMs) {
+        latestMs = ms;
+        latestActivityAt = m.agent.lastActivityAt;
+      }
+    }
+
+    let wsBucket: CockpitBucket = COCKPIT_BUCKET_ORDER[bestRank] ?? "idle";
+    if (wsBucket === "dormant" && (hasPinned || preserveIdleBucketFromAll === "idle")) {
+      wsBucket = "idle";
+    }
+
+    return {
+      workspaceId: wsId,
+      workspace: primaryNode.workspace,
+      projectGroupKey: primaryNode.projectGroupKey,
+      projectDisplayName: primaryNode.projectDisplayName,
+      bucket: wsBucket,
+      primaryNode,
+      members: sortedMembers,
+      hasPinned,
+      latestActivityAt,
+      decisionCount,
+      alertCount,
+      reviewCount,
+      runningCount,
+      snoozedCount,
+      runningSubtaskCount,
+      totalSubagentCount,
+      hasPendingDecision: decisionCount > 0,
+    };
+  };
+
+  const allWorkspaceGroups: TriagedWorkspaceGroup[] = [];
+  const workspaceAuthoritativeBucket = new Map<string, CockpitBucket>();
+
+  for (const [wsId, rawMembers] of allMembersByWorkspace.entries()) {
+    const group = buildWorkspaceGroup(wsId, rawMembers);
+    workspaceAuthoritativeBucket.set(wsId, group.bucket);
+    allWorkspaceGroups.push(group);
+  }
+  allWorkspaceGroups.sort(compareWorkspaceGroups);
+
   const needle = filter.query.trim().toLowerCase();
+
+  // Separate explicit member visibility hiding (showSnoozed / provider) from search context (P1-6):
+  // - Hidden members (e.g. snoozed when showSnoozed=false) are removed cleanly from `group.members`
+  //   so they cannot leak into active workspaces or multi-select, AND remaining idle siblings stay visible!
+  // - Remaining visible members in a workspace stay grouped together intact (ZERO split workspaces).
+  const visibleWorkspaceGroups: TriagedWorkspaceGroup[] = [];
+  const effectiveVisibleBucketByWs = new Map<string, CockpitBucket>();
+  for (const group of allWorkspaceGroups) {
+    if (!filter.showBackground && group.workspace?.background) continue;
+    if (filter.projectKey !== "all" && group.projectGroupKey !== filter.projectKey) continue;
+    if (filter.workspaceId !== "all" && group.workspaceId !== filter.workspaceId) continue;
+
+    const explicitlyVisibleMembers = group.members.filter((m) => {
+      if (!filter.showSnoozed && m.bucket === "snoozed") return false;
+      if (filter.provider !== "all" && m.agent.provider !== filter.provider) return false;
+      return true;
+    });
+    if (explicitlyVisibleMembers.length === 0) continue;
+
+    const projected =
+      explicitlyVisibleMembers.length === group.members.length
+        ? group
+        : buildWorkspaceGroup(group.workspaceId, explicitlyVisibleMembers, group.bucket);
+    effectiveVisibleBucketByWs.set(group.workspaceId, projected.bucket);
+
+    if (filter.bucket !== "all" && projected.bucket !== filter.bucket) continue;
+
+    if (needle) {
+      const wsHaystack = [
+        projected.workspace?.title ?? "",
+        projected.workspace?.name ?? "",
+        projected.workspace?.branch ?? "",
+        projected.projectDisplayName,
+      ];
+      const wsDirectMatch = wsHaystack.some((text) => text.toLowerCase().includes(needle));
+      const matchedMembers = projected.members.filter((m) => matchesSearch(m, needle));
+      if (!wsDirectMatch && matchedMembers.length === 0) continue;
+      if (!wsDirectMatch && matchedMembers.length < projected.members.length) {
+        // Put query-matched members first while keeping explicitly visible sibling sessions accessible
+        const matchedSet = new Set(matchedMembers.map((m) => m.agent.id));
+        const ordered = [
+          ...matchedMembers,
+          ...projected.members.filter((m) => !matchedSet.has(m.agent.id)),
+        ];
+        visibleWorkspaceGroups.push({
+          ...projected,
+          primaryNode: ordered[0]!,
+          members: ordered,
+        });
+        continue;
+      }
+    }
+    visibleWorkspaceGroups.push(projected);
+  }
+  visibleWorkspaceGroups.sort(compareWorkspaceGroups);
+
   const visibleRoots = roots.filter((node) =>
-    matchesFilters(node, filter, needle, workspaceEffectiveBucket),
+    matchesFilters(
+      node,
+      filter,
+      needle,
+      effectiveVisibleBucketByWs.size > 0
+        ? effectiveVisibleBucketByWs
+        : workspaceAuthoritativeBucket,
+    ),
   );
 
   const buckets: CockpitBucketGroup[] = COCKPIT_BUCKET_ORDER.map((bucket) => ({
@@ -691,78 +932,36 @@ export function buildCockpitTriage(input: {
     items: visibleRoots.filter((node) => node.bucket === bucket),
   }));
 
-  // Count total visible root agents per workspace so active-bucket cards know when to append agent title
+  const workspaceBuckets: CockpitWorkspaceBucketGroup[] = COCKPIT_BUCKET_ORDER.map((bucket) => ({
+    bucket,
+    label: COCKPIT_BUCKET_LABELS[bucket],
+    workspaces: visibleWorkspaceGroups.filter((ws) => ws.bucket === bucket),
+  }));
+
+  const idleWorkspaces =
+    workspaceBuckets.find((b) => b.bucket === "idle")?.workspaces ?? [];
+  const dormantWorkspaces =
+    workspaceBuckets.find((b) => b.bucket === "dormant")?.workspaces ?? [];
+
+  // Count total visible root agents per workspace
   const agentCountByWorkspaceId = new Map<string, number>();
   for (const node of roots) {
     const wsId = node.agent.workspaceId;
     agentCountByWorkspaceId.set(wsId, (agentCountByWorkspaceId.get(wsId) ?? 0) + 1);
   }
 
-  // Group filtered non-active roots by workspace using their stable authoritative workspaceEffectiveBucket!
-  const inactiveByWorkspace = new Map<string, TriagedAgentNode[]>();
-  for (const node of visibleRoots) {
-    if (node.bucket !== "idle" && node.bucket !== "dormant") continue;
-    const wsId = node.agent.workspaceId;
-    const list = inactiveByWorkspace.get(wsId);
-    if (list) list.push(node);
-    else inactiveByWorkspace.set(wsId, [node]);
-  }
-
-  const idleWorkspaces: TriagedWorkspaceGroup[] = [];
-  const dormantWorkspaces: TriagedWorkspaceGroup[] = [];
-
-  const compareWorkspaceGroups = (a: TriagedWorkspaceGroup, b: TriagedWorkspaceGroup): number => {
-    if (a.hasPinned !== b.hasPinned) return a.hasPinned ? -1 : 1;
-    const actDiff = parseTimestamp(b.latestActivityAt) - parseTimestamp(a.latestActivityAt);
-    if (actDiff !== 0) return actDiff;
-    return a.workspaceId.localeCompare(b.workspaceId);
-  };
-
-  for (const [wsId, members] of inactiveByWorkspace.entries()) {
-    const sorted = [...members].sort((a, b) => {
-      if (a.receipt.pinned !== b.receipt.pinned) return a.receipt.pinned ? -1 : 1;
-      const actDiff = parseTimestamp(b.agent.lastActivityAt) - parseTimestamp(a.agent.lastActivityAt);
-      if (actDiff !== 0) return actDiff;
-      return a.agent.id.localeCompare(b.agent.id);
-    });
-    const primaryNode = sorted[0]!;
-    const hasPinned = workspaceHasPinned.get(wsId) ?? sorted.some((m) => m.receipt.pinned);
-    const groupBucket: "idle" | "dormant" = workspaceEffectiveBucket.get(wsId) ?? "idle";
-    let latestMs = 0;
-    let latestActivityAt = primaryNode.agent.lastActivityAt;
-    for (const m of sorted) {
-      const ms = parseTimestamp(m.agent.lastActivityAt);
-      if (ms > latestMs) {
-        latestMs = ms;
-        latestActivityAt = m.agent.lastActivityAt;
-      }
-    }
-    const group: TriagedWorkspaceGroup = {
-      workspaceId: wsId,
-      workspace: primaryNode.workspace,
-      projectGroupKey: primaryNode.projectGroupKey,
-      projectDisplayName: primaryNode.projectDisplayName,
-      bucket: groupBucket,
-      primaryNode,
-      members: sorted,
-      hasPinned,
-      latestActivityAt,
-    };
-    if (groupBucket === "idle") idleWorkspaces.push(group);
-    else dormantWorkspaces.push(group);
-  }
-  idleWorkspaces.sort(compareWorkspaceGroups);
-  dormantWorkspaces.sort(compareWorkspaceGroups);
-
   return {
     roots,
     visibleRoots,
     buckets,
+    workspaceBuckets,
     idleWorkspaces,
     dormantWorkspaces,
     agentCountByWorkspaceId,
-    counts: countBuckets(roots),
-    filteredCounts: countBuckets(visibleRoots),
+    counts: countBucketsBy(roots),
+    filteredCounts: countBucketsBy(visibleRoots),
+    workspaceCounts: countBucketsBy(allWorkspaceGroups),
+    filteredWorkspaceCounts: countBucketsBy(visibleWorkspaceGroups),
     allNodesById,
   };
 }
@@ -859,6 +1058,13 @@ export function formatSnoozeRemainingZh(
     wakeAtLabel,
     fullLabel: `${remainingLabel}（至 ${wakeAtLabel}）`,
   };
+}
+
+export function formatCompactCount(value: number): string {
+  const n = Math.max(0, Math.floor(value));
+  if (n >= 100_000) return `${Math.round(n / 1000)}k`;
+  if (n >= 1_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(n);
 }
 
 export function formatFlowTagLabel(tag: FlowTag): string {

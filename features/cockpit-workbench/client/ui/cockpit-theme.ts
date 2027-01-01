@@ -8,8 +8,10 @@ export interface CockpitPalette {
   surface1: string;
   surface2: string;
   border: string;
+  hairline: string;
   fg: string;
   fgMuted: string;
+  fgSubtle: string;
   accent: string;
   accentFg: string;
   success: string;
@@ -79,10 +81,12 @@ export function buildCockpitPalette(theme: PluginTheme): CockpitPalette {
   const c = theme.colors;
   const f = theme.fontSize;
   const isDark = isDarkSurface(c.surface0);
-  const softAlpha = isDark ? 0.16 : 0.11;
-  const borderAlpha = isDark ? 0.42 : 0.34;
+  const softAlpha = isDark ? 0.14 : 0.1;
+  const borderAlpha = isDark ? 0.36 : 0.28;
   const info = isDark ? "#60a5fa" : "#2563eb";
   const snooze = isDark ? "#a78bfa" : "#7c3aed";
+  const hairline = withAlpha(c.border, isDark ? 0.55 : 0.65, c.border);
+  const fgSubtle = withAlpha(c.foregroundMuted, isDark ? 0.72 : 0.78, c.foregroundMuted);
 
   return {
     isDark,
@@ -90,8 +94,10 @@ export function buildCockpitPalette(theme: PluginTheme): CockpitPalette {
     surface1: c.surface1,
     surface2: c.surface2,
     border: c.border,
+    hairline,
     fg: c.foreground,
     fgMuted: c.foregroundMuted,
+    fgSubtle,
     accent: c.accent,
     accentFg: c.accentForeground,
     success: c.statusSuccess,
