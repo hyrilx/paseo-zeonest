@@ -18,6 +18,7 @@ import {
   broadcastMessageRpc,
   cancelBroadcastRpc,
   generateSummaryRpc,
+  manageQueueRpc,
   respondPermissionRpc,
   secretSaveRpc,
   secretStatusRpc,
@@ -1470,6 +1471,375 @@ test("review round-2 regressions (server): cold-start turn correction, conflicti
       /冲突/,
     );
     await ans1;
+
+    // [UX-Refinement + Astra R1 P0-1/P0-2/P0-3/P1-1] Stateful SDK-faithful queue & structured ask_question verification!
+    type MockQueueItem = {
+      id: string;
+      seq: number;
+      enqueuedAt: string;
+      text: string;
+      attachments?: Array<{ type: string; path?: string }>;
+      sender: { kind: "user" | "agent_message" | "agent_notification" | "change_request_update" };
+      held: boolean;
+      state: "queued" | "dispatching";
+      providerSwitch?: { provider: string };
+    };
+    let nextSeq = 10;
+    let queueHeld = false;
+    let currentQueue: MockQueueItem[] = [];
+    const withdrawnLog: string[] = [];
+    const sentResponses: Array<{ requestId: string; response: Record<string, unknown> }> = [];
+    let sendFailureHook:
+      | ((text: string, attemptIdx: number, messageId?: string) => Promise<"throw_after_land" | "throw_before_land" | "throw_before_land_with_twin" | "ok"> | "throw_after_land" | "throw_before_land" | "throw_before_land_with_twin" | "ok")
+      | null = null;
+    let sendAttemptCount = 0;
+    let onWithdrawHook: ((msgId: string) => "throw_after_remove" | void) | null = null;
+    let onAfterSendHook: ((text: string, messageId?: string) => void) | null = null;
+
+    const makeQItem = (
+      id: string,
+      text: string,
+      overrides: Partial<MockQueueItem> = {},
+    ): MockQueueItem => ({
+      id,
+      seq: nextSeq++,
+      enqueuedAt: "2027-01-01T00:00:00.000Z",
+      text,
+      sender: { kind: "user" },
+      held: false,
+      state: "queued",
+      ...overrides,
+    });
+
+    const uxApi = {
+      hosts: { list: async () => ({ self: { serverId: "srv-ux" } }) },
+      agents: {
+        ref: (_id: string) => ({
+          refresh: async () => ({ agent: null }),
+          respondToPermission: async (req: { requestId: string; response: Record<string, unknown> }) => {
+            sentResponses.push(req);
+          },
+          send: async (text: string, opts?: Record<string, unknown>) => {
+            assert.equal(opts?.activeTurnBehavior, "queue");
+            sendAttemptCount += 1;
+            const msgId = typeof opts?.messageId === "string" ? opts.messageId : `q-re-${nextSeq}`;
+            const mode = sendFailureHook ? await sendFailureHook(text, sendAttemptCount, msgId) : "ok";
+            if (mode === "throw_before_land") {
+              throw new Error("simulated transient disconnect");
+            }
+            if (mode === "throw_before_land_with_twin") {
+              // Simulate another client appending identical text with a DIFFERENT id (P0-R2-3 Rec C!)
+              currentQueue.push(makeQItem(`q-other-client-${nextSeq}`, text));
+              throw new Error("simulated send failed while twin text arrived");
+            }
+            currentQueue.push(makeQItem(msgId, text));
+            onAfterSendHook?.(text, msgId);
+            if (mode === "throw_after_land") {
+              throw new Error("simulated uncertain ack timeout");
+            }
+          },
+          queue: {
+            list: async () => ({ held: queueHeld, items: currentQueue.map((i) => ({ ...i })) }),
+            withdraw: async (msgId: string) => {
+              withdrawnLog.push(msgId);
+              const hookAction = onWithdrawHook?.(msgId);
+              const idx = currentQueue.findIndex((i) => i.id === msgId);
+              if (idx < 0) return { withdrawn: false as const, reason: "not_found" as const };
+              const found = currentQueue[idx]!;
+              if (found.state === "dispatching") {
+                return { withdrawn: false as const, reason: "already_dispatching" as const };
+              }
+              currentQueue.splice(idx, 1);
+              if (hookAction === "throw_after_remove") {
+                throw new Error("simulated withdraw ack lost after daemon removed item");
+              }
+              return { withdrawn: true as const, item: { ...found } };
+            },
+            promote: async () => ({ promoted: true as const }),
+          },
+          backgroundWork: { list: async () => [], stop: async () => {} },
+          timeline: { refetch: async () => ({ entries: [] }), subscribe: () => () => {} },
+        }),
+      },
+    };
+
+    const uxSvc = new CockpitService({
+      dataDir: path.join(dir, "ux-svc"),
+      getPreferences: () => ({ ...defaultCockpitPreferences }),
+    });
+    uxSvc.bindPaseo(uxApi as never);
+    await uxSvc.start();
+
+    // 1. Structured ask_question merges original req.input with answers
+    const origQuestionInput = {
+      questions: [
+        {
+          header: "部署",
+          question: "选择部署环境？",
+          multiSelect: false,
+          options: [{ label: "预览" }, { label: "生产" }],
+        },
+      ],
+      customMeta: "keep-me",
+    };
+    await uxSvc.handlePermissionBefore({
+      agent: { id: "a-q", workspaceId: "ws-1", parentAgentId: null, provider: "pi", cwd: dir, title: "Q", background: false, metadata: {} },
+      request: {
+        id: "perm-q1",
+        provider: "pi",
+        name: "ask_user_question",
+        kind: "question",
+        title: "选择部署环境",
+        input: origQuestionInput,
+      },
+    });
+    const qLedger = uxSvc.getSnapshot().ledgers["a-q"];
+    assert.equal(qLedger?.pendingPermissions[0]?.requiresNativeUi, undefined);
+    assert.equal(qLedger?.pendingPermissions[0]?.questions?.length, 1);
+
+    await uxSvc.respondPermission({
+      agentId: "a-q",
+      requestId: "perm-q1",
+      behavior: "allow",
+      updatedInput: { answers: { 部署: "预览", "选择部署环境？": "预览" } },
+    });
+    assert.equal(sentResponses.length, 1);
+    const mergedUpdated = sentResponses[0]?.response.updatedInput as Record<string, unknown>;
+    assert.equal(mergedUpdated.customMeta, "keep-me");
+    assert.deepEqual(mergedUpdated.answers, { 部署: "预览", "选择部署环境？": "预览" });
+
+    // 2. [P0-3] Lossless multiline & indentation preservation in getAgentBrief().rawText & edit!
+    const multilineA = "  def foo():\n    return 1\n  ";
+    const multilineB = "line1\n\n  line2  ";
+    currentQueue = [
+      makeQItem("q-1", "第一条"),
+      makeQItem("q-2", multilineA),
+      makeQItem("q-3", multilineB),
+    ];
+    const briefWithQueue = await uxSvc.getAgentBrief("a-q");
+    assert.equal(briefWithQueue.queueItems[1]?.rawText, multilineA, "rawText MUST preserve verbatim newlines & indentation");
+    assert.equal(briefWithQueue.queueItems[1]?.editable, true);
+
+    const editedMultiline = "  def foo():\n    return 42\n  ";
+    const editRes = await uxSvc.manageQueue({
+      action: "edit",
+      agentId: "a-q",
+      messageId: "q-2",
+      text: editedMultiline,
+    });
+    assert.equal(editRes.ok, true);
+    assert.equal(editRes.orderPreserved, true);
+    assert.equal(editRes.requeuedCount, 2);
+    assert.deepEqual(
+      currentQueue.map((i) => i.text),
+      ["第一条", editedMultiline, multilineB],
+      "stateful live queue MUST preserve exact order AND verbatim multiline text!",
+    );
+
+    // 3. [P0-1 & P1-1] Trailing attachment / non-user sender / providerSwitch / held MUST fail pre-flight with ZERO withdrawals!
+    for (const [label, badTrailing] of [
+      ["attachment", makeQItem("q-bad", "带附件", { attachments: [{ type: "uploaded_file", path: "/a.png" }] })],
+      ["agent_message", makeQItem("q-bad", "子任务消息", { sender: { kind: "agent_message" } })],
+      ["providerSwitch", makeQItem("q-bad", "切模型", { providerSwitch: { provider: "claude" } })],
+      ["held", makeQItem("q-bad", "暂挂", { held: true })],
+    ] as const) {
+      currentQueue = [makeQItem("q-ok", "普通消息"), badTrailing];
+      withdrawnLog.length = 0;
+      const blocked = await uxSvc.manageQueue({
+        action: "edit",
+        agentId: "a-q",
+        messageId: "q-ok",
+        text: "改写",
+      });
+      assert.equal(blocked.ok, false, `trailing ${label} MUST refuse edit`);
+      assert.equal(blocked.reason, "not_editable");
+      assert.equal(withdrawnLog.length, 0, `trailing ${label} MUST cause ZERO withdrawals`);
+      assert.equal(currentQueue.length, 2, `trailing ${label} MUST leave live queue intact`);
+    }
+
+    // Target with attachment & held queue also fail pre-flight with ZERO withdrawals
+    currentQueue = [makeQItem("q-att", "自身带附件", { attachments: [{ type: "uploaded_file" }] })];
+    withdrawnLog.length = 0;
+    const attRes = await uxSvc.manageQueue({ action: "edit", agentId: "a-q", messageId: "q-att", text: "改" });
+    assert.equal(attRes.ok, false);
+    assert.equal(attRes.reason, "not_editable");
+    assert.equal(withdrawnLog.length, 0);
+
+    queueHeld = true;
+    currentQueue = [makeQItem("q-h", "正常")];
+    const heldRes = await uxSvc.manageQueue({ action: "edit", agentId: "a-q", messageId: "q-h", text: "改" });
+    assert.equal(heldRes.ok, false);
+    assert.equal(heldRes.reason, "not_editable");
+    queueHeld = false;
+
+    // 4. [P0-R2-3] Uncertain send timeout (throw_after_land) checks exact messageId and NEVER duplicates!
+    currentQueue = [makeQItem("q-u1", "原内容")];
+    sendAttemptCount = 0;
+    sendFailureHook = () => "throw_after_land";
+    const uncertainRes = await uxSvc.manageQueue({ action: "edit", agentId: "a-q", messageId: "q-u1", text: "新内容" });
+    sendFailureHook = null;
+    assert.equal(uncertainRes.ok, true);
+    assert.equal(sendAttemptCount, 1, "MUST verify exact messageId and NOT duplicate-send landed item");
+    assert.deepEqual(currentQueue.map((i) => i.text), ["新内容"]);
+
+    // 5. [P0-R2-3 + P0-R2-1 + P1-1 + P1-2] Real RPC input schema preserves verbatim whitespace;
+    // send failure retains server-side queueRecoveryItems across outer RPC timeout;
+    // resend_recovery sends verbatim text and flips to "uncertain" on transport failure!
+    const parsedEditInput = manageQueueRpc.input.parse({
+      action: "edit",
+      agentId: "a-q",
+      messageId: "q-f1",
+      text: "  A_edited\n  keep-indent  ",
+    });
+    assert.equal(parsedEditInput.action, "edit");
+    if (parsedEditInput.action === "edit") {
+      assert.equal(parsedEditInput.text, "  A_edited\n  keep-indent  ", "RPC schema MUST NOT trim edit text");
+    }
+
+    currentQueue = [makeQItem("q-f1", "A"), makeQItem("q-f2", "  B_verbatim\n  indent  ")];
+    sendAttemptCount = 0;
+    sendFailureHook = () => "throw_before_land_with_twin";
+    const failRes = await uxSvc.manageQueue({ action: "edit", agentId: "a-q", messageId: "q-f1", text: "A_edited" });
+    sendFailureHook = null;
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.reason, "partial_requeue_failed");
+    assert.equal(sendAttemptCount, 1, "MUST NOT blind-retry with a new ID when delivery outcome is unknown");
+    assert.deepEqual(
+      failRes.recoveryItems?.map((r) => ({ text: r.text, status: r.status })),
+      [
+        { text: "A_edited", status: "uncertain" },
+        { text: "  B_verbatim\n  indent  ", status: "unrecovered" },
+      ],
+    );
+
+    // Server retains recoveryItems in getAgentBrief even if outer 30s RPC timed out!
+    const briefAfterTimeout = await uxSvc.getAgentBrief("a-q");
+    assert.equal(briefAfterTimeout.queueRecoveryItems.length, 2);
+    const recB = briefAfterTimeout.queueRecoveryItems[1]!;
+    assert.equal(recB.status, "unrecovered");
+
+    // Failed manual resend_recovery flips "unrecovered" -> "uncertain" (P1-2)!
+    sendFailureHook = () => "throw_before_land";
+    const resendFail = await uxSvc.manageQueue({
+      action: "resend_recovery",
+      agentId: "a-q",
+      recoveryId: recB.id,
+    });
+    sendFailureHook = null;
+    assert.equal(resendFail.ok, false);
+    assert.equal(resendFail.reason, "uncertain_state");
+    const recBAfterFail = (await uxSvc.getAgentBrief("a-q")).queueRecoveryItems.find((i) => i.id === recB.id);
+    assert.equal(recBAfterFail?.status, "uncertain", "failed manual resend MUST flip status to uncertain");
+
+    // Successful resend_recovery sends VERBATIM un-trimmed text and removes entry!
+    currentQueue = [];
+    const resendOk = await uxSvc.manageQueue({
+      action: "resend_recovery",
+      agentId: "a-q",
+      recoveryId: recB.id,
+    });
+    assert.equal(resendOk.ok, true);
+    assert.equal(currentQueue[0]?.text, "  B_verbatim\n  indent  ", "resend_recovery MUST preserve verbatim whitespace");
+    // Dismiss remaining recovery item cleanly
+    const recA = briefAfterTimeout.queueRecoveryItems[0]!;
+    const dismissOk = await uxSvc.manageQueue({
+      action: "dismiss_recovery",
+      agentId: "a-q",
+      recoveryId: recA.id,
+    });
+    assert.equal(dismissOk.ok, true);
+    assert.equal((await uxSvc.getAgentBrief("a-q")).queueRecoveryItems.length, 0);
+
+    // 6. [P0-R2-2] Withdraw succeeds on daemon then throws ack error -> MUST NOT return ok:true, returns uncertain recoveryItem!
+    currentQueue = [makeQItem("q-w1", "首"), makeQItem("q-w2", "被撤丢响应")];
+    onWithdrawHook = (msgId) => (msgId === "q-w2" ? "throw_after_remove" : undefined);
+    const lostAckRes = await uxSvc.manageQueue({ action: "edit", agentId: "a-q", messageId: "q-w1", text: "首改" });
+    onWithdrawHook = null;
+    assert.equal(lostAckRes.ok, false, "lost withdraw ack MUST NOT silently claim ok:true");
+    assert.equal(lostAckRes.reason, "uncertain_state");
+    assert.deepEqual(
+      lostAckRes.recoveryItems?.map((r) => ({ text: r.text, status: r.status })),
+      [{ text: "被撤丢响应", status: "uncertain" }],
+    );
+
+    // 7. [P1-R2-2 & P1-3] External interleaving AND missing requeued ID in final check BOTH report orderPreserved: false!
+    currentQueue = [makeQItem("q-i1", "一"), makeQItem("q-i2", "二")];
+    onAfterSendHook = (text) => {
+      if (text === "一改") {
+        currentQueue.push(makeQItem("q-foreign", "外部穿插"));
+      }
+    };
+    const interleaveRes = await uxSvc.manageQueue({ action: "edit", agentId: "a-q", messageId: "q-i1", text: "一改" });
+    onAfterSendHook = null;
+    assert.equal(interleaveRes.ok, true);
+    assert.equal(interleaveRes.orderPreserved, false, "Phase C foreign interleave MUST report orderPreserved: false");
+    assert.deepEqual(currentQueue.map((i) => i.text), ["一改", "外部穿插", "二"]);
+
+    // [P1-3] If a requeued item disappears before final list check (e.g. promoted/withdrawn), MUST report orderPreserved: false!
+    currentQueue = [makeQItem("q-m1", "首"), makeQItem("q-m2", "尾")];
+    onAfterSendHook = (text, msgId) => {
+      if (text === "尾" && msgId) {
+        currentQueue = currentQueue.filter((i) => i.id !== msgId);
+      }
+    };
+    const missingIdRes = await uxSvc.manageQueue({ action: "edit", agentId: "a-q", messageId: "q-m1", text: "首改" });
+    onAfterSendHook = null;
+    assert.equal(missingIdRes.ok, true);
+    assert.equal(missingIdRes.orderPreserved, false, "missing requeued ID in final check MUST report orderPreserved: false");
+
+    // 8. [P1-R2-2] Same-agent broadcast is serialized with edit via runSerializedQueueOp (ZERO interleaving)!
+    currentQueue = [makeQItem("q-b1", "甲"), makeQItem("q-b2", "乙")];
+    let releaseSlowSend!: () => void;
+    const slowSendGate = new Promise<void>((r) => { releaseSlowSend = r; });
+    sendFailureHook = async (text) => {
+      if (text === "甲改") await slowSendGate;
+      return "ok" as const;
+    };
+    const editWithBcPromise = uxSvc.manageQueue({ action: "edit", agentId: "a-q", messageId: "q-b1", text: "甲改" });
+    const bcPromise = uxSvc.broadcastMessage({ broadcastId: "bc-ser", agentIds: ["a-q"], text: "广播消息", mode: "queue" });
+    await new Promise((r) => setTimeout(r, 15));
+    releaseSlowSend();
+    const [editWithBcRes, bcRes] = await Promise.all([editWithBcPromise, bcPromise]);
+    sendFailureHook = null;
+    assert.equal(editWithBcRes.ok, true);
+    assert.equal(editWithBcRes.orderPreserved, true, "serialized broadcast MUST wait behind edit and preserve exact order");
+    assert.equal(bcRes.results[0]?.status, "submitted");
+    assert.deepEqual(currentQueue.map((i) => i.text), ["甲改", "乙", "广播消息"]);
+
+    // 9. [P1-R2-1] dispose() genuinely awaits slow in-flight edit recovery until completion!
+    currentQueue = [makeQItem("q-d1", "首条"), makeQItem("q-d2", "次条"), makeQItem("q-d3", "末条")];
+    const orderEvents: string[] = [];
+    let releaseDisposeRecovery!: () => void;
+    const disposeRecoveryGate = new Promise<void>((r) => { releaseDisposeRecovery = r; });
+    let disposePromise: Promise<void> | null = null;
+    onWithdrawHook = (msgId) => {
+      if (msgId === "q-d2") {
+        disposePromise = uxSvc.dispose().then(() => {
+          orderEvents.push("dispose_resolved");
+        });
+      }
+    };
+    sendFailureHook = async (text) => {
+      if (text === "首条改") {
+        await disposeRecoveryGate;
+        orderEvents.push("recovery_send_finished");
+      }
+      return "ok" as const;
+    };
+    const midDisposePromise = uxSvc.manageQueue({ action: "edit", agentId: "a-q", messageId: "q-d1", text: "首条改" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(orderEvents, [], "dispose() MUST still be waiting while recovery send is in-flight");
+    releaseDisposeRecovery();
+    const midDisposeRes = await midDisposePromise;
+    onWithdrawHook = null;
+    sendFailureHook = null;
+    await disposePromise;
+    assert.equal(midDisposeRes.ok, true);
+    assert.equal(midDisposeRes.orderPreserved, false);
+    assert.deepEqual(orderEvents, ["recovery_send_finished", "dispose_resolved"]);
+    assert.ok(currentQueue.some((i) => i.text === "首条改"));
+    assert.ok(currentQueue.some((i) => i.text === "次条"));
+    assert.ok(currentQueue.some((i) => i.text === "末条"));
 
     await r3Svc.dispose();
   });

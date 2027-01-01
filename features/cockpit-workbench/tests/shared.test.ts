@@ -7,11 +7,19 @@ import {
 } from "../shared/settings";
 import {
   buildCockpitTriage,
+  formatSnoozeRemainingZh,
   pickNextUrgentAgentId,
   type RosterAgent,
   type RosterProject,
   type RosterWorkspace,
 } from "../shared/triage";
+import {
+  areQuestionsAnswered,
+  buildQuestionFormAnswers,
+  parseQuestionFormQuestions,
+  questionShowsTextInput,
+  shouldSubmitEmptyOnDismiss,
+} from "../shared/questions";
 import {
   extractDeterministicTurnSummary,
   fitStateToByteBudget,
@@ -675,4 +683,223 @@ test("review regressions: bucket urgency outranks pinned in roots, stale turn su
     "t-sp",
   );
   assert.equal(extracted?.touchedFiles[0]?.path, spacedPath);
+});
+
+test("dormant bucket, hybrid workspace aggregation, snooze countdown formatting, and structured ask_question helpers", () => {
+  const now = Date.parse("2027-01-20T12:00:00.000Z");
+  const workspaces: RosterWorkspace[] = [
+    makeWorkspace({ id: "ws-mixed", title: "混合工作区", branch: "feat/mixed" }),
+    makeWorkspace({ id: "ws-dormant", title: "沉睡工作区", branch: "old-branch" }),
+    makeWorkspace({ id: "ws-pinned-old", title: "置顶老工作区", branch: "keep-alive" }),
+  ];
+  const projects: RosterProject[] = [
+    { id: "proj-1", hostId: "host-1", displayName: "paseo-zeonest", rootPath: "/repo" },
+  ];
+
+  const agents: RosterAgent[] = [
+    // ws-mixed has one recent idle (2d) + one stale idle (15d) -> MUST stay together in idleWorkspaces!
+    makeAgent({ id: "a-mix-new", workspaceId: "ws-mixed", title: "近期会话", lastActivityAt: "2027-01-18T12:00:00.000Z" }),
+    makeAgent({ id: "a-mix-old", workspaceId: "ws-mixed", title: "较旧会话", lastActivityAt: "2027-01-05T12:00:00.000Z" }),
+    // ws-dormant only has stale unpinned agents (10d) -> MUST enter dormantWorkspaces!
+    makeAgent({ id: "a-dorm-1", workspaceId: "ws-dormant", title: "老会话一", lastActivityAt: "2027-01-10T11:00:00.000Z" }),
+    // ws-pinned-old is 20d old but pinned -> exempt from dormant, stays in idleWorkspaces!
+    makeAgent({ id: "a-pin-old", workspaceId: "ws-pinned-old", title: "置顶老会话", lastActivityAt: "2026-12-31T12:00:00.000Z" }),
+  ];
+
+  const ledgers: Record<string, CockpitAgentLedger> = {
+    "a-pin-old": {
+      receipt: {
+        readAt: "2026-12-31T12:00:00.000Z",
+        readTurnId: null,
+        unreadVersion: 0,
+        keepUnread: false,
+        snoozedUntil: null,
+        pinned: true,
+        flowTag: "none",
+        stuckDismissedTurnId: null,
+      },
+      pendingPermissions: [],
+      activeTurn: null,
+      latestTurnId: null,
+      latestTurnEndedAt: null,
+      lastError: null,
+      deterministicSummary: null,
+      aiSummary: null,
+    },
+  };
+
+  const result = buildCockpitTriage({
+    agents,
+    workspaces,
+    projects,
+    ledgers,
+    preferences: { ...defaultCockpitPreferences, staleInactiveDays: 7 },
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: true,
+    },
+  });
+
+  assert.deepEqual(
+    result.idleWorkspaces.map((g) => g.workspaceId),
+    ["ws-pinned-old", "ws-mixed"],
+    "pinned workspace ranks first and mixed workspace stays unsplit in idle",
+  );
+  assert.equal(result.idleWorkspaces[1]?.members.length, 2);
+  assert.deepEqual(
+    result.dormantWorkspaces.map((g) => g.workspaceId),
+    ["ws-dormant"],
+  );
+  assert.equal(result.agentCountByWorkspaceId.get("ws-mixed"), 2);
+
+  // staleInactiveDays = 0 disables dormant classification completely
+  const disabledDormant = buildCockpitTriage({
+    agents,
+    workspaces,
+    projects,
+    ledgers,
+    preferences: { ...defaultCockpitPreferences, staleInactiveDays: 0 },
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: true,
+    },
+  });
+  assert.equal(disabledDormant.dormantWorkspaces.length, 0);
+  assert.equal(disabledDormant.idleWorkspaces.length, 3);
+
+  // formatSnoozeRemainingZh
+  assert.equal(formatSnoozeRemainingZh(null, now), null);
+  assert.equal(formatSnoozeRemainingZh("2027-01-20T11:59:00.000Z", now), null);
+  const rem14 = formatSnoozeRemainingZh("2027-01-20T12:14:00.000Z", now);
+  assert.ok(rem14);
+  assert.equal(rem14.remainingLabel, "剩 14m");
+  assert.match(rem14.fullLabel, /^剩 14m（至 /);
+  const rem1h20 = formatSnoozeRemainingZh("2027-01-20T13:20:00.000Z", now);
+  assert.equal(rem1h20?.remainingLabel, "剩 1h 20m");
+
+  // Structured ask_question parsing & answer building (matching Paseo QuestionFormCard)
+  const parsedQs = parseQuestionFormQuestions({
+    questions: [
+      {
+        header: "框架",
+        question: "选择哪个方案？",
+        multiSelect: false,
+        options: [
+          { label: "方案A", description: "推荐" },
+          { label: "方案B" },
+        ],
+      },
+      {
+        header: "特性",
+        question: "启用哪些能力？",
+        multiSelect: true,
+        allowOther: true,
+        options: [{ label: "缓存" }, { label: "日志" }],
+      },
+    ],
+  });
+  assert.ok(parsedQs && parsedQs.length === 2);
+  assert.equal(areQuestionsAnswered(parsedQs, { 0: new Set([0]) }, {}), false);
+  const selected = { 0: new Set([0]), 1: new Set([0, 1]) };
+  const custom = { 1: "监控" };
+  assert.equal(areQuestionsAnswered(parsedQs, selected, custom), true);
+  const answers = buildQuestionFormAnswers(parsedQs, selected, custom);
+  assert.equal(answers["框架"], "方案A");
+  assert.equal(answers["选择哪个方案？"], "方案A");
+  assert.equal(answers["特性"], "缓存, 日志, 监控");
+  assert.equal(answers["启用哪些能力？"], "缓存, 日志, 监控");
+
+  const optionalFreeText = parseQuestionFormQuestions({
+    questions: [{ header: "备注", question: "补充说明", options: [], allowEmpty: true }],
+  });
+  assert.ok(optionalFreeText);
+  assert.equal(shouldSubmitEmptyOnDismiss(optionalFreeText), true);
+
+  // [P1-6] Searching ONLY the older member of a mixed/pinned workspace MUST NOT flip it into dormant!
+  const searchOldInMixed = buildCockpitTriage({
+    agents,
+    workspaces,
+    projects,
+    ledgers,
+    preferences: { ...defaultCockpitPreferences, staleInactiveDays: 7 },
+    now,
+    filter: {
+      query: "较旧会话",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: true,
+    },
+  });
+  assert.deepEqual(
+    searchOldInMixed.idleWorkspaces.map((g) => g.workspaceId),
+    ["ws-mixed"],
+    "matching older member in mixed workspace MUST keep workspace in idleWorkspaces",
+  );
+  assert.equal(searchOldInMixed.dormantWorkspaces.length, 0);
+
+  // [P1-6] Filtering bucket=dormant MUST NOT pull mixed workspace's older member out of idle!
+  const filterDormant = buildCockpitTriage({
+    agents,
+    workspaces,
+    projects,
+    ledgers,
+    preferences: { ...defaultCockpitPreferences, staleInactiveDays: 7 },
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "dormant",
+      showBackground: false,
+      showSnoozed: true,
+    },
+  });
+  assert.deepEqual(
+    filterDormant.dormantWorkspaces.map((g) => g.workspaceId),
+    ["ws-dormant"],
+  );
+
+  // [P1-3] Paseo v0.22.1 parity: fixed options without allowOther/isOther disallow free text;
+  // allowOther: false does NOT override isOther: true; multiSelect preserves Set insertion order!
+  const fixedAndIsOther = parseQuestionFormQuestions({
+    questions: [
+      {
+        header: "固定",
+        question: "单选固定？",
+        options: [{ label: "A" }, { label: "B" }],
+      },
+      {
+        header: "兼容",
+        question: "测试 isOther",
+        allowOther: false,
+        isOther: true,
+        multiSelect: true,
+        options: [{ label: "首项" }, { label: "次项" }],
+      },
+    ],
+  });
+  assert.ok(fixedAndIsOther && fixedAndIsOther.length === 2);
+  assert.equal(questionShowsTextInput(fixedAndIsOther[0]!), false, "fixed options without allowOther/isOther must hide text input");
+  assert.equal(fixedAndIsOther[1]!.allowOther, true, "isOther:true must enable allowOther even if allowOther:false");
+  const reverseSelected = new Set<number>();
+  reverseSelected.add(1);
+  reverseSelected.add(0);
+  const orderedAnswers = buildQuestionFormAnswers(fixedAndIsOther, { 0: new Set([0]), 1: reverseSelected }, {});
+  assert.equal(orderedAnswers["兼容"], "次项, 首项", "multiSelect must preserve Set insertion order");
 });

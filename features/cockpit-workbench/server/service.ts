@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
+type AgentQueueItem = Awaited<
+  ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["queue"]["list"]>
+>["items"][number];
 import type {
   AgentPermissionRequest,
   AgentPermissionResponse,
@@ -28,8 +31,10 @@ import {
   type FlowTag,
   type PendingPermissionItem,
   type QueueItemBrief,
+  type QueueRecoveryItem,
   type SoundCueEvent,
 } from "../shared/contracts";
+import { parseQuestionFormQuestions } from "../shared/questions";
 import type { CockpitPreferences } from "../shared/settings";
 import {
   createEmptyPersistedState,
@@ -68,6 +73,8 @@ interface RuntimeAgentRecord {
   runtimeTurnConfirmed: boolean;
   timelineDegradedTurnId: string | null;
   submittedPermissionSignatures: Map<string, string>;
+  rawPermissionInputs: Map<string, Record<string, unknown>>;
+  queueRecoveryItems: QueueRecoveryItem[];
   aiTaskVersion: number;
   aiInFlight: boolean;
   lastMetaTitle: string | null;
@@ -102,6 +109,29 @@ export interface CockpitServiceOptions {
 
 const MAX_COMMAND_DISPLAY_CHARS = 1600;
 const MAX_PLAN_DISPLAY_CHARS = 1600;
+const MAX_QUEUE_EDIT_CHARS = 32_000;
+
+function getQueueItemEditBlockedReason(item: AgentQueueItem): string | null {
+  if (item.state === "dispatching") {
+    return "消息已开始分发，不可修改";
+  }
+  if (item.held) {
+    return "消息处于暂挂状态，不可就地编辑";
+  }
+  if (item.sender.kind !== "user") {
+    return "非用户来源的队列项，不可就地编辑";
+  }
+  if (item.attachments && item.attachments.length > 0) {
+    return "包含附件的排队消息不可就地编辑";
+  }
+  if (item.providerSwitch) {
+    return "包含模型/提供商切换的排队消息不可就地编辑";
+  }
+  if (item.text.length > MAX_QUEUE_EDIT_CHARS) {
+    return "超过 32,000 字符的排队消息不可就地编辑";
+  }
+  return null;
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
@@ -184,9 +214,10 @@ function mapPermissionRequest(
     }
   }
 
+  const questions = req.kind === "question" ? parseQuestionFormQuestions(req.input) : null;
   const hasNativeActions = Boolean(req.actions && req.actions.length > 0);
   const requiresNativeUi =
-    (req.kind === "question" && !hasNativeActions) || commandTruncated || planTruncated;
+    (req.kind === "question" && !hasNativeActions && !questions) || commandTruncated || planTruncated;
 
   return {
     id: req.id,
@@ -198,6 +229,7 @@ function mapPermissionRequest(
     commandOrTarget,
     ...(commandTruncated ? { commandTruncated: true } : {}),
     ...(planText ? { planText } : {}),
+    ...(questions ? { questions } : {}),
     ...(requiresNativeUi ? { requiresNativeUi: true } : {}),
     actions: req.actions?.map((a) => ({
       id: a.id,
@@ -233,6 +265,8 @@ export class CockpitService {
       promise: Promise<{ status: "submitted" | "already_resolved"; requestId: string }>;
     }
   >();
+  private readonly agentQueueChains = new Map<string, Promise<void>>();
+  private readonly inFlightQueueEdits = new Set<Promise<unknown>>();
   private readonly stuckProbeInFlight = new Set<string>();
   private readonly subscribers = new Set<WatchSubscriber>();
   private readonly helperTracker: HelperArchiveTracker = createHelperArchiveTracker();
@@ -272,6 +306,22 @@ export class CockpitService {
     await this.startPromise;
   }
 
+  private runSerializedQueueOp<T>(agentId: string, op: () => Promise<T>): Promise<T> {
+    const prev = this.agentQueueChains.get(agentId) ?? Promise.resolve();
+    const run = prev.catch(() => {}).then(op);
+    const tail = run.then(
+      () => {},
+      () => {},
+    );
+    this.agentQueueChains.set(agentId, tail);
+    void tail.finally(() => {
+      if (this.agentQueueChains.get(agentId) === tail) {
+        this.agentQueueChains.delete(agentId);
+      }
+    });
+    return run;
+  }
+
   private nowIso(): string {
     return new Date(this.nowFn()).toISOString();
   }
@@ -296,6 +346,8 @@ export class CockpitService {
         runtimeTurnConfirmed: false,
         timelineDegradedTurnId: null,
         submittedPermissionSignatures: new Map(),
+        rawPermissionInputs: new Map(),
+        queueRecoveryItems: [],
         aiTaskVersion: 0,
         aiInFlight: false,
         lastMetaTitle: null,
@@ -312,12 +364,44 @@ export class CockpitService {
     return rec;
   }
 
+  private syncPendingPermissions(
+    rec: RuntimeAgentRecord,
+    rawRequests: readonly AgentPermissionRequest[],
+  ): void {
+    const submittedMap = new Map(
+      rec.pendingPermissions
+        .filter((p) => p.submittedAt !== null)
+        .map((p) => [p.id, p.submittedAt]),
+    );
+    rec.pendingPermissions = rawRequests.map((req) =>
+      mapPermissionRequest(req, submittedMap.get(req.id) ?? null),
+    );
+    const livePermIds = new Set(rec.pendingPermissions.map((p) => p.id));
+    for (const req of rawRequests) {
+      if (req.input && typeof req.input === "object" && !Array.isArray(req.input)) {
+        rec.rawPermissionInputs.set(req.id, { ...req.input });
+      }
+    }
+    for (const key of Array.from(rec.submittedPermissionSignatures.keys())) {
+      if (!livePermIds.has(key)) rec.submittedPermissionSignatures.delete(key);
+    }
+    for (const key of Array.from(rec.rawPermissionInputs.keys())) {
+      if (!livePermIds.has(key)) rec.rawPermissionInputs.delete(key);
+    }
+  }
+
   private toLedger(rec: RuntimeAgentRecord): CockpitAgentLedger {
     return {
       receipt: { ...rec.receipt },
       pendingPermissions: rec.pendingPermissions.map((p) => ({
         ...p,
         actions: p.actions ? p.actions.map((a) => ({ ...a })) : undefined,
+        questions: p.questions
+          ? p.questions.map((q) => ({
+              ...q,
+              options: q.options.map((opt) => ({ ...opt })),
+            }))
+          : undefined,
       })),
       activeTurn: rec.activeTurn ? { ...rec.activeTurn } : null,
       latestTurnId: rec.latestTurnId,
@@ -1162,6 +1246,13 @@ export class CockpitService {
     const idx = rec.pendingPermissions.findIndex((p) => p.id === mapped.id);
     if (idx >= 0) rec.pendingPermissions[idx] = mapped;
     else rec.pendingPermissions.push(mapped);
+    if (
+      payload.request.input &&
+      typeof payload.request.input === "object" &&
+      !Array.isArray(payload.request.input)
+    ) {
+      rec.rawPermissionInputs.set(mapped.id, { ...payload.request.input });
+    }
 
     const title = payload.agent.title || agentId;
     void this.sendNotification({
@@ -1190,6 +1281,7 @@ export class CockpitService {
     rec.snapshotVersion += 1;
     rec.pendingPermissions = rec.pendingPermissions.filter((p) => p.id !== payload.requestId);
     rec.submittedPermissionSignatures.delete(payload.requestId);
+    rec.rawPermissionInputs.delete(payload.requestId);
     // When all permissions clear while a turn is running, reset silence baseline so permission wait never triggers stuck!
     if (rec.pendingPermissions.length === 0 && rec.activeTurn) {
       rec.activeTurn.lastProgressAt = this.nowIso();
@@ -1318,18 +1410,7 @@ export class CockpitService {
           rec.lastMetaCwd = snap.cwd ?? rec.lastMetaCwd;
           rec.lastMetaBackground = Boolean(snap.background);
 
-          const submittedMap = new Map(
-            rec.pendingPermissions
-              .filter((p) => p.submittedAt !== null)
-              .map((p) => [p.id, p.submittedAt]),
-          );
-          rec.pendingPermissions = (snap.pendingPermissions ?? []).map((req) =>
-            mapPermissionRequest(req, submittedMap.get(req.id) ?? null),
-          );
-          const livePermIds = new Set(rec.pendingPermissions.map((p) => p.id));
-          for (const key of Array.from(rec.submittedPermissionSignatures.keys())) {
-            if (!livePermIds.has(key)) rec.submittedPermissionSignatures.delete(key);
-          }
+          this.syncPendingPermissions(rec, snap.pendingPermissions ?? []);
 
           if (snap.lastError) {
             rec.lastError = truncateChars(snap.lastError, 220);
@@ -1512,18 +1593,7 @@ export class CockpitService {
         rec.lastMetaModel = snap.runtimeInfo?.model ?? rec.lastMetaModel;
         rec.lastMetaCwd = snap.cwd ?? rec.lastMetaCwd;
         const prevPermIds = rec.pendingPermissions.map((p) => p.id).join(",");
-        const submittedMap = new Map(
-          rec.pendingPermissions
-            .filter((p) => p.submittedAt !== null)
-            .map((p) => [p.id, p.submittedAt]),
-        );
-        rec.pendingPermissions = (snap.pendingPermissions ?? []).map((req) =>
-          mapPermissionRequest(req, submittedMap.get(req.id) ?? null),
-        );
-        const livePermIds = new Set(rec.pendingPermissions.map((p) => p.id));
-        for (const key of Array.from(rec.submittedPermissionSignatures.keys())) {
-          if (!livePermIds.has(key)) rec.submittedPermissionSignatures.delete(key);
-        }
+        this.syncPendingPermissions(rec, snap.pendingPermissions ?? []);
         const nextPermIds = rec.pendingPermissions.map((p) => p.id).join(",");
         if (prevPermIds !== nextPermIds) {
           authorityChanged = true;
@@ -1558,13 +1628,34 @@ export class CockpitService {
         this.emitWatch();
       }
 
-      if (qList && Array.isArray((qList as { items?: unknown[] }).items)) {
-        queueItems = ((qList as { items: Array<Record<string, unknown>> }).items).map((item, idx) => ({
-          messageId: String(item.messageId ?? item.id ?? `q-${idx}`),
-          text: truncateChars(String(item.text ?? item.prompt ?? ""), 200),
-          createdAt: typeof item.createdAt === "string" ? item.createdAt : undefined,
-          source: typeof item.source === "string" ? item.source : undefined,
-        }));
+      if (qList && Array.isArray(qList.items)) {
+        const items = qList.items;
+        const ownReasons = items.map((item) =>
+          qList.held ? "队列当前处于暂挂状态，不可就地编辑" : getQueueItemEditBlockedReason(item),
+        );
+        queueItems = items.map((item, idx) => {
+          const ownReason = ownReasons[idx] ?? null;
+          let trailingReason: string | null = null;
+          if (!ownReason) {
+            for (let j = idx + 1; j < items.length; j += 1) {
+              if (ownReasons[j] !== null) {
+                trailingReason = "后续排队消息含附件、切模型、非用户来源或分发中项，为保序不可就地编辑";
+                break;
+              }
+            }
+          }
+          const blockedReason = ownReason ?? trailingReason;
+          const editable = blockedReason === null;
+          return {
+            messageId: item.id,
+            text: truncateChars(item.text, 240),
+            rawText: editable ? item.text : null,
+            editable,
+            editBlockedReason: blockedReason,
+            createdAt: item.enqueuedAt,
+            source: item.sender.kind,
+          };
+        });
       }
 
       if (Array.isArray(bgList)) {
@@ -1585,6 +1676,7 @@ export class CockpitService {
       agentId,
       ledger: this.toLedger(rec),
       queueItems,
+      queueRecoveryItems: rec.queueRecoveryItems.map((item) => ({ ...item })),
       backgroundWorkItems,
       lastUsage: lastUsage
         ? {
@@ -1671,18 +1763,7 @@ export class CockpitService {
         } else {
           // Apply the COMPLETE authoritative pendingPermissions list BEFORE committing agent-level
           // authority generation so concurrent responses to sibling requests P & Q never drop P (R3-P1-2)!
-          const submittedMap = new Map(
-            rec.pendingPermissions
-              .filter((p) => p.submittedAt !== null)
-              .map((p) => [p.id, p.submittedAt]),
-          );
-          rec.pendingPermissions = (refreshed.agent.pendingPermissions ?? []).map((req) =>
-            mapPermissionRequest(req, submittedMap.get(req.id) ?? null),
-          );
-          const livePermIds = new Set(rec.pendingPermissions.map((p) => p.id));
-          for (const key of Array.from(rec.submittedPermissionSignatures.keys())) {
-            if (!livePermIds.has(key)) rec.submittedPermissionSignatures.delete(key);
-          }
+          this.syncPendingPermissions(rec, refreshed.agent.pendingPermissions ?? []);
           this.commitAuthorityRead(rec, token);
 
           const found = rec.pendingPermissions.find((p) => p.id === input.requestId);
@@ -1701,12 +1782,18 @@ export class CockpitService {
         }
       }
 
+      const origRawInput = rec.rawPermissionInputs.get(input.requestId);
+      const effectiveUpdatedInput =
+        input.behavior === "allow" && input.updatedInput
+          ? { ...(origRawInput ?? {}), ...input.updatedInput }
+          : undefined;
+
       const response: AgentPermissionResponse =
         input.behavior === "allow"
           ? {
               behavior: "allow",
               ...(input.selectedActionId ? { selectedActionId: input.selectedActionId } : {}),
-              ...(input.updatedInput ? { updatedInput: input.updatedInput } : {}),
+              ...(effectiveUpdatedInput ? { updatedInput: effectiveUpdatedInput } : {}),
             }
           : {
               behavior: "deny",
@@ -1757,36 +1844,39 @@ export class CockpitService {
     const api = paseoOverride ?? this.paseo;
     if (!api) throw new Error("宿主连接不可用，无法发送消息。");
 
-    const rec = this.ensureRecord(input.agentId);
-    const versionBefore = rec.receipt.unreadVersion;
-    const turnBefore = rec.latestTurnId;
-    const snoozedBefore = rec.receipt.snoozedUntil;
+    return await this.runSerializedQueueOp(input.agentId, async () => {
+      if (this.disposed) throw new Error("工作台：驾驶舱 已停止。");
+      const rec = this.ensureRecord(input.agentId);
+      const versionBefore = rec.receipt.unreadVersion;
+      const turnBefore = rec.latestTurnId;
+      const snoozedBefore = rec.receipt.snoozedUntil;
 
-    await api.agents.ref(input.agentId).send(input.text, {
-      activeTurnBehavior: input.activeTurnBehavior,
-    });
-    if (this.disposed) return { status: "submitted" };
+      await api.agents.ref(input.agentId).send(input.text, {
+        activeTurnBehavior: input.activeTurnBehavior,
+      });
+      if (this.disposed) return { status: "submitted" };
 
-    // Conditionally clear unread/snooze ONLY if another client didn't concurrently set keepUnread or new turn arrived (P1-3)
-    const current = this.agents.get(input.agentId);
-    if (
-      current &&
-      current === rec &&
-      current.receipt.unreadVersion === versionBefore &&
-      current.latestTurnId === turnBefore &&
-      !current.receipt.keepUnread
-    ) {
-      const now = this.nowIso();
-      current.receipt.readAt = now;
-      current.receipt.readTurnId = turnBefore;
-      if (current.receipt.snoozedUntil === snoozedBefore) {
-        current.receipt.snoozedUntil = null;
+      // Conditionally clear unread/snooze ONLY if another client didn't concurrently set keepUnread or new turn arrived (P1-3)
+      const current = this.agents.get(input.agentId);
+      if (
+        current &&
+        current === rec &&
+        current.receipt.unreadVersion === versionBefore &&
+        current.latestTurnId === turnBefore &&
+        !current.receipt.keepUnread
+      ) {
+        const now = this.nowIso();
+        current.receipt.readAt = now;
+        current.receipt.readTurnId = turnBefore;
+        if (current.receipt.snoozedUntil === snoozedBefore) {
+          current.receipt.snoozedUntil = null;
+        }
+        current.updatedAt = now;
+        this.schedulePersist();
+        this.emitWatch();
       }
-      current.updatedAt = now;
-      this.schedulePersist();
-      this.emitWatch();
-    }
-    return { status: "submitted" };
+      return { status: "submitted" };
+    });
   }
 
   async broadcastMessage(
@@ -1829,48 +1919,56 @@ export class CockpitService {
             const versionBefore = rec.receipt.unreadVersion;
             const turnBefore = rec.latestTurnId;
 
-            if (input.mode === "skip_running") {
-              // Strict authoritative verification — NEVER send when refresh fails or returns null (P1-9)!
-              let refreshed: Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>;
-              try {
-                refreshed = await api.agents.ref(agentId).refresh();
-              } catch (err) {
-                results[index] = {
-                  agentId,
-                  status: "error",
-                  reason: `状态核验失败，已按 skip_running 中止：${err instanceof Error ? err.message : String(err)}`,
-                };
-                continue;
-              }
+            const sendResult = await this.runSerializedQueueOp<
+              "submitted" | "canceled" | { status: "skipped" | "error"; reason: string }
+            >(agentId, async () => {
               if (this.disposed || controller.signal.aborted) {
-                results[index] = { agentId, status: "canceled", reason: "广播已取消" };
-                continue;
+                return "canceled";
               }
-              if (!refreshed?.agent) {
-                results[index] = {
-                  agentId,
-                  status: "error",
-                  reason: "无法核验会话实时状态，已按 skip_running 中止",
-                };
-                continue;
+              if (input.mode === "skip_running") {
+                // Strict authoritative verification — NEVER send when refresh fails or returns null (P1-9)!
+                let refreshed: Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>;
+                try {
+                  refreshed = await api.agents.ref(agentId).refresh();
+                } catch (err) {
+                  return {
+                    status: "error",
+                    reason: `状态核验失败，已按 skip_running 中止：${err instanceof Error ? err.message : String(err)}`,
+                  };
+                }
+                if (this.disposed || controller.signal.aborted) {
+                  return "canceled";
+                }
+                if (!refreshed?.agent) {
+                  return {
+                    status: "error",
+                    reason: "无法核验会话实时状态，已按 skip_running 中止",
+                  };
+                }
+                const status = refreshed.agent.status;
+                const hasPerms = (refreshed.agent.pendingPermissions?.length ?? 0) > 0;
+                if (status === "running" || status === "initializing" || hasPerms) {
+                  return {
+                    status: "skipped",
+                    reason: hasPerms ? "存在待决策权限" : "正在执行中，已按策略跳过",
+                  };
+                }
+                await api.agents.ref(agentId).send(input.text, { activeTurnBehavior: "queue" });
+              } else {
+                await api.agents.ref(agentId).send(input.text, {
+                  activeTurnBehavior: input.mode,
+                });
               }
-              const status = refreshed.agent.status;
-              const hasPerms = (refreshed.agent.pendingPermissions?.length ?? 0) > 0;
-              if (status === "running" || status === "initializing" || hasPerms) {
-                results[index] = {
-                  agentId,
-                  status: "skipped",
-                  reason: hasPerms ? "存在待决策权限" : "正在执行中，已按策略跳过",
-                };
-                continue;
-              }
-              // Still explicitly pass "queue" so a turn starting right after refresh is never accidentally interrupted!
-              await api.agents.ref(agentId).send(input.text, { activeTurnBehavior: "queue" });
-            } else {
-              // Always explicitly pass activeTurnBehavior (default "queue") — never rely on stale idle snapshot!
-              await api.agents.ref(agentId).send(input.text, {
-                activeTurnBehavior: input.mode,
-              });
+              return "submitted";
+            });
+
+            if (sendResult === "canceled") {
+              results[index] = { agentId, status: "canceled", reason: "广播已取消" };
+              continue;
+            }
+            if (typeof sendResult === "object") {
+              results[index] = { agentId, status: sendResult.status, reason: sendResult.reason };
+              continue;
             }
 
             if (
@@ -1980,29 +2078,445 @@ export class CockpitService {
     };
   }
 
+  private recordQueueRecoveryItems(agentId: string, items: readonly QueueRecoveryItem[]): void {
+    if (items.length === 0) return;
+    const rec = this.ensureRecord(agentId);
+    for (const item of items) {
+      rec.queueRecoveryItems.push({ ...item });
+    }
+    // Cap retained recovery items per agent to stay memory-bounded
+    if (rec.queueRecoveryItems.length > 50) {
+      rec.queueRecoveryItems.splice(0, rec.queueRecoveryItems.length - 50);
+    }
+    if (!this.disposed) {
+      this.emitWatch();
+    }
+  }
+
   async manageQueue(
     input:
       | { action: "withdraw"; agentId: string; messageId: string }
-      | { action: "promote"; agentId: string; messageId: string; behavior: "steer" | "interrupt" },
+      | { action: "promote"; agentId: string; messageId: string; behavior: "steer" | "interrupt" }
+      | { action: "edit"; agentId: string; messageId: string; text: string }
+      | { action: "resend_recovery"; agentId: string; recoveryId: string }
+      | { action: "dismiss_recovery"; agentId: string; recoveryId: string },
     paseoOverride?: PaseoApi,
-  ): Promise<{ ok: boolean; reason?: "not_found" | "already_dispatching" | "unknown" }> {
+  ): Promise<{
+    ok: boolean;
+    reason?:
+      | "not_found"
+      | "already_dispatching"
+      | "not_editable"
+      | "partial_requeue_failed"
+      | "uncertain_state"
+      | "unknown";
+    orderPreserved?: boolean;
+    requeuedCount?: number;
+    recoveryItems?: QueueRecoveryItem[];
+    detail?: string;
+  }> {
     await this.ensureReady();
     if (this.disposed) throw new Error("工作台：驾驶舱 已停止。");
     const api = paseoOverride ?? this.paseo;
     if (!api) throw new Error("宿主连接不可用，无法管理排队消息。");
-    const q = api.agents.ref(input.agentId).queue;
-    if (input.action === "withdraw") {
-      const res = await q.withdraw(input.messageId);
-      if (res && typeof res === "object" && "withdrawn" in res && res.withdrawn === false) {
-        return { ok: false, reason: res.reason ?? "unknown" };
+
+    return this.runSerializedQueueOp(input.agentId, async () => {
+      if (this.disposed) throw new Error("工作台：驾驶舱 已停止。");
+      const handle = api.agents.ref(input.agentId);
+      const q = handle.queue;
+
+      if (input.action === "dismiss_recovery") {
+        const rec = this.agents.get(input.agentId);
+        if (!rec) return { ok: false, reason: "not_found" };
+        const before = rec.queueRecoveryItems.length;
+        rec.queueRecoveryItems = rec.queueRecoveryItems.filter((item) => item.id !== input.recoveryId);
+        if (rec.queueRecoveryItems.length === before) {
+          return { ok: false, reason: "not_found" };
+        }
+        this.emitWatch();
+        return { ok: true, recoveryItems: rec.queueRecoveryItems.map((i) => ({ ...i })) };
       }
-      return { ok: true };
-    }
-    const res = await q.promote(input.messageId, input.behavior);
-    if (res && typeof res === "object" && "promoted" in res && res.promoted === false) {
-      return { ok: false, reason: res.reason ?? "unknown" };
-    }
-    return { ok: true };
+
+      if (input.action === "resend_recovery") {
+        const rec = this.agents.get(input.agentId);
+        const target = rec?.queueRecoveryItems.find((item) => item.id === input.recoveryId);
+        if (!rec || !target) {
+          return { ok: false, reason: "not_found" };
+        }
+        // Send the server-held VERBATIM un-trimmed text with a unique messageId (P1-1 & P1-2)!
+        const sendId = crypto.randomUUID();
+        let confirmed = false;
+        let lastErr: unknown = null;
+        try {
+          await handle.send(target.text, { activeTurnBehavior: "queue", messageId: sendId });
+          confirmed = true;
+        } catch (err) {
+          lastErr = err;
+          try {
+            const checkList = await q.list();
+            if (checkList.items.some((i) => i.id === sendId)) {
+              confirmed = true;
+            }
+          } catch {
+            confirmed = false;
+          }
+        }
+        if (confirmed) {
+          rec.queueRecoveryItems = rec.queueRecoveryItems.filter((item) => item.id !== input.recoveryId);
+          if (!this.disposed) this.emitWatch();
+          return { ok: true, recoveryItems: rec.queueRecoveryItems.map((i) => ({ ...i })) };
+        }
+        // Flip status to "uncertain" so user is NEVER told it's still safe to resend without verifying (P1-2)!
+        target.status = "uncertain";
+        target.reason = `手动重发响应异常（可能已送达或分发），请先核对队列或对话再决定是否重发：${lastErr instanceof Error ? lastErr.message : String(lastErr)}`;
+        if (!this.disposed) this.emitWatch();
+        return {
+          ok: false,
+          reason: "uncertain_state",
+          recoveryItems: rec.queueRecoveryItems.map((i) => ({ ...i })),
+          detail: target.reason,
+        };
+      }
+
+      if (input.action === "withdraw") {
+        const res = await q.withdraw(input.messageId);
+        if (!res.withdrawn) {
+          return { ok: false, reason: res.reason };
+        }
+        return { ok: true };
+      }
+
+      if (input.action === "promote") {
+        const res = await q.promote(input.messageId, input.behavior);
+        if (!res.promoted) {
+          return { ok: false, reason: res.reason };
+        }
+        return { ok: true };
+      }
+
+      const executeEdit = async (): Promise<{
+        ok: boolean;
+        reason?:
+          | "not_found"
+          | "already_dispatching"
+          | "not_editable"
+          | "partial_requeue_failed"
+          | "uncertain_state"
+          | "unknown";
+        orderPreserved?: boolean;
+        requeuedCount?: number;
+        recoveryItems?: QueueRecoveryItem[];
+        detail?: string;
+      }> => {
+        const qList = await q.list();
+        if (this.disposed) {
+          return { ok: false, reason: "unknown", detail: "插件已停止，未执行修改。" };
+        }
+        if (qList.held) {
+          return {
+            ok: false,
+            reason: "not_editable",
+            detail: "队列当前处于暂挂状态，不可就地编辑。",
+          };
+        }
+
+        const rawItems = qList.items;
+        const targetIdx = rawItems.findIndex((item) => item.id === input.messageId);
+        if (targetIdx < 0) {
+          return { ok: false, reason: "not_found" };
+        }
+        const targetItem = rawItems[targetIdx];
+        if (!targetItem) {
+          return { ok: false, reason: "not_found" };
+        }
+        if (targetItem.state === "dispatching") {
+          return { ok: false, reason: "already_dispatching" };
+        }
+        const targetBlocked = getQueueItemEditBlockedReason(targetItem);
+        if (targetBlocked) {
+          return { ok: false, reason: "not_editable", detail: targetBlocked };
+        }
+
+        // Strict pre-flight of EVERY trailing item BEFORE withdrawing anything (P0-1 & P1-1)!
+        const trailingItems = rawItems.slice(targetIdx + 1);
+        for (const trailing of trailingItems) {
+          const trailingBlocked = getQueueItemEditBlockedReason(trailing);
+          if (trailingBlocked) {
+            return {
+              ok: false,
+              reason: "not_editable",
+              detail: `后续队列存在不可无损重建的消息（${trailingBlocked}），已取消本次编辑以防丢数据或乱序。`,
+            };
+          }
+        }
+
+        const maxSeqBefore = rawItems.reduce((acc, item) => Math.max(acc, item.seq), 0);
+
+        // Phase A: Withdraw target FIRST; distinguish uncertain transport errors from confirmed failure (P0-R2-2)!
+        if (this.disposed) {
+          return { ok: false, reason: "unknown", detail: "插件已停止，未执行修改。" };
+        }
+        let targetWithdraw: Awaited<ReturnType<typeof q.withdraw>>;
+        try {
+          targetWithdraw = await q.withdraw(input.messageId);
+        } catch (err) {
+          try {
+            const checkList = await q.list();
+            if (checkList.items.some((i) => i.id === input.messageId)) {
+              return {
+                ok: false,
+                reason: "unknown",
+                detail: `撤回原消息通信异常，但原消息仍在队列中：${err instanceof Error ? err.message : String(err)}`,
+              };
+            }
+          } catch {
+            // Unable to confirm — fall through to explicit uncertain recovery
+          }
+          const targetUncertain: QueueRecoveryItem[] = [
+            {
+              id: crypto.randomUUID(),
+              text: input.text,
+              status: "uncertain",
+              reason: "撤回原消息响应超时且无法确认是否已撤回或已分发，请先核对队列/对话再决定是否重发",
+            },
+          ];
+          this.recordQueueRecoveryItems(input.agentId, targetUncertain);
+          return {
+            ok: false,
+            reason: "uncertain_state",
+            orderPreserved: false,
+            requeuedCount: 0,
+            recoveryItems: targetUncertain,
+            detail: `撤回原消息通信异常，已保留编辑后内容供人工核对恢复：${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+
+        if (!targetWithdraw.withdrawn) {
+          return { ok: false, reason: targetWithdraw.reason };
+        }
+
+        const authTargetBlocked = getQueueItemEditBlockedReason(targetWithdraw.item);
+        if (authTargetBlocked) {
+          const rollbackId = crypto.randomUUID();
+          try {
+            await handle.send(targetWithdraw.item.text, {
+              activeTurnBehavior: "queue",
+              messageId: rollbackId,
+            });
+          } catch {
+            const rollbackItems: QueueRecoveryItem[] = [
+              {
+                id: crypto.randomUUID(),
+                text: targetWithdraw.item.text,
+                status: "uncertain",
+                reason: "原消息不可编辑且回填通信异常，请先核对队列再决定是否重发",
+              },
+            ];
+            this.recordQueueRecoveryItems(input.agentId, rollbackItems);
+            return {
+              ok: false,
+              reason: "partial_requeue_failed",
+              orderPreserved: false,
+              requeuedCount: 0,
+              recoveryItems: rollbackItems,
+              detail: `${authTargetBlocked}，且原消息回填状态未知，请核对下方待恢复内容。`,
+            };
+          }
+          return { ok: false, reason: "not_editable", detail: authTargetBlocked };
+        }
+
+        const pendingRequeue: Array<{ messageId: string; text: string }> = [
+          { messageId: crypto.randomUUID(), text: input.text },
+        ];
+        const uncertainWithdrawItems: QueueRecoveryItem[] = [];
+        let orderDrift = false;
+
+        // Phase B: Withdraw trailing items ONLY while not disposed; detect uncertain withdraw exceptions (P0-R2-2)!
+        for (const trailing of trailingItems) {
+          if (this.disposed) {
+            orderDrift = true;
+            break;
+          }
+          let tw: Awaited<ReturnType<typeof q.withdraw>>;
+          try {
+            tw = await q.withdraw(trailing.id);
+          } catch {
+            orderDrift = true;
+            let stillInQueue = false;
+            try {
+              const checkList = await q.list();
+              stillInQueue = checkList.items.some((i) => i.id === trailing.id);
+            } catch {
+              stillInQueue = false;
+            }
+            if (!stillInQueue) {
+              uncertainWithdrawItems.push({
+                id: crypto.randomUUID(),
+                text: trailing.text,
+                status: "uncertain",
+                reason: "后续排队消息撤回响应异常，无法确认是否已撤回或已分发，请先核对队列/对话再决定是否重发",
+              });
+            }
+            break;
+          }
+          if (!tw.withdrawn) {
+            orderDrift = true;
+            break;
+          }
+          pendingRequeue.push({ messageId: crypto.randomUUID(), text: tw.item.text });
+        }
+
+        // Check for concurrent external queue changes before Phase C
+        try {
+          const postWithdrawList = await q.list();
+          const postMaxSeq = postWithdrawList.items.reduce((acc, item) => Math.max(acc, item.seq), 0);
+          if (
+            postMaxSeq > maxSeqBefore ||
+            postWithdrawList.items.some((item) => item.seq > targetWithdraw.item.seq)
+          ) {
+            orderDrift = true;
+          }
+        } catch {
+          orderDrift = true;
+        }
+
+        // Phase C: Re-enqueue with stable unique messageId per item; NEVER blind-retry with a new ID (P0-R2-3)!
+        let requeuedCount = 0;
+        const requeuedIds: string[] = [];
+        for (let idx = 0; idx < pendingRequeue.length; idx += 1) {
+          const entry = pendingRequeue[idx];
+          if (!entry) continue;
+          let confirmed = false;
+          let lastErr: unknown = null;
+
+          try {
+            await handle.send(entry.text, {
+              activeTurnBehavior: "queue",
+              messageId: entry.messageId,
+            });
+            confirmed = true;
+          } catch (err) {
+            lastErr = err;
+            // Verify by EXACT messageId in authoritative queue (ZERO text-matching false positives!)
+            try {
+              const checkList = await q.list();
+              if (checkList.items.some((item) => item.id === entry.messageId)) {
+                confirmed = true;
+              }
+            } catch {
+              confirmed = false;
+            }
+          }
+
+          if (!confirmed) {
+            const recoveryItems: QueueRecoveryItem[] = [
+              ...uncertainWithdrawItems,
+              {
+                id: crypto.randomUUID(),
+                text: entry.text,
+                status: "uncertain",
+                reason: "重入队响应异常（可能已分发或未送达），请先核对队列或对话再决定是否重发",
+              },
+              ...pendingRequeue.slice(idx + 1).map((rest) => ({
+                id: crypto.randomUUID(),
+                text: rest.text,
+                status: "unrecovered" as const,
+                reason: "前序条目重入队异常，本条尚未重新发送（可安全重发）",
+              })),
+            ];
+            // Persist in server agent record + emitWatch so items survive even 30s outer RPC timeout (P0-R2-1)!
+            this.recordQueueRecoveryItems(input.agentId, recoveryItems);
+            return {
+              ok: false,
+              reason: "partial_requeue_failed",
+              orderPreserved: false,
+              requeuedCount,
+              recoveryItems,
+              detail: `已确认回填 ${requeuedCount}/${pendingRequeue.length} 条，其余条目已保存在待恢复区供核对处理：${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+            };
+          }
+
+          requeuedIds.push(entry.messageId);
+          requeuedCount += 1;
+        }
+
+        // If any trailing withdraw had uncertain outcome, NEVER report ok:true (P0-R2-2)!
+        if (uncertainWithdrawItems.length > 0) {
+          this.recordQueueRecoveryItems(input.agentId, uncertainWithdrawItems);
+          return {
+            ok: false,
+            reason: "uncertain_state",
+            orderPreserved: false,
+            requeuedCount,
+            recoveryItems: uncertainWithdrawItems,
+            detail: `已回填 ${requeuedCount} 条，但有 ${uncertainWithdrawItems.length} 条后续消息撤回状态未知，请核对队列后再决定是否重发。`,
+          };
+        }
+
+        // Verify ALL requeuedIds are present, strictly increasing & contiguous in authoritative queue (P1-R2-2 & P1-3)!
+        if (!orderDrift && requeuedIds.length > 0) {
+          try {
+            const finalList = await q.list();
+            const requeuedSet = new Set(requeuedIds);
+            const positions: number[] = [];
+            for (const id of requeuedIds) {
+              const pos = finalList.items.findIndex((item) => item.id === id);
+              if (pos >= 0) positions.push(pos);
+            }
+            if (positions.length !== requeuedIds.length) {
+              // At least one requeued item is no longer in the queue — cannot verify strict order!
+              orderDrift = true;
+            } else {
+              const firstPos = positions[0]!;
+              const lastPos = positions[positions.length - 1]!;
+              for (let k = 1; k < positions.length; k += 1) {
+                if (positions[k]! <= positions[k - 1]!) {
+                  orderDrift = true;
+                  break;
+                }
+              }
+              if (!orderDrift) {
+                for (let pIdx = firstPos; pIdx <= lastPos; pIdx += 1) {
+                  const item = finalList.items[pIdx];
+                  if (item && !requeuedSet.has(item.id)) {
+                    orderDrift = true;
+                    break;
+                  }
+                }
+              }
+              if (!orderDrift) {
+                for (let pIdx = 0; pIdx < firstPos; pIdx += 1) {
+                  const item = finalList.items[pIdx];
+                  if (item && !requeuedSet.has(item.id) && item.seq > targetWithdraw.item.seq) {
+                    orderDrift = true;
+                    break;
+                  }
+                }
+              }
+            }
+          } catch {
+            orderDrift = true;
+          }
+        }
+
+        return {
+          ok: true,
+          orderPreserved: !orderDrift,
+          requeuedCount,
+          ...(orderDrift
+            ? { detail: "消息已保存并全部重入队，但编辑期间队列发生并发变动或无法核验顺序，无法保证严格原序。" }
+            : {}),
+        };
+      };
+
+      const editPromise = executeEdit();
+      this.inFlightQueueEdits.add(editPromise);
+      try {
+        return await editPromise;
+      } finally {
+        this.inFlightQueueEdits.delete(editPromise);
+      }
+    });
   }
 
   async stopBackgroundWork(
@@ -2165,7 +2679,11 @@ export class CockpitService {
       rec.aiInFlight = false;
     }
 
-    // Phase 3: Flush already-accepted debounced ledger writes (P1-7) & reclaim all Paseo helpers (P0-1)
+    // Phase 3: Genuinely await all accepted in-flight queue edit recoveries (P1-R2-1),
+    // flush ledger writes & reclaim Paseo helpers!
+    if (this.inFlightQueueEdits.size > 0) {
+      await Promise.allSettled(Array.from(this.inFlightQueueEdits));
+    }
     if (this.dirtyState) {
       this.dirtyState = false;
       await this.stateStore.save(this.toPersistedState()).catch(() => {});

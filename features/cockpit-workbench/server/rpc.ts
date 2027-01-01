@@ -169,6 +169,14 @@ export default function contributeRpc(server: PluginServerContext) {
     const { service, gen } = requireService();
     service.bindPaseo(context.paseo);
     const res = await service.manageQueue(input, context.paseo);
+    // For edit recovery results (partial_requeue_failed / uncertain_state), return the recovery payload
+    // transparently even if teardown started mid-recovery so recoveryItems are NEVER masked (P0-2/P0-R2-1)!
+    if (
+      input.action === "edit" &&
+      (res.reason === "partial_requeue_failed" || res.reason === "uncertain_state")
+    ) {
+      return res;
+    }
     guardAfterAwait(gen, service);
     return res;
   });

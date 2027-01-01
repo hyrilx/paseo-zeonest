@@ -16,7 +16,8 @@ export type CockpitBucket =
   | "review"
   | "running"
   | "snoozed"
-  | "idle";
+  | "idle"
+  | "dormant";
 
 export const COCKPIT_BUCKET_ORDER: readonly CockpitBucket[] = [
   "decision",
@@ -25,6 +26,7 @@ export const COCKPIT_BUCKET_ORDER: readonly CockpitBucket[] = [
   "running",
   "snoozed",
   "idle",
+  "dormant",
 ];
 
 export const COCKPIT_BUCKET_LABELS: Record<CockpitBucket, string> = {
@@ -34,7 +36,10 @@ export const COCKPIT_BUCKET_LABELS: Record<CockpitBucket, string> = {
   running: "运行中",
   snoozed: "稍后处理",
   idle: "空闲",
+  dormant: "沉睡",
 };
+
+const MS_PER_DAY = 86_400_000;
 
 export type StuckReason = "silent_timeout" | "tool_error_loop" | "child_alert" | null;
 
@@ -133,6 +138,7 @@ export interface CockpitBucketCounts {
   readonly running: number;
   readonly snoozed: number;
   readonly idle: number;
+  readonly dormant: number;
   readonly total: number;
   readonly urgent: number; // decision + alert
   readonly unread: number; // decision + alert + review
@@ -144,10 +150,25 @@ export interface CockpitBucketGroup {
   readonly items: readonly TriagedAgentNode[];
 }
 
+export interface TriagedWorkspaceGroup {
+  readonly workspaceId: string;
+  readonly workspace: RosterWorkspace | null;
+  readonly projectGroupKey: string;
+  readonly projectDisplayName: string;
+  readonly bucket: "idle" | "dormant";
+  readonly primaryNode: TriagedAgentNode;
+  readonly members: readonly TriagedAgentNode[];
+  readonly hasPinned: boolean;
+  readonly latestActivityAt: string;
+}
+
 export interface CockpitTriageResult {
   readonly roots: readonly TriagedAgentNode[];
   readonly visibleRoots: readonly TriagedAgentNode[];
   readonly buckets: readonly CockpitBucketGroup[];
+  readonly idleWorkspaces: readonly TriagedWorkspaceGroup[];
+  readonly dormantWorkspaces: readonly TriagedWorkspaceGroup[];
+  readonly agentCountByWorkspaceId: ReadonlyMap<string, number>;
   readonly counts: CockpitBucketCounts;
   readonly filteredCounts: CockpitBucketCounts;
   readonly allNodesById: ReadonlyMap<string, TriagedAgentNode>;
@@ -251,7 +272,7 @@ function computeOwnClassification(
     agent.status === "error" ||
     (agent.requiresAttention && agent.attentionReason === "error" && activityMs > readAtMs);
 
-  // Strict 6-bucket precedence: decision ALWAYS penetrates snooze!
+  // Strict 7-bucket precedence: decision ALWAYS penetrates snooze!
   if (hasPermission) {
     return { ownBucket: "decision", stuckReason: null, silentMinutes, isUnread: true, isSnoozed: false };
   }
@@ -269,6 +290,14 @@ function computeOwnClassification(
   }
   if (isUnread) {
     return { ownBucket: "review", stuckReason: null, silentMinutes, isUnread: true, isSnoozed: false };
+  }
+  if (
+    !receipt.pinned &&
+    preferences.staleInactiveDays > 0 &&
+    activityMs > 0 &&
+    now - activityMs >= preferences.staleInactiveDays * MS_PER_DAY
+  ) {
+    return { ownBucket: "dormant", stuckReason: null, silentMinutes, isUnread: false, isSnoozed: false };
   }
   return { ownBucket: "idle", stuckReason: null, silentMinutes, isUnread: false, isSnoozed: false };
 }
@@ -388,7 +417,12 @@ function matchesSearch(node: TriagedAgentNode, needle: string): boolean {
   return node.children.some((child) => matchesSearch(child, needle));
 }
 
-function matchesFilters(node: TriagedAgentNode, filter: CockpitFilterState, needle: string): boolean {
+function matchesFilters(
+  node: TriagedAgentNode,
+  filter: CockpitFilterState,
+  needle: string,
+  workspaceEffectiveBucket: ReadonlyMap<string, "idle" | "dormant">,
+): boolean {
   if (!filter.showBackground && (node.agent.background || node.workspace?.background)) {
     return false;
   }
@@ -404,8 +438,14 @@ function matchesFilters(node: TriagedAgentNode, filter: CockpitFilterState, need
   if (filter.provider !== "all" && node.agent.provider !== filter.provider) {
     return false;
   }
-  if (filter.bucket !== "all" && node.bucket !== filter.bucket) {
-    return false;
+  if (filter.bucket !== "all") {
+    const effectiveBucket =
+      node.bucket === "idle" || node.bucket === "dormant"
+        ? workspaceEffectiveBucket.get(node.agent.workspaceId) ?? node.bucket
+        : node.bucket;
+    if (effectiveBucket !== filter.bucket) {
+      return false;
+    }
   }
   return matchesSearch(node, needle);
 }
@@ -417,6 +457,7 @@ function countBuckets(nodes: readonly TriagedAgentNode[]): CockpitBucketCounts {
   let running = 0;
   let snoozed = 0;
   let idle = 0;
+  let dormant = 0;
   for (const node of nodes) {
     switch (node.bucket) {
       case "decision":
@@ -437,6 +478,9 @@ function countBuckets(nodes: readonly TriagedAgentNode[]): CockpitBucketCounts {
       case "idle":
         idle += 1;
         break;
+      case "dormant":
+        dormant += 1;
+        break;
     }
   }
   return {
@@ -446,6 +490,7 @@ function countBuckets(nodes: readonly TriagedAgentNode[]): CockpitBucketCounts {
     running,
     snoozed,
     idle,
+    dormant,
     total: nodes.length,
     urgent: decision + alert,
     unread: decision + alert + review,
@@ -553,10 +598,10 @@ export function buildCockpitTriage(input: {
 
     const own = computeOwnClassification(agent, ledger, preferences, now);
 
-    // Waiting on children: parent is idle/review, not errored/decision, while children are still running
+    // Waiting on children: parent is idle/dormant/review, not errored/decision, while children are still running
     const waitingOnChildren =
       runningChildCount > 0 &&
-      (own.ownBucket === "idle" || own.ownBucket === "review");
+      (own.ownBucket === "idle" || own.ownBucket === "dormant" || own.ownBucket === "review");
 
     // Bubble folded child urgency up so blocked/errored subagents are NEVER buried!
     let bucket: CockpitBucket = own.ownBucket;
@@ -615,8 +660,30 @@ export function buildCockpitTriage(input: {
     .map(({ agent, isOrphanPromoted }) => buildNode(agent, isOrphanPromoted))
     .sort(compareNodes);
 
+  // Determine each workspace's authoritative inactive bucket (idle vs dormant) & pinned status
+  // BEFORE applying search or display filters so searching an older member never flips an
+  // active/mixed/pinned workspace into dormant (P1-6)!
+  const workspaceEffectiveBucket = new Map<string, "idle" | "dormant">();
+  const workspaceHasPinned = new Map<string, boolean>();
+  const allInactiveByWorkspace = new Map<string, TriagedAgentNode[]>();
+  for (const node of roots) {
+    if (node.bucket !== "idle" && node.bucket !== "dormant") continue;
+    const wsId = node.agent.workspaceId;
+    const list = allInactiveByWorkspace.get(wsId);
+    if (list) list.push(node);
+    else allInactiveByWorkspace.set(wsId, [node]);
+  }
+  for (const [wsId, allMembers] of allInactiveByWorkspace.entries()) {
+    const pinnedAny = allMembers.some((m) => m.receipt.pinned);
+    const anyIdle = allMembers.some((m) => m.bucket === "idle" || m.receipt.pinned);
+    workspaceHasPinned.set(wsId, pinnedAny);
+    workspaceEffectiveBucket.set(wsId, anyIdle ? "idle" : "dormant");
+  }
+
   const needle = filter.query.trim().toLowerCase();
-  const visibleRoots = roots.filter((node) => matchesFilters(node, filter, needle));
+  const visibleRoots = roots.filter((node) =>
+    matchesFilters(node, filter, needle, workspaceEffectiveBucket),
+  );
 
   const buckets: CockpitBucketGroup[] = COCKPIT_BUCKET_ORDER.map((bucket) => ({
     bucket,
@@ -624,10 +691,76 @@ export function buildCockpitTriage(input: {
     items: visibleRoots.filter((node) => node.bucket === bucket),
   }));
 
+  // Count total visible root agents per workspace so active-bucket cards know when to append agent title
+  const agentCountByWorkspaceId = new Map<string, number>();
+  for (const node of roots) {
+    const wsId = node.agent.workspaceId;
+    agentCountByWorkspaceId.set(wsId, (agentCountByWorkspaceId.get(wsId) ?? 0) + 1);
+  }
+
+  // Group filtered non-active roots by workspace using their stable authoritative workspaceEffectiveBucket!
+  const inactiveByWorkspace = new Map<string, TriagedAgentNode[]>();
+  for (const node of visibleRoots) {
+    if (node.bucket !== "idle" && node.bucket !== "dormant") continue;
+    const wsId = node.agent.workspaceId;
+    const list = inactiveByWorkspace.get(wsId);
+    if (list) list.push(node);
+    else inactiveByWorkspace.set(wsId, [node]);
+  }
+
+  const idleWorkspaces: TriagedWorkspaceGroup[] = [];
+  const dormantWorkspaces: TriagedWorkspaceGroup[] = [];
+
+  const compareWorkspaceGroups = (a: TriagedWorkspaceGroup, b: TriagedWorkspaceGroup): number => {
+    if (a.hasPinned !== b.hasPinned) return a.hasPinned ? -1 : 1;
+    const actDiff = parseTimestamp(b.latestActivityAt) - parseTimestamp(a.latestActivityAt);
+    if (actDiff !== 0) return actDiff;
+    return a.workspaceId.localeCompare(b.workspaceId);
+  };
+
+  for (const [wsId, members] of inactiveByWorkspace.entries()) {
+    const sorted = [...members].sort((a, b) => {
+      if (a.receipt.pinned !== b.receipt.pinned) return a.receipt.pinned ? -1 : 1;
+      const actDiff = parseTimestamp(b.agent.lastActivityAt) - parseTimestamp(a.agent.lastActivityAt);
+      if (actDiff !== 0) return actDiff;
+      return a.agent.id.localeCompare(b.agent.id);
+    });
+    const primaryNode = sorted[0]!;
+    const hasPinned = workspaceHasPinned.get(wsId) ?? sorted.some((m) => m.receipt.pinned);
+    const groupBucket: "idle" | "dormant" = workspaceEffectiveBucket.get(wsId) ?? "idle";
+    let latestMs = 0;
+    let latestActivityAt = primaryNode.agent.lastActivityAt;
+    for (const m of sorted) {
+      const ms = parseTimestamp(m.agent.lastActivityAt);
+      if (ms > latestMs) {
+        latestMs = ms;
+        latestActivityAt = m.agent.lastActivityAt;
+      }
+    }
+    const group: TriagedWorkspaceGroup = {
+      workspaceId: wsId,
+      workspace: primaryNode.workspace,
+      projectGroupKey: primaryNode.projectGroupKey,
+      projectDisplayName: primaryNode.projectDisplayName,
+      bucket: groupBucket,
+      primaryNode,
+      members: sorted,
+      hasPinned,
+      latestActivityAt,
+    };
+    if (groupBucket === "idle") idleWorkspaces.push(group);
+    else dormantWorkspaces.push(group);
+  }
+  idleWorkspaces.sort(compareWorkspaceGroups);
+  dormantWorkspaces.sort(compareWorkspaceGroups);
+
   return {
     roots,
     visibleRoots,
     buckets,
+    idleWorkspaces,
+    dormantWorkspaces,
+    agentCountByWorkspaceId,
     counts: countBuckets(roots),
     filteredCounts: countBuckets(visibleRoots),
     allNodesById,
@@ -659,6 +792,73 @@ export function formatRelativeTimeZh(iso: string | null | undefined, now: number
   if (diffHour < 24) return `${diffHour}h`;
   const diffDay = Math.floor(diffHour / 24);
   return `${diffDay}d`;
+}
+
+export interface SnoozeRemainingInfo {
+  readonly remainingMs: number;
+  readonly remainingLabel: string;
+  readonly wakeAtLabel: string;
+  readonly fullLabel: string;
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+export function formatSnoozeRemainingZh(
+  snoozedUntil: string | null | undefined,
+  now: number,
+): SnoozeRemainingInfo | null {
+  const untilMs = parseTimestamp(snoozedUntil);
+  if (!untilMs || untilMs <= now) return null;
+  const remainingMs = untilMs - now;
+  const totalMinutes = Math.ceil(remainingMs / 60_000);
+
+  let remainingLabel: string;
+  if (remainingMs < 60_000) {
+    remainingLabel = "不足 1m";
+  } else if (totalMinutes < 60) {
+    remainingLabel = `剩 ${totalMinutes}m`;
+  } else {
+    const hours = Math.floor(totalMinutes / 60);
+    const mins = totalMinutes % 60;
+    if (hours < 24) {
+      remainingLabel = mins > 0 ? `剩 ${hours}h ${mins}m` : `剩 ${hours}h`;
+    } else {
+      const days = Math.floor(hours / 24);
+      const remHours = hours % 24;
+      remainingLabel = remHours > 0 ? `剩 ${days}d ${remHours}h` : `剩 ${days}d`;
+    }
+  }
+
+  const nowDate = new Date(now);
+  const untilDate = new Date(untilMs);
+  const hhmm = `${pad2(untilDate.getHours())}:${pad2(untilDate.getMinutes())}`;
+  const sameDay =
+    nowDate.getFullYear() === untilDate.getFullYear() &&
+    nowDate.getMonth() === untilDate.getMonth() &&
+    nowDate.getDate() === untilDate.getDate();
+  const tomorrowDate = new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate() + 1);
+  const isTomorrow =
+    tomorrowDate.getFullYear() === untilDate.getFullYear() &&
+    tomorrowDate.getMonth() === untilDate.getMonth() &&
+    tomorrowDate.getDate() === untilDate.getDate();
+
+  let wakeAtLabel: string;
+  if (sameDay) {
+    wakeAtLabel = hhmm;
+  } else if (isTomorrow) {
+    wakeAtLabel = `明日 ${hhmm}`;
+  } else {
+    wakeAtLabel = `${untilDate.getMonth() + 1}/${untilDate.getDate()} ${hhmm}`;
+  }
+
+  return {
+    remainingMs,
+    remainingLabel,
+    wakeAtLabel,
+    fullLabel: `${remainingLabel}（至 ${wakeAtLabel}）`,
+  };
 }
 
 export function formatFlowTagLabel(tag: FlowTag): string {

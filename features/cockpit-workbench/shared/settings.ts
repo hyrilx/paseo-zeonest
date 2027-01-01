@@ -29,6 +29,16 @@ export const DefaultSnoozeMinutesSchema = z.union([
 ]);
 export type SnoozePresetMinutes = z.infer<typeof DefaultSnoozeMinutesSchema>;
 
+export const StaleInactiveDaysSchema = z.union([
+  z.literal(0),
+  z.literal(1),
+  z.literal(3),
+  z.literal(7),
+  z.literal(14),
+  z.literal(30),
+]);
+export type StaleInactiveDays = z.infer<typeof StaleInactiveDaysSchema>;
+
 export const AiSummaryEngineSchema = z.enum(["paseo", "http"]);
 export type AiSummaryEngine = z.infer<typeof AiSummaryEngineSchema>;
 
@@ -43,6 +53,7 @@ export const cockpitPreferencesSchema = z.object({
   autoMarkReadOnFocus: z.boolean().default(true),
   autoReadDelayMs: z.number().int().min(500).max(15_000).default(2000),
   defaultSnoozeMinutes: DefaultSnoozeMinutesSchema.default(60),
+  staleInactiveDays: StaleInactiveDaysSchema.default(7),
   stuckMinutes: z.number().int().min(2).max(60).default(5),
   toolErrorLoopThreshold: z.number().int().min(2).max(10).default(3),
   autoOpenBriefMode: AutoOpenBriefModeSchema.default("urgent_only"),

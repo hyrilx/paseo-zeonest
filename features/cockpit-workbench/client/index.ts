@@ -89,7 +89,7 @@ export default function contribute(client: PluginClientContext) {
     }
 
     // 4. Register Right Collapsible Explorer Decision Brief Panel ("cockpit-brief")
-    const BriefPanel = createCockpitBriefPanel({ store, rosterBus });
+    const BriefPanel = createCockpitBriefPanel({ client, store, rosterBus });
     cleanups.push(
       client.addWorkspacePanel({
         id: COCKPIT_BRIEF_PANEL_ID,

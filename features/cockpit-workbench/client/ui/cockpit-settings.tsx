@@ -34,6 +34,7 @@ import {
   type HttpProtocol,
   type PaseoModelMode,
   type SnoozePresetMinutes,
+  type StaleInactiveDays,
 } from "../../shared/settings";
 
 interface CockpitDraft extends Omit<CockpitPreferences, "autoReadDelayMs" | "stuckMinutes" | "toolErrorLoopThreshold" | "aiDelaySeconds" | "httpTimeoutMs"> {
@@ -57,6 +58,15 @@ const SNOOZE_OPTIONS: ReadonlyArray<{ label: string; value: string }> = [
   { label: "4 小时", value: "240" },
 ];
 
+const STALE_INACTIVE_OPTIONS: ReadonlyArray<{ label: string; value: string }> = [
+  { label: "关闭（全部留在空闲）", value: "0" },
+  { label: "1 天未活跃", value: "1" },
+  { label: "3 天未活跃", value: "3" },
+  { label: "7 天未活跃（默认）", value: "7" },
+  { label: "14 天未活跃", value: "14" },
+  { label: "30 天未活跃", value: "30" },
+];
+
 const ENGINE_OPTIONS: ReadonlyArray<{ label: string; value: AiSummaryEngine }> = [
   { label: "Paseo 宿主模型（免独立 API Key）", value: "paseo" },
   { label: "自定义 HTTP 接口（OpenAI / Anthropic 兼容）", value: "http" },
@@ -77,6 +87,7 @@ function toDraft(values: CockpitPreferences): CockpitDraft {
     autoMarkReadOnFocus: values.autoMarkReadOnFocus,
     autoReadDelaySecText: String(values.autoReadDelayMs / 1000),
     defaultSnoozeMinutes: values.defaultSnoozeMinutes,
+    staleInactiveDays: values.staleInactiveDays,
     stuckMinutesText: String(values.stuckMinutes),
     toolErrorLoopText: String(values.toolErrorLoopThreshold),
     autoOpenBriefMode: values.autoOpenBriefMode,
@@ -129,6 +140,7 @@ function parseDraft(draft: CockpitDraft): DraftParseResult<CockpitPreferences> {
       autoMarkReadOnFocus: draft.autoMarkReadOnFocus,
       autoReadDelayMs: Math.round(autoReadSec * 1000),
       defaultSnoozeMinutes: draft.defaultSnoozeMinutes,
+      staleInactiveDays: draft.staleInactiveDays,
       stuckMinutes,
       toolErrorLoopThreshold,
       autoOpenBriefMode: draft.autoOpenBriefMode,
@@ -448,6 +460,16 @@ export function CockpitSettings(props: PluginSurfaceProps) {
                 onValueChange={(value) => {
                   const num = Number(value) as SnoozePresetMinutes;
                   controller.patchDraft({ defaultSnoozeMinutes: num });
+                }}
+              />
+              <SettingsSelect
+                label="长期未活跃归入「沉睡」桶"
+                hint="空闲且未置顶的会话超过设定天数无活跃时自动收口到默认折叠的「沉睡」分类"
+                value={String(currentDraft.staleInactiveDays)}
+                options={STALE_INACTIVE_OPTIONS}
+                onValueChange={(value) => {
+                  const num = Number(value) as StaleInactiveDays;
+                  controller.patchDraft({ staleInactiveDays: num });
                 }}
               />
               <SettingsRow label="静默卡滞告警阈值（分钟）" hint="运行中无输出超过此时长标为疑似卡滞（等待权限期间暂停计时），范围 2~60">

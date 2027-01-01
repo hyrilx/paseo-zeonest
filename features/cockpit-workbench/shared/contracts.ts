@@ -1,5 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { QuestionFormItemSchema } from "./questions";
 import { HttpProtocolSchema } from "./settings";
 
 export const FlowTagSchema = z.enum(["none", "followup", "reviewing", "blocked", "ready"]);
@@ -46,6 +47,7 @@ export const PendingPermissionItemSchema = z.object({
   commandOrTarget: z.string().optional(),
   commandTruncated: z.boolean().optional(),
   planText: z.string().optional(),
+  questions: z.array(QuestionFormItemSchema).optional(),
   requiresNativeUi: z.boolean().optional(),
   actions: z.array(PendingPermissionActionSchema).optional(),
   submittedAt: z.string().nullable().default(null),
@@ -147,7 +149,12 @@ export type CockpitWatchEvent = z.infer<typeof CockpitWatchEventSchema>;
 
 export const QueueItemBriefSchema = z.object({
   messageId: z.string(),
+  /** Single-line truncated display summary */
   text: z.string(),
+  /** Verbatim un-normalized raw text for lossless editing (null when not editable) */
+  rawText: z.string().nullable().default(null),
+  editable: z.boolean().default(false),
+  editBlockedReason: z.string().nullable().default(null),
   createdAt: z.string().optional(),
   source: z.string().optional(),
 });
@@ -172,10 +179,19 @@ export const AgentUsageBriefSchema = z.object({
 });
 export type AgentUsageBrief = z.infer<typeof AgentUsageBriefSchema>;
 
+export const QueueRecoveryItemSchema = z.object({
+  id: z.string(),
+  text: z.string(),
+  status: z.enum(["unrecovered", "uncertain"]),
+  reason: z.string().optional(),
+});
+export type QueueRecoveryItem = z.infer<typeof QueueRecoveryItemSchema>;
+
 export const AgentBriefSchema = z.object({
   agentId: z.string(),
   ledger: CockpitAgentLedgerSchema,
   queueItems: z.array(QueueItemBriefSchema),
+  queueRecoveryItems: z.array(QueueRecoveryItemSchema).default([]),
   backgroundWorkItems: z.array(BackgroundWorkBriefSchema),
   lastUsage: AgentUsageBriefSchema.nullable(),
   aiSummaryInFlight: z.boolean(),
@@ -389,10 +405,44 @@ export const manageQueueRpc = defineRpc({
       messageId: z.string().trim().min(1).max(200),
       behavior: z.enum(["steer", "interrupt"]),
     }),
+    z.object({
+      action: z.literal("edit"),
+      agentId: AgentIdSchema,
+      messageId: z.string().trim().min(1).max(200),
+      // Preserve leading/trailing whitespace & indentation verbatim — only check non-blank!
+      text: z
+        .string()
+        .min(1)
+        .max(32_000)
+        .refine((s) => s.trim().length > 0, "排队消息内容不能为空"),
+    }),
+    z.object({
+      action: z.literal("resend_recovery"),
+      agentId: AgentIdSchema,
+      recoveryId: z.string().trim().min(1).max(200),
+    }),
+    z.object({
+      action: z.literal("dismiss_recovery"),
+      agentId: AgentIdSchema,
+      recoveryId: z.string().trim().min(1).max(200),
+    }),
   ]),
   output: z.object({
     ok: z.boolean(),
-    reason: z.enum(["not_found", "already_dispatching", "unknown"]).optional(),
+    reason: z
+      .enum([
+        "not_found",
+        "already_dispatching",
+        "not_editable",
+        "partial_requeue_failed",
+        "uncertain_state",
+        "unknown",
+      ])
+      .optional(),
+    orderPreserved: z.boolean().optional(),
+    requeuedCount: z.number().int().min(0).optional(),
+    recoveryItems: z.array(QueueRecoveryItemSchema).optional(),
+    detail: z.string().optional(),
   }),
 });
 
@@ -499,4 +549,73 @@ export const testSummaryRpc = defineRpc({
     model: z.string(),
     durationMs: z.number().int().min(0),
   }),
+});
+
+// === Read-only companion capability probes (zero cross-feature/shell source imports!) ===
+
+export const CompanionSessionStatsSummarySchema = z.object({
+  agentId: z.string(),
+  status: z.enum(["loading", "ready", "error"]),
+  counts: z
+    .object({
+      rounds: z.number().optional(),
+      tools: z.number().optional(),
+      toolsFailed: z.number().optional(),
+      compactions: z.number().optional(),
+    })
+    .optional(),
+  context: z
+    .object({
+      percent: z.number().nullable().optional(),
+      tone: z.string().optional(),
+      usedTokens: z.number().nullable().optional(),
+      maxTokens: z.number().nullable().optional(),
+    })
+    .optional(),
+  cache: z
+    .object({
+      hitPercent: z.number().nullable().optional(),
+      tone: z.string().optional(),
+    })
+    .optional(),
+  usage: z
+    .object({
+      inputTokens: z.number().nullable().optional(),
+      cachedInputTokens: z.number().nullable().optional(),
+      outputTokens: z.number().nullable().optional(),
+      totalCostUsd: z.number().nullable().optional(),
+    })
+    .optional(),
+  speed: z
+    .object({
+      liveTps: z.number().nullable().optional(),
+      averageTps: z.number().nullable().optional(),
+    })
+    .optional(),
+  execution: z
+    .object({
+      filesTouched: z.number().optional(),
+      linesAdded: z.number().optional(),
+      linesRemoved: z.number().optional(),
+      checksPassed: z.number().optional(),
+      checksFailed: z.number().optional(),
+    })
+    .optional(),
+});
+export type CompanionSessionStatsSummary = z.infer<typeof CompanionSessionStatsSummarySchema>;
+
+export const companionRuntimeProbeRpc = defineRpc({
+  name: "zeonest.shell.runtime",
+  input: z.object({}),
+  output: z.object({
+    enabledIds: z.array(z.string()),
+  }),
+});
+
+export const companionSessionStatsRefreshRpc = defineRpc({
+  name: "zeonest.session-stats.refresh",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: CompanionSessionStatsSummarySchema,
 });
