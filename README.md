@@ -8,7 +8,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 
 <!-- zeonest:features:start -->
 
-当前包含 **16** 个子功能，默认均关闭；点击名称查看使用说明。
+当前包含 **17** 个子功能，默认均关闭；点击名称查看使用说明。
 
 | 名称 / ID | 描述 | 版本 | 标签 | 作者 |
 | --- | --- | --- | --- | --- |
@@ -18,6 +18,7 @@ Zeonest 取自 Zeolite（沸石）+ Nest（巢），意为「沸石之巢」：�
 | [Billion Context](features/billion-context/README.md)<br><code>billion-context</code> | 在侧边栏原生页查看压缩总览、检索会话并管理本地托管 Bili 服务，自动绑定 Pi 会话，一键打开完整 Web 面板。 | 0.6.0 | <code>配置与服务</code> <code>Pi</code> <code>侧边栏</code> | hyrilx |
 | [工作台：构建](features/build-workbench/README.md)<br><code>build-workbench</code> | 在工作区或侧边栏发现并构建 Android、Gradle、Cargo、CMake、Tauri、npm/pnpm 与 Xcode 项目，支持目录记忆与产物复用。 | 0.6.0 | <code>开发构建</code> <code>通用</code> <code>工作区面板</code> | hyrilx |
 | [历史对话展开](features/chat-history/README.md)<br><code>chat-history</code> | 将分叉对话消息中的前序历史摘要解析为可折叠的对话视图，按角色区分排版并支持 Markdown 渲染与分页阅读。 | 0.1.3 | <code>对话展示</code> <code>通用</code> <code>时间线</code> | hyrilx |
+| [工作台：驾驶舱](features/cockpit-workbench/README.md)<br><code>cockpit-workbench</code> | 以原生侧栏分诊视图与右侧决策简报融合 Paseo 主画布，统筹本地 Agent 注意力分诊、就地审批、卡滞告警与批量编排。 | 0.1.0 | <code>效率工具</code> <code>通用</code> <code>侧边栏</code> | hyrilx |
 | [会话笔记](features/conversation-notes/README.md)<br><code>conversation-notes</code> | 在对话旁浮窗、工作区侧栏或笔记中心记录 Markdown 与待办，集中管理全局与会话笔记，支持全文搜索、置顶与实时同步。 | 0.3.0 | <code>效率工具</code> <code>通用</code> <code>侧边栏</code> | hyrilx |
 | [自定义用量监控](features/custom-usage-monitor/README.md)<br><code>custom-usage-monitor</code> | 配置多个自定义网关的接口、密钥、用量公式与重置规则，直接接入 Paseo 原生用量面板展示。 | 0.1.0 | <code>观测分析</code> <code>通用</code> | hyrilx |
 | [文件活动](features/file-activity/README.md)<br><code>file-activity</code> | 在工作区面板自动跟随当前会话，按时间线或按文件汇总 Agent 的文件增删改查与代码差异，并一键定位打开源文件。 | 0.2.0 | <code>观测分析</code> <code>通用</code> <code>工作区面板</code> | hyrilx |
