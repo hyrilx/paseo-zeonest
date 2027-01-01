@@ -1,7 +1,8 @@
 {
   "worktree": {
     "setup": [
-      "if command -v codegraph >/dev/null 2>&1; then codegraph --no-color status --strict >/dev/null 2>&1 || codegraph --no-color init -y . || true; fi"
+      "if command -v codegraph >/dev/null 2>&1; then codegraph --no-color status --strict >/dev/null 2>&1 || codegraph --no-color init -y . || true; fi",
+      "if command -v skill-link >/dev/null 2>&1; then skill-link --sync || true; else for f in \"$(command -v fish 2>/dev/null || true)\" /opt/homebrew/bin/fish /usr/local/bin/fish; do if [ -n \"$f\" ] && [ -x \"$f\" ]; then \"$f\" -c 'if type -q skill-link; skill-link --sync; end' || true; break; fi; done; fi"
     ]
   },
   "metadataGeneration": {
