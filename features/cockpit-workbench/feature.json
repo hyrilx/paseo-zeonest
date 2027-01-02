@@ -2,7 +2,7 @@
   "id": "cockpit-workbench",
   "name": "工作台：驾驶舱",
   "description": "以原生侧栏分诊视图与右侧决策简报融合 Paseo 主画布，统筹本地 Agent 注意力分诊、就地审批、卡滞告警与批量编排。",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "tags": [
     "效率工具",
     "通用",

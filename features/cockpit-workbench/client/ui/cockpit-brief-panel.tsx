@@ -7,11 +7,10 @@ import {
   type PluginWorkspaceLayoutState,
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import { Icon, ProviderIcon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ProviderIcon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
-  FLOW_TAG_LABELS,
   autoReadReceiptRpc,
   companionRuntimeProbeRpc,
   companionSessionStatsRefreshRpc,
@@ -26,54 +25,50 @@ import {
   type AgentBrief,
   type CockpitTurnBehavior,
   type CompanionSessionStatsSummary,
-  type FlowTag,
   type PendingPermissionItem,
   type QueueRecoveryItem,
 } from "../../shared/contracts";
-import {
-  areQuestionsAnswered,
-  buildQuestionFormAnswers,
-  isQuestionAnswered,
-  questionShowsTextInput,
-  shouldSubmitEmptyOnDismiss,
-  type QuestionFormItem,
-} from "../../shared/questions";
 import {
   cockpitPreferences,
   defaultCockpitPreferences,
 } from "../../shared/settings";
 import {
-  COCKPIT_BUCKET_LABELS,
   PROJECTLESS_GROUP_LABEL,
   buildCockpitTriage,
+  formatCompactCount,
   formatRelativeTimeZh,
-  formatSnoozeRemainingZh,
   type TriagedAgentNode,
 } from "../../shared/triage";
 import type { CockpitClientStore } from "../cockpit-store";
 import { SingleHostRosterCollector, useRosterSnapshot, type RosterBus } from "../roster";
+import { PermissionDecisionCard } from "./cockpit-brief-decision";
+import {
+  CompanionInsightsSection,
+  CompanionUnavailableNotice,
+  DockedQuickReplyBar,
+  FlowAndSnoozeSection,
+  QueueAndBackgroundSection,
+  QueueRecoveryTray,
+  SubagentHierarchySection,
+  type CompanionProbeStatus,
+} from "./cockpit-brief-sections";
 import { CockpitModals } from "./cockpit-modals";
 import {
-  bucketSoftColors,
+  CockpitChip,
+  CockpitIconButton,
+  QuietActionMenu,
+  SectionHeader,
+  StatusSignalDot,
+  type PressState,
+  type QuietMenuEntry,
+} from "./cockpit-primitives";
+import {
+  TABULAR_NUMS,
   bucketToneColor,
   buildCockpitPalette,
-  flowTagToneColors,
-  type CockpitPalette,
 } from "./cockpit-theme";
 
-const FLOW_TAGS: readonly FlowTag[] = ["none", "followup", "reviewing", "blocked", "ready"];
-
-const SNOOZE_PRESETS: ReadonlyArray<{ minutes: number; label: string }> = [
-  { minutes: 15, label: "15m" },
-  { minutes: 60, label: "1h" },
-  { minutes: 240, label: "4h" },
-];
-
-const REPLY_BEHAVIORS: ReadonlyArray<{ value: CockpitTurnBehavior; label: string }> = [
-  { value: "queue", label: "排队" },
-  { value: "steer", label: "插话" },
-  { value: "interrupt", label: "中断" },
-];
+const HAIRLINE = StyleSheet.hairlineWidth || 1;
 
 const COMPANION_FILE_ACTIVITY_ID = "file-activity" as const;
 const COMPANION_SESSION_STATS_ID = "session-stats" as const;
@@ -126,13 +121,6 @@ export function selectFocusedAgentId(state: PluginWorkspaceLayoutState): string 
   return null;
 }
 
-function formatCompactCount(n: number | null | undefined): string {
-  if (typeof n !== "number" || !Number.isFinite(n)) return "—";
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(Math.round(n));
-}
-
 const styles = StyleSheet.create({
   root: {
     flex: 1,
@@ -140,8 +128,8 @@ const styles = StyleSheet.create({
   },
   topBar: {
     paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderBottomWidth: 1,
+    paddingVertical: 9,
+    borderBottomWidth: HAIRLINE,
     gap: 6,
   },
   rowBetween: {
@@ -151,133 +139,85 @@ const styles = StyleSheet.create({
     gap: 8,
     minWidth: 0,
   },
-  rowGap: {
+  rowLead: {
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  toolbarActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    flexShrink: 0,
+  },
+  metaLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 5,
+    minWidth: 0,
+  },
+  branchInline: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
     minWidth: 0,
     flexShrink: 1,
+  },
+  pickerList: {
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 4,
+    gap: 2,
+  },
+  pickerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 6,
+    minWidth: 0,
+  },
+  body: {
+    paddingHorizontal: 12,
+    paddingTop: 6,
+    paddingBottom: 14,
+  },
+  callout: {
+    borderRadius: 8,
+    padding: 10,
+    gap: 8,
+    position: "relative",
+    overflow: "hidden",
+    marginVertical: 4,
+  },
+  calloutStripe: {
+    position: "absolute",
+    left: 0,
+    top: 0,
+    bottom: 0,
+    width: 2.5,
+  },
+  section: {
+    paddingVertical: 11,
+    borderBottomWidth: HAIRLINE,
+    gap: 8,
+  },
+  aiCallout: {
+    borderLeftWidth: 2,
+    paddingLeft: 10,
+    paddingVertical: 2,
+    gap: 6,
   },
   wrapRow: {
     flexDirection: "row",
     flexWrap: "wrap",
     alignItems: "center",
     gap: 5,
-  },
-  body: {
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    gap: 4,
-  },
-  section: {
-    borderWidth: 1,
-    borderRadius: 8,
-    padding: 10,
-    gap: 8,
-    marginVertical: 4,
-  },
-  flatSection: {
-    paddingVertical: 10,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    gap: 7,
-  },
-  ghostIconBtn: {
-    paddingHorizontal: 5,
-    paddingVertical: 4,
-    borderRadius: 6,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 3,
-  },
-  sectionTitle: {
-    fontWeight: "600",
-  },
-  dot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    flexShrink: 0,
-  },
-  badge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    borderRadius: 5,
-    borderWidth: 1,
-  },
-  actionBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 6,
-    borderWidth: 1,
-  },
-  pill: {
-    paddingHorizontal: 7,
-    paddingVertical: 3,
-    borderRadius: 6,
-    borderWidth: 1,
-  },
-  replyInput: {
-    borderWidth: 1,
-    borderRadius: 7,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    minHeight: 54,
-    textAlignVertical: "top",
-  },
-  banner: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-    borderWidth: 1,
-    borderRadius: 7,
-    paddingHorizontal: 9,
-    paddingVertical: 7,
-  },
-  itemRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-    paddingVertical: 5,
-    borderTopWidth: StyleSheet.hairlineWidth,
-  },
-  kpiGrid: {
-    gap: 6,
-  },
-  kpiRow: {
-    flexDirection: "row",
-    gap: 6,
-  },
-  kpiChip: {
-    flex: 1,
-    borderRadius: 6,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    gap: 2,
-    minWidth: 0,
-  },
-  questionOption: {
-    flexDirection: "row",
-    alignItems: "flex-start",
-    gap: 7,
-    borderWidth: 1,
-    borderRadius: 6,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
-  },
-  placeholderCard: {
-    borderWidth: 1,
-    borderStyle: "dashed",
-    borderRadius: 8,
-    padding: 10,
-    gap: 7,
   },
   emptyCenter: {
     flex: 1,
@@ -300,7 +240,8 @@ export function createCockpitBriefPanel({
   rosterBus,
 }: CockpitBriefPanelFactoryDeps) {
   return function CockpitBriefPanel(props: PluginWorkspacePanelProps) {
-    const { theme, host, workspaceId, tab, navigation } = props;
+    const { theme, host, layout, workspaceId, tab, navigation } = props;
+    const compact = Boolean(layout?.compact);
     const p = useMemo(() => buildCockpitPalette(theme), [theme]);
     const paseo = usePaseo();
     const toast = useToast();
@@ -342,21 +283,19 @@ export function createCockpitBriefPanel({
     const brief = briefRecord?.data ?? null;
     const [loadingBrief, setLoadingBrief] = useState(false);
 
-    // Explicit 4-state companion feature lifecycle (P1-9)
-    type CompanionProbeStatus = "probing" | "enabled" | "disabled" | "probe_failed";
     const [sessionStatsStatus, setSessionStatsStatus] = useState<CompanionProbeStatus>("probing");
     const [fileActivityStatus, setFileActivityStatus] = useState<CompanionProbeStatus>("probing");
     const [companionStats, setCompanionStats] = useState<CompanionSessionStatsSummary | null>(null);
     const [sessionStatsError, setSessionStatsError] = useState<string | null>(null);
 
-    // Isolate reply text & send behavior strictly per agentId
     const [replyDraftsByAgent, setReplyDraftsByAgent] = useState<
       Record<string, { text: string; behavior: CockpitTurnBehavior }>
     >({});
     const [sendingReply, setSendingReply] = useState(false);
     const [generatingAi, setGeneratingAi] = useState(false);
     const [showAgentPicker, setShowAgentPicker] = useState(false);
-    // In-place queue editing state with monotonic request generation guard (P1-2 & P1-R2-3)
+    const [showMoreMenu, setShowMoreMenu] = useState(false);
+    const [expandSummaryExcerpt, setExpandSummaryExcerpt] = useState(false);
     const [editingQueue, setEditingQueue] = useState<{
       agentId: string;
       messageId: string;
@@ -364,7 +303,6 @@ export function createCockpitBriefPanel({
       saving: boolean;
       gen: number;
     } | null>(null);
-    // Standalone per-agent recovery tray synced from authoritative server brief & manageQueue responses (P0-R2-1)!
     const [queueRecoveryByAgent, setQueueRecoveryByAgent] = useState<
       Record<string, readonly QueueRecoveryItem[]>
     >({});
@@ -399,7 +337,6 @@ export function createCockpitBriefPanel({
       return () => clearInterval(id);
     }, []);
 
-    // Re-usable Zeonest runtime probe — explicit failure ALWAYS degrades cleanly and bumps probe generation (P1-R2-5)!
     const runCompanionProbe = useCallback(() => {
       const reqId = ++probeReqIdRef.current;
       statsReqIdRef.current += 1;
@@ -504,6 +441,12 @@ export function createCockpitBriefPanel({
       setTitle(name ? `简报 · ${name}` : null);
     }, [node?.agent.title, setTitle]);
 
+    useEffect(() => {
+      setShowMoreMenu(false);
+      setShowAgentPicker(false);
+      setExpandSummaryExcerpt(false);
+    }, [resolvedAgentId]);
+
     const fetchBrief = useCallback(
       async (agentId: string, forceRefresh = false): Promise<boolean> => {
         if (activeTargetIdRef.current !== agentId) return false;
@@ -523,7 +466,6 @@ export function createCockpitBriefPanel({
                 ...prev,
                 [agentId]: data.queueRecoveryItems.map((serverItem) => {
                   const local = existingById.get(serverItem.id);
-                  // Never downgrade a locally observed "uncertain" resend back to "unrecovered"!
                   if (local && local.status === "uncertain" && serverItem.status === "unrecovered") {
                     return local;
                   }
@@ -537,7 +479,6 @@ export function createCockpitBriefPanel({
           );
           return true;
         } catch {
-          // keep previous valid view cleanly, report false so callers know queue IDs are NOT refreshed (P1-4)!
           return false;
         } finally {
           if (reqId === briefReqIdRef.current) setLoadingBrief(false);
@@ -608,7 +549,6 @@ export function createCockpitBriefPanel({
       void refreshCompanionSessionStats(resolvedAgentId);
     }, [resolvedAgentId, sessionStatsStatus, state.watch.revision, refreshCompanionSessionStats]);
 
-    // Conditional auto-read ONLY when panel is visible, unlocked, target equals STRICTLY focused main pane, idle & NOT waiting on subtasks
     const canAutoRead =
       isPanelVisible &&
       lockedAgentId === null &&
@@ -730,7 +670,6 @@ export function createCockpitBriefPanel({
 
     const handleSaveQueueEdit = async () => {
       if (!node || !editingQueue || editingQueue.saving) return;
-      // Only check non-blank via trim(); send the EXACT un-trimmed verbatim text (P0-3)!
       if (editingQueue.text.trim().length === 0) {
         toast.show("排队消息内容不能为空", { variant: "warning" });
         return;
@@ -762,7 +701,6 @@ export function createCockpitBriefPanel({
           messageId: targetMessageId,
           text: submittedText,
         });
-        // Merge returned server recovery items into standalone tray (server also persists them across RPC timeouts!)
         if (res.recoveryItems && res.recoveryItems.length > 0) {
           setQueueRecoveryByAgent((prev) => {
             const existing = prev[targetAgentId] ?? [];
@@ -786,7 +724,7 @@ export function createCockpitBriefPanel({
           } else if (res.reason === "not_editable") {
             toast.show(res.detail || "该排队消息或后续队列项不支持无损编辑", { variant: "warning" });
           } else if (res.reason === "partial_requeue_failed" || res.reason === "uncertain_state") {
-            toast.error(res.detail || "队列恢复存在未完成或状态未知条目，已保留至下方「待恢复排队消息」区");
+            toast.error(res.detail || "队列恢复存在未完成或状态未知条目，已保留至「待恢复排队消息」区");
           } else {
             toast.error(res.detail || "修改排队消息失败");
           }
@@ -809,7 +747,6 @@ export function createCockpitBriefPanel({
           } else {
             toast.show(res.detail || "已更新排队消息（保留原队列顺序）", { variant: "success" });
           }
-          // Wait for authoritative refreshed queue IDs; if refresh fails/superseded, lock stale queue until refreshed (P1-4)!
           const refreshed = await fetchBrief(targetAgentId, false);
           if (!refreshed) {
             setQueueNeedsRefreshByAgent((prev) => ({ ...prev, [targetAgentId]: true }));
@@ -817,7 +754,6 @@ export function createCockpitBriefPanel({
           setEditingQueue((prev) => (isSameEdit(prev) ? null : prev));
         }
       } catch (err) {
-        // Outer RPC timeout/disconnect: lock stale queue & trigger brief refresh so server-retained recoveryItems sync!
         toast.error(err instanceof Error ? err.message : String(err));
         setQueueNeedsRefreshByAgent((prev) => ({ ...prev, [targetAgentId]: true }));
         setEditingQueue((prev) => (isSameEdit(prev) ? null : prev));
@@ -832,7 +768,6 @@ export function createCockpitBriefPanel({
       if (resendingRecoveryId) return;
       setResendingRecoveryId(item.id);
       try {
-        // Resend via server-held verbatim recovery item (ZERO .trim() mutation, P1-1!)
         const res = await manageQueue({
           action: "resend_recovery",
           agentId,
@@ -853,7 +788,6 @@ export function createCockpitBriefPanel({
         }
         void fetchBrief(agentId, false);
       } catch (err) {
-        // Transport error during manual resend -> flip item to "uncertain" so user is NEVER told it's safe to resend (P1-2)!
         const errMsg = err instanceof Error ? err.message : String(err);
         toast.error(errMsg);
         setQueueRecoveryByAgent((prev) => ({
@@ -984,12 +918,12 @@ export function createCockpitBriefPanel({
       return (
         <View style={[styles.emptyCenter, { backgroundColor: p.surface0 }]} testID="cockpit-brief-empty">
           {collectorElement}
-          <Icon name="Radar" size={22} color={p.fgMuted} />
+          <Icon name="Radar" size={20} color={p.fgSubtle} />
           <Text style={{ color: p.fg, fontSize: p.fontBase, fontWeight: "600" }}>
             当前工作区暂无活跃 Agent
           </Text>
-          <Text style={{ color: p.fgMuted, fontSize: p.fontSm, textAlign: "center" }}>
-            在工作区打开或新建一个会话后，决策简报将自动跟随展示待审批项、最新产出与队列状态。
+          <Text style={{ color: p.fgMuted, fontSize: p.fontSm, textAlign: "center", lineHeight: 18 }}>
+            打开或新建会话后，决策简报将自动跟随展示待审批项、进展与队列状态。
           </Text>
         </View>
       );
@@ -998,14 +932,12 @@ export function createCockpitBriefPanel({
     const tone = bucketToneColor(node.bucket, p);
     const agentTitle = node.agent.title?.trim() || `${node.agent.provider} · ${node.agent.id.slice(0, 8)}`;
     const isDecisionBlocked = pendingPermissions.length > 0 || node.bucket === "decision";
-    const snoozeInfo = node.isSnoozed ? formatSnoozeRemainingZh(node.receipt.snoozedUntil, nowMs) : null;
 
     const unavailableCompanions: string[] = [];
     if (fileActivityStatus === "disabled") unavailableCompanions.push("文件活动");
     if (sessionStatsStatus === "disabled") unavailableCompanions.push("会话洞察");
     const hasProbeFailed =
       fileActivityStatus === "probe_failed" || sessionStatsStatus === "probe_failed";
-    // Render-time agentId + ready guard so switching agents NEVER flashes previous agent's stats (P1-9)!
     const visibleCompanionStats =
       companionStats &&
       companionStats.agentId === node.agent.id &&
@@ -1021,47 +953,234 @@ export function createCockpitBriefPanel({
         node.projectDisplayName.trim().toLowerCase() !== wsDisplayTitle.trim().toLowerCase())
         ? node.projectDisplayName
         : null;
-    const hasHeaderDiff = Boolean(
-      workspace?.diffStat && (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0),
-    );
+    const diffAdd = workspace?.diffStat?.additions ?? 0;
+    const diffDel = workspace?.diffStat?.deletions ?? 0;
+    const hasHeaderDiff = diffAdd > 0 || diffDel > 0;
+    const relativeActivity = formatRelativeTimeZh(node.agent.lastActivityAt, nowMs);
+
+    const overflowMenuEntries: QuietMenuEntry[] = [
+      {
+        key: "rename",
+        label: "重命名会话",
+        icon: "Pencil",
+        onPress: () => {
+          setShowMoreMenu(false);
+          store.openModal({
+            owner: "brief",
+            kind: "rename",
+            agentId: node.agent.id,
+            agentTitle: node.agent.title ?? "",
+          });
+        },
+      },
+      {
+        key: "archive-agent",
+        label: "归档当前会话",
+        icon: "Archive",
+        tone: "danger",
+        separatorBefore: true,
+        onPress: () => {
+          setShowMoreMenu(false);
+          store.openModal({
+            owner: "brief",
+            kind: "archive-agent",
+            agentId: node.agent.id,
+            agentTitle,
+          });
+        },
+      },
+      {
+        key: "archive-workspace",
+        label: "归档整个工作区",
+        icon: "FolderArchive",
+        tone: "danger",
+        onPress: () => {
+          setShowMoreMenu(false);
+          store.openModal({
+            owner: "brief",
+            kind: "archive-workspace",
+            workspaceId,
+            workspaceTitle: workspace?.title || workspace?.name || workspaceId,
+          });
+        },
+      },
+    ];
+
+    const headerMetaSegments: Array<{ key: string; node: React.ReactNode }> = [];
+    if (wsDisplayTitle) {
+      headerMetaSegments.push({
+        key: "ws",
+        node: (
+          <Text numberOfLines={1} style={{ color: p.fgMuted, fontSize: p.fontXs, flexShrink: 1 }}>
+            {wsDisplayTitle}
+          </Text>
+        ),
+      });
+    }
+    if (cleanProjectLabel) {
+      headerMetaSegments.push({
+        key: "proj",
+        node: (
+          <Text numberOfLines={1} style={{ color: p.fgSubtle, fontSize: p.fontXs, flexShrink: 1 }}>
+            {cleanProjectLabel}
+          </Text>
+        ),
+      });
+    }
+    if (workspace?.branch) {
+      headerMetaSegments.push({
+        key: "branch",
+        node: (
+          <View style={styles.branchInline}>
+            <Icon name="GitBranch" size={10} color={p.fgSubtle} />
+            <Text
+              numberOfLines={1}
+              style={{
+                color: p.fgSubtle,
+                fontSize: p.fontXs,
+                fontFamily: p.monoFont,
+                flexShrink: 1,
+              }}
+            >
+              {workspace.branch}
+            </Text>
+          </View>
+        ),
+      });
+    }
+    if (hasHeaderDiff) {
+      headerMetaSegments.push({
+        key: "diff",
+        node: (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 3, flexShrink: 0 }}>
+            {diffAdd > 0 ? (
+              <Text
+                style={{
+                  color: p.success,
+                  fontSize: p.fontXs,
+                  fontWeight: "600",
+                  fontVariant: [...TABULAR_NUMS],
+                }}
+              >
+                +{formatCompactCount(diffAdd)}
+              </Text>
+            ) : null}
+            {diffDel > 0 ? (
+              <Text
+                style={{
+                  color: p.danger,
+                  fontSize: p.fontXs,
+                  fontWeight: "600",
+                  fontVariant: [...TABULAR_NUMS],
+                }}
+              >
+                -{formatCompactCount(diffDel)}
+              </Text>
+            ) : null}
+          </View>
+        ),
+      });
+    }
+    if (relativeActivity !== "—") {
+      headerMetaSegments.push({
+        key: "time",
+        node: (
+          <Text
+            style={{
+              color: p.fgSubtle,
+              fontSize: p.fontXs,
+              fontVariant: [...TABULAR_NUMS],
+              flexShrink: 0,
+            }}
+          >
+            {relativeActivity}
+          </Text>
+        ),
+      });
+    }
 
     return (
       <View style={[styles.root, { backgroundColor: p.surface0 }]} testID="cockpit-brief-panel">
-        {/* Compact Refined Header: Agent Switcher + Ghost Icon Toolbar + Quiet Single-Line Meta */}
+        {/* Clean Focused Header: Agent Switcher + Essential High-Freq Controls + Safe Overflow Menu */}
         <View style={[styles.topBar, { borderBottomColor: p.hairline, backgroundColor: p.surface0 }]}>
           <View style={styles.rowBetween}>
             <Pressable
-              onPress={() => setShowAgentPicker((v) => !v)}
-              style={styles.rowGap}
+              disabled={workspaceAgents.length <= 1}
+              onPress={() => {
+                setShowMoreMenu(false);
+                setShowAgentPicker((v) => !v);
+              }}
+              style={({ pressed }: PressState) => [
+                styles.rowLead,
+                { opacity: pressed && workspaceAgents.length > 1 ? 0.78 : 1 },
+              ]}
             >
-              <View style={[styles.dot, { backgroundColor: tone }]} />
+              <StatusSignalDot
+                color={tone}
+                size={6}
+                hollow={node.bucket === "idle" || node.bucket === "dormant"}
+                halo={node.bucket === "decision" || node.bucket === "running"}
+              />
               <ProviderIcon
                 provider={node.agent.provider}
                 hostId={host.id}
                 size={13}
                 color={p.fgMuted}
               />
-              <Text numberOfLines={1} style={{ color: p.fg, fontSize: p.fontBase, fontWeight: "600", flexShrink: 1 }}>
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: p.fg,
+                  fontSize: p.fontBase,
+                  fontWeight: "600",
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
                 {agentTitle}
               </Text>
               {workspaceAgents.length > 1 ? (
-                <Icon name="ChevronDown" size={12} color={p.fgMuted} />
+                <Icon
+                  name={showAgentPicker ? "ChevronUp" : "ChevronDown"}
+                  size={12}
+                  color={p.fgSubtle}
+                />
               ) : null}
             </Pressable>
 
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+            <View style={styles.toolbarActions}>
               {lockedAgentId ? (
-                <Pressable
-                  onPress={() => setLockedAgentId(null)}
-                  style={[styles.pill, { borderColor: p.accentBorder, backgroundColor: p.accentSoft }]}
-                >
-                  <Text style={{ color: p.accent, fontSize: p.fontSm, fontWeight: "600" }}>跟随</Text>
-                </Pressable>
+                compact ? (
+                  <CockpitIconButton
+                    icon="LocateFixed"
+                    size="xs"
+                    tone="active"
+                    compact={compact}
+                    accessibilityLabel="跟随当前会话"
+                    palette={p}
+                    onPress={() => setLockedAgentId(null)}
+                  />
+                ) : (
+                  <CockpitChip
+                    label="跟随"
+                    fgColor={p.accent}
+                    bgColor={p.accentSoft}
+                    borderColor={p.accentBorder}
+                    palette={p}
+                    onPress={() => setLockedAgentId(null)}
+                  />
+                )
               ) : null}
 
               {node.agent.status === "running" ? (
-                <Pressable
+                <CockpitIconButton
+                  icon="Square"
+                  label={compact ? undefined : "停止"}
+                  size="xs"
+                  tone="danger"
+                  compact={compact}
                   accessibilityLabel="中断"
+                  palette={p}
                   onPress={async () => {
                     try {
                       await stopAgent({ agentId: node.agent.id });
@@ -1070,15 +1189,15 @@ export function createCockpitBriefPanel({
                       toast.error(err instanceof Error ? err.message : String(err));
                     }
                   }}
-                  style={[styles.ghostIconBtn, { backgroundColor: p.dangerSoft }]}
-                >
-                  <Icon name="Square" size={11} color={p.danger} />
-                  <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>中断</Text>
-                </Pressable>
+                />
               ) : null}
 
-              <Pressable
+              <CockpitIconButton
+                icon={node.isUnread ? "Check" : "EyeOff"}
+                tone={node.isUnread ? "active" : "ghost"}
+                compact={compact}
                 accessibilityLabel={node.isUnread ? "标已读" : "保持未读"}
+                palette={p}
                 onPress={() =>
                   void handlePatchReceipt(
                     node.isUnread
@@ -1086,290 +1205,265 @@ export function createCockpitBriefPanel({
                       : { agentId: node.agent.id, keepUnread: true },
                   )
                 }
-                style={[
-                  styles.ghostIconBtn,
-                  node.isUnread ? { backgroundColor: p.accentSoft } : undefined,
-                ]}
-              >
-                <Icon
-                  name={node.isUnread ? "Check" : "EyeOff"}
-                  size={13}
-                  color={node.isUnread ? p.accent : p.fgMuted}
-                />
-              </Pressable>
+              />
 
-              <Pressable
+              <CockpitIconButton
+                icon="Pin"
+                tone={node.receipt.pinned ? "active" : "ghost"}
+                compact={compact}
                 accessibilityLabel={node.receipt.pinned ? "取消置顶" : "置顶"}
+                palette={p}
                 onPress={() =>
                   void handlePatchReceipt({
                     agentId: node.agent.id,
                     pinned: !node.receipt.pinned,
                   })
                 }
-                style={[
-                  styles.ghostIconBtn,
-                  node.receipt.pinned ? { backgroundColor: p.warningSoft } : undefined,
-                ]}
-              >
-                <Icon
-                  name="Pin"
-                  size={13}
-                  color={node.receipt.pinned ? p.warning : p.fgMuted}
-                />
-              </Pressable>
+              />
 
-              <Pressable
-                accessibilityLabel="改名"
-                onPress={() =>
-                  store.openModal({
-                    owner: "brief",
-                    kind: "rename",
-                    agentId: node.agent.id,
-                    agentTitle: node.agent.title ?? "",
-                  })
-                }
-                style={styles.ghostIconBtn}
-              >
-                <Icon name="Pencil" size={12} color={p.fgMuted} />
-              </Pressable>
-
-              <Pressable
-                accessibilityLabel="归档"
-                onPress={() =>
-                  store.openModal({
-                    owner: "brief",
-                    kind: "archive-agent",
-                    agentId: node.agent.id,
-                    agentTitle,
-                  })
-                }
-                style={styles.ghostIconBtn}
-              >
-                <Icon name="Archive" size={12} color={p.fgMuted} />
-              </Pressable>
-
-              <Pressable
+              <CockpitIconButton
+                icon="RefreshCw"
+                tone={loadingBrief ? "active" : "ghost"}
+                compact={compact}
                 accessibilityLabel="刷新简报"
+                palette={p}
                 onPress={() => {
                   void fetchBrief(node.agent.id, true);
                   runCompanionProbe();
                 }}
-                style={styles.ghostIconBtn}
-              >
-                <Icon name="RefreshCw" size={12} color={loadingBrief ? p.accent : p.fgMuted} />
-              </Pressable>
+              />
+
+              <CockpitIconButton
+                icon="MoreHorizontal"
+                tone={showMoreMenu ? "active" : "ghost"}
+                compact={compact}
+                accessibilityLabel="更多操作"
+                palette={p}
+                onPress={() => {
+                  setShowAgentPicker(false);
+                  setShowMoreMenu((v) => !v);
+                }}
+              />
             </View>
           </View>
 
-          {/* Quiet Single-Line Workspace Metadata (Deduplicated Workspace/Project + Branch + Compact Diff) */}
-          <View style={styles.wrapRow}>
-            {wsDisplayTitle ? (
-              <Text numberOfLines={1} style={{ color: p.fgMuted, fontSize: p.fontSm }}>
-                {wsDisplayTitle}
-              </Text>
-            ) : null}
-            {wsDisplayTitle && cleanProjectLabel ? (
-              <Text style={{ color: p.fgSubtle, fontSize: p.fontSm }}>·</Text>
-            ) : null}
-            {cleanProjectLabel ? (
-              <Text numberOfLines={1} style={{ color: p.fgSubtle, fontSize: p.fontSm }}>
-                {cleanProjectLabel}
-              </Text>
-            ) : null}
-            {(wsDisplayTitle || cleanProjectLabel) && workspace?.branch ? (
-              <Text style={{ color: p.fgSubtle, fontSize: p.fontSm }}>·</Text>
-            ) : null}
-            {workspace?.branch ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                <Icon name="GitBranch" size={10} color={p.info} />
-                <Text style={{ color: p.info, fontSize: p.fontSm, fontWeight: "500" }}>
-                  {workspace.branch}
-                </Text>
-              </View>
-            ) : null}
-            {hasHeaderDiff && workspace?.diffStat ? (
-              <>
-                <Text style={{ color: p.fgSubtle, fontSize: p.fontSm }}>·</Text>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                  {workspace.diffStat.additions > 0 ? (
-                    <Text style={{ color: p.success, fontSize: p.fontSm, fontWeight: "600" }}>
-                      +{formatCompactCount(workspace.diffStat.additions)}
-                    </Text>
+          {headerMetaSegments.length > 0 ? (
+            <View style={styles.metaLine}>
+              {headerMetaSegments.map((seg, idx) => (
+                <View key={seg.key} style={{ flexDirection: "row", alignItems: "center", gap: 5, maxWidth: "100%" }}>
+                  {idx > 0 ? (
+                    <Text style={{ color: p.fgSubtle, fontSize: p.fontXs, opacity: 0.55 }}>·</Text>
                   ) : null}
-                  {workspace.diffStat.deletions > 0 ? (
-                    <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
-                      -{formatCompactCount(workspace.diffStat.deletions)}
-                    </Text>
-                  ) : null}
+                  {seg.node}
                 </View>
-              </>
-            ) : null}
-          </View>
+              ))}
+            </View>
+          ) : null}
 
           {showAgentPicker && workspaceAgents.length > 1 ? (
-            <View style={styles.wrapRow}>
-              {workspaceAgents.map((a) => {
-                const selected = a.id === node.agent.id;
-                return (
-                  <Pressable
-                    key={a.id}
-                    onPress={() => {
-                      setLockedAgentId(a.id === focusedAgentId ? null : a.id);
-                      setShowAgentPicker(false);
-                    }}
-                    style={[
-                      styles.pill,
-                      {
-                        borderColor: selected ? p.accentBorder : p.hairline,
-                        backgroundColor: selected ? p.accentSoft : p.surface1,
-                      },
-                    ]}
-                  >
-                    <Text numberOfLines={1} style={{ color: selected ? p.accent : p.fg, fontSize: p.fontSm }}>
-                      {a.title?.trim() || a.id.slice(0, 8)}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+            <View
+              testID="cockpit-brief-agent-picker"
+              style={[
+                styles.pickerList,
+                { borderColor: p.borderSoft, backgroundColor: p.surface1 },
+              ]}
+            >
+              <ScrollView style={{ maxHeight: 210 }} contentContainerStyle={{ gap: 2 }}>
+                {workspaceAgents.map((a) => {
+                  const selected = a.id === node.agent.id;
+                  const candidate = triage.allNodesById.get(a.id);
+                  const cTone = candidate ? bucketToneColor(candidate.bucket, p) : p.fgSubtle;
+                  return (
+                    <Pressable
+                      key={a.id}
+                      onPress={() => {
+                        setLockedAgentId(a.id === focusedAgentId ? null : a.id);
+                        setShowAgentPicker(false);
+                      }}
+                      style={({ pressed, hovered }: PressState) => [
+                        styles.pickerRow,
+                        {
+                          backgroundColor: selected
+                            ? p.surfaceSelected
+                            : hovered
+                              ? p.surfaceHover
+                              : "transparent",
+                          opacity: pressed ? 0.8 : 1,
+                        },
+                      ]}
+                    >
+                      <View style={styles.rowLead}>
+                        <StatusSignalDot
+                          color={cTone}
+                          size={5}
+                          hollow={!candidate || candidate.bucket === "idle" || candidate.bucket === "dormant"}
+                        />
+                        <ProviderIcon provider={a.provider} hostId={host.id} size={11} color={p.fgMuted} />
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            color: selected ? p.fg : p.fgSecondary,
+                            fontSize: p.fontSm,
+                            fontWeight: selected ? "600" : "400",
+                            flex: 1,
+                            minWidth: 0,
+                          }}
+                        >
+                          {a.title?.trim() || a.id.slice(0, 8)}
+                        </Text>
+                      </View>
+                      {selected ? <Icon name="Check" size={12} color={p.accent} /> : null}
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
             </View>
+          ) : null}
+
+          {showMoreMenu ? (
+            <QuietActionMenu
+              testID="cockpit-brief-more-menu"
+              palette={p}
+              entries={overflowMenuEntries}
+            />
           ) : null}
         </View>
 
-        <ScrollView style={{ flex: 1 }}>
+        {/* Contextual Priority Scroll Body (ZERO empty boilerplate blocks!) */}
+        <ScrollView style={styles.root}>
           <View style={styles.body}>
-            {/* 1. Pending Permissions (strictly single-item + in-place structured ask_question!) */}
+            {/* 1. Pending Permissions / Inline Structured Questions */}
             {pendingPermissions.length > 0 ? (
-              <View
-                style={[
-                  styles.section,
-                  { borderColor: p.warningBorder, backgroundColor: p.warningSoft },
-                ]}
-              >
-                <View style={styles.rowBetween}>
-                  <View style={styles.rowGap}>
-                    <Icon name="ShieldAlert" size={14} color={p.warning} />
-                    <Text style={[styles.sectionTitle, { color: p.warning, fontSize: p.fontBase }]}>
-                      待决策请求（{pendingPermissions.length}）
-                    </Text>
+              <View style={[styles.callout, { backgroundColor: p.warningTint }]}>
+                <View style={[styles.calloutStripe, { backgroundColor: p.warning }]} />
+                <View style={{ paddingLeft: 4, gap: 8 }}>
+                  <View style={styles.rowBetween}>
+                    <View style={styles.rowLead}>
+                      <Icon name="ShieldAlert" size={13} color={p.warning} />
+                      <Text
+                        style={{
+                          color: p.warning,
+                          fontSize: p.fontSm,
+                          fontWeight: "600",
+                          fontVariant: [...TABULAR_NUMS],
+                        }}
+                      >
+                        待决策请求（{pendingPermissions.length}）
+                      </Text>
+                    </View>
+                    <Text style={{ color: p.fgSubtle, fontSize: p.fontXs }}>逐条确认</Text>
                   </View>
-                  <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>逐条确认</Text>
-                </View>
 
-                {pendingPermissions.map((perm) => (
-                  <PermissionDecisionCard
-                    key={`${node.agent.id}:${perm.id}`}
-                    agentId={node.agent.id}
-                    perm={perm}
-                    palette={p}
-                    onAction={(behavior, actionId, updatedInput, message) =>
-                      void handlePermissionAction(perm, behavior, actionId, updatedInput, message)
-                    }
-                    onOpenNative={() => {
-                      navigation?.openAgent({
-                        agentId: node.agent.id,
-                        serverId: host.id,
-                      });
-                    }}
-                  />
-                ))}
+                  {pendingPermissions.map((perm) => (
+                    <PermissionDecisionCard
+                      key={`${node.agent.id}:${perm.id}`}
+                      agentId={node.agent.id}
+                      perm={perm}
+                      palette={p}
+                      onAction={(behavior, actionId, updatedInput, message) =>
+                        void handlePermissionAction(perm, behavior, actionId, updatedInput, message)
+                      }
+                      onOpenNative={() => {
+                        navigation?.openAgent({
+                          agentId: node.agent.id,
+                          serverId: host.id,
+                        });
+                      }}
+                    />
+                  ))}
+                </View>
               </View>
             ) : null}
 
             {/* 2. Stuck / Error Alert */}
             {node.stuckReason || activeLedger?.lastError ? (
-              <View
-                style={[
-                  styles.section,
-                  { borderColor: p.dangerBorder, backgroundColor: p.dangerSoft },
-                ]}
-              >
-                <View style={styles.rowBetween}>
-                  <View style={styles.rowGap}>
-                    <Icon name="AlertTriangle" size={14} color={p.danger} />
-                    <Text style={[styles.sectionTitle, { color: p.danger, fontSize: p.fontBase }]}>
-                      {node.stuckReason ? "疑似卡滞告警" : "最近报错"}
-                    </Text>
+              <View style={[styles.callout, { backgroundColor: p.dangerTint }]}>
+                <View style={[styles.calloutStripe, { backgroundColor: p.danger }]} />
+                <View style={{ paddingLeft: 4, gap: 6 }}>
+                  <View style={styles.rowBetween}>
+                    <View style={styles.rowLead}>
+                      <Icon name="AlertTriangle" size={13} color={p.danger} />
+                      <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
+                        {node.stuckReason ? "疑似卡滞告警" : "最近报错"}
+                      </Text>
+                    </View>
+                    {node.stuckReason && activeLedger?.activeTurn?.turnId ? (
+                      <CockpitChip
+                        label="忽略本轮"
+                        bgColor={p.surface0}
+                        palette={p}
+                        onPress={() =>
+                          void handlePatchReceipt({
+                            agentId: node.agent.id,
+                            dismissStuckTurnId: activeLedger.activeTurn?.turnId ?? null,
+                          })
+                        }
+                      />
+                    ) : null}
                   </View>
-                  {node.stuckReason && activeLedger?.activeTurn?.turnId ? (
-                    <Pressable
-                      onPress={() =>
-                        void handlePatchReceipt({
-                          agentId: node.agent.id,
-                          dismissStuckTurnId: activeLedger.activeTurn?.turnId ?? null,
-                        })
-                      }
-                      style={[styles.pill, { borderColor: p.border, backgroundColor: p.surface0 }]}
-                    >
-                      <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>忽略本轮</Text>
-                    </Pressable>
-                  ) : null}
+                  <Text style={{ color: p.fg, fontSize: p.fontSm, lineHeight: 18 }}>
+                    {activeLedger?.lastError || node.headline}
+                  </Text>
                 </View>
-                <Text style={{ color: p.fg, fontSize: p.fontSm, lineHeight: 18 }}>
-                  {activeLedger?.lastError || node.headline}
-                </Text>
               </View>
             ) : null}
 
-            {/* 3. Latest Turn Output & Optional AI One-Liner (Flat hairline section) */}
-            <View style={[styles.flatSection, { borderBottomColor: p.hairline }]}>
-              <View style={styles.rowBetween}>
-                <View style={styles.rowGap}>
-                  <Icon name="FileText" size={13} color={p.accent} />
-                  <Text style={[styles.sectionTitle, { color: p.fg, fontSize: p.fontBase }]}>
-                    最新产出与复盘
-                  </Text>
-                </View>
-                <Pressable
-                  disabled={generatingAi || validBrief?.aiSummaryInFlight}
-                  onPress={() => void handleGenerateAi()}
-                  style={[
-                    styles.ghostIconBtn,
-                    {
-                      backgroundColor: p.accentSoft,
-                      paddingHorizontal: 8,
-                      opacity: generatingAi || validBrief?.aiSummaryInFlight ? 0.5 : 1,
-                    },
-                  ]}
-                >
-                  <Icon name="Sparkles" size={11} color={p.accent} />
-                  <Text style={{ color: p.accent, fontSize: p.fontSm, fontWeight: "600" }}>
-                    {generatingAi || validBrief?.aiSummaryInFlight ? "生成中…" : "AI 复盘本轮"}
-                  </Text>
-                </Pressable>
-              </View>
+            {/* 3. Queue Recovery Tray (Always above normal content when non-empty) */}
+            <QueueRecoveryTray
+              items={queueRecoveryByAgent[node.agent.id] ?? []}
+              resendingId={resendingRecoveryId}
+              palette={p}
+              onFillToReply={(text) => {
+                setReplyDraftsByAgent((prev) => ({
+                  ...prev,
+                  [node.agent.id]: { text, behavior: "queue" },
+                }));
+                toast.show("已将原文填入底部快捷回复框", { variant: "info" });
+              }}
+              onResend={(item) => void handleResendRecoveryItem(node.agent.id, item)}
+              onDismiss={(id) => void handleDismissRecoveryItem(node.agent.id, id)}
+            />
+
+            {/* 4. Latest Turn Progress & Optional AI One-Liner */}
+            <View style={[styles.section, { borderBottomColor: p.hairline }]}>
+              <SectionHeader
+                title="最新进展"
+                palette={p}
+                trailing={
+                  <CockpitIconButton
+                    icon="Sparkles"
+                    label={generatingAi || validBrief?.aiSummaryInFlight ? "生成中…" : "AI 复盘本轮"}
+                    size="xs"
+                    tone="active"
+                    disabled={generatingAi || Boolean(validBrief?.aiSummaryInFlight)}
+                    accessibilityLabel="AI 复盘本轮"
+                    palette={p}
+                    onPress={() => void handleGenerateAi()}
+                  />
+                }
+              />
 
               {aiSummary ? (
-                <View
-                  style={{
-                    borderWidth: 1,
-                    borderColor: p.accentBorder,
-                    borderRadius: 6,
-                    padding: 8,
-                    backgroundColor: p.surface0,
-                    gap: 5,
-                  }}
-                >
-                  <Text style={{ color: p.fg, fontSize: p.fontSm, fontWeight: "600" }}>
-                    进展：{aiSummary.progress}
+                <View style={[styles.aiCallout, { borderLeftColor: p.accent }]}>
+                  <Text style={{ color: p.fg, fontSize: p.fontSm, fontWeight: "600", lineHeight: 18 }}>
+                    {aiSummary.progress}
                   </Text>
-                  <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>
+                  <Text style={{ color: p.fgMuted, fontSize: p.fontSm, lineHeight: 17 }}>
                     下一步：{aiSummary.nextStep}
                   </Text>
                   {aiSummary.suggestedReplies.length > 0 ? (
                     <View style={styles.wrapRow}>
                       {aiSummary.suggestedReplies.map((suggestion, idx) => (
-                        <Pressable
+                        <CockpitChip
                           key={idx}
+                          label={`↳ ${suggestion}`}
+                          multiline
+                          fgColor={p.accent}
+                          bgColor={p.accentSoft}
+                          borderColor={p.accentBorder}
+                          palette={p}
                           onPress={() => void handleSendReply(suggestion, "queue")}
-                          style={[
-                            styles.pill,
-                            { borderColor: p.accentBorder, backgroundColor: p.accentSoft },
-                          ]}
-                        >
-                          <Text style={{ color: p.accent, fontSize: p.fontSm }}>
-                            ↳ {suggestion}
-                          </Text>
-                        </Pressable>
+                        />
                       ))}
                     </View>
                   ) : null}
@@ -1377,964 +1471,178 @@ export function createCockpitBriefPanel({
               ) : null}
 
               {summary ? (
-                <Text style={{ color: p.fg, fontSize: p.fontSm, lineHeight: 18 }}>
-                  {summary.latestReplyExcerpt || "（本轮尚无助手正文输出）"}
-                </Text>
+                <View style={{ gap: 4 }}>
+                  <Text
+                    numberOfLines={expandSummaryExcerpt ? undefined : 4}
+                    style={{ color: p.fgSecondary, fontSize: p.fontSm, lineHeight: 19 }}
+                  >
+                    {summary.latestReplyExcerpt || "（本轮尚无助手正文输出）"}
+                  </Text>
+                  {summary.latestReplyExcerpt && summary.latestReplyExcerpt.length > 140 ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => setExpandSummaryExcerpt((v) => !v)}
+                      style={({ pressed }: PressState) => ({
+                        alignSelf: "flex-start",
+                        opacity: pressed ? 0.72 : 1,
+                      })}
+                    >
+                      <Text style={{ color: p.fgSubtle, fontSize: p.fontXs, fontWeight: "500" }}>
+                        {expandSummaryExcerpt ? "收起摘录" : "展开完整摘录"}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
               ) : (
-                <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>
-                  暂无最新轮次摘录，点击右上刷新获取。
+                <Text style={{ color: p.fgSubtle, fontSize: p.fontSm }}>
+                  暂无最新轮次摘录，点击右上角刷新获取。
                 </Text>
               )}
             </View>
 
-            {/* 4. Quick Reply Composer */}
-            <View style={[styles.section, { borderColor: p.border, backgroundColor: p.surface1 }]}>
-              <View style={styles.rowBetween}>
-                <Text style={[styles.sectionTitle, { color: p.fg, fontSize: p.fontBase }]}>
-                  快捷回复
-                </Text>
-                <View style={styles.rowGap}>
-                  {REPLY_BEHAVIORS.map((b) => {
-                    const active = replyBehavior === b.value;
-                    return (
-                      <Pressable
-                        key={b.value}
-                        onPress={() => setReplyBehaviorForCurrent(b.value)}
-                        style={[
-                          styles.pill,
-                          {
-                            borderColor: active ? p.accent : p.border,
-                            backgroundColor: active ? p.accent : p.surface0,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={{
-                            color: active ? p.accentFg : p.fgMuted,
-                            fontSize: p.fontSm,
-                            fontWeight: active ? "600" : "400",
-                          }}
-                        >
-                          {b.label}
-                        </Text>
-                      </Pressable>
+            {/* 5. Queue Messages & Background Work (Rendered only when non-empty) */}
+            <QueueAndBackgroundSection
+              agentId={node.agent.id}
+              queueItems={validBrief?.queueItems ?? []}
+              backgroundWorkItems={validBrief?.backgroundWorkItems ?? []}
+              needsRefresh={Boolean(queueNeedsRefreshByAgent[node.agent.id])}
+              editingQueue={editingQueue}
+              palette={p}
+              onRefresh={() => void fetchBrief(node.agent.id, true)}
+              onStartEdit={(item) => {
+                setEditingQueue({
+                  agentId: node.agent.id,
+                  messageId: item.messageId,
+                  text: item.rawText ?? "",
+                  saving: false,
+                  gen: ++queueEditGenRef.current,
+                });
+              }}
+              onChangeEditText={(text) =>
+                setEditingQueue((prev) => (prev ? { ...prev, text } : null))
+              }
+              onCancelEdit={() => setEditingQueue(null)}
+              onSaveEdit={() => void handleSaveQueueEdit()}
+              onBlockedEditTip={(reason) => toast.show(reason, { variant: "info" })}
+              onPromote={async (messageId) => {
+                try {
+                  const res = await manageQueue({
+                    action: "promote",
+                    agentId: node.agent.id,
+                    messageId,
+                    behavior: "steer",
+                  });
+                  if (!res.ok) {
+                    toast.show(
+                      res.reason === "already_dispatching"
+                        ? "该消息已开始分发，无法插队"
+                        : "该排队消息已不存在",
+                      { variant: "warning" },
                     );
-                  })}
-                </View>
-              </View>
-              <TextInput
-                value={replyText}
-                onChangeText={setReplyTextForCurrent}
-                multiline
-                editable={!sendingReply}
-                placeholder="发送后续指令给当前会话…"
-                placeholderTextColor={p.fgMuted}
-                style={[
-                  styles.replyInput,
-                  {
-                    borderColor: p.border,
-                    backgroundColor: p.surface0,
-                    color: p.fg,
-                    fontSize: p.fontSm,
-                  },
-                ]}
-              />
-              <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
-                <Pressable
-                  disabled={!replyText.trim() || sendingReply}
-                  onPress={() => void handleSendReply()}
-                  style={[
-                    styles.actionBtn,
-                    {
-                      borderColor: p.accent,
-                      backgroundColor: p.accent,
-                      opacity: !replyText.trim() || sendingReply ? 0.45 : 1,
-                    },
-                  ]}
-                >
-                  <Icon name="Send" size={11} color={p.accentFg} />
-                  <Text style={{ color: p.accentFg, fontSize: p.fontSm, fontWeight: "600" }}>
-                    {sendingReply ? "发送中…" : "发送"}
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-
-            {/* 5. Companion Session Stats & File Activity (Balanced 2x2 grid + sleek single-line File Activity, no duplicate diffStat!) */}
-            {sessionStatsStatus === "enabled" ? (
-              <View
-                style={[styles.flatSection, { borderBottomColor: p.hairline }]}
-                testID="cockpit-companion-session-stats"
-              >
-                <View style={styles.rowBetween}>
-                  <View style={styles.rowGap}>
-                    <Icon name="Gauge" size={13} color={p.info} />
-                    <Text style={[styles.sectionTitle, { color: p.fg, fontSize: p.fontBase }]}>
-                      会话洞察（联动）
-                    </Text>
-                  </View>
-                  <Pressable
-                    onPress={handleOpenSessionStats}
-                    style={[styles.ghostIconBtn, { backgroundColor: p.infoSoft, paddingHorizontal: 8 }]}
-                  >
-                    <Text style={{ color: p.info, fontSize: p.fontSm, fontWeight: "600" }}>
-                      打开洞察
-                    </Text>
-                  </Pressable>
-                </View>
-
-                {sessionStatsError ? (
-                  <View style={styles.rowBetween}>
-                    <Text style={{ color: p.danger, fontSize: p.fontSm, flex: 1 }}>
-                      {sessionStatsError}
-                    </Text>
-                    <Pressable
-                      onPress={() => void refreshCompanionSessionStats(node.agent.id)}
-                      style={[styles.pill, { borderColor: p.hairline, backgroundColor: p.surface1 }]}
-                    >
-                      <Text style={{ color: p.accent, fontSize: p.fontSm }}>重试</Text>
-                    </Pressable>
-                  </View>
-                ) : visibleCompanionStats ? (
-                  <View style={styles.kpiGrid}>
-                    <View style={styles.kpiRow}>
-                      <View style={[styles.kpiChip, { backgroundColor: p.surface1 }]}>
-                        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>工具调用</Text>
-                        <View style={styles.rowGap}>
-                          <Text style={{ color: p.fg, fontSize: p.fontBase, fontWeight: "600" }}>
-                            {visibleCompanionStats.counts?.tools ?? 0}
-                          </Text>
-                          {(visibleCompanionStats.counts?.toolsFailed ?? 0) > 0 ? (
-                            <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
-                              失败 {visibleCompanionStats.counts?.toolsFailed}
-                            </Text>
-                          ) : null}
-                        </View>
-                      </View>
-
-                      <View style={[styles.kpiChip, { backgroundColor: p.surface1 }]}>
-                        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>上下文</Text>
-                        <Text
-                          style={{
-                            color:
-                              visibleCompanionStats.context?.tone === "danger"
-                                ? p.danger
-                                : visibleCompanionStats.context?.tone === "warning"
-                                  ? p.warning
-                                  : p.fg,
-                            fontSize: p.fontBase,
-                            fontWeight: "600",
-                          }}
-                        >
-                          {typeof visibleCompanionStats.context?.percent === "number"
-                            ? `${Math.round(visibleCompanionStats.context.percent)}%`
-                            : "—"}
-                        </Text>
-                      </View>
-                    </View>
-
-                    <View style={styles.kpiRow}>
-                      <View style={[styles.kpiChip, { backgroundColor: p.surface1 }]}>
-                        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>缓存命中</Text>
-                        <Text
-                          style={{
-                            color:
-                              typeof visibleCompanionStats.cache?.hitPercent === "number" &&
-                              visibleCompanionStats.cache.hitPercent >= 50
-                                ? p.success
-                                : p.fg,
-                            fontSize: p.fontBase,
-                            fontWeight: "600",
-                          }}
-                        >
-                          {typeof visibleCompanionStats.cache?.hitPercent === "number"
-                            ? `${Math.round(visibleCompanionStats.cache.hitPercent)}%`
-                            : "—"}
-                        </Text>
-                      </View>
-
-                      <View style={[styles.kpiChip, { backgroundColor: p.surface1 }]}>
-                        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>用量与费用</Text>
-                        <Text numberOfLines={1} style={{ color: p.fg, fontSize: p.fontSm, fontWeight: "600" }}>
-                          {formatCompactCount(visibleCompanionStats.usage?.inputTokens)} / {formatCompactCount(visibleCompanionStats.usage?.outputTokens)}
-                          {typeof visibleCompanionStats.usage?.totalCostUsd === "number"
-                            ? ` · $${visibleCompanionStats.usage.totalCostUsd.toFixed(3)}`
-                            : ""}
-                        </Text>
-                      </View>
-                    </View>
-                  </View>
-                ) : (
-                  <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>
-                    正在从「会话洞察」读取只读摘要…
-                  </Text>
-                )}
-              </View>
-            ) : null}
-
-            {fileActivityStatus === "enabled" ? (
-              <View
-                style={[styles.flatSection, { borderBottomColor: p.hairline }]}
-                testID="cockpit-companion-file-activity"
-              >
-                <View style={styles.rowBetween}>
-                  <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <View style={styles.rowGap}>
-                      <Icon name="Files" size={13} color={p.accent} />
-                      <Text style={[styles.sectionTitle, { color: p.fg, fontSize: p.fontBase }]}>
-                        文件活动（联动）
-                      </Text>
-                    </View>
-                    <Text numberOfLines={1} style={{ color: p.fgMuted, fontSize: p.fontSm }}>
-                      {typeof visibleCompanionStats?.execution?.filesTouched === "number" &&
-                      visibleCompanionStats.execution.filesTouched > 0
-                        ? `本会话已涉及 ${visibleCompanionStats.execution.filesTouched} 个文件`
-                        : "按需查看逐文件 Diff 与读写时间线"}
-                    </Text>
-                  </View>
-                  <Pressable
-                    onPress={handleOpenFileActivity}
-                    style={[styles.ghostIconBtn, { backgroundColor: p.accentSoft, paddingHorizontal: 8, flexShrink: 0 }]}
-                  >
-                    <Text style={{ color: p.accent, fontSize: p.fontSm, fontWeight: "600" }}>
-                      打开文件活动
-                    </Text>
-                  </Pressable>
-                </View>
-              </View>
-            ) : null}
-
-            {/* 6. Dual-Layer Subagent & Parent-Child Hierarchy (Paseo child sessions + Provider subagents!) */}
-            <View
-              style={[styles.flatSection, { borderBottomColor: p.hairline }]}
-              testID="cockpit-subagent-section"
-            >
-              <View style={styles.rowBetween}>
-                <View style={styles.rowGap}>
-                  <Icon name="GitFork" size={13} color={p.info} />
-                  <Text style={[styles.sectionTitle, { color: p.fg, fontSize: p.fontBase }]}>
-                    父子 Agent 链路
-                  </Text>
-                </View>
-                {node.totalSubagentCount > 0 ? (
-                  <View
-                    style={[
-                      styles.badge,
-                      {
-                        borderColor: node.runningSubtaskCount > 0 ? p.infoBorder : p.hairline,
-                        backgroundColor: node.runningSubtaskCount > 0 ? p.infoSoft : p.surface1,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={{
-                        color: node.runningSubtaskCount > 0 ? p.info : p.fgMuted,
-                        fontSize: p.fontSm,
-                        fontWeight: "600",
-                      }}
-                    >
-                      {node.runningSubtaskCount > 0
-                        ? `${node.runningSubtaskCount} 运行 / ${node.totalSubagentCount} 共`
-                        : `${node.totalSubagentCount} 个子任务`}
-                    </Text>
-                  </View>
-                ) : null}
-              </View>
-
-              {node.agent.parentAgentId ? (
-                <Pressable
-                  onPress={() =>
-                    navigation?.openAgent({
-                      agentId: node.agent.parentAgentId!,
-                      serverId: host.id,
-                    })
                   }
-                  style={[styles.actionBtn, { borderColor: p.infoBorder, backgroundColor: p.infoSoft, alignSelf: "flex-start" }]}
-                >
-                  <Icon name="CornerLeftUp" size={12} color={p.info} />
-                  <Text style={{ color: p.info, fontSize: p.fontSm, fontWeight: "600" }}>
-                    回到上级父会话
-                  </Text>
-                </Pressable>
-              ) : null}
-
-              {node.children.length > 0 ? (
-                <View style={{ gap: 4 }}>
-                  {node.children.map((child) => {
-                    const childSoft = bucketSoftColors(child.bucket, p);
-                    return (
-                      <View
-                        key={child.agent.id}
-                        style={[styles.itemRow, { borderTopColor: p.hairline }]}
-                      >
-                        <Pressable
-                          onPress={() =>
-                            navigation?.openAgent({
-                              agentId: child.agent.id,
-                              serverId: host.id,
-                            })
-                          }
-                          style={styles.rowGap}
-                        >
-                          <View
-                            style={[
-                              styles.dot,
-                              { backgroundColor: bucketToneColor(child.bucket, p) },
-                            ]}
-                          />
-                          <Text
-                            numberOfLines={1}
-                            style={{ color: p.fg, fontSize: p.fontSm, fontWeight: "500", flexShrink: 1 }}
-                          >
-                            {child.agent.title?.trim() || child.agent.id.slice(0, 8)}
-                          </Text>
-                          <View
-                            style={[
-                              styles.badge,
-                              { borderColor: childSoft.border, backgroundColor: childSoft.bg },
-                            ]}
-                          >
-                            <Text style={{ color: childSoft.fg, fontSize: p.fontSm }}>
-                              {COCKPIT_BUCKET_LABELS[child.bucket]}
-                            </Text>
-                          </View>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => void handleDetachChild(child.agent.id)}
-                          style={[styles.pill, { borderColor: p.hairline, backgroundColor: p.surface1 }]}
-                        >
-                          <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>独立</Text>
-                        </Pressable>
-                      </View>
+                  void fetchBrief(node.agent.id, false);
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onWithdraw={async (messageId) => {
+                try {
+                  const res = await manageQueue({
+                    action: "withdraw",
+                    agentId: node.agent.id,
+                    messageId,
+                  });
+                  if (!res.ok) {
+                    toast.show(
+                      res.reason === "already_dispatching"
+                        ? "该消息已开始分发，无法撤回"
+                        : "该排队消息已不存在",
+                      { variant: "warning" },
                     );
-                  })}
-                </View>
-              ) : null}
-
-              {node.providerSubagents.length > 0 ? (
-                <View style={{ gap: 4 }} testID="cockpit-provider-subagents">
-                  {node.providerSubagents.map((sub) => {
-                    const subColor =
-                      sub.status === "running"
-                        ? p.info
-                        : sub.status === "completed"
-                          ? p.success
-                          : sub.status === "failed"
-                            ? p.danger
-                            : p.fgMuted;
-                    const subBg =
-                      sub.status === "running"
-                        ? p.infoSoft
-                        : sub.status === "completed"
-                          ? p.successSoft
-                          : sub.status === "failed"
-                            ? p.dangerSoft
-                            : p.surface1;
-                    const subLabel =
-                      sub.status === "running"
-                        ? "运行中"
-                        : sub.status === "completed"
-                          ? "已完成"
-                          : sub.status === "failed"
-                            ? "失败"
-                            : "已取消";
-                    const detailLine = sub.lastAction || sub.subtitle || sub.description;
-                    return (
-                      <View
-                        key={sub.id}
-                        style={{
-                          paddingVertical: 5,
-                          borderTopWidth: StyleSheet.hairlineWidth,
-                          borderTopColor: p.hairline,
-                          gap: 2,
-                        }}
-                      >
-                        <View style={styles.rowBetween}>
-                          <View style={styles.rowGap}>
-                            <View style={[styles.dot, { backgroundColor: subColor }]} />
-                            <Text
-                              numberOfLines={1}
-                              style={{ color: p.fg, fontSize: p.fontSm, fontWeight: "500", flexShrink: 1 }}
-                            >
-                              {sub.title}
-                            </Text>
-                          </View>
-                          <View
-                            style={{
-                              paddingHorizontal: 6,
-                              paddingVertical: 1,
-                              borderRadius: 4,
-                              backgroundColor: subBg,
-                              flexShrink: 0,
-                            }}
-                          >
-                            <Text style={{ color: subColor, fontSize: p.fontSm, fontWeight: "600" }}>
-                              {subLabel}
-                            </Text>
-                          </View>
-                        </View>
-                        {detailLine ? (
-                          <Text numberOfLines={1} style={{ color: p.fgMuted, fontSize: p.fontSm, paddingLeft: 12 }}>
-                            {detailLine}
-                          </Text>
-                        ) : null}
-                      </View>
-                    );
-                  })}
-                </View>
-              ) : null}
-
-              {node.children.length === 0 &&
-              node.providerSubagents.length === 0 &&
-              !node.agent.parentAgentId ? (
-                <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>
-                  当前会话暂无关联的父/子 Agent 或内置子智能体。
-                </Text>
-              ) : null}
-            </View>
-
-            {/* 7a. Standalone Queue Recovery Tray (Independent of queueItems — survives empty queue refresh, P0-R2-1!) */}
-            {(queueRecoveryByAgent[node.agent.id]?.length ?? 0) > 0 ? (
-              <View
-                style={[styles.section, { borderColor: p.dangerBorder, backgroundColor: p.dangerSoft }]}
-                testID="cockpit-queue-recovery-tray"
-              >
-                <View style={styles.rowBetween}>
-                  <View style={styles.rowGap}>
-                    <Icon name="AlertTriangle" size={14} color={p.danger} />
-                    <Text style={[styles.sectionTitle, { color: p.danger, fontSize: p.fontBase }]}>
-                      待恢复排队消息（{queueRecoveryByAgent[node.agent.id]?.length ?? 0}）
-                    </Text>
-                  </View>
-                </View>
-                {(queueRecoveryByAgent[node.agent.id] ?? []).map((item) => {
-                  const isUncertain = item.status === "uncertain";
-                  const resending = resendingRecoveryId === item.id;
-                  return (
-                    <View
-                      key={item.id}
-                      style={{
-                        borderWidth: 1,
-                        borderColor: isUncertain ? p.warningBorder : p.dangerBorder,
-                        borderRadius: 6,
-                        padding: 8,
-                        backgroundColor: p.surface0,
-                        gap: 6,
-                      }}
-                    >
-                      <View style={styles.wrapRow}>
-                        <View
-                          style={[
-                            styles.badge,
-                            {
-                              borderColor: isUncertain ? p.warningBorder : p.dangerBorder,
-                              backgroundColor: isUncertain ? p.warningSoft : p.dangerSoft,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={{
-                              color: isUncertain ? p.warning : p.danger,
-                              fontSize: p.fontSm,
-                              fontWeight: "600",
-                            }}
-                          >
-                            {isUncertain ? "发送状态未知（请先核对队列/对话）" : "未重新发送（可安全重发）"}
-                          </Text>
-                        </View>
-                      </View>
-                      {item.reason ? (
-                        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>{item.reason}</Text>
-                      ) : null}
-                      <ScrollView style={{ maxHeight: 120 }}>
-                        <Text selectable style={{ color: p.fg, fontSize: p.fontCode }}>
-                          {item.text}
-                        </Text>
-                      </ScrollView>
-                      <View style={styles.wrapRow}>
-                        <Pressable
-                          disabled={resending}
-                          onPress={() => {
-                            setReplyDraftsByAgent((prev) => ({
-                              ...prev,
-                              [node.agent.id]: { text: item.text, behavior: "queue" },
-                            }));
-                            toast.show("已将原文填入上方快捷回复框", { variant: "info" });
-                          }}
-                          style={[styles.pill, { borderColor: p.border, backgroundColor: p.surface1 }]}
-                        >
-                          <Text style={{ color: p.fg, fontSize: p.fontSm }}>填回回复框</Text>
-                        </Pressable>
-                        <Pressable
-                          disabled={resending}
-                          onPress={() => void handleResendRecoveryItem(node.agent.id, item)}
-                          style={[
-                            styles.pill,
-                            {
-                              borderColor: isUncertain ? p.warningBorder : p.accent,
-                              backgroundColor: isUncertain ? p.warningSoft : p.accent,
-                              opacity: resending ? 0.5 : 1,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={{
-                              color: isUncertain ? p.warning : p.accentFg,
-                              fontSize: p.fontSm,
-                              fontWeight: "600",
-                            }}
-                          >
-                            {resending ? "发送中…" : isUncertain ? "核对后仍重新入队" : "重新入队"}
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          disabled={resending}
-                          onPress={() => void handleDismissRecoveryItem(node.agent.id, item.id)}
-                          style={[styles.pill, { borderColor: p.border, backgroundColor: p.surface1 }]}
-                        >
-                          <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>已知晓移除</Text>
-                        </Pressable>
-                      </View>
-                    </View>
-                  );
-                })}
-              </View>
-            ) : null}
-
-            {/* 7. Queue Messages (with In-Place Order-Preserving Edit!) & Background Work */}
-            {(validBrief?.queueItems.length ?? 0) > 0 || (validBrief?.backgroundWorkItems.length ?? 0) > 0 ? (
-              <View style={[styles.flatSection, { borderBottomColor: p.hairline }]}>
-                <View style={styles.rowBetween}>
-                  <Text style={[styles.sectionTitle, { color: p.fg, fontSize: p.fontBase }]}>
-                    排队消息与后台任务
-                  </Text>
-                  {queueNeedsRefreshByAgent[node.agent.id] ? (
-                    <Pressable
-                      onPress={() => void fetchBrief(node.agent.id, true)}
-                      style={[styles.pill, { borderColor: p.warningBorder, backgroundColor: p.warningSoft }]}
-                    >
-                      <Text style={{ color: p.warning, fontSize: p.fontSm, fontWeight: "600" }}>
-                        队列待刷新
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-                {queueNeedsRefreshByAgent[node.agent.id] ? (
-                  <Text style={{ color: p.warning, fontSize: p.fontSm }}>
-                    队列更新后未能拉取最新列表，已暂时锁定旧条目操作；请点击「队列待刷新」获取最新队列。
-                  </Text>
-                ) : null}
-                {(validBrief?.queueItems ?? []).map((q) => {
-                  const isEditingThis =
-                    editingQueue?.agentId === node.agent.id &&
-                    editingQueue?.messageId === q.messageId;
-                  // Lock ALL queue row mutations while saving OR while stale queue IDs await authoritative refresh (P1-R2-3 & P1-4)!
-                  const isAgentQueueSaving =
-                    (editingQueue?.agentId === node.agent.id && editingQueue.saving) ||
-                    Boolean(queueNeedsRefreshByAgent[node.agent.id]);
-                  return (
-                    <View
-                      key={q.messageId}
-                      style={{
-                        borderTopWidth: 1,
-                        borderTopColor: p.border,
-                        paddingTop: 6,
-                        gap: 6,
-                      }}
-                    >
-                      {isEditingThis ? (
-                        <>
-                          <TextInput
-                            value={editingQueue.text}
-                            onChangeText={(text) =>
-                              setEditingQueue((prev) => (prev ? { ...prev, text } : null))
-                            }
-                            multiline
-                            editable={!editingQueue.saving}
-                            style={[
-                              styles.replyInput,
-                              {
-                                borderColor: p.accent,
-                                backgroundColor: p.surface0,
-                                color: p.fg,
-                                fontSize: p.fontSm,
-                              },
-                            ]}
-                          />
-                          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
-                            <Pressable
-                              disabled={editingQueue.saving}
-                              onPress={() => setEditingQueue(null)}
-                              style={[styles.pill, { borderColor: p.border, backgroundColor: p.surface0 }]}
-                            >
-                              <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>取消</Text>
-                            </Pressable>
-                            <Pressable
-                              disabled={editingQueue.saving || !editingQueue.text.trim()}
-                              onPress={() => void handleSaveQueueEdit()}
-                              style={[
-                                styles.pill,
-                                {
-                                  borderColor: p.accent,
-                                  backgroundColor: p.accent,
-                                  opacity: editingQueue.saving || !editingQueue.text.trim() ? 0.45 : 1,
-                                },
-                              ]}
-                            >
-                              <Text style={{ color: p.accentFg, fontSize: p.fontSm, fontWeight: "600" }}>
-                                {editingQueue.saving ? "保存中…" : "保存修改"}
-                              </Text>
-                            </Pressable>
-                          </View>
-                        </>
-                      ) : (
-                        <View style={styles.rowBetween}>
-                          <Text
-                            numberOfLines={2}
-                            style={{ color: p.fg, fontSize: p.fontSm, flex: 1, minWidth: 0 }}
-                          >
-                            {q.text}
-                          </Text>
-                          <View style={styles.rowGap}>
-                            {q.editable && q.rawText !== null ? (
-                              <Pressable
-                                disabled={isAgentQueueSaving}
-                                onPress={() => {
-                                  if (isAgentQueueSaving) return;
-                                  setEditingQueue({
-                                    agentId: node.agent.id,
-                                    messageId: q.messageId,
-                                    text: q.rawText ?? "",
-                                    saving: false,
-                                    gen: ++queueEditGenRef.current,
-                                  });
-                                }}
-                                style={[
-                                  styles.pill,
-                                  {
-                                    borderColor: p.border,
-                                    backgroundColor: p.surface0,
-                                    opacity: isAgentQueueSaving ? 0.45 : 1,
-                                  },
-                                ]}
-                              >
-                                <Text style={{ color: p.info, fontSize: p.fontSm }}>编辑</Text>
-                              </Pressable>
-                            ) : (
-                              <Pressable
-                                accessibilityLabel={q.editBlockedReason || "当前排队项不可就地编辑"}
-                                onPress={() =>
-                                  toast.show(
-                                    q.editBlockedReason || "当前排队项或后续队列项不支持无损编辑",
-                                    { variant: "info" },
-                                  )
-                                }
-                                style={[
-                                  styles.pill,
-                                  { borderColor: p.border, backgroundColor: p.surface0, opacity: 0.45 },
-                                ]}
-                              >
-                                <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>不可编辑</Text>
-                              </Pressable>
-                            )}
-                            <Pressable
-                              disabled={isAgentQueueSaving}
-                              onPress={async () => {
-                                if (isAgentQueueSaving) return;
-                                try {
-                                  const res = await manageQueue({
-                                    action: "promote",
-                                    agentId: node.agent.id,
-                                    messageId: q.messageId,
-                                    behavior: "steer",
-                                  });
-                                  if (!res.ok) {
-                                    toast.show(
-                                      res.reason === "already_dispatching"
-                                        ? "该消息已开始分发，无法插队"
-                                        : "该排队消息已不存在",
-                                      { variant: "warning" },
-                                    );
-                                  }
-                                  void fetchBrief(node.agent.id, false);
-                                } catch (err) {
-                                  toast.error(err instanceof Error ? err.message : String(err));
-                                }
-                              }}
-                              style={[
-                                styles.pill,
-                                {
-                                  borderColor: p.border,
-                                  backgroundColor: p.surface0,
-                                  opacity: isAgentQueueSaving ? 0.45 : 1,
-                                },
-                              ]}
-                            >
-                              <Text style={{ color: p.accent, fontSize: p.fontSm }}>插队</Text>
-                            </Pressable>
-                            <Pressable
-                              disabled={isAgentQueueSaving}
-                              onPress={async () => {
-                                if (isAgentQueueSaving) return;
-                                try {
-                                  const res = await manageQueue({
-                                    action: "withdraw",
-                                    agentId: node.agent.id,
-                                    messageId: q.messageId,
-                                  });
-                                  if (!res.ok) {
-                                    toast.show(
-                                      res.reason === "already_dispatching"
-                                        ? "该消息已开始分发，无法撤回"
-                                        : "该排队消息已不存在",
-                                      { variant: "warning" },
-                                    );
-                                  }
-                                  void fetchBrief(node.agent.id, false);
-                                } catch (err) {
-                                  toast.error(err instanceof Error ? err.message : String(err));
-                                }
-                              }}
-                              style={[styles.pill, { borderColor: p.border, backgroundColor: p.surface0 }]}
-                            >
-                              <Text style={{ color: p.danger, fontSize: p.fontSm }}>撤回</Text>
-                            </Pressable>
-                          </View>
-                        </View>
-                      )}
-                    </View>
-                  );
-                })}
-
-                {(validBrief?.backgroundWorkItems ?? []).map((bg) => (
-                  <View key={bg.id} style={[styles.itemRow, { borderTopColor: p.border }]}>
-                    <Text
-                      numberOfLines={1}
-                      style={{ color: p.fg, fontSize: p.fontSm, flex: 1, minWidth: 0 }}
-                    >
-                      [{bg.kind}] {bg.label}
-                    </Text>
-                    <Pressable
-                      onPress={async () => {
-                        try {
-                          await stopBackgroundWork({ agentId: node.agent.id, itemId: bg.id });
-                          toast.show("已停止后台任务", { variant: "info" });
-                          void fetchBrief(node.agent.id, false);
-                        } catch (err) {
-                          toast.error(err instanceof Error ? err.message : String(err));
-                        }
-                      }}
-                      style={[styles.pill, { borderColor: p.dangerBorder, backgroundColor: p.dangerSoft }]}
-                    >
-                      <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>停止</Text>
-                    </Pressable>
-                  </View>
-                ))}
-              </View>
-            ) : null}
-
-            {/* 8. Flow Tag, Live-Countdown Snooze & Workspace Archive */}
-            <View style={[styles.flatSection, { borderBottomColor: p.hairline }]}>
-              <Text style={[styles.sectionTitle, { color: p.fg, fontSize: p.fontBase }]}>
-                流程状态与稍后处理
-              </Text>
-              <View style={styles.wrapRow}>
-                {FLOW_TAGS.map((tag) => {
-                  const active = node.receipt.flowTag === tag;
-                  const tagTone = flowTagToneColors(tag, p);
-                  return (
-                    <Pressable
-                      key={tag}
-                      onPress={() =>
-                        void handlePatchReceipt({ agentId: node.agent.id, flowTag: tag })
-                      }
-                      style={[
-                        styles.pill,
-                        {
-                          borderColor: active
-                            ? tag === "none"
-                              ? p.accent
-                              : tagTone.border
-                            : p.border,
-                          backgroundColor: active
-                            ? tag === "none"
-                              ? p.accent
-                              : tagTone.bg
-                            : p.surface0,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={{
-                          color: active
-                            ? tag === "none"
-                              ? p.accentFg
-                              : tagTone.fg
-                            : p.fg,
-                          fontSize: p.fontSm,
-                          fontWeight: active ? "600" : "400",
-                        }}
-                      >
-                        {FLOW_TAG_LABELS[tag]}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-
-              {/* Explicit Decision Guard OR Active Snooze Countdown Banner */}
-              {isDecisionBlocked ? (
-                <View
-                  style={[
-                    styles.banner,
-                    { borderColor: p.warningBorder, backgroundColor: p.warningSoft },
-                  ]}
-                  testID="cockpit-snooze-decision-blocked"
-                >
-                  <View style={styles.rowGap}>
-                    <Icon name="ShieldAlert" size={13} color={p.warning} />
-                    <Text style={{ color: p.warning, fontSize: p.fontSm, flexShrink: 1 }}>
-                      待决策请求不可稍后处理，请先在上方完成审批或作答
-                    </Text>
-                  </View>
-                </View>
-              ) : snoozeInfo ? (
-                <View
-                  style={[
-                    styles.banner,
-                    { borderColor: p.snoozeBorder, backgroundColor: p.snoozeSoft },
-                  ]}
-                  testID="cockpit-snooze-active-banner"
-                >
-                  <View style={styles.rowGap}>
-                    <Icon name="Clock" size={13} color={p.snooze} />
-                    <Text style={{ color: p.snooze, fontSize: p.fontSm, fontWeight: "600", flexShrink: 1 }}>
-                      已稍后 · {snoozeInfo.fullLabel}
-                    </Text>
-                  </View>
-                  <Pressable
-                    onPress={() =>
-                      void handlePatchReceipt({
-                        agentId: node.agent.id,
-                        snoozedUntil: null,
-                      })
-                    }
-                    style={[styles.pill, { borderColor: p.snoozeBorder, backgroundColor: p.surface0 }]}
-                  >
-                    <Text style={{ color: p.snooze, fontSize: p.fontSm, fontWeight: "600" }}>取消稍后</Text>
-                  </Pressable>
-                </View>
-              ) : null}
-
-              {/* Neutral Snooze Presets — NO misleading highlight on default preset! */}
-              <View style={styles.wrapRow}>
-                {SNOOZE_PRESETS.map((preset) => {
-                  const isDefault = preset.minutes === preferences.defaultSnoozeMinutes;
-                  return (
-                    <Pressable
-                      key={preset.minutes}
-                      disabled={isDecisionBlocked}
-                      onPress={() =>
-                        void handlePatchReceipt({
-                          agentId: node.agent.id,
-                          snoozedUntil: new Date(Date.now() + preset.minutes * 60_000).toISOString(),
-                        })
-                      }
-                      style={[
-                        styles.actionBtn,
-                        {
-                          borderColor: p.border,
-                          backgroundColor: p.surface0,
-                          opacity: isDecisionBlocked ? 0.4 : 1,
-                        },
-                      ]}
-                    >
-                      <Icon name="Clock" size={11} color={p.fgMuted} />
-                      <Text style={{ color: p.fg, fontSize: p.fontSm }}>
-                        稍后 {preset.label}
-                      </Text>
-                      {isDefault ? (
-                        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>默认</Text>
-                      ) : null}
-                    </Pressable>
-                  );
-                })}
-              </View>
-
-              <View style={[styles.itemRow, { borderTopColor: p.border, paddingTop: 8 }]}>
-                <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>
-                  最近活跃：{formatRelativeTimeZh(node.agent.lastActivityAt, nowMs)}
-                </Text>
-                <Pressable
-                  onPress={() =>
-                    store.openModal({
-                      owner: "brief",
-                      kind: "archive-workspace",
-                      workspaceId,
-                      workspaceTitle: workspace?.title || workspace?.name || workspaceId,
-                    })
                   }
-                  style={[styles.actionBtn, { borderColor: p.dangerBorder, backgroundColor: p.dangerSoft }]}
-                >
-                  <Icon name="FolderArchive" size={11} color={p.danger} />
-                  <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
-                    归档工作区
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
+                  void fetchBrief(node.agent.id, false);
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : String(err));
+                }
+              }}
+              onStopBg={async (itemId) => {
+                try {
+                  await stopBackgroundWork({ agentId: node.agent.id, itemId });
+                  toast.show("已停止后台任务", { variant: "info" });
+                  void fetchBrief(node.agent.id, false);
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : String(err));
+                }
+              }}
+            />
 
-            {/* 9. Bottom Placeholder for Disabled or Probe-Failed Companion Features (P1-9) */}
-            {unavailableCompanions.length > 0 || hasProbeFailed ? (
-              <View
-                style={[
-                  styles.placeholderCard,
-                  { borderColor: p.border, backgroundColor: p.surface1 },
-                ]}
-                testID="cockpit-companion-unavailable"
-              >
-                {unavailableCompanions.length > 0 ? (
-                  <View style={styles.rowGap}>
-                    <Icon name="Info" size={13} color={p.fgMuted} />
-                    <Text style={{ color: p.fgMuted, fontSize: p.fontSm, flex: 1, lineHeight: 17 }}>
-                      {`「${unavailableCompanions.join("」「")}」当前未启用，对应文件变更与工具/用量区块已自动隐藏。`}
-                    </Text>
-                  </View>
-                ) : null}
-                {hasProbeFailed ? (
-                  <View style={styles.rowGap}>
-                    <Icon name="AlertTriangle" size={13} color={p.warning} />
-                    <Text style={{ color: p.fgMuted, fontSize: p.fontSm, flex: 1, lineHeight: 17 }}>
-                      暂未能确认「文件活动 / 会话洞察」启用状态，可点击重试或按需打开面板。
-                    </Text>
-                  </View>
-                ) : null}
-                <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
-                  {hasProbeFailed ? (
-                    <Pressable
-                      onPress={() => {
-                        runCompanionProbe();
-                      }}
-                      style={[styles.pill, { borderColor: p.border, backgroundColor: p.surface0 }]}
-                    >
-                      <Text style={{ color: p.fg, fontSize: p.fontSm }}>重新探测</Text>
-                    </Pressable>
-                  ) : null}
-                  {client && unavailableCompanions.length > 0 ? (
-                    <Pressable
-                      onPress={() => client.openSettings("zeonest-features")}
-                      style={[styles.pill, { borderColor: p.border, backgroundColor: p.surface0 }]}
-                    >
-                      <Text style={{ color: p.accent, fontSize: p.fontSm, fontWeight: "500" }}>
-                        前往功能集开启
-                      </Text>
-                    </Pressable>
-                  ) : null}
-                </View>
-              </View>
-            ) : null}
+            {/* 6. Dual-Layer Subagent & Parent-Child Hierarchy (Hidden when empty!) */}
+            <SubagentHierarchySection
+              node={node}
+              hostId={host.id}
+              palette={p}
+              onOpenAgent={(agentId, serverId) => {
+                navigation?.openAgent({ agentId, serverId });
+              }}
+              onDetachChild={(childId) => void handleDetachChild(childId)}
+            />
+
+            {/* 7. Unified Compact Companion Insights & File Activity */}
+            <CompanionInsightsSection
+              sessionStatsStatus={sessionStatsStatus}
+              fileActivityStatus={fileActivityStatus}
+              visibleCompanionStats={visibleCompanionStats}
+              sessionStatsError={sessionStatsError}
+              onOpenSessionStats={handleOpenSessionStats}
+              onOpenFileActivity={handleOpenFileActivity}
+              onRetrySessionStats={() => void refreshCompanionSessionStats(node.agent.id)}
+              palette={p}
+            />
+
+            {/* 8. Compact Flow Tag & Snooze Control */}
+            <FlowAndSnoozeSection
+              flowTag={node.receipt.flowTag}
+              snoozedUntil={node.receipt.snoozedUntil}
+              isDecisionBlocked={isDecisionBlocked}
+              defaultSnoozeMinutes={preferences.defaultSnoozeMinutes}
+              nowMs={nowMs}
+              palette={p}
+              onSelectFlowTag={(tag) =>
+                void handlePatchReceipt({ agentId: node.agent.id, flowTag: tag })
+              }
+              onSnoozeMinutes={(minutes) =>
+                void handlePatchReceipt({
+                  agentId: node.agent.id,
+                  snoozedUntil: new Date(Date.now() + minutes * 60_000).toISOString(),
+                })
+              }
+              onClearSnooze={() =>
+                void handlePatchReceipt({ agentId: node.agent.id, snoozedUntil: null })
+              }
+            />
+
+            {/* 9. Low-Profile Companion Unavailable / Probe Failure Notice */}
+            <CompanionUnavailableNotice
+              unavailableCompanions={unavailableCompanions}
+              hasProbeFailed={hasProbeFailed}
+              canOpenSettings={Boolean(client)}
+              palette={p}
+              onRetryProbe={runCompanionProbe}
+              onOpenSettings={() => client?.openSettings("zeonest-features")}
+            />
           </View>
         </ScrollView>
+
+        {/* Signature: Docked Quick-Reply Composer Always Reachable Without Scrolling */}
+        <DockedQuickReplyBar
+          text={replyText}
+          behavior={replyBehavior}
+          sending={sendingReply}
+          palette={p}
+          onChangeText={setReplyTextForCurrent}
+          onChangeBehavior={setReplyBehaviorForCurrent}
+          onSend={() => void handleSendReply()}
+        />
 
         {collectorElement}
 
@@ -2350,456 +1658,4 @@ export function createCockpitBriefPanel({
       </View>
     );
   };
-}
-
-function PermissionDecisionCard({
-  agentId,
-  perm,
-  palette: p,
-  onAction,
-  onOpenNative,
-}: {
-  agentId: string;
-  perm: PendingPermissionItem;
-  palette: CockpitPalette;
-  onAction: (
-    behavior: "allow" | "deny",
-    selectedActionId?: string,
-    updatedInput?: Record<string, unknown>,
-    message?: string,
-  ) => void;
-  onOpenNative: () => void;
-}) {
-  const isSubmitted = perm.submittedAt !== null;
-  const kindLabel =
-    perm.kind === "question"
-      ? "提问"
-      : perm.kind === "plan"
-        ? "计划"
-        : perm.kind === "mode"
-          ? "模式"
-          : "权限";
-  const kindTone =
-    perm.kind === "question"
-      ? { fg: p.info, bg: p.infoSoft, border: p.infoBorder }
-      : perm.kind === "plan"
-        ? { fg: p.accent, bg: p.accentSoft, border: p.accentBorder }
-        : perm.kind === "mode"
-          ? { fg: p.snooze, bg: p.snoozeSoft, border: p.snoozeBorder }
-          : { fg: p.warning, bg: p.warningSoft, border: p.warningBorder };
-
-  const hasStructuredQuestions = Boolean(
-    !perm.requiresNativeUi && perm.questions && perm.questions.length > 0,
-  );
-
-  return (
-    <View
-      style={{
-        borderWidth: 1,
-        borderColor: p.border,
-        borderRadius: 6,
-        padding: 8,
-        backgroundColor: p.surface0,
-        gap: 6,
-      }}
-    >
-      <View style={styles.rowBetween}>
-        <View style={styles.rowGap}>
-          <View style={[styles.badge, { borderColor: kindTone.border, backgroundColor: kindTone.bg }]}>
-            <Text style={{ color: kindTone.fg, fontSize: p.fontSm, fontWeight: "600" }}>
-              {kindLabel}
-            </Text>
-          </View>
-          <Text numberOfLines={2} style={{ color: p.fg, fontSize: p.fontSm, fontWeight: "600", flexShrink: 1 }}>
-            {perm.title || perm.name}
-          </Text>
-        </View>
-        {isSubmitted ? (
-          <Text style={{ color: p.accent, fontSize: p.fontSm, fontWeight: "600" }}>
-            已发送，待确认
-          </Text>
-        ) : null}
-      </View>
-
-      {perm.commandOrTarget ? (
-        <ScrollView style={{ maxHeight: 160 }}>
-          <Text style={{ color: p.fgMuted, fontSize: p.fontCode }}>
-            {perm.commandOrTarget}
-          </Text>
-        </ScrollView>
-      ) : null}
-      {perm.planText ? (
-        <ScrollView style={{ maxHeight: 180 }}>
-          <Text style={{ color: p.fg, fontSize: p.fontSm, lineHeight: 17 }}>
-            {perm.planText}
-          </Text>
-        </ScrollView>
-      ) : null}
-      {perm.description && !hasStructuredQuestions ? (
-        <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>
-          {perm.description}
-        </Text>
-      ) : null}
-
-      {hasStructuredQuestions && perm.questions ? (
-        <InPlaceQuestionForm
-          key={`${agentId}:${perm.id}:${JSON.stringify(perm.questions)}`}
-          questions={perm.questions}
-          disabled={isSubmitted}
-          palette={p}
-          onSubmitAnswers={(answers) => onAction("allow", undefined, { answers })}
-          onDismiss={(answersOnOptionalSkip) => {
-            if (answersOnOptionalSkip !== null) {
-              onAction("allow", undefined, { answers: answersOnOptionalSkip });
-            } else {
-              onAction("deny", undefined, undefined, "Dismissed by user");
-            }
-          }}
-        />
-      ) : (
-        <View style={styles.wrapRow}>
-          {perm.requiresNativeUi ? (
-            <>
-              <Pressable
-                onPress={onOpenNative}
-                style={[
-                  styles.actionBtn,
-                  { borderColor: p.accent, backgroundColor: p.accent },
-                ]}
-              >
-                <Text style={{ color: p.accentFg, fontSize: p.fontSm, fontWeight: "600" }}>
-                  {perm.commandTruncated || perm.planText
-                    ? "内容过长，前往原生会话核对"
-                    : "前往原生会话作答"}
-                </Text>
-              </Pressable>
-              <Pressable
-                disabled={isSubmitted}
-                onPress={() => onAction("deny")}
-                style={[
-                  styles.actionBtn,
-                  {
-                    borderColor: p.dangerBorder,
-                    backgroundColor: p.dangerSoft,
-                    opacity: isSubmitted ? 0.45 : 1,
-                  },
-                ]}
-              >
-                <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
-                  拒绝
-                </Text>
-              </Pressable>
-            </>
-          ) : perm.actions && perm.actions.length > 0 ? (
-            perm.actions.map((act) => {
-              const isPrimary = act.variant === "primary" || act.behavior === "allow";
-              const isDanger = act.variant === "danger" || act.behavior === "deny";
-              return (
-                <Pressable
-                  key={act.id}
-                  disabled={isSubmitted}
-                  onPress={() => onAction(act.behavior, act.id)}
-                  style={[
-                    styles.actionBtn,
-                    {
-                      borderColor: isDanger ? p.dangerBorder : isPrimary ? p.accent : p.border,
-                      backgroundColor: isPrimary && !isDanger ? p.accent : isDanger ? p.dangerSoft : p.surface1,
-                      opacity: isSubmitted ? 0.45 : 1,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      color: isPrimary && !isDanger ? p.accentFg : isDanger ? p.danger : p.fg,
-                      fontSize: p.fontSm,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {act.label}
-                  </Text>
-                </Pressable>
-              );
-            })
-          ) : (
-            <>
-              <Pressable
-                disabled={isSubmitted}
-                onPress={() => onAction("allow")}
-                style={[
-                  styles.actionBtn,
-                  {
-                    borderColor: p.accent,
-                    backgroundColor: p.accent,
-                    opacity: isSubmitted ? 0.45 : 1,
-                  },
-                ]}
-              >
-                <Text style={{ color: p.accentFg, fontSize: p.fontSm, fontWeight: "600" }}>
-                  允许
-                </Text>
-              </Pressable>
-              <Pressable
-                disabled={isSubmitted}
-                onPress={() => onAction("deny")}
-                style={[
-                  styles.actionBtn,
-                  {
-                    borderColor: p.dangerBorder,
-                    backgroundColor: p.dangerSoft,
-                    opacity: isSubmitted ? 0.45 : 1,
-                  },
-                ]}
-              >
-                <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
-                  拒绝
-                </Text>
-              </Pressable>
-            </>
-          )}
-        </View>
-      )}
-    </View>
-  );
-}
-
-function InPlaceQuestionForm({
-  questions,
-  disabled,
-  palette: p,
-  onSubmitAnswers,
-  onDismiss,
-}: {
-  questions: readonly QuestionFormItem[];
-  disabled: boolean;
-  palette: CockpitPalette;
-  onSubmitAnswers: (answers: Record<string, string>) => void;
-  /** Non-null answers when dismissing an all-optional free-text form (preserves already-filled answers, P1-4); null for deny. */
-  onDismiss: (answersOnOptionalSkip: Record<string, string> | null) => void;
-}) {
-  const [activeIndex, setActiveIndex] = useState(0);
-  const [selectedByIdx, setSelectedByIdx] = useState<Record<number, ReadonlySet<number>>>({});
-  const [customTextByIdx, setCustomTextByIdx] = useState<Record<number, string>>({});
-
-  const safeIndex = Math.min(activeIndex, Math.max(0, questions.length - 1));
-  const current = questions[safeIndex];
-  if (!current) return null;
-
-  const currentSelected = selectedByIdx[safeIndex] ?? new Set<number>();
-  const currentCustom = customTextByIdx[safeIndex] ?? "";
-  const showInput = questionShowsTextInput(current);
-  const currentAnswered = isQuestionAnswered(current, safeIndex, selectedByIdx, customTextByIdx);
-  const allAnswered = areQuestionsAnswered(questions, selectedByIdx, customTextByIdx);
-  const isLast = safeIndex === questions.length - 1;
-  const submitsOnDismiss = shouldSubmitEmptyOnDismiss(questions);
-  const dismissLabel =
-    questions.find((q) => q.dismissLabel)?.dismissLabel ?? (submitsOnDismiss ? "跳过" : "拒绝");
-
-  const toggleOption = (optIndex: number) => {
-    const next = new Set(currentSelected);
-    if (current.multiSelect) {
-      if (next.has(optIndex)) next.delete(optIndex);
-      else next.add(optIndex);
-    } else if (next.has(optIndex)) {
-      next.clear();
-    } else {
-      next.clear();
-      next.add(optIndex);
-    }
-    setSelectedByIdx((prev) => ({ ...prev, [safeIndex]: next }));
-    if (!current.multiSelect && currentCustom) {
-      setCustomTextByIdx((prev) => {
-        const copy = { ...prev };
-        delete copy[safeIndex];
-        return copy;
-      });
-    }
-  };
-
-  const handleCustomTextChange = (text: string) => {
-    setCustomTextByIdx((prev) => ({ ...prev, [safeIndex]: text }));
-    if (!current.multiSelect && text.length > 0 && currentSelected.size > 0) {
-      setSelectedByIdx((prev) => ({ ...prev, [safeIndex]: new Set<number>() }));
-    }
-  };
-
-  const handlePrimary = () => {
-    if (disabled) return;
-    if (isLast) {
-      if (!allAnswered) return;
-      onSubmitAnswers(buildQuestionFormAnswers(questions, selectedByIdx, customTextByIdx));
-    } else {
-      if (!currentAnswered) return;
-      setActiveIndex((idx) => Math.min(idx + 1, questions.length - 1));
-    }
-  };
-
-  return (
-    <View style={{ gap: 7 }} testID="cockpit-inline-question-form">
-      {questions.length > 1 ? (
-        <View style={styles.wrapRow}>
-          {questions.map((q, idx) => {
-            const active = idx === safeIndex;
-            const answered = isQuestionAnswered(q, idx, selectedByIdx, customTextByIdx);
-            return (
-              <Pressable
-                key={`${idx}:${q.header}`}
-                disabled={disabled}
-                onPress={() => setActiveIndex(idx)}
-                style={[
-                  styles.pill,
-                  {
-                    borderColor: active ? p.accent : answered ? p.successBorder : p.border,
-                    backgroundColor: active ? p.accentSoft : answered ? p.successSoft : p.surface1,
-                  },
-                ]}
-              >
-                <Text
-                  style={{
-                    color: active ? p.accent : answered ? p.success : p.fgMuted,
-                    fontSize: p.fontSm,
-                    fontWeight: active ? "600" : "400",
-                  }}
-                >
-                  {answered ? "✓ " : ""}
-                  {q.header}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      ) : null}
-
-      <Text style={{ color: p.fg, fontSize: p.fontSm, lineHeight: 18, fontWeight: "500" }}>
-        {current.question}
-      </Text>
-
-      {current.options.length > 0 ? (
-        <View style={{ gap: 5 }}>
-          {current.options.map((opt, optIdx) => {
-            const checked = currentSelected.has(optIdx);
-            return (
-              <Pressable
-                key={`${optIdx}:${opt.label}`}
-                disabled={disabled}
-                onPress={() => toggleOption(optIdx)}
-                style={[
-                  styles.questionOption,
-                  {
-                    borderColor: checked ? p.accent : p.border,
-                    backgroundColor: checked ? p.accentSoft : p.surface1,
-                  },
-                ]}
-              >
-                <Icon
-                  name={
-                    current.multiSelect
-                      ? checked
-                        ? "CheckSquare"
-                        : "Square"
-                      : checked
-                        ? "CheckCircle2"
-                        : "Circle"
-                  }
-                  size={13}
-                  color={checked ? p.accent : p.fgMuted}
-                />
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text
-                    style={{
-                      color: p.fg,
-                      fontSize: p.fontSm,
-                      fontWeight: checked ? "600" : "400",
-                    }}
-                  >
-                    {opt.label}
-                  </Text>
-                  {opt.description ? (
-                    <Text style={{ color: p.fgMuted, fontSize: p.fontSm, lineHeight: 16 }}>
-                      {opt.description}
-                    </Text>
-                  ) : null}
-                  {opt.preview ? (
-                    <Text
-                      style={{
-                        color: p.fgMuted,
-                        fontSize: p.fontCode,
-                        backgroundColor: p.surface0,
-                        padding: 5,
-                        borderRadius: 4,
-                      }}
-                    >
-                      {opt.preview}
-                    </Text>
-                  ) : null}
-                </View>
-              </Pressable>
-            );
-          })}
-        </View>
-      ) : null}
-
-      {showInput ? (
-        <TextInput
-          value={currentCustom}
-          onChangeText={handleCustomTextChange}
-          editable={!disabled}
-          placeholder={
-            current.placeholder ??
-            (current.options.length === 0 ? "输入你的回答…" : "或输入自定义回答…")
-          }
-          placeholderTextColor={p.fgMuted}
-          style={{
-            borderWidth: 1,
-            borderColor: currentCustom.trim() ? p.accent : p.border,
-            borderRadius: 6,
-            paddingHorizontal: 8,
-            paddingVertical: 6,
-            backgroundColor: p.surface1,
-            color: p.fg,
-            fontSize: p.fontSm,
-          }}
-        />
-      ) : null}
-
-      <View style={styles.wrapRow}>
-        <Pressable
-          disabled={disabled || (isLast ? !allAnswered : !currentAnswered)}
-          onPress={handlePrimary}
-          style={[
-            styles.actionBtn,
-            {
-              borderColor: p.accent,
-              backgroundColor: p.accent,
-              opacity: disabled || (isLast ? !allAnswered : !currentAnswered) ? 0.45 : 1,
-            },
-          ]}
-        >
-          <Icon name="Check" size={11} color={p.accentFg} />
-          <Text style={{ color: p.accentFg, fontSize: p.fontSm, fontWeight: "600" }}>
-            {isLast ? "提交回答" : "下一题"}
-          </Text>
-        </Pressable>
-        <Pressable
-          disabled={disabled}
-          onPress={() =>
-            onDismiss(
-              submitsOnDismiss
-                ? buildQuestionFormAnswers(questions, selectedByIdx, customTextByIdx)
-                : null,
-            )
-          }
-          style={[
-            styles.actionBtn,
-            {
-              borderColor: p.border,
-              backgroundColor: p.surface1,
-              opacity: disabled ? 0.45 : 1,
-            },
-          ]}
-        >
-          <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>{dismissLabel}</Text>
-        </Pressable>
-      </View>
-    </View>
-  );
 }
