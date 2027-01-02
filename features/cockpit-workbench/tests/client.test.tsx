@@ -12,6 +12,8 @@ import {
   autoReadReceiptRpc,
   companionRuntimeProbeRpc,
   companionSessionStatsRefreshRpc,
+  companionSessionStatsWatchSub,
+  generateSummaryRpc,
   getAgentBriefRpc,
   manageQueueRpc,
   renameAgentRpc,
@@ -79,11 +81,19 @@ export { default as settingsScreen } from "./features/cockpit-workbench/client/s
 export { CockpitSettings } from "./features/cockpit-workbench/client/ui/cockpit-settings.tsx";
 export { buildCockpitPalette, withAlpha } from "./features/cockpit-workbench/client/ui/cockpit-theme.ts";
 export { computeDockLayoutBudgets, countVisualLines, estimateMultilineInputHeight } from "./features/cockpit-workbench/client/ui/cockpit-brief-sections.tsx";
-export { shouldIgnoreCockpitShortcut, subscribeCockpitWebShortcuts } from "./features/cockpit-workbench/client/web.ts";
+export {
+  shouldIgnoreCockpitShortcut,
+  subscribeCockpitWebShortcuts,
+  isCockpitWindowVisibleAndFocused,
+  subscribeCockpitWindowFocus,
+  isCockpitDomElementVisible,
+} from "./features/cockpit-workbench/client/web.ts";
 export {
   resetMockHost,
   setSettingsState,
   setRpcResponder,
+  setSubscriptionResponder,
+  getSubscriptionCalls,
   setRosterData,
   mutateAgentInPlaceKeepingRefOrder,
   setWorkspaceLayoutState,
@@ -115,11 +125,13 @@ export {
                 resolveDir: root,
                 loader: "js",
                 contents: `
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 let settingsState = null;
 const settingsListeners = new Set();
 let rpcResponder = async () => ({});
+let subscriptionResponder = null;
+const subscriptionCalls = [];
 const toasts = [];
 
 // Roster store that intentionally REUSES AgentRef[] array identity when only entity fields change!
@@ -142,6 +154,8 @@ function emitRoster() {
 export function resetMockHost() {
   settingsState = null;
   rpcResponder = async () => ({});
+  subscriptionResponder = null;
+  subscriptionCalls.length = 0;
   toasts.length = 0;
   agentsById = new Map();
   workspacesById = new Map();
@@ -160,6 +174,14 @@ export function setSettingsState(next) {
 
 export function setRpcResponder(fn) {
   rpcResponder = fn;
+}
+
+export function setSubscriptionResponder(fn) {
+  subscriptionResponder = fn;
+}
+
+export function getSubscriptionCalls() {
+  return subscriptionCalls;
 }
 
 export function getToasts() {
@@ -284,6 +306,74 @@ export function useSettings() {
 
 export function useRpc(contract) {
   return useCallback((input) => rpcResponder(contract.name, input), [contract.name]);
+}
+
+export function useSubscription(contract, input, onEvent) {
+  const onEventRef = useRef(onEvent);
+  onEventRef.current = onEvent;
+  const inputKey = JSON.stringify(input ?? {});
+  const [state, setState] = useState({ status: "connecting" });
+
+  useEffect(() => {
+    let active = true;
+    setState({ status: "connecting" });
+    subscriptionCalls.push({ name: contract.name, input });
+
+    if (typeof subscriptionResponder === "function") {
+      try {
+        const res = subscriptionResponder(contract.name, input, (ev) => {
+          if (active) {
+            setState({ status: "live" });
+            onEventRef.current(ev);
+          }
+        });
+        if (res && typeof res.then === "function") {
+          void res.then(
+            () => {
+              if (active) setState({ status: "live" });
+            },
+            (err) => {
+              if (active) setState({ status: "error", error: err instanceof Error ? err : new Error(String(err)) });
+            },
+          );
+          return () => {
+            active = false;
+          };
+        }
+        setState({ status: "live" });
+        return () => {
+          active = false;
+          if (typeof res === "function") res();
+        };
+      } catch (err) {
+        setState({ status: "error", error: err instanceof Error ? err : new Error(String(err)) });
+        return () => {
+          active = false;
+        };
+      }
+    }
+
+    // Legacy fallback: bridge session-stats watch to rpcResponder once per mount/input change (never on watch.revision)
+    if (contract.name === "zeonest.session-stats.watch") {
+      void Promise.resolve(rpcResponder("zeonest.session-stats.refresh", { agentId: input?.agentId }))
+        .then((snap) => {
+          if (!active) return;
+          setState({ status: "live" });
+          if (snap) onEventRef.current(snap);
+        })
+        .catch((err) => {
+          if (!active) return;
+          setState({ status: "error", error: err instanceof Error ? err : new Error(String(err)) });
+        });
+    } else {
+      setState({ status: "live" });
+    }
+    return () => {
+      active = false;
+    };
+  }, [contract.name, inputKey]);
+
+  return state;
 }
 
 export function usePaseo() {
@@ -685,6 +775,24 @@ test("client entry registers native sidebarView, explorer brief panel, sidebar h
 
   const tabTitles: Array<string | null> = [];
   await act(async () => {
+    const SidebarView = sidebarViewComp!;
+    renderer?.update(
+      React.createElement(SidebarView, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: {
+          workspace: { kind: "workspace", key: "host-local:ws-1", hostId: "host-local", id: "ws-1" },
+          agent: { kind: "agent", key: "host-local:a-local-1", hostId: "host-local", id: "a-local-1" },
+        },
+        navigation: {
+          openAgent: (ref: unknown) => openedAgents.push(ref),
+          openWorkspace: () => {},
+          openTerminal: () => {},
+          openProject: () => {},
+        },
+        dismiss: () => {},
+      }),
+    );
     const BriefPanel = briefPanelComp!;
     briefRenderer = create(
       React.createElement(BriefPanel, {
@@ -2461,7 +2569,15 @@ test("restored sidebarView after reload syncs sidebarViewActive and auto-reads u
     onNotificationOpen: () => () => {},
     openSettings: () => {},
     workspaceLayout: () => ({
-      get: () => ({ explorer: { visible: false }, tabs: [], panes: [], focusedTabId: null, focusedPaneId: null }),
+      get: () => ({
+        explorer: { visible: false },
+        tabs: [
+          { id: "tab-reload", paneId: "main-1", panelId: "paseo/agent", params: { agentId: "a-unread" }, locations: ["workspace"], title: "你好问候", modified: false },
+        ],
+        panes: [{ id: "main-1", kind: "main", tabIds: ["tab-reload"], activeTabId: "tab-reload" }],
+        focusedTabId: "tab-reload",
+        focusedPaneId: "main-1",
+      }),
       open: () => {},
       subscribe: () => () => {},
     }),
@@ -3794,4 +3910,636 @@ test("iter-2 review regressions (client): showSnoozed:false hides child flow tag
   await act(async () => { refillBtnAfterSend.props.onPress(); });
   const replyInputAfterRefill = briefRenderer!.root.findByProps({ testID: "cockpit-docked-reply" }).findAll((n) => String(n.type) === "TextInput")[0];
   assert.equal(replyInputAfterRefill?.props.value, "保存失败但必须保留的草稿", "refill MUST populate exact preserved draft text");
+});
+
+test("Five-bug regressions (client): AI error retry (#1), draft/init & watch-scoped session-stats (#2), triple-gated auto-read (#3), expired snooze UI/immunity (#4), and error dismissal (#5)", async (t) => {
+  const mod = await buildUiHarness(t);
+  mod.resetMockHost();
+
+  // Mock Web document/window focus state cleanly and restore on cleanup
+  const g = globalThis as unknown as {
+    document?: {
+      visibilityState: string;
+      hasFocus: () => boolean;
+      addEventListener: (type: string, fn: () => void) => void;
+      removeEventListener: (type: string, fn: () => void) => void;
+    };
+    window?: {
+      addEventListener: (type: string, fn: () => void) => void;
+      removeEventListener: (type: string, fn: () => void) => void;
+    };
+  };
+  const prevDoc = g.document;
+  const prevWin = g.window;
+  let docVisible = true;
+  let docFocused = true;
+  const docListeners = new Map<string, Set<() => void>>();
+  const winListeners = new Map<string, Set<() => void>>();
+  const emitDoc = (type: string) => {
+    for (const fn of docListeners.get(type) ?? []) fn();
+  };
+  const emitWin = (type: string) => {
+    for (const fn of winListeners.get(type) ?? []) fn();
+  };
+  g.document = {
+    get visibilityState() {
+      return docVisible ? "visible" : "hidden";
+    },
+    hasFocus: () => docFocused,
+    addEventListener: (type, fn) => {
+      const set = docListeners.get(type) ?? new Set();
+      set.add(fn);
+      docListeners.set(type, set);
+    },
+    removeEventListener: (type, fn) => {
+      docListeners.get(type)?.delete(fn);
+    },
+  };
+  g.window = {
+    addEventListener: (type, fn) => {
+      const set = winListeners.get(type) ?? new Set();
+      set.add(fn);
+      winListeners.set(type, set);
+    },
+    removeEventListener: (type, fn) => {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  t.after(() => {
+    g.document = prevDoc;
+    g.window = prevWin;
+  });
+
+  let SidebarView: React.ComponentType<Record<string, unknown>> | null = null;
+  let BriefPanel: React.ComponentType<Record<string, unknown>> | null = null;
+  let watchCb: ((ev: unknown) => void) | null = null;
+
+  const wsFocusedTabByWs: Record<string, { panelId: string; agentId?: string }> = {
+    "ws-A": { panelId: "paseo/agent", agentId: "a-real" },
+    "ws-B": { panelId: "paseo/agent", agentId: "b-bg" },
+  };
+  const wsLayoutListeners = new Map<string, Set<() => void>>();
+  const notifyWsLayout = (wsId: string) => {
+    const entry = wsFocusedTabByWs[wsId];
+    const layoutState = {
+      explorer: { visible: true },
+      tabs: entry
+        ? [
+            { id: `tab-${wsId}`, paneId: "main-1", panelId: entry.panelId, params: entry.agentId ? { agentId: entry.agentId } : {}, locations: ["workspace"], title: "T", modified: false },
+            { id: `brief-${wsId}`, paneId: "exp-1", panelId: "cockpit-brief", params: {}, locations: ["explorer"], title: "简报", modified: false },
+          ]
+        : [],
+      panes: [
+        { id: "main-1", kind: "main", tabIds: entry ? [`tab-${wsId}`] : [], activeTabId: entry ? `tab-${wsId}` : null },
+        { id: "exp-1", kind: "explorer", tabIds: [`brief-${wsId}`], activeTabId: `brief-${wsId}` },
+      ],
+      focusedTabId: entry ? `tab-${wsId}` : null,
+      focusedPaneId: "main-1",
+    };
+    mod.setWorkspaceLayoutState(wsId, layoutState);
+    for (const fn of wsLayoutListeners.get(wsId) ?? []) fn();
+  };
+
+  const getClientLayoutState = (wsId: string) => {
+    const entry = wsFocusedTabByWs[wsId];
+    return {
+      explorer: { visible: true },
+      tabs: entry
+        ? [{ id: `tab-${wsId}`, paneId: "main-1", panelId: entry.panelId, params: entry.agentId ? { agentId: entry.agentId } : {}, locations: ["workspace"], title: "T", modified: false }]
+        : [],
+      panes: [{ id: "main-1", kind: "main", tabIds: entry ? [`tab-${wsId}`] : [], activeTabId: entry ? `tab-${wsId}` : null }],
+      focusedTabId: entry ? `tab-${wsId}` : null,
+      focusedPaneId: "main-1",
+    };
+  };
+
+  const mockClient = {
+    subscribe: (_c: unknown, _i: unknown, onEvent: (ev: unknown) => void) => {
+      watchCb = onEvent;
+      return () => {};
+    },
+    rpc: async () => ({ instanceId: "srv-5b", hostId: "host-local", revision: 1, ledgers: {}, soundCue: null }),
+    sidebarView: {
+      isActive: () => true,
+      select: async () => {},
+      selectDefault: async () => {},
+      toggle: async () => {},
+      subscribe: () => () => {},
+    },
+    addSidebarView: (c: { Component: React.ComponentType<Record<string, unknown>> }) => {
+      SidebarView = c.Component;
+      return () => {};
+    },
+    addWorkspacePanel: (c: { Component: React.ComponentType<Record<string, unknown>> }) => {
+      BriefPanel = c.Component;
+      return () => {};
+    },
+    addSidebarHeaderItem: () => () => {},
+    addAction: () => () => {},
+    addKeybinding: () => () => {},
+    addCommandCenterItem: () => () => {},
+    onNotificationOpen: () => () => {},
+    openSettings: () => {},
+    workspaceLayout: (wsId: string) => ({
+      get: () => getClientLayoutState(wsId),
+      open: () => {},
+      subscribe: (fn: () => void) => {
+        const set = wsLayoutListeners.get(wsId) ?? new Set();
+        set.add(fn);
+        wsLayoutListeners.set(wsId, set);
+        return () => { set.delete(fn); };
+      },
+    }),
+  };
+
+  mod.setSettingsState({
+    status: "ready",
+    revision: "rev-5b",
+    values: { ...defaultCockpitPreferences, autoMarkReadOnFocus: true, autoReadDelayMs: 35, staleInactiveDays: 0 },
+  });
+
+  const rpcCalls: Array<{ name: string; input: Record<string, unknown> }> = [];
+  mod.setRpcResponder(async (name: string, input: Record<string, unknown>) => {
+    rpcCalls.push({ name, input });
+    if (name === companionRuntimeProbeRpc.name) {
+      return { enabledIds: ["session-stats", "file-activity"] };
+    }
+    if (name === companionSessionStatsRefreshRpc.name) {
+      return { agentId: String(input.agentId), status: "ready", counts: { tools: 2, toolsFailed: 0 }, context: { percent: 18, tone: "default" } };
+    }
+    if (name === getAgentBriefRpc.name) {
+      return {
+        agentId: String(input.agentId),
+        ledger: {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null, errorDismissedAt: null, errorDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-1",
+          latestTurnEndedAt: "2027-01-20T12:00:00.000Z",
+          lastError: null,
+          deterministicSummary: null,
+          aiSummary: null,
+          aiSummaryError: null,
+        },
+        queueItems: [],
+        queueRecoveryItems: [],
+        backgroundWorkItems: [],
+        lastUsage: null,
+        aiSummaryInFlight: false,
+      };
+    }
+    if (name === generateSummaryRpc.name) {
+      return { summary: { turnId: "t-1", progress: "ok", nextStep: "next", suggestedReplies: [], engine: "http", model: "m", generatedAt: "2027-01-20T12:00:00.000Z" } };
+    }
+    return { applied: true, receipt: { readAt: "2027-01-20T12:01:00.000Z", readTurnId: "t-1", unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null, errorDismissedAt: null, errorDismissedTurnId: null } };
+  });
+
+  mod.setSubscriptionResponder((name: string, input: { agentId: string }, onEvent: (ev: unknown) => void) => {
+    if (name === companionSessionStatsWatchSub.name) {
+      onEvent({
+        agentId: input.agentId,
+        status: "ready",
+        counts: { tools: 5, toolsFailed: 0 },
+        context: { percent: 25, tone: "default" },
+        cache: { hitPercent: 70, tone: "ok" },
+        usage: { inputTokens: 1200, outputTokens: 300, totalCostUsd: 0.02 },
+      });
+    }
+    return () => {};
+  });
+
+  const expiredSnoozeIso = new Date(Date.now() - 5 * 60_000).toISOString();
+  mod.setRosterData({
+    projects: [{ id: "p-1", hostId: "host-local", displayName: "Zeonest", rootPath: "/repo" }],
+    workspaces: [
+      { id: "ws-A", hostId: "host-local", name: "wsA", title: "工作区A", projectId: "p-1", projectDisplayName: "Zeonest", branch: "main", directory: "/repo/a", kind: "worktree", background: false, indicator: "attention", diffStat: null, pinnedAt: null, labels: [] },
+      { id: "ws-B", hostId: "host-local", name: "wsB", title: "工作区B", projectId: "p-1", projectDisplayName: "Zeonest", branch: "feat", directory: "/repo/b", kind: "worktree", background: false, indicator: "attention", diffStat: null, pinnedAt: null, labels: [] },
+      { id: "ws-Draft", hostId: "host-local", name: "wsD", title: "草稿区", projectId: "p-1", projectDisplayName: "Zeonest", branch: "main", directory: "/repo/d", kind: "worktree", background: false, indicator: "idle", diffStat: null, pinnedAt: null, labels: [] },
+    ],
+    agents: [
+      { id: "a-real", hostId: "host-local", workspaceId: "ws-A", parentAgentId: null, provider: "pi", model: "m", status: "error", background: false, backgroundWork: { count: 0 }, title: "出错会话", cwd: "/repo/a", createdAt: "2027-01-20T10:00:00.000Z", updatedAt: "2027-01-20T12:00:00.000Z", lastActivityAt: "2027-01-20T12:00:00.000Z", requiresAttention: true, attentionReason: "error", currentModeId: null, thinkingOptionId: null },
+      { id: "b-bg", hostId: "host-local", workspaceId: "ws-B", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "后台工作区未读", cwd: "/repo/b", createdAt: "2027-01-20T10:00:00.000Z", updatedAt: "2027-01-20T12:00:00.000Z", lastActivityAt: "2027-01-20T12:00:00.000Z", requiresAttention: true, attentionReason: "finished", currentModeId: null, thinkingOptionId: null },
+      { id: "tab_draft_1", hostId: "host-local", workspaceId: "ws-Draft", parentAgentId: null, provider: "pi", model: "m", status: "initializing", background: false, backgroundWork: { count: 0 }, title: "新建草稿", cwd: "/repo/d", createdAt: "2027-01-20T12:00:00.000Z", updatedAt: "2027-01-20T12:00:00.000Z", lastActivityAt: "2027-01-20T12:00:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+    ],
+  });
+
+  notifyWsLayout("ws-A");
+  notifyWsLayout("ws-B");
+  wsFocusedTabByWs["ws-Draft"] = { panelId: "paseo/agent", agentId: "tab_draft_1" };
+  notifyWsLayout("ws-Draft");
+
+  const stop = mod.contributeClient(mockClient);
+  let sidebarR: ReactTestRenderer | null = null;
+  let briefAR: ReactTestRenderer | null = null;
+  let briefBR: ReactTestRenderer | null = null;
+  let briefDraftR: ReactTestRenderer | null = null;
+  t.after(async () => {
+    await act(async () => {
+      sidebarR?.unmount();
+      briefAR?.unmount();
+      briefBR?.unmount();
+      briefDraftR?.unmount();
+    });
+    await stop();
+  });
+
+  // Mount Sidebar (active workspace = ws-A), Brief for active ws-A, kept-alive Brief for background ws-B, and Draft Brief!
+  await act(async () => {
+    sidebarR = create(
+      React.createElement(SidebarView!, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: {
+          workspace: { kind: "workspace", key: "k-wsA", hostId: "host-local", id: "ws-A" },
+          agent: { kind: "agent", key: "k-aReal", hostId: "host-local", id: "a-real" },
+        },
+        navigation: { openAgent: () => {}, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
+        dismiss: () => {},
+      }),
+    );
+    briefAR = create(
+      React.createElement(BriefPanel!, {
+        theme: THEME,
+        host: { id: "host-local", label: "Local" },
+        layout: { compact: false, platform: "web" },
+        workspaceId: "ws-A",
+        params: {},
+        revision: 1,
+        tab: { id: "brief-ws-A", setTitle: () => {}, setModified: () => {}, state: {}, setState: () => {}, close: () => {} },
+        navigation: { openAgent: () => {}, openWorkspace: () => {} },
+      }),
+    );
+    briefBR = create(
+      React.createElement(BriefPanel!, {
+        theme: THEME,
+        host: { id: "host-local", label: "Local" },
+        layout: { compact: false, platform: "web" },
+        workspaceId: "ws-B",
+        params: {},
+        revision: 1,
+        tab: { id: "brief-ws-B", setTitle: () => {}, setModified: () => {}, state: {}, setState: () => {}, close: () => {} },
+        navigation: { openAgent: () => {}, openWorkspace: () => {} },
+      }),
+    );
+    briefDraftR = create(
+      React.createElement(BriefPanel!, {
+        theme: THEME,
+        host: { id: "host-local", label: "Local" },
+        layout: { compact: false, platform: "web" },
+        workspaceId: "ws-Draft",
+        params: {},
+        revision: 1,
+        tab: { id: "brief-ws-Draft", setTitle: () => {}, setModified: () => {}, state: {}, setState: () => {}, close: () => {} },
+        navigation: { openAgent: () => {}, openWorkspace: () => {} },
+      }),
+    );
+  });
+
+  // Push watch revision with: a-real has aiSummaryError + expired snooze + status:error (lastError:null), b-bg has unread!
+  await act(async () => {
+    watchCb?.({
+      instanceId: "srv-5b",
+      hostId: "host-local",
+      revision: 2,
+      ledgers: {
+        "a-real": {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 2, keepUnread: false, snoozedUntil: expiredSnoozeIso, pinned: false, flowTag: "none", stuckDismissedTurnId: null, errorDismissedAt: null, errorDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-1",
+          latestTurnEndedAt: "2027-01-20T12:00:00.000Z",
+          lastError: null,
+          deterministicSummary: { turnId: "t-1", latestReplyExcerpt: "出错了", latestUserPromptExcerpt: "测试", touchedFiles: [], toolStats: { total: 0, failed: 0, consecutiveErrorTool: null, consecutiveErrorCount: 0 }, lastToolSummary: null, outcome: "failed", errorExcerpt: null, extractedAt: "2027-01-20T12:00:00.000Z" },
+          aiSummary: null,
+          aiSummaryError: { turnId: "t-1", message: "HTTP 502 Bad Gateway", at: "2027-01-20T12:00:06.000Z" },
+        },
+        "b-bg": {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null, errorDismissedAt: null, errorDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-b1",
+          latestTurnEndedAt: "2027-01-20T12:00:00.000Z",
+          lastError: null,
+          deterministicSummary: null,
+          aiSummary: null,
+          aiSummaryError: null,
+        },
+      },
+      soundCue: null,
+    });
+  });
+
+  // Bump watch revision again to prove session-stats.refresh is NOT spammed!
+  await act(async () => {
+    watchCb?.({
+      instanceId: "srv-5b",
+      hostId: "host-local",
+      revision: 3,
+      ledgers: {
+        "a-real": {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 2, keepUnread: false, snoozedUntil: expiredSnoozeIso, pinned: false, flowTag: "none", stuckDismissedTurnId: null, errorDismissedAt: null, errorDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-1",
+          latestTurnEndedAt: "2027-01-20T12:00:00.000Z",
+          lastError: null,
+          deterministicSummary: { turnId: "t-1", latestReplyExcerpt: "出错了", latestUserPromptExcerpt: "测试", touchedFiles: [], toolStats: { total: 0, failed: 0, consecutiveErrorTool: null, consecutiveErrorCount: 0 }, lastToolSummary: null, outcome: "failed", errorExcerpt: null, extractedAt: "2027-01-20T12:00:00.000Z" },
+          aiSummary: null,
+          aiSummaryError: { turnId: "t-1", message: "HTTP 502 Bad Gateway", at: "2027-01-20T12:00:06.000Z" },
+        },
+        "b-bg": {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null, errorDismissedAt: null, errorDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-b1",
+          latestTurnEndedAt: "2027-01-20T12:00:00.000Z",
+          lastError: null,
+          deterministicSummary: null,
+          aiSummary: null,
+          aiSummaryError: null,
+        },
+      },
+      soundCue: null,
+    });
+  });
+
+  // Bug #2 assertions: ZERO session-stats.refresh calls on watch.revision; ONLY active ws-A subscribed; draft & bg ws-B did NOT subscribe!
+  assert.equal(
+    rpcCalls.filter((c) => c.name === companionSessionStatsRefreshRpc.name).length,
+    0,
+    "watch.revision MUST NOT trigger one-shot session-stats.refresh RPCs",
+  );
+  const statsSubs = mod.getSubscriptionCalls().filter((c: { name: string }) => c.name === companionSessionStatsWatchSub.name);
+  assert.deepEqual(
+    statsSubs.map((s: { input: { agentId: string } }) => s.input.agentId),
+    ["a-real"],
+    "ONLY visible active workspace real agent MUST subscribe to session-stats.watch (never draft/initializing or background ws-B)",
+  );
+  assert.ok(
+    briefDraftR!.root.findByProps({ testID: "cockpit-companion-session-stats-initializing" }),
+    "draft/initializing agent MUST show calm initializing placeholder instead of error",
+  );
+
+  // Bug #1 UI assertion: aiSummaryError renders with retry button calling generateSummaryRpc
+  const aiErrView = briefAR!.root.findByProps({ testID: "cockpit-ai-summary-error" });
+  assert.match(instanceText(aiErrView), /HTTP 502 Bad Gateway/);
+  const aiRetryBtn = aiErrView.findAll((n) => String(n.type) === "Pressable" && instanceText(n) === "重试")[0];
+  assert.ok(aiRetryBtn);
+  await act(async () => { aiRetryBtn.props.onPress(); });
+  assert.ok(rpcCalls.some((c) => c.name === generateSummaryRpc.name && c.input.agentId === "a-real"));
+
+  // Bug #4 UI assertions: expired snooze pill in sidebar + banner in brief + IMMUNE to auto-read!
+  assert.ok(sidebarR!.root.findByProps({ testID: "cockpit-snooze-expired-pill-a-real" }));
+  assert.ok(briefAR!.root.findByProps({ testID: "cockpit-snooze-expired-banner" }));
+
+  // Wait longer than autoReadDelayMs (35ms): NEITHER a-real (expired snooze) NOR b-bg (background workspace ws-B) may auto-read!
+  await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+  assert.equal(
+    rpcCalls.filter((c) => c.name === autoReadReceiptRpc.name).length,
+    0,
+    "background workspace b-bg and expired-snooze a-real MUST NOT auto-read",
+  );
+
+  // Bug #5 UI assertions: alert callout renders EVEN WHEN lastError is null, and clicking 解除出错 sends dismissError:true!
+  const dismissErrBtn = briefAR!.root.findByProps({ testID: "cockpit-brief-dismiss-error" });
+  assert.ok(dismissErrBtn, "right rail MUST render 解除出错 button when agent.status==='error' even if lastError is null");
+  await act(async () => { dismissErrBtn.props.onPress(); });
+  assert.ok(
+    rpcCalls.some((c) => c.name === updateReceiptRpc.name && c.input.agentId === "a-real" && c.input.dismissError === true),
+    "clicking 解除出错 in BriefPanel MUST call updateReceipt with dismissError:true",
+  );
+
+  // Left rail ⋯ menu ALSO exposes 解除出错!
+  const moreBtn = sidebarR!.root.findAll(
+    (n) => String(n.type) === "Pressable" && String(n.props.accessibilityLabel ?? "").startsWith("更多工作区操作："),
+  )[0];
+  assert.ok(moreBtn);
+  await act(async () => { moreBtn.props.onPress(); });
+  const sidebarDismissErr = sidebarR!.root.findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n).includes("解除出错"),
+  )[0];
+  assert.ok(sidebarDismissErr, "left rail overflow menu MUST expose 解除出错");
+
+  // Bug #3 UI assertions:
+  // (a) Switch active workspace to ws-B while window is BLURRED -> MUST NOT auto-read b-bg!
+  docFocused = false;
+  await act(async () => { emitWin("blur"); });
+  await act(async () => {
+    sidebarR!.update(
+      React.createElement(SidebarView!, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: {
+          workspace: { kind: "workspace", key: "k-wsB", hostId: "host-local", id: "ws-B" },
+          agent: { kind: "agent", key: "k-bBg", hostId: "host-local", id: "b-bg" },
+        },
+        navigation: { openAgent: () => {}, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
+        dismiss: () => {},
+      }),
+    );
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+  assert.equal(
+    rpcCalls.filter((c) => c.name === autoReadReceiptRpc.name && c.input.agentId === "b-bg").length,
+    0,
+    "unfocused window MUST block auto-read in BOTH sidebar and brief",
+  );
+
+  // (b) Focus window, but switch ws-B focused tab to a terminal tab (NOT paseo/agent) -> MUST NOT auto-read!
+  wsFocusedTabByWs["ws-B"] = { panelId: "paseo/terminal" };
+  await act(async () => {
+    notifyWsLayout("ws-B");
+    docFocused = true;
+    emitWin("focus");
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+  assert.equal(
+    rpcCalls.filter((c) => c.name === autoReadReceiptRpc.name && c.input.agentId === "b-bg").length,
+    0,
+    "non-agent focused tab (terminal) MUST block auto-read even when window is focused",
+  );
+
+  // (c) Switch ws-B focused tab back to paseo/agent(b-bg) while window is focused -> MUST auto-read b-bg!
+  wsFocusedTabByWs["ws-B"] = { panelId: "paseo/agent", agentId: "b-bg" };
+  await act(async () => { notifyWsLayout("ws-B"); });
+  await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+  assert.ok(
+    rpcCalls.some((c) => c.name === autoReadReceiptRpc.name && c.input.agentId === "b-bg"),
+    "auto-read MUST trigger once window is visible+focused, workspace is active, and paseo/agent tab is strictly focused",
+  );
+
+  // [Review P0-4 & P1-7]:
+  // 1) Switching active workspace in Sidebar to ANOTHER host (`host-other`) sets `activeWorkspaceKnown=true, lastActiveWorkspaceId=null`
+  //    -> local host Brief panels MUST NOT subscribe or auto-read!
+  const subCountBeforeOtherHost = mod.getSubscriptionCalls().length;
+  const autoReadCountBeforeOtherHost = rpcCalls.filter((c) => c.name === autoReadReceiptRpc.name).length;
+  await act(async () => {
+    sidebarR!.update(
+      React.createElement(SidebarView!, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: {
+          workspace: { kind: "workspace", key: "k-other", hostId: "host-other", id: "ws-other" },
+          agent: { kind: "agent", key: "k-a-other", hostId: "host-other", id: "a-other" },
+        },
+        navigation: { openAgent: () => {}, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
+        dismiss: () => {},
+      }),
+    );
+  });
+  await act(async () => {
+    watchCb?.({
+      instanceId: "srv-5b",
+      hostId: "host-local",
+      revision: 4,
+      ledgers: {
+        "b-bg": {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 9, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null, errorDismissedAt: null, errorDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-b2",
+          latestTurnEndedAt: "2027-01-20T12:05:00.000Z",
+          lastError: null,
+          deterministicSummary: null,
+          aiSummary: null,
+          aiSummaryError: null,
+        },
+      },
+      soundCue: null,
+    });
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+  assert.equal(
+    rpcCalls.filter((c) => c.name === autoReadReceiptRpc.name).length,
+    autoReadCountBeforeOtherHost,
+    "P0-4: switching Sidebar to another host MUST block local kept-alive brief panels from auto-reading",
+  );
+  assert.equal(
+    mod.getSubscriptionCalls().length,
+    subCountBeforeOtherHost,
+    "P0-4: switching Sidebar to another host MUST NOT open new local session-stats subscriptions",
+  );
+
+  // 2) Unmounting Sidebar while MULTIPLE kept-alive Brief panels remain mounted (in DOM-less/non-Web fallback)
+  //    MUST fail closed (no auto-read across ambiguous multi-brief panels)!
+  await act(async () => {
+    sidebarR?.unmount();
+    sidebarR = null;
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+  assert.equal(
+    rpcCalls.filter((c) => c.name === autoReadReceiptRpc.name).length,
+    autoReadCountBeforeOtherHost,
+    "P0-4: unmounted Sidebar with multiple ambiguous kept-alive briefs MUST fail closed for auto-read",
+  );
+
+  // [R2-P0-2] Even when reduced down to ONLY ONE kept-alive Brief panel after switching cross-host and unmounting Sidebar,
+  //           without positive DOM/host confirmation NEITHER auto-read NOR session-stats subscription may fire!
+  await act(async () => {
+    briefAR?.unmount();
+    briefAR = null;
+    briefDraftR?.unmount();
+    briefDraftR = null;
+  });
+  await act(async () => { await new Promise((r) => setTimeout(r, 90)); });
+  assert.equal(
+    rpcCalls.filter((c) => c.name === autoReadReceiptRpc.name).length,
+    autoReadCountBeforeOtherHost,
+    "R2-P0-2: single remaining kept-alive brief after cross-host switch + Sidebar unmount MUST NOT auto-read",
+  );
+  assert.equal(
+    mod.getSubscriptionCalls().length,
+    subCountBeforeOtherHost,
+    "R2-P0-2: single remaining kept-alive brief after cross-host switch MUST NOT re-subscribe session-stats",
+  );
+
+  // 3) [P1-7] Re-confirm local ws-B via Sidebar, then verify companion session-stats error survives unrelated watch.revision updates!
+  mod.setSubscriptionResponder((name: string, input: { agentId: string }, onEvent: (ev: unknown) => void) => {
+    if (name === companionSessionStatsWatchSub.name) {
+      onEvent({ agentId: input.agentId, status: "error" });
+    }
+    return () => {};
+  });
+  await act(async () => {
+    sidebarR = create(
+      React.createElement(SidebarView!, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: {
+          workspace: { kind: "workspace", key: "k-wsB", hostId: "host-local", id: "ws-B" },
+          agent: { kind: "agent", key: "k-bBg", hostId: "host-local", id: "b-bg" },
+        },
+        navigation: { openAgent: () => {}, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
+        dismiss: () => {},
+      }),
+    );
+    briefBR?.unmount();
+    briefBR = create(
+      React.createElement(BriefPanel!, {
+        theme: THEME,
+        host: { id: "host-local", label: "Local" },
+        layout: { compact: false, platform: "web" },
+        workspaceId: "ws-B",
+        params: {},
+        revision: 2,
+        tab: { id: "brief-ws-B", setTitle: () => {}, setModified: () => {}, state: {}, setState: () => {}, close: () => {} },
+        navigation: { openAgent: () => {}, openWorkspace: () => {} },
+      }),
+    );
+  });
+  assert.match(collectText(briefBR!), /返回异常状态，请点击刷新重试/);
+  // Push unrelated watch.revision -> error text & retry MUST persist!
+  await act(async () => {
+    watchCb?.({
+      instanceId: "srv-5b",
+      hostId: "host-local",
+      revision: 5,
+      ledgers: {
+        "b-bg": {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 9, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null, errorDismissedAt: null, errorDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-b2",
+          latestTurnEndedAt: "2027-01-20T12:05:00.000Z",
+          lastError: null,
+          deterministicSummary: null,
+          aiSummary: null,
+          aiSummaryError: null,
+        },
+      },
+      soundCue: null,
+    });
+  });
+  assert.match(
+    collectText(briefBR!),
+    /返回异常状态，请点击刷新重试/,
+    "P1-7: unrelated watch.revision MUST NOT wipe session-stats error state",
+  );
+
+  // [R3-P1-2] Same-host workspace switch (ws-B -> ws-A) followed by Sidebar unmount leaving ONLY ws-B brief mounted:
+  // ws-B MUST NOT re-subscribe session-stats because ws-A was the last confirmed local workspace!
+  const subCountBeforeSameHostSwitch = mod.getSubscriptionCalls().length;
+  await act(async () => {
+    sidebarR!.update(
+      React.createElement(SidebarView!, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: {
+          workspace: { kind: "workspace", key: "k-wsA", hostId: "host-local", id: "ws-A" },
+          agent: { kind: "agent", key: "k-aReal", hostId: "host-local", id: "a-real" },
+        },
+        navigation: { openAgent: () => {}, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
+        dismiss: () => {},
+      }),
+    );
+  });
+  await act(async () => {
+    sidebarR?.unmount();
+    sidebarR = null;
+  });
+  assert.equal(
+    mod.getSubscriptionCalls().length,
+    subCountBeforeSameHostSwitch,
+    "R3-P1-2: switching to same-host ws-A then unmounting Sidebar MUST NOT let background ws-B re-subscribe session-stats",
+  );
 });

@@ -48,11 +48,12 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(watchCockpitSub, (_input, context) => {
     const { service } = requireService();
-    service.bindPaseo(context.paseo);
+    const releasePaseo = service.bindPersistentPaseo(context.paseo, context.signal);
     const unsub = service.subscribeWatch(context.push, context.signal);
     const wrapped = () => {
       activeWatchCleanups.delete(wrapped);
       unsub();
+      releasePaseo();
     };
     activeWatchCleanups.add(wrapped);
     return wrapped;
@@ -60,15 +61,14 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(snapshotRpc, async (_input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
-    const snap = await service.getSnapshotReady();
+    const snap = await service.getSnapshotReady(context.paseo);
     guardAfterAwait(gen, service);
     return snap;
   });
 
   server.handle(enrichAgentsRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.enrichAgents(input.agentIds, context.paseo);
     guardAfterAwait(gen, service);
     return res;
@@ -76,7 +76,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(updateReceiptRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.updateReceipt(input);
     guardAfterAwait(gen, service);
     return res;
@@ -84,7 +84,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(autoReadReceiptRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.autoReadReceipt(input);
     guardAfterAwait(gen, service);
     return res;
@@ -92,7 +92,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(markAllReadRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.markAllRead(input.agentIds);
     guardAfterAwait(gen, service);
     return res;
@@ -100,7 +100,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(getAgentBriefRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.getAgentBrief(input.agentId, Boolean(input.forceRefresh), context.paseo);
     guardAfterAwait(gen, service);
     return res;
@@ -108,7 +108,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(respondPermissionRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.respondPermission(input, context.paseo);
     guardAfterAwait(gen, service);
     return res;
@@ -116,7 +116,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(sendMessageRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.sendMessage(input, context.paseo);
     guardAfterAwait(gen, service);
     return res;
@@ -124,7 +124,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(broadcastMessageRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.broadcastMessage(input, context.paseo);
     guardAfterAwait(gen, service);
     return res;
@@ -151,7 +151,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(archiveAgentRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.archiveAgent(input.agentId, context.paseo);
     guardAfterAwait(gen, service);
     return res;
@@ -159,7 +159,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(archiveWorkspaceRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.archiveWorkspace(input, context.paseo);
     guardAfterAwait(gen, service);
     return res;
@@ -167,7 +167,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(manageQueueRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.manageQueue(input, context.paseo);
     // For edit recovery results (partial_requeue_failed / uncertain_state), return the recovery payload
     // transparently even if teardown started mid-recovery so recoveryItems are NEVER masked (P0-2/P0-R2-1)!
@@ -183,7 +183,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(stopBackgroundWorkRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.stopBackgroundWork(input, context.paseo);
     guardAfterAwait(gen, service);
     return res;
@@ -191,7 +191,7 @@ export default function contributeRpc(server: PluginServerContext) {
 
   server.handle(generateSummaryRpc, async (input, context) => {
     const { service, gen } = requireService();
-    service.bindPaseo(context.paseo);
+    service.discoverHostId(context.paseo);
     const res = await service.generateSummaryManual(input.agentId, context.paseo);
     guardAfterAwait(gen, service);
     return res;

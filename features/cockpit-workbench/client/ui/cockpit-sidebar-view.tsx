@@ -35,7 +35,12 @@ import {
   type CockpitClientStore,
 } from "../cockpit-store";
 import { SingleHostRosterCollector, useRosterSnapshot, type RosterBus } from "../roster";
-import { subscribeCockpitWebShortcuts } from "../web";
+import {
+  isCockpitWindowVisibleAndFocused,
+  subscribeCockpitWebShortcuts,
+  subscribeCockpitWindowFocus,
+} from "../web";
+import { selectStrictlyFocusedAgentId } from "./cockpit-brief-panel";
 import { CockpitModals } from "./cockpit-modals";
 import {
   CockpitChip,
@@ -210,7 +215,13 @@ export function createCockpitSidebarView({
     const [searchFocused, setSearchFocused] = useState(false);
     const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
     const [collapsedSelectedWsIds, setCollapsedSelectedWsIds] = useState<readonly string[]>([]);
+    const [strictlyFocusedAgentId, setStrictlyFocusedAgentId] = useState<string | null>(null);
     const [nowMs, setNowMs] = useState(() => Date.now());
+    const windowFocused = useSyncExternalStore(
+      subscribeCockpitWindowFocus,
+      isCockpitWindowVisibleAndFocused,
+      () => true,
+    );
     const searchRef = useRef<NativeTextInput | null>(null);
     const collectorId = useId();
 
@@ -226,6 +237,7 @@ export function createCockpitSidebarView({
       const postMountTimer = setTimeout(syncActive, 50);
       return () => {
         clearTimeout(postMountTimer);
+        store.setActiveWorkspaceState(false, null);
         unclaimCollector();
         unmountView();
       };
@@ -287,6 +299,16 @@ export function createCockpitSidebarView({
         ? active.agent.id
         : null;
     const activeNode = activeAgentId ? triage.allNodesById.get(activeAgentId) ?? null : null;
+    const activeWorkspaceId = active.workspace
+      ? !state.installationHostId || active.workspace.hostId === state.installationHostId
+        ? active.workspace.id
+        : null
+      : activeNode?.agent.workspaceId ?? null;
+    const isCrossHostActive = Boolean(
+      state.installationHostId &&
+        ((active.workspace && active.workspace.hostId !== state.installationHostId) ||
+          (active.agent && active.agent.hostId !== state.installationHostId)),
+    );
 
     useEffect(() => {
       store.setLastActiveAgentId(activeAgentId);
@@ -295,17 +317,69 @@ export function createCockpitSidebarView({
     }, [activeAgentId]);
 
     useEffect(() => {
-      if (!state.sidebarViewActive || !preferences.autoMarkReadOnFocus || !activeNode) return;
+      store.setActiveWorkspaceState(true, activeWorkspaceId, isCrossHostActive);
+    }, [activeWorkspaceId, isCrossHostActive]);
+
+    useEffect(() => {
+      const layoutWsId = activeWorkspaceId ?? activeNode?.agent.workspaceId ?? null;
+      if (!layoutWsId) {
+        setStrictlyFocusedAgentId(null);
+        return;
+      }
+      try {
+        const wsLayout = client.workspaceLayout(layoutWsId);
+        const syncLayout = () => {
+          try {
+            setStrictlyFocusedAgentId(selectStrictlyFocusedAgentId(wsLayout.get()));
+          } catch {
+            setStrictlyFocusedAgentId(null);
+          }
+        };
+        syncLayout();
+        if (typeof wsLayout.subscribe === "function") {
+          return wsLayout.subscribe(syncLayout);
+        }
+      } catch {
+        setStrictlyFocusedAgentId(null);
+      }
+      return undefined;
+    }, [activeWorkspaceId, activeNode?.agent.workspaceId]);
+
+    useEffect(() => {
+      if (
+        !state.sidebarViewActive ||
+        !windowFocused ||
+        !preferences.autoMarkReadOnFocus ||
+        !activeNode
+      ) {
+        return;
+      }
+      const targetWsId = activeWorkspaceId ?? activeNode.agent.workspaceId;
+      if (activeWorkspaceId !== null && activeNode.agent.workspaceId !== activeWorkspaceId) return;
+      if (strictlyFocusedAgentId !== activeNode.agent.id) return;
       if (activeNode.ledger.activeTurn !== null) return;
       if (activeNode.waitingOnChildren || activeNode.runningSubtaskCount > 0) return;
       if (activeNode.bucket !== "review" && !activeNode.isUnread) return;
-      if (activeNode.receipt.keepUnread) return;
+      if (activeNode.receipt.keepUnread || activeNode.isSnoozeExpired) return;
       const expectedUnreadVersion = activeNode.receipt.unreadVersion;
       const expectedTurnId = activeNode.ledger.latestTurnId;
       const targetId = activeNode.agent.id;
 
       const timer = setTimeout(() => {
         if (!store.getState().sidebarViewActive) return;
+        if (!isCockpitWindowVisibleAndFocused()) return;
+        const latestState = store.getState();
+        if (latestState.activeWorkspaceKnown && latestState.lastActiveWorkspaceId !== activeNode.agent.workspaceId) {
+          return;
+        }
+        if (targetWsId) {
+          try {
+            const focusedNow = selectStrictlyFocusedAgentId(client.workspaceLayout(targetWsId).get());
+            if (focusedNow !== targetId) return;
+          } catch {
+            return;
+          }
+        }
         void autoReadReceipt({
           agentId: targetId,
           expectedUnreadVersion,
@@ -315,11 +389,16 @@ export function createCockpitSidebarView({
       return () => clearTimeout(timer);
     }, [
       state.sidebarViewActive,
+      windowFocused,
       preferences.autoMarkReadOnFocus,
       preferences.autoReadDelayMs,
+      activeWorkspaceId,
+      strictlyFocusedAgentId,
       activeNode?.agent.id,
+      activeNode?.agent.workspaceId,
       activeNode?.bucket,
       activeNode?.isUnread,
+      activeNode?.isSnoozeExpired,
       activeNode?.waitingOnChildren,
       activeNode?.runningSubtaskCount,
       activeNode?.receipt.keepUnread,
@@ -514,6 +593,43 @@ export function createCockpitSidebarView({
       [stopAgent, toast],
     );
 
+    const handleDismissError = useCallback(
+      async (node: TriagedAgentNode) => {
+        try {
+          const res = await updateReceipt({
+            agentId: node.agent.id,
+            dismissError: true,
+            dismissErrorAt: node.agent.lastActivityAt,
+            expectedUnreadVersion: node.receipt.unreadVersion,
+            expectedTurnId: node.ledger.latestTurnId,
+          });
+          if (res && res.applied === false) {
+            toast.show("会话状态已更新，请查看最新报错", { variant: "warning" });
+          } else {
+            toast.show("已解除出错状态", { variant: "info" });
+          }
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : String(err));
+        }
+      },
+      [updateReceipt, toast],
+    );
+
+    const handleDismissStuck = useCallback(
+      async (node: TriagedAgentNode) => {
+        try {
+          await updateReceipt({
+            agentId: node.agent.id,
+            dismissStuckTurnId: node.ledger.activeTurn?.turnId ?? null,
+          });
+          toast.show("已忽略本轮卡滞告警", { variant: "info" });
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : String(err));
+        }
+      },
+      [updateReceipt, toast],
+    );
+
     const handleBatchMarkRead = async () => {
       if (state.selectedAgentIds.length === 0) return;
       try {
@@ -547,6 +663,8 @@ export function createCockpitSidebarView({
         onQuickSnooze: (node) => void handleQuickDefaultSnooze(node),
         onClearSnooze: (id) => void handleClearSnooze(id),
         onStop: (id) => void handleQuickStop(id),
+        onDismissError: (node) => void handleDismissError(node),
+        onDismissStuck: (node) => void handleDismissStuck(node),
       }),
       [
         state.multiSelectMode,
@@ -557,6 +675,8 @@ export function createCockpitSidebarView({
         handleQuickDefaultSnooze,
         handleClearSnooze,
         handleQuickStop,
+        handleDismissError,
+        handleDismissStuck,
       ],
     );
 

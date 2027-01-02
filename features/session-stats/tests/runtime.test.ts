@@ -1589,3 +1589,174 @@ test("snapshotToken never reuses across reset + idle watcher eviction + reopen, 
   assert.equal(inspAfterLateComp.context.events[0]!.deltaTokens, null);
   assert.equal(inspAfterLateComp.context.baselineTokens, null);
 });
+
+test("persistent watch PaseoApi is never clobbered by short-lived refresh RPC or hook scopes", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "zeonest-stats-scope-"));
+  const dbPath = join(dir, "stats.sqlite");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const persistentFake = createFakePaseo();
+  persistentFake.setRead(async (agentId) => makePage(agentId, [], { epoch: "e1", hasOlder: false }));
+
+  let ephemeralSubs = 0;
+  const closedEphemeralPaseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => {
+          throw new Error("ephemeral scope already closed");
+        },
+        timeline: {
+          subscribe: () => {
+            ephemeralSubs += 1;
+            return {
+              ready: Promise.reject(new Error("ephemeral scope closed")),
+              release: async () => {},
+            };
+          },
+          refetch: async () => {
+            throw new Error("ephemeral scope closed");
+          },
+        },
+      }),
+    },
+  } as unknown as Parameters<SessionStatsService["attachPaseo"]>[0];
+
+  const service = new SessionStatsService({
+    dbPath,
+    pushThrottleMs: 0,
+    liveTickMs: 60_000,
+  });
+  t.after(() => service.stop());
+
+  const ctrl = new AbortController();
+  const unsub = service.subscribeAgent("a-persist", () => {}, persistentFake.paseo, ctrl.signal);
+  t.after(() => {
+    ctrl.abort();
+    unsub();
+  });
+  await flush();
+  assert.equal(service.getSnapshot("a-persist").status, "ready");
+
+  // Hooks & one-shot refresh carrying a dying ephemeral scope MUST NOT overwrite the active persistent paseo!
+  service.onHookTurnBefore({ id: "a-other", provider: "pi" }, "t1", closedEphemeralPaseo);
+  const refreshed = await service.refreshAgent("a-other", closedEphemeralPaseo);
+  assert.equal(ephemeralSubs, 0, "ephemeral RPC/hook scope MUST NOT replace active persistent watch paseo");
+  assert.equal(refreshed.status, "ready", "refreshAgent MUST stay healthy via active persistent paseo");
+
+  // [P0-3] Dual persistent watch subscriptions (A & B): closing A MUST migrate healthy watcher's timeline subscription onto B!
+  const persistentFakeB = createFakePaseo();
+  persistentFakeB.setRead(async (agentId) => makePage(agentId, [], { epoch: "e1", hasOlder: false }));
+  const ctrlB = new AbortController();
+  const framesB: Array<{ counts: { tools: number } }> = [];
+  const unsubB = service.subscribeAgent("a-persist", (s) => framesB.push(s), persistentFakeB.paseo, ctrlB.signal);
+  t.after(() => {
+    ctrlB.abort();
+    unsubB();
+  });
+  await flush();
+  assert.equal(persistentFakeB.getSubscribeCount(), 0, "while A is active primary, B stays standby");
+
+  // Close A -> watcher MUST migrate timeline subscription onto B and receive live events from B!
+  ctrl.abort();
+  unsub();
+  await flush();
+  assert.ok(persistentFakeB.getSubscribeCount() >= 1, "P0-3: closing primary A MUST re-attach healthy watcher onto failover B");
+  persistentFakeB.emit("a-persist", {
+    agentId: "a-persist",
+    epoch: "e1",
+    seq: 1,
+    timestamp: "2027-01-02T00:00:01Z",
+    event: {
+      type: "timeline",
+      provider: "pi",
+      turnId: "t-b1",
+      item: { type: "tool_call", callId: "call-b1", name: "read", status: "completed", error: null, detail: { type: "read", filePath: "/tmp/a.ts" } },
+    },
+  });
+  await flush();
+  assert.equal(service.getSnapshot("a-persist").counts.tools, 1, "P0-3: migrated watcher MUST receive live timeline events from B");
+
+  // [R2-P0-1] Failover while primary A's timeline.refetch is STILL IN-FLIGHT:
+  // closing A MUST supersede A's backfill so A's delayed rejection NEVER tears down B's healthy subscription!
+  const fakeC = createFakePaseo();
+  let rejectCRefetch!: (err: Error) => void;
+  fakeC.setRead(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectCRefetch = reject;
+      }),
+  );
+  const fakeD = createFakePaseo();
+  fakeD.setRead(async (agentId) =>
+    makePage(
+      agentId,
+      [makeEntry({ type: "tool_call", callId: "d-tool-1", name: "bash", status: "completed", error: null, detail: { type: "shell", command: "ls", exitCode: 0 } }, 1, { turnId: "td1" })],
+      { epoch: "eD", hasOlder: false },
+    ),
+  );
+  const svc2 = new SessionStatsService({
+    dbPath: join(dir, "stats-r2.sqlite"),
+    pushThrottleMs: 0,
+    liveTickMs: 60_000,
+  });
+  t.after(() => svc2.stop());
+  const ctrlC = new AbortController();
+  const ctrlD = new AbortController();
+  const uC = svc2.subscribeAgent("a-inflight", () => {}, fakeC.paseo, ctrlC.signal);
+  const uD = svc2.subscribeAgent("a-inflight", () => {}, fakeD.paseo, ctrlD.signal);
+  t.after(() => {
+    ctrlD.abort();
+    uD();
+  });
+  await flush();
+  // Close C while C's backfill refetch is still pending -> D takes over & runs its own backfill!
+  ctrlC.abort();
+  uC();
+  await flush();
+  // Now C's abandoned refetch rejects because C's scope closed -> MUST NOT fail D's healthy watcher!
+  rejectCRefetch(new Error("scope C closed"));
+  await flush();
+  const snapD = svc2.getSnapshot("a-inflight");
+  assert.equal(snapD.status, "ready", "R2-P0-1: abandoned primary refetch rejection MUST NOT tear down failover subscription D");
+  assert.equal(snapD.counts.tools, 1, "R2-P0-1: failover D MUST complete its own backfill independently");
+
+  // [R3-P1-1] Ephemeral refresh starts a backfill, then persistent watch reconnects and promotes BEFORE ephemeral finishes:
+  // rejecting ephemeral backfill MUST NOT fail the newly promoted persistent subscription!
+  const fakeEph = createFakePaseo();
+  let rejectEphRefetch!: (err: Error) => void;
+  fakeEph.setRead(
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectEphRefetch = reject;
+      }),
+  );
+  const fakePers = createFakePaseo();
+  fakePers.setRead(async (agentId) =>
+    makePage(
+      agentId,
+      [makeEntry({ type: "tool_call", callId: "p-tool-1", name: "read", status: "completed", error: null, detail: { type: "read", filePath: "/tmp/p.ts" } }, 1, { turnId: "tp1" })],
+      { epoch: "eP", hasOlder: false },
+    ),
+  );
+  const svc3 = new SessionStatsService({
+    dbPath: join(dir, "stats-r3.sqlite"),
+    pushThrottleMs: 0,
+    liveTickMs: 60_000,
+  });
+  t.after(() => svc3.stop());
+  const ephRefreshP = svc3.refreshAgent("a-promo", fakeEph.paseo).catch(() => null);
+  await flush();
+  const ctrlP = new AbortController();
+  const uP = svc3.subscribeAgent("a-promo", () => {}, fakePers.paseo, ctrlP.signal);
+  t.after(() => {
+    ctrlP.abort();
+    uP();
+  });
+  await flush();
+  rejectEphRefetch(new Error("ephemeral RPC scope closed"));
+  await ephRefreshP;
+  await flush();
+  const snapP = svc3.getSnapshot("a-promo");
+  assert.equal(snapP.status, "ready", "R3-P1-1: promoting from ephemeral to persistent MUST supersede ephemeral backfill");
+  assert.equal(snapP.counts.tools, 1);
+});

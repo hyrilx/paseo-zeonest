@@ -23,6 +23,8 @@ export const CockpitReceiptSchema = z.object({
   pinned: z.boolean().default(false),
   flowTag: FlowTagSchema.default("none"),
   stuckDismissedTurnId: z.string().nullable().default(null),
+  errorDismissedAt: z.string().nullable().default(null),
+  errorDismissedTurnId: z.string().nullable().default(null),
 });
 export type CockpitReceipt = z.infer<typeof CockpitReceiptSchema>;
 
@@ -101,6 +103,13 @@ export const AiTurnSummarySchema = z.object({
 });
 export type AiTurnSummary = z.infer<typeof AiTurnSummarySchema>;
 
+export const AiSummaryErrorSchema = z.object({
+  turnId: z.string().nullable(),
+  message: z.string(),
+  at: z.string(),
+});
+export type AiSummaryError = z.infer<typeof AiSummaryErrorSchema>;
+
 export const ProviderSubagentStatusSchema = z.enum([
   "running",
   "completed",
@@ -133,6 +142,7 @@ export const CockpitAgentLedgerSchema = z.object({
   lastError: z.string().nullable(),
   deterministicSummary: DeterministicTurnSummarySchema.nullable(),
   aiSummary: AiTurnSummarySchema.nullable(),
+  aiSummaryError: AiSummaryErrorSchema.nullable().optional(),
   providerSubagents: z.array(ProviderSubagentItemSchema).optional(),
   waitingOn: z.number().int().min(0).optional(),
 });
@@ -146,6 +156,7 @@ export const CockpitPersistedAgentRecordSchema = z.object({
   lastError: z.string().nullable().default(null),
   deterministicSummary: DeterministicTurnSummarySchema.nullable().default(null),
   aiSummary: AiTurnSummarySchema.nullable().default(null),
+  notifiedSnoozeUntil: z.string().nullable().optional(),
 });
 export type CockpitPersistedAgentRecord = z.infer<typeof CockpitPersistedAgentRecordSchema>;
 
@@ -273,6 +284,10 @@ export const updateReceiptRpc = defineRpc({
     pinned: z.boolean().optional(),
     flowTag: FlowTagSchema.optional(),
     dismissStuckTurnId: z.string().nullable().optional(),
+    dismissError: z.boolean().optional(),
+    dismissErrorAt: z.string().optional(),
+    expectedUnreadVersion: z.number().int().min(0).optional(),
+    expectedTurnId: z.string().nullable().optional(),
   }),
   output: z.object({
     applied: z.boolean(),
@@ -635,6 +650,15 @@ export const companionRuntimeProbeRpc = defineRpc({
   output: z.object({
     enabledIds: z.array(z.string()),
   }),
+});
+
+export const companionSessionStatsWatchSub = defineSubscription({
+  name: "zeonest.session-stats.watch",
+  input: z.object({
+    agentId: z.string().min(1),
+    nonce: z.number().int().nonnegative().optional(),
+  }),
+  event: CompanionSessionStatsSummarySchema,
 });
 
 export const companionSessionStatsRefreshRpc = defineRpc({

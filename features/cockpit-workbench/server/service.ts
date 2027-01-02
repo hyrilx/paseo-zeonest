@@ -17,6 +17,7 @@ import {
   DEFAULT_RECEIPT,
   type ActiveTurnState,
   type AgentBrief,
+  type AiSummaryError,
   type AiTurnSummary,
   type BackgroundWorkBrief,
   type BroadcastMode,
@@ -69,8 +70,10 @@ interface RuntimeAgentRecord {
   lastError: string | null;
   deterministicSummary: DeterministicTurnSummary | null;
   aiSummary: AiTurnSummary | null;
+  aiSummaryError: AiSummaryError | null;
   // Runtime-only tracking (never persisted)
   snapshotVersion: number;
+  errorDismissSeq: number;
   authorityRefreshSeq: number;
   lastCommittedAuthoritySeq: number;
   liveProgressSeq: number;
@@ -99,6 +102,7 @@ interface RuntimeAgentRecord {
   lastMetaBackground: boolean;
   seenToolTerminal: Map<string, string>;
   notifiedStuckKey: string | null;
+  notifiedSnoozeUntil: string | null;
 }
 
 interface WatchSubscriber {
@@ -287,13 +291,22 @@ export class CockpitService {
   private readonly instanceId = crypto.randomUUID();
 
   private paseo: PaseoApi | null = null;
+  private manualPaseo: PaseoApi | null = null;
+  private readonly persistentPaseoEntries: Array<{
+    paseo: PaseoApi;
+    signal: AbortSignal;
+    cleanup: () => void;
+  }> = [];
   private hostId: string | null = null;
   private eventObservationRelease: (() => void) | null = null;
   private eventObservationGen = 0;
   private eventObservationNeedsReconcile = false;
   private daemonBgGlobalSeq = 0;
   private pendingDaemonEvents: Record<string, unknown>[] = [];
-  private coldStartCompensated = false;
+  private coldStartState: "idle" | "running" | "done" = "idle";
+  private coldStartGen = 0;
+  private coldStartOwnerPaseo: PaseoApi | null = null;
+  private coldStartTried = new Set<PaseoApi>();
   private startPromise: Promise<void> | null = null;
   private started = false;
   private dirtyState = false;
@@ -358,7 +371,9 @@ export class CockpitService {
         lastError: null,
         deterministicSummary: null,
         aiSummary: null,
+        aiSummaryError: null,
         snapshotVersion: 0,
+        errorDismissSeq: 0,
         authorityRefreshSeq: 0,
         lastCommittedAuthoritySeq: 0,
         liveProgressSeq: 0,
@@ -387,6 +402,7 @@ export class CockpitService {
         lastMetaBackground: false,
         seenToolTerminal: new Map(),
         notifiedStuckKey: null,
+        notifiedSnoozeUntil: null,
       };
       this.agents.set(agentId, rec);
     }
@@ -839,6 +855,7 @@ export class CockpitService {
       lastError: rec.lastError,
       deterministicSummary: rec.deterministicSummary,
       aiSummary: rec.aiSummary,
+      aiSummaryError: rec.aiSummaryError ? { ...rec.aiSummaryError } : null,
       providerSubagents,
       ...(rec.authoritativeWaitingOn !== null ? { waitingOn: rec.authoritativeWaitingOn } : {}),
     };
@@ -855,6 +872,7 @@ export class CockpitService {
         lastError: rec.lastError,
         deterministicSummary: rec.deterministicSummary,
         aiSummary: rec.aiSummary,
+        ...(rec.notifiedSnoozeUntil ? { notifiedSnoozeUntil: rec.notifiedSnoozeUntil } : {}),
       };
       persisted.agents[id] = record;
     }
@@ -914,7 +932,7 @@ export class CockpitService {
   }
 
   private async sendNotification(input: {
-    kind: "permission" | "alert" | "finished";
+    kind: "permission" | "alert" | "finished" | "snooze";
     agentId: string;
     title: string;
     body: string;
@@ -961,6 +979,7 @@ export class CockpitService {
         target.lastError = rec.lastError;
         target.deterministicSummary = rec.deterministicSummary;
         target.aiSummary = rec.aiSummary;
+        target.notifiedSnoozeUntil = rec.notifiedSnoozeUntil ?? null;
       }
       this.started = true;
       // Replay any daemon events buffered while state.json was hydrating (P0-2)!
@@ -973,37 +992,167 @@ export class CockpitService {
       }
       this.stuckScanTimer = setInterval(() => {
         this.scanStuckTurns();
+        this.scanExpiredSnoozes();
       }, this.stuckScanIntervalMs);
       this.stuckScanTimer.unref?.();
+      // Check immediately for snoozes that expired while daemon/plugin was down
+      this.scanExpiredSnoozes();
       // Broadcast authoritative hydrated ledger to any early subscribers!
       this.emitWatch();
     })();
     return this.startPromise;
   }
 
+  discoverHostId(paseo: PaseoApi | null | undefined): void {
+    if (this.disposed || this.hostId || !paseo?.hosts || typeof paseo.hosts.list !== "function") {
+      return;
+    }
+    void paseo.hosts
+      .list()
+      .then((dir) => {
+        if (this.disposed) return;
+        const id = dir?.self?.serverId;
+        if (typeof id === "string" && id && this.hostId !== id) {
+          this.hostId = id;
+          this.emitWatch();
+        }
+      })
+      .catch(() => {});
+  }
+
+  private activateLongLivedPaseo(paseo: PaseoApi | null): void {
+    if (this.disposed) return;
+    if (this.paseo === paseo) {
+      if (paseo) {
+        this.discoverHostId(paseo);
+        if (!this.eventObservationRelease) {
+          this.attachLiveDaemonEvents(paseo);
+        }
+      }
+      return;
+    }
+
+    if (this.eventObservationRelease) {
+      try {
+        this.eventObservationRelease();
+      } catch {
+        // ignore prior observation release errors
+      }
+      this.eventObservationRelease = null;
+    }
+    for (const unsub of this.timelineSubs.values()) {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+    }
+    this.timelineSubs.clear();
+
+    this.paseo = paseo;
+    if (this.coldStartState === "running" && this.coldStartOwnerPaseo && this.coldStartOwnerPaseo !== paseo) {
+      this.coldStartGen += 1;
+      this.coldStartOwnerPaseo = null;
+      this.coldStartState = "idle";
+    }
+    if (!paseo) return;
+
+    this.discoverHostId(paseo);
+    this.attachLiveDaemonEvents(paseo);
+    if (this.coldStartState === "idle") {
+      this.startColdStartCompensation(paseo);
+    }
+    for (const [agentId, rec] of this.agents.entries()) {
+      if (rec.activeTurn !== null) {
+        this.ensureActiveTimelineWatch(agentId);
+      }
+    }
+  }
+
+  private isPersistentPaseoAlive(paseo: PaseoApi): boolean {
+    if (this.paseo === paseo) return true;
+    return this.persistentPaseoEntries.some(
+      (entry) => entry.paseo === paseo && !entry.signal.aborted,
+    );
+  }
+
+  private startColdStartCompensation(paseo: PaseoApi, tried?: Set<PaseoApi>): void {
+    if (this.disposed || this.coldStartState !== "idle") return;
+    this.coldStartState = "running";
+    const gen = ++this.coldStartGen;
+    const seen = tried ?? new Set<PaseoApi>();
+    seen.add(paseo);
+    this.coldStartOwnerPaseo = paseo;
+    this.coldStartTried = seen;
+    void this.compensateColdStart(paseo, gen, seen);
+  }
+
+  /**
+   * Bind a long-lived subscription PaseoApi (watchCockpitSub) with automatic failover
+   * when multiple clients subscribe and one disconnects.
+   */
+  bindPersistentPaseo(paseo: PaseoApi, signal: AbortSignal): () => void {
+    if (this.disposed || signal.aborted) {
+      return () => {};
+    }
+    let released = false;
+    const entry = {
+      paseo,
+      signal,
+      cleanup: () => {
+        if (released) return;
+        released = true;
+        signal.removeEventListener("abort", entry.cleanup);
+        const idx = this.persistentPaseoEntries.indexOf(entry);
+        if (idx >= 0) {
+          this.persistentPaseoEntries.splice(idx, 1);
+        }
+        if (!this.disposed && this.coldStartState === "running" && this.coldStartOwnerPaseo === paseo) {
+          this.coldStartGen += 1;
+          this.coldStartOwnerPaseo = null;
+          this.coldStartState = "idle";
+          const alt = this.persistentPaseoEntries.find(
+            (item) => !item.signal.aborted && !this.coldStartTried.has(item.paseo),
+          )?.paseo;
+          if (alt) {
+            this.startColdStartCompensation(alt, this.coldStartTried);
+          }
+        }
+        if (!this.disposed && this.paseo === paseo) {
+          const next =
+            this.persistentPaseoEntries.find((item) => !item.signal.aborted)?.paseo ??
+            this.manualPaseo ??
+            null;
+          this.activateLongLivedPaseo(next);
+        }
+      },
+    };
+    this.persistentPaseoEntries.push(entry);
+    signal.addEventListener("abort", entry.cleanup, { once: true });
+
+    if (!this.paseo || this.paseo === this.manualPaseo) {
+      this.activateLongLivedPaseo(paseo);
+    } else {
+      this.discoverHostId(paseo);
+      // If earlier primary's cold-start compensation failed while staying connected, retry on this newly registered live connection!
+      if (this.coldStartState === "idle") {
+        this.startColdStartCompensation(paseo);
+      }
+    }
+    return entry.cleanup;
+  }
+
+  /**
+   * Backward-compatible manual binding (primarily for unit tests).
+   * Production hooks & one-shot RPCs MUST NOT call this; pass ephemeral PaseoApi per call instead.
+   */
   bindPaseo(paseo: PaseoApi): void {
     if (this.disposed) return;
-    const isNewApi = this.paseo !== paseo;
-    this.paseo = paseo;
-    if (!this.hostId && paseo.hosts && typeof paseo.hosts.list === "function") {
-      void paseo.hosts
-        .list()
-        .then((dir) => {
-          if (this.disposed) return;
-          const id = dir?.self?.serverId;
-          if (typeof id === "string" && id && this.hostId !== id) {
-            this.hostId = id;
-            this.emitWatch();
-          }
-        })
-        .catch(() => {});
-    }
-    if (isNewApi || !this.eventObservationRelease) {
-      this.attachLiveDaemonEvents(paseo);
-    }
-    if (!this.coldStartCompensated) {
-      this.coldStartCompensated = true;
-      void this.compensateColdStart(paseo);
+    this.manualPaseo = paseo;
+    if (this.persistentPaseoEntries.length === 0) {
+      this.activateLongLivedPaseo(paseo);
+    } else {
+      this.discoverHostId(paseo);
     }
   }
 
@@ -1276,14 +1425,35 @@ export class CockpitService {
     }
   }
 
-  private async compensateColdStart(paseo: PaseoApi): Promise<void> {
+  private async compensateColdStart(
+    paseo: PaseoApi,
+    gen: number,
+    tried: Set<PaseoApi>,
+  ): Promise<void> {
+    const isStillCurrent = () =>
+      !this.disposed && this.coldStartGen === gen && this.isPersistentPaseoAlive(paseo);
+    const retryFallbackIfAvailable = () => {
+      this.coldStartOwnerPaseo = null;
+      this.coldStartState = "idle";
+      if (this.disposed) return;
+      const alt = this.persistentPaseoEntries.find(
+        (entry) => !entry.signal.aborted && !tried.has(entry.paseo),
+      )?.paseo;
+      if (alt) {
+        this.startColdStartCompensation(alt, tried);
+      }
+    };
     try {
       // Wait for state.json hydration BEFORE calling ensureRecord() so persisted receipts are NEVER overwritten (P0-2)!
       await this.ensureReady();
-      if (this.disposed) return;
+      if (!isStillCurrent()) return;
       const bgGlobalSeqBeforeList = this.daemonBgGlobalSeq;
       const listed = await paseo.agents.list({ scope: "active" }).catch(() => null);
-      if (this.disposed || !listed?.entries) return;
+      if (!isStillCurrent()) return;
+      if (!listed?.entries) {
+        retryFallbackIfAvailable();
+        return;
+      }
       const toRefresh: string[] = [];
       let waitingChanged = false;
       for (const entry of listed.entries) {
@@ -1323,14 +1493,22 @@ export class CockpitService {
           toRefresh.push(snap.id);
         }
       }
-      if (waitingChanged && toRefresh.length === 0 && !this.disposed) {
+      if (waitingChanged && toRefresh.length === 0 && isStillCurrent()) {
         this.emitWatch();
       }
       if (toRefresh.length > 0) {
-        await this.enrichAgents(toRefresh.slice(0, 30), paseo);
+        await this.enrichAgents(toRefresh.slice(0, 30), paseo, {
+          shouldContinue: isStillCurrent,
+        });
+      }
+      if (isStillCurrent()) {
+        this.coldStartOwnerPaseo = null;
+        this.coldStartState = "done";
       }
     } catch {
-      // Cold start compensation is best-effort
+      if (isStillCurrent()) {
+        retryFallbackIfAvailable();
+      }
     }
   }
 
@@ -1351,6 +1529,16 @@ export class CockpitService {
           rec.aiInFlight = false;
         }
       }
+      let clearedError = false;
+      for (const rec of this.agents.values()) {
+        if (rec.aiSummaryError !== null) {
+          rec.aiSummaryError = null;
+          clearedError = true;
+        }
+      }
+      if (clearedError) {
+        this.emitWatch();
+      }
     }
   }
 
@@ -1368,7 +1556,8 @@ export class CockpitService {
     };
   }
 
-  async getSnapshotReady(): Promise<CockpitWatchEvent> {
+  async getSnapshotReady(paseoOverride?: PaseoApi): Promise<CockpitWatchEvent> {
+    this.discoverHostId(paseoOverride);
     await this.ensureReady();
     if (this.disposed) throw new Error("工作台：驾驶舱 已停止。");
     return this.getSnapshot();
@@ -1738,6 +1927,43 @@ export class CockpitService {
     }
   }
 
+  scanExpiredSnoozes(): void {
+    if (this.disposed) return;
+    const nowMs = this.nowFn();
+    let changed = false;
+    let lastSoundCue: SoundCueEvent | null = null;
+
+    for (const [agentId, rec] of this.agents.entries()) {
+      if (rec.lastMetaBackground) continue;
+      const snoozedUntil = rec.receipt.snoozedUntil;
+      if (!snoozedUntil) continue;
+      const untilMs = Date.parse(snoozedUntil);
+      if (!Number.isFinite(untilMs) || untilMs > nowMs) continue;
+      if (rec.notifiedSnoozeUntil === snoozedUntil) continue;
+
+      rec.notifiedSnoozeUntil = snoozedUntil;
+      rec.receipt.unreadVersion += 1;
+      rec.updatedAt = this.nowIso();
+      changed = true;
+
+      const title = rec.lastMetaTitle || agentId;
+      const cue = this.nextSoundCue("finished", agentId);
+      if (cue) lastSoundCue = cue;
+      void this.sendNotification({
+        kind: "snooze",
+        agentId,
+        title: `驾驶舱 · 稍后提醒到期：${title}`,
+        body: "已到达设定的稍后提醒时间，请审阅处理",
+        key: `cockpit:snooze:${agentId}:${snoozedUntil}`,
+      });
+    }
+
+    if (changed) {
+      this.schedulePersist();
+      this.emitWatch(lastSoundCue);
+    }
+  }
+
   private cancelAgentAiTask(agentId: string): void {
     const timer = this.aiTimers.get(agentId);
     if (timer) {
@@ -1776,7 +2002,11 @@ export class CockpitService {
     this.emitWatch();
   }
 
-  async handleTurnBefore(payload: { agent: PluginHookAgent; turnId: string | null }): Promise<void> {
+  async handleTurnBefore(
+    payload: { agent: PluginHookAgent; turnId: string | null },
+    paseoOverride?: PaseoApi,
+  ): Promise<void> {
+    this.discoverHostId(paseoOverride);
     if (this.disposed || payload.agent.background) return;
     await this.ensureReady();
     if (this.disposed) return;
@@ -1787,12 +2017,17 @@ export class CockpitService {
     this.cancelAgentAiTask(agentId);
 
     const now = this.nowIso();
+    const hadErrorDismissal =
+      rec.receipt.errorDismissedAt !== null || rec.receipt.errorDismissedTurnId !== null;
     rec.snapshotVersion += 1;
     rec.liveProgressSeq += 1;
     rec.runtimeTurnConfirmed = true;
     rec.timelineDegradedTurnId = null;
     rec.deterministicSummary = null;
     rec.aiSummary = null;
+    rec.aiSummaryError = null;
+    rec.receipt.errorDismissedAt = null;
+    rec.receipt.errorDismissedTurnId = null;
     rec.activeTurn = {
       turnId: payload.turnId,
       startedAt: now,
@@ -1810,14 +2045,21 @@ export class CockpitService {
     this.touchAncestorsProgress(rec.lastMetaParentAgentId, now);
 
     this.ensureActiveTimelineWatch(agentId);
+    if (hadErrorDismissal) {
+      this.schedulePersist();
+    }
     this.emitWatch();
   }
 
-  async handleTurnAfter(payload: {
-    agent: PluginHookAgent;
-    turnId: string | null;
-    outcome: PluginTurnOutcome;
-  }): Promise<void> {
+  async handleTurnAfter(
+    payload: {
+      agent: PluginHookAgent;
+      turnId: string | null;
+      outcome: PluginTurnOutcome;
+    },
+    paseoOverride?: PaseoApi,
+  ): Promise<void> {
+    this.discoverHostId(paseoOverride);
     if (this.disposed || payload.agent.background) return;
     await this.ensureReady();
     if (this.disposed) return;
@@ -1858,18 +2100,58 @@ export class CockpitService {
     if (rec.aiSummary && rec.aiSummary.turnId !== payload.turnId) {
       rec.aiSummary = null;
     }
+    rec.aiSummaryError = null;
 
     // Increment unreadVersion so stale auto-read timers from older turns cannot clear this turn!
     rec.receipt.unreadVersion += 1;
     if (payload.outcome.kind === "failed") {
       rec.lastError = truncateChars(payload.outcome.error.message || "执行失败", 220);
+      rec.receipt.errorDismissedAt = null;
+      rec.receipt.errorDismissedTurnId = null;
     } else if (payload.outcome.kind === "completed") {
       rec.lastError = null;
     }
 
-    // Extract deterministic turn summary bounded strictly to payload.turnId (if non-null)
-    if (this.paseo && payload.turnId !== null) {
-      void this.extractAndStoreDeterministicSummary(agentId, payload.turnId, payload.outcome.kind);
+    // Mark turn completion state dirty BEFORE awaiting bounded summary extraction so
+    // dispose() or handleAgentClosed() mid-wait NEVER loses the persisted turn end/unreadVersion/lastError!
+    this.schedulePersist();
+
+    // Extract deterministic turn summary using the live hook connection (bounded wait so we
+    // finish BEFORE the ephemeral hook PaseoApi scope closes, without blocking indefinitely!).
+    const versionAtTurnAfter = rec.snapshotVersion;
+    const aiVersionAtTurnAfter = rec.aiTaskVersion;
+    const summaryApi = paseoOverride ?? this.paseo;
+    if (summaryApi && payload.turnId !== null) {
+      let extractTimedOut = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const extractPromise = this.extractAndStoreDeterministicSummary(
+        agentId,
+        payload.turnId,
+        payload.outcome.kind,
+        summaryApi,
+        { shouldEmit: () => extractTimedOut },
+      );
+      const timeoutPromise = new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          extractTimedOut = true;
+          resolve(null);
+        }, 1_500);
+        timer.unref?.();
+      });
+      try {
+        await Promise.race([extractPromise, timeoutPromise]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      // Re-verify record identity & snapshotVersion after await so a superseded turn or archive
+      // NEVER gets clobbered, resurrected, or has its newer AI summary canceled!
+      if (
+        this.disposed ||
+        this.agents.get(agentId) !== rec ||
+        rec.snapshotVersion !== versionAtTurnAfter
+      ) {
+        return;
+      }
     }
 
     const title = payload.agent.title || agentId;
@@ -1903,14 +2185,20 @@ export class CockpitService {
     this.schedulePersist();
     this.emitWatch(soundCue);
 
-    // Optional delayed AI summary (top-level non-background agent, non-canceled, non-null turnId)
+    // Optional delayed AI summary (top-level non-background agent, non-canceled, non-null turnId);
+    // verify aiTaskVersion was not invalidated (e.g. clearAllAiSummaries / newer task) while awaiting!
     const prefs = this.getPreferences();
     if (
       prefs.aiSummaryEnabled &&
       !payload.agent.background &&
       !payload.agent.parentAgentId &&
       payload.outcome.kind !== "canceled" &&
-      payload.turnId !== null
+      payload.turnId !== null &&
+      this.agents.get(agentId) === rec &&
+      rec.snapshotVersion === versionAtTurnAfter &&
+      rec.aiTaskVersion === aiVersionAtTurnAfter &&
+      rec.activeTurn === null &&
+      rec.latestTurnId === payload.turnId
     ) {
       this.scheduleDelayedAiSummary(agentId, payload.turnId, payload.outcome.kind);
     }
@@ -1920,14 +2208,18 @@ export class CockpitService {
     agentId: string,
     turnId: string,
     outcome: PluginTurnOutcome["kind"],
+    paseoOverride?: PaseoApi,
+    options?: { shouldEmit?: () => boolean },
   ): Promise<DeterministicTurnSummary | null> {
-    if (this.disposed || !this.paseo) return null;
+    const api = paseoOverride ?? this.paseo;
+    if (this.disposed || !api) return null;
     const recBefore = this.agents.get(agentId);
     if (!recBefore) return null;
     const versionBefore = recBefore.snapshotVersion;
     const subagentSeqBefore = recBefore.subagentLiveSeq;
+    const shouldEmit = () => (options?.shouldEmit ? options.shouldEmit() : true);
     try {
-      const tl = await this.paseo.agents
+      const tl = await api.agents
         .ref(agentId)
         .timeline.refetch({ direction: "tail", limit: 100, wholeTurns: true });
       if (this.disposed) return null;
@@ -1960,7 +2252,7 @@ export class CockpitService {
       }
       const extracted = extractDeterministicTurnSummary(entries, turnId, { outcome });
       if (!extracted) {
-        if (subChanged) {
+        if (subChanged && shouldEmit()) {
           this.emitWatch();
         }
         return null;
@@ -1970,7 +2262,9 @@ export class CockpitService {
       if (summaryChanged || subChanged) {
         rec.updatedAt = this.nowIso();
         if (summaryChanged) this.schedulePersist();
-        this.emitWatch();
+        if (shouldEmit()) {
+          this.emitWatch();
+        }
       }
       return extracted;
     } catch {
@@ -2001,7 +2295,7 @@ export class CockpitService {
     expectedTaskVersion: number,
     outcome: PluginTurnOutcome["kind"],
   ): Promise<void> {
-    if (this.disposed || !this.paseo) return;
+    if (this.disposed) return;
     const prefs = this.getPreferences();
     if (!prefs.aiSummaryEnabled) return;
 
@@ -2015,23 +2309,56 @@ export class CockpitService {
     rec.aiInFlight = true;
 
     try {
-      // Always fetch & strictly filter timeline by target turnId — NEVER fall back to another turn!
-      const tl = await this.paseo.agents
-        .ref(agentId)
-        .timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
-      if (this.disposed || ctrl.signal.aborted) return;
-      const current = this.agents.get(agentId);
-      if (!current || current.aiTaskVersion !== expectedTaskVersion || current.activeTurn !== null || current.latestTurnId !== turnId) {
-        return;
+      const existingSameTurnSummary =
+        rec.deterministicSummary && rec.deterministicSummary.turnId === turnId
+          ? rec.deterministicSummary
+          : null;
+
+      let extracted: DeterministicTurnSummary | null = null;
+      if (prefs.aiSummaryEngine === "http" && existingSameTurnSummary) {
+        // HTTP engine already has the exact turn-bound deterministic summary extracted in handleTurnAfter!
+        extracted = existingSameTurnSummary;
+      } else if (this.paseo) {
+        // Fetch & strictly filter timeline by target turnId using limit 100 (survives trailing turnId:null items!)
+        const tl = await this.paseo.agents
+          .ref(agentId)
+          .timeline.refetch({ direction: "tail", limit: 100, wholeTurns: true });
+        if (this.disposed || ctrl.signal.aborted) return;
+        const current = this.agents.get(agentId);
+        if (
+          !current ||
+          current.aiTaskVersion !== expectedTaskVersion ||
+          current.activeTurn !== null ||
+          current.latestTurnId !== turnId
+        ) {
+          return;
+        }
+        const entries = ((tl as { entries?: TimelineEntryLike[] })?.entries ?? []);
+        extracted =
+          extractDeterministicTurnSummary(entries, turnId, { outcome }) ??
+          existingSameTurnSummary;
+        if (!extracted) {
+          // Turn was already superseded or genuinely empty — skip strictly!
+          return;
+        }
+        current.deterministicSummary = extracted;
+      } else {
+        throw new Error(
+          prefs.aiSummaryEngine === "paseo"
+            ? "当前宿主连接不可用，无法使用 Paseo 模型自动复盘，请点击重试。"
+            : "未能读取本轮对话摘录，请点击重试。",
+        );
       }
 
-      const entries = ((tl as { entries?: TimelineEntryLike[] })?.entries ?? []);
-      const extracted = extractDeterministicTurnSummary(entries, turnId, { outcome });
-      if (!extracted) {
-        // Turn was already superseded or empty — skip strictly!
+      const current = this.agents.get(agentId);
+      if (
+        !current ||
+        current.aiTaskVersion !== expectedTaskVersion ||
+        current.activeTurn !== null ||
+        current.latestTurnId !== turnId
+      ) {
         return;
       }
-      current.deterministicSummary = extracted;
 
       const aiSummary = await generateAiTurnSummary({
         paseo: this.paseo,
@@ -2050,15 +2377,39 @@ export class CockpitService {
 
       if (this.disposed || ctrl.signal.aborted) return;
       const after = this.agents.get(agentId);
-      if (!after || after.aiTaskVersion !== expectedTaskVersion || after.latestTurnId !== turnId || !this.getPreferences().aiSummaryEnabled) {
+      if (
+        !after ||
+        after.aiTaskVersion !== expectedTaskVersion ||
+        after.latestTurnId !== turnId ||
+        !this.getPreferences().aiSummaryEnabled
+      ) {
         return;
       }
       after.aiSummary = aiSummary;
+      after.aiSummaryError = null;
       after.updatedAt = this.nowIso();
       this.schedulePersist();
       this.emitWatch();
-    } catch {
-      // Automatic AI summary failures are non-fatal
+    } catch (error) {
+      // Surface automatic AI summary failures as turn-bound runtime hint instead of swallowing silently!
+      if (!this.disposed && !ctrl.signal.aborted) {
+        const target = this.agents.get(agentId);
+        if (
+          target &&
+          target.aiTaskVersion === expectedTaskVersion &&
+          target.activeTurn === null &&
+          target.latestTurnId === turnId &&
+          this.getPreferences().aiSummaryEnabled
+        ) {
+          const msg = error instanceof Error ? error.message : String(error);
+          target.aiSummaryError = {
+            turnId,
+            message: truncateChars(msg || "自动复盘失败，请点击重试", 200),
+            at: this.nowIso(),
+          };
+          this.emitWatch();
+        }
+      }
     } finally {
       if (this.aiControllers.get(agentId) === ctrl) {
         this.aiControllers.delete(agentId);
@@ -2193,6 +2544,7 @@ export class CockpitService {
   private beginAuthorityRead(rec: RuntimeAgentRecord): {
     readSeq: number;
     hookVersion: number;
+    errorDismissSeq: number;
     liveProgressSeq: number;
     daemonBgSeq: number;
     subagentLiveSeq: number;
@@ -2201,6 +2553,7 @@ export class CockpitService {
     return {
       readSeq: rec.authorityRefreshSeq,
       hookVersion: rec.snapshotVersion,
+      errorDismissSeq: rec.errorDismissSeq,
       liveProgressSeq: rec.liveProgressSeq,
       daemonBgSeq: rec.daemonBgSeq,
       subagentLiveSeq: rec.subagentLiveSeq,
@@ -2291,10 +2644,15 @@ export class CockpitService {
     return true;
   }
 
-  async enrichAgents(agentIds: readonly string[], paseoOverride?: PaseoApi): Promise<{ enriched: number; revision: number }> {
+  async enrichAgents(
+    agentIds: readonly string[],
+    paseoOverride?: PaseoApi,
+    options?: { shouldContinue?: () => boolean },
+  ): Promise<{ enriched: number; revision: number }> {
     await this.ensureReady();
     const api = paseoOverride ?? this.paseo;
-    if (this.disposed || !api) {
+    const canContinue = () => !this.disposed && (options?.shouldContinue ? options.shouldContinue() : true);
+    if (!canContinue() || !api) {
       return { enriched: 0, revision: this.revision };
     }
     const unique = Array.from(new Set(agentIds)).slice(0, 60);
@@ -2303,7 +2661,7 @@ export class CockpitService {
     // Bounded concurrency of 4
     let cursor = 0;
     const worker = async () => {
-      while (!this.disposed && cursor < unique.length) {
+      while (canContinue() && cursor < unique.length) {
         const idx = cursor;
         cursor += 1;
         const agentId = unique[idx]!;
@@ -2311,7 +2669,7 @@ export class CockpitService {
         const token = this.beginAuthorityRead(rec);
         try {
           const refreshed = await api.agents.ref(agentId).refresh();
-          if (this.disposed || !refreshed?.agent) continue;
+          if (!canContinue() || !refreshed?.agent) continue;
           const snap = refreshed.agent;
           // Unified hook + authority refresh generation barrier (R2-P1-4)!
           if (!this.canCommitAuthorityRead(agentId, rec, token)) continue;
@@ -2332,7 +2690,11 @@ export class CockpitService {
 
           this.syncPendingPermissions(rec, snap.pendingPermissions ?? []);
 
-          if (snap.lastError) {
+          if (
+            snap.lastError &&
+            rec.errorDismissSeq === token.errorDismissSeq &&
+            this.shouldApplyRefreshedLastError(rec, asRecord(snap))
+          ) {
             rec.lastError = truncateChars(snap.lastError, 220);
           }
 
@@ -2365,13 +2727,13 @@ export class CockpitService {
             rec.timelineProbedPages < 4 ||
             snap.status === "running" ||
             (rec.authoritativeWaitingOn ?? 0) > 0;
-          if (shouldFetchTimeline && snap.status !== "initializing") {
+          if (shouldFetchTimeline && snap.status !== "initializing" && canContinue()) {
             const tlResult = await this.fetchBoundedTimeline(api.agents.ref(agentId), {
               maxPages: 4,
               pageLimit: 100,
             });
             if (
-              !this.disposed &&
+              canContinue() &&
               tlResult &&
               this.agents.get(agentId) === rec &&
               rec.snapshotVersion === token.hookVersion &&
@@ -2412,6 +2774,38 @@ export class CockpitService {
     return { enriched, revision: this.revision };
   }
 
+  private shouldApplyRefreshedLastError(
+    rec: RuntimeAgentRecord,
+    snap: Record<string, unknown>,
+  ): boolean {
+    if (rec.activeTurn !== null) return false;
+    const errorDismissedMs = Date.parse(rec.receipt.errorDismissedAt ?? "") || 0;
+    if (errorDismissedMs <= 0) return true;
+
+    // Only compare actual activity / turn-end timestamps — NEVER generic `snap.updatedAt`,
+    // which advances on metadata-only renames (e.g. tab-auto-naming) without any new error!
+    const snapLastActivityMs =
+      typeof snap.lastActivityAt === "string" ? Date.parse(snap.lastActivityAt) || 0 : 0;
+    const latestEndedMs = Date.parse(rec.latestTurnEndedAt ?? "") || 0;
+    const evidenceMs = Math.max(snapLastActivityMs, latestEndedMs);
+    if (evidenceMs > errorDismissedMs) return true;
+
+    const snapTurnObj = asRecord(snap.activeTurn);
+    const snapTurnId =
+      typeof snapTurnObj.turnId === "string" && snapTurnObj.turnId
+        ? snapTurnObj.turnId
+        : rec.latestTurnId;
+    if (
+      snapTurnId !== null &&
+      rec.receipt.errorDismissedTurnId !== null &&
+      snapTurnId !== rec.receipt.errorDismissedTurnId &&
+      evidenceMs >= errorDismissedMs
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   async updateReceipt(input: {
     agentId: string;
     markRead?: boolean;
@@ -2420,17 +2814,59 @@ export class CockpitService {
     pinned?: boolean;
     flowTag?: FlowTag;
     dismissStuckTurnId?: string | null;
+    dismissError?: boolean;
+    dismissErrorAt?: string;
+    expectedUnreadVersion?: number;
+    expectedTurnId?: string | null;
   }): Promise<{ applied: boolean; receipt: CockpitReceipt }> {
     await this.ensureReady();
     if (this.disposed) throw new Error("工作台：驾驶舱 已停止。");
     const rec = this.ensureRecord(input.agentId);
     const now = this.nowIso();
 
+    if (input.dismissError === true) {
+      if (
+        (input.expectedUnreadVersion !== undefined &&
+          rec.receipt.unreadVersion !== input.expectedUnreadVersion) ||
+        (input.expectedTurnId !== undefined && rec.latestTurnId !== input.expectedTurnId)
+      ) {
+        return { applied: false, receipt: { ...rec.receipt } };
+      }
+    }
+
     if (input.pinned !== undefined) rec.receipt.pinned = input.pinned;
     if (input.flowTag !== undefined) rec.receipt.flowTag = input.flowTag;
-    if (input.snoozedUntil !== undefined) rec.receipt.snoozedUntil = input.snoozedUntil;
+    if (input.snoozedUntil !== undefined) {
+      if (input.snoozedUntil !== rec.notifiedSnoozeUntil) {
+        rec.notifiedSnoozeUntil = null;
+      }
+      rec.receipt.snoozedUntil = input.snoozedUntil;
+    }
     if (input.dismissStuckTurnId !== undefined) {
       rec.receipt.stuckDismissedTurnId = input.dismissStuckTurnId;
+    }
+    if (input.dismissError === true) {
+      const latestEndedMs = Date.parse(rec.latestTurnEndedAt ?? "") || 0;
+      const clientDismissMs = Date.parse(input.dismissErrorAt ?? "") || 0;
+      const dismissedMs = Math.max(this.nowFn(), latestEndedMs, clientDismissMs);
+      const dismissedIso = new Date(dismissedMs).toISOString();
+      // Bump dedicated errorDismissSeq (NOT snapshotVersion!) so in-flight refresh reads cannot
+      // write back stale lastError while preserving in-flight same-turn AI summary generation!
+      rec.errorDismissSeq += 1;
+      rec.receipt.errorDismissedAt = dismissedIso;
+      rec.receipt.errorDismissedTurnId = rec.latestTurnId;
+      rec.lastError = null;
+      if (rec.activeTurn === null) {
+        rec.receipt.keepUnread = false;
+        const prevReadMs = Date.parse(rec.receipt.readAt ?? "") || 0;
+        rec.receipt.readAt = new Date(Math.max(dismissedMs, prevReadMs)).toISOString();
+        rec.receipt.readTurnId = rec.latestTurnId;
+        const snoozeMs = Date.parse(rec.receipt.snoozedUntil ?? "") || 0;
+        if (snoozeMs > 0 && snoozeMs <= this.nowFn()) {
+          rec.receipt.snoozedUntil = null;
+          rec.notifiedSnoozeUntil = null;
+        }
+      }
     }
     if (input.keepUnread === true) {
       rec.receipt.keepUnread = true;
@@ -2444,6 +2880,7 @@ export class CockpitService {
       rec.receipt.readAt = new Date(Math.max(this.nowFn(), latestEndedMs)).toISOString();
       rec.receipt.readTurnId = rec.latestTurnId;
       rec.receipt.snoozedUntil = null;
+      rec.notifiedSnoozeUntil = null;
     }
 
     rec.updatedAt = now;
@@ -2461,10 +2898,14 @@ export class CockpitService {
     if (this.disposed) throw new Error("工作台：驾驶舱 已停止。");
     const rec = this.ensureRecord(input.agentId);
 
-    // Conditional update: refuse if manual keepUnread, turn running, waiting on running subtasks,
+    const snoozeMs = Date.parse(rec.receipt.snoozedUntil ?? "") || 0;
+    const isSnoozeExpired = snoozeMs > 0 && snoozeMs <= this.nowFn();
+
+    // Conditional update: refuse if manual keepUnread, expired snooze, turn running, waiting on running subtasks,
     // unreadVersion moved, or turnId changed (incl. null -> turnId!) (P1-3)
     if (
       rec.receipt.keepUnread ||
+      isSnoozeExpired ||
       rec.activeTurn !== null ||
       this.hasRunningSubtasks(input.agentId, rec)
     ) {
@@ -2490,14 +2931,21 @@ export class CockpitService {
   async markAllRead(agentIds: readonly string[]): Promise<{ updated: number }> {
     await this.ensureReady();
     if (this.disposed) throw new Error("工作台：驾驶舱 已停止。");
-    const now = this.nowIso();
+    const nowMs = this.nowFn();
+    const now = new Date(nowMs).toISOString();
     let updated = 0;
     for (const agentId of new Set(agentIds)) {
       const rec = this.ensureRecord(agentId);
       rec.receipt.keepUnread = false;
       const latestEndedMs = Date.parse(rec.latestTurnEndedAt ?? "") || 0;
-      rec.receipt.readAt = new Date(Math.max(this.nowFn(), latestEndedMs)).toISOString();
+      rec.receipt.readAt = new Date(Math.max(nowMs, latestEndedMs)).toISOString();
       rec.receipt.readTurnId = rec.latestTurnId;
+      // Clear expired snoozes while preserving future unexpired snoozes!
+      const snoozeMs = Date.parse(rec.receipt.snoozedUntil ?? "") || 0;
+      if (snoozeMs > 0 && snoozeMs <= nowMs) {
+        rec.receipt.snoozedUntil = null;
+        rec.notifiedSnoozeUntil = null;
+      }
       rec.updatedAt = now;
       updated += 1;
     }
@@ -2559,7 +3007,13 @@ export class CockpitService {
         if (prevPermIds !== nextPermIds) {
           authorityChanged = true;
         }
-        if (snap.lastError) rec.lastError = truncateChars(snap.lastError, 220);
+        if (
+          snap.lastError &&
+          rec.errorDismissSeq === token.errorDismissSeq &&
+          this.shouldApplyRefreshedLastError(rec, asRecord(snap))
+        ) {
+          rec.lastError = truncateChars(snap.lastError, 220);
+        }
         this.commitAuthorityRead(rec, token);
       } else if (refreshed?.agent) {
         lastUsage = refreshed.agent.lastUsage ?? null;
@@ -2854,22 +3308,28 @@ export class CockpitService {
 
       // Conditionally clear unread/snooze ONLY if another client didn't concurrently set keepUnread or new turn arrived (P1-3)
       const current = this.agents.get(input.agentId);
-      if (
-        current &&
-        current === rec &&
-        current.receipt.unreadVersion === versionBefore &&
-        current.latestTurnId === turnBefore &&
-        !current.receipt.keepUnread
-      ) {
+      if (current && current === rec) {
+        let changed = false;
         const now = this.nowIso();
-        current.receipt.readAt = now;
-        current.receipt.readTurnId = turnBefore;
-        if (current.receipt.snoozedUntil === snoozedBefore) {
-          current.receipt.snoozedUntil = null;
+        if (
+          current.receipt.unreadVersion === versionBefore &&
+          current.latestTurnId === turnBefore &&
+          !current.receipt.keepUnread
+        ) {
+          current.receipt.readAt = now;
+          current.receipt.readTurnId = turnBefore;
+          changed = true;
         }
-        current.updatedAt = now;
-        this.schedulePersist();
-        this.emitWatch();
+        if (snoozedBefore !== null && current.receipt.snoozedUntil === snoozedBefore) {
+          current.receipt.snoozedUntil = null;
+          current.notifiedSnoozeUntil = null;
+          changed = true;
+        }
+        if (changed) {
+          current.updatedAt = now;
+          this.schedulePersist();
+          this.emitWatch();
+        }
       }
       return { status: "submitted" };
     });
@@ -3544,27 +4004,62 @@ export class CockpitService {
   ): Promise<{ summary: AiTurnSummary }> {
     await this.ensureReady();
     if (this.disposed) throw new Error("工作台：驾驶舱 已停止。");
+    const prefs = this.getPreferences();
     const api = paseoOverride ?? this.paseo;
-    if (!api) throw new Error("宿主连接不可用。");
 
     this.cancelAgentAiTask(agentId);
     const rec = this.ensureRecord(agentId);
     const expectedVersion = rec.aiTaskVersion;
     const versionBefore = rec.snapshotVersion;
+    const targetTurnId = rec.latestTurnId;
+    const existingSameTurnSummary =
+      rec.deterministicSummary &&
+      (targetTurnId === null || rec.deterministicSummary.turnId === targetTurnId)
+        ? rec.deterministicSummary
+        : null;
+
+    if (!api && !(prefs.aiSummaryEngine === "http" && existingSameTurnSummary)) {
+      throw new Error("宿主连接不可用。");
+    }
+
     const ctrl = new AbortController();
     this.aiControllers.set(agentId, ctrl);
     rec.aiInFlight = true;
 
     try {
-      const [refreshed, tl] = await Promise.all([
-        api.agents.ref(agentId).refresh().catch(() => null),
-        api.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true }),
-      ]);
+      let refreshed: { agent?: { title?: string | null; provider?: string | null; cwd?: string | null; runtimeInfo?: { model?: string | null } } } | null = null;
+      let extracted: DeterministicTurnSummary | null = null;
+
+      if (prefs.aiSummaryEngine === "http" && existingSameTurnSummary) {
+        // HTTP engine reuses already-extracted same-turn deterministic summary without failing on timeline.refetch!
+        extracted = existingSameTurnSummary;
+        if (api) {
+          refreshed = await api.agents.ref(agentId).refresh().catch(() => null);
+        }
+      } else {
+        if (!api) throw new Error("宿主连接不可用。");
+        const [refSnap, tl] = await Promise.all([
+          api.agents.ref(agentId).refresh().catch(() => null),
+          api.agents
+            .ref(agentId)
+            .timeline.refetch({ direction: "tail", limit: 100, wholeTurns: true })
+            .catch((err) => {
+              if (existingSameTurnSummary) return null;
+              throw err;
+            }),
+        ]);
+        refreshed = refSnap;
+        if (this.disposed || ctrl.signal.aborted) {
+          throw new Error("小结生成已取消。");
+        }
+        const entries = ((tl as { entries?: TimelineEntryLike[] } | null)?.entries ?? []);
+        extracted =
+          extractDeterministicTurnSummary(entries, targetTurnId) ?? existingSameTurnSummary;
+      }
+
       if (this.disposed || ctrl.signal.aborted) {
         throw new Error("小结生成已取消。");
       }
-      const entries = ((tl as { entries?: TimelineEntryLike[] })?.entries ?? []);
-      const extracted = extractDeterministicTurnSummary(entries, rec.latestTurnId);
       if (!extracted) {
         throw new Error("当前会话暂无可供复盘的对话轮次。");
       }
@@ -3597,10 +4092,28 @@ export class CockpitService {
         throw new Error("小结结果已过期。");
       }
       rec.aiSummary = summary;
+      rec.aiSummaryError = null;
       rec.updatedAt = this.nowIso();
       this.schedulePersist();
       this.emitWatch();
       return { summary };
+    } catch (error) {
+      if (
+        !this.disposed &&
+        !ctrl.signal.aborted &&
+        this.agents.get(agentId) === rec &&
+        rec.aiTaskVersion === expectedVersion &&
+        rec.snapshotVersion === versionBefore
+      ) {
+        const msg = error instanceof Error ? error.message : String(error);
+        rec.aiSummaryError = {
+          turnId: targetTurnId,
+          message: truncateChars(msg || "复盘失败，请点击重试", 200),
+          at: this.nowIso(),
+        };
+        this.emitWatch();
+      }
+      throw error;
     } finally {
       if (this.aiControllers.get(agentId) === ctrl) {
         this.aiControllers.delete(agentId);
@@ -3615,15 +4128,22 @@ export class CockpitService {
     await this.ensureReady();
     if (this.disposed) throw new Error("工作台：驾驶舱 已停止。");
     let cleared = 0;
+    let clearedErrors = false;
     for (const [agentId, rec] of this.agents.entries()) {
       this.cancelAgentAiTask(agentId);
       if (rec.aiSummary !== null) {
         rec.aiSummary = null;
         cleared += 1;
       }
+      if (rec.aiSummaryError !== null) {
+        rec.aiSummaryError = null;
+        clearedErrors = true;
+      }
     }
     if (cleared > 0) {
       this.schedulePersist();
+    }
+    if (cleared > 0 || clearedErrors) {
       this.emitWatch();
     }
     return { cleared };
@@ -3697,12 +4217,17 @@ export class CockpitService {
     await this.helperTracker.reclaimAll(5_000);
     await this.stateStore.drain();
 
-    // Phase 4: Close all watch subscribers
+    // Phase 4: Close all watch subscribers & release persistent PaseoApi registrations
     for (const sub of Array.from(this.subscribers)) {
       sub.closed = true;
       sub.pendingEvent = null;
       this.subscribers.delete(sub);
     }
+    for (const entry of Array.from(this.persistentPaseoEntries)) {
+      entry.cleanup();
+    }
+    this.persistentPaseoEntries.length = 0;
+    this.manualPaseo = null;
     this.paseo = null;
   }
 }

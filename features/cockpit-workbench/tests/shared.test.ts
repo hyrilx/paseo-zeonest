@@ -241,6 +241,8 @@ test("buildCockpitTriage enforces six-bucket urgency, snooze penetration, pinned
         pinned: false,
         flowTag: "none",
         stuckDismissedTurnId: null,
+        errorDismissedAt: null,
+        errorDismissedTurnId: null,
       },
       pendingPermissions: [makePermission({ id: "p-1" })],
       activeTurn: null,
@@ -260,6 +262,8 @@ test("buildCockpitTriage enforces six-bucket urgency, snooze penetration, pinned
         pinned: false,
         flowTag: "none",
         stuckDismissedTurnId: null,
+        errorDismissedAt: null,
+        errorDismissedTurnId: null,
       },
       pendingPermissions: [makePermission({ id: "p-child", name: "edit" })],
       activeTurn: null,
@@ -279,6 +283,8 @@ test("buildCockpitTriage enforces six-bucket urgency, snooze penetration, pinned
         pinned: false,
         flowTag: "none",
         stuckDismissedTurnId: null,
+        errorDismissedAt: null,
+        errorDismissedTurnId: null,
       },
       pendingPermissions: [],
       activeTurn: {
@@ -304,6 +310,8 @@ test("buildCockpitTriage enforces six-bucket urgency, snooze penetration, pinned
         pinned: false,
         flowTag: "none",
         stuckDismissedTurnId: null,
+        errorDismissedAt: null,
+        errorDismissedTurnId: null,
       },
       pendingPermissions: [makePermission({ id: "p-paused" })],
       activeTurn: {
@@ -329,6 +337,8 @@ test("buildCockpitTriage enforces six-bucket urgency, snooze penetration, pinned
         pinned: true,
         flowTag: "reviewing",
         stuckDismissedTurnId: null,
+        errorDismissedAt: null,
+        errorDismissedTurnId: null,
       },
       pendingPermissions: [],
       activeTurn: null,
@@ -348,6 +358,8 @@ test("buildCockpitTriage enforces six-bucket urgency, snooze penetration, pinned
         pinned: false,
         flowTag: "followup",
         stuckDismissedTurnId: null,
+        errorDismissedAt: null,
+        errorDismissedTurnId: null,
       },
       pendingPermissions: [],
       activeTurn: null,
@@ -543,6 +555,8 @@ test("fitStateToByteBudget guarantees serialized UTF-8 bytes stay within budget 
         pinned: i === 1,
         flowTag: i === 1 ? "reviewing" : "none",
         stuckDismissedTurnId: null,
+        errorDismissedAt: null,
+        errorDismissedTurnId: null,
       },
       latestTurnId: `turn-${i}`,
       latestTurnEndedAt: new Date(Date.parse("2027-01-01T00:00:00.000Z") + i * 60_000).toISOString(),
@@ -613,6 +627,8 @@ test("review regressions: bucket urgency outranks pinned in roots, stale turn su
         pinned: true,
         flowTag: "none",
         stuckDismissedTurnId: null,
+        errorDismissedAt: null,
+        errorDismissedTurnId: null,
       },
       pendingPermissions: [],
       activeTurn: null,
@@ -721,6 +737,8 @@ test("dormant bucket, hybrid workspace aggregation, snooze countdown formatting,
         pinned: true,
         flowTag: "none",
         stuckDismissedTurnId: null,
+        errorDismissedAt: null,
+        errorDismissedTurnId: null,
       },
       pendingPermissions: [],
       activeTurn: null,
@@ -1449,4 +1467,180 @@ test("TriagedWorkspaceGroup aggregates member and child flowTags in priority ord
     ["reviewing"],
     "showSnoozed:false MUST exclude snoozed child blocked tag while preserving decision-penetrating child tag",
   );
+});
+
+test("Bug #4 & Bug #5 (shared): expired snooze wakes into review and error dismissal transitions cleanly to idle until newer failure", () => {
+  const now = Date.parse("2027-01-20T12:00:00.000Z");
+  const workspaces = [makeWorkspace({ id: "ws-bug", hostId: "host-a" })];
+  const projects: RosterProject[] = [
+    { id: "proj-1", hostId: "host-a", displayName: "paseo-zeonest", rootPath: "/repo" },
+  ];
+
+  // Bug #4: snoozedUntil in the past MUST wake into review (NOT idle/dormant), even if agent was already read & old!
+  const expiredSnoozeAgent = makeAgent({
+    id: "a-snz-exp",
+    hostId: "host-a",
+    workspaceId: "ws-bug",
+    status: "idle",
+    lastActivityAt: "2027-01-01T10:00:00.000Z", // > 7 days old (would be dormant if not woken!)
+  });
+  const expiredSnoozeLedger: CockpitAgentLedger = {
+    receipt: {
+      ...DEFAULT_RECEIPT,
+      readAt: "2027-01-01T10:05:00.000Z",
+      readTurnId: "t-old",
+      snoozedUntil: "2027-01-20T11:55:00.000Z", // expired 5m ago
+    },
+    pendingPermissions: [],
+    activeTurn: null,
+    latestTurnId: "t-old",
+    latestTurnEndedAt: "2027-01-01T10:00:00.000Z",
+    lastError: null,
+    deterministicSummary: null,
+    aiSummary: null,
+  };
+  const expiredRes = buildCockpitTriage({
+    agents: [expiredSnoozeAgent],
+    workspaces,
+    projects,
+    ledgers: { "a-snz-exp": expiredSnoozeLedger },
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: true,
+    },
+  });
+  const expNode = expiredRes.allNodesById.get("a-snz-exp") as unknown as Record<string, unknown>;
+  assert.equal(expNode?.bucket, "review", "expired snooze MUST wake into review instead of idle/dormant");
+  assert.equal(expNode?.isSnoozed, false);
+  assert.equal(expNode?.isSnoozeExpired, true);
+  assert.equal(expNode?.isUnread, true);
+  const expWs = expiredRes.workspaceBuckets.find((b) => b.bucket === "review")?.workspaces[0] as unknown as Record<string, unknown>;
+  assert.equal(expWs?.snoozeExpiredCount, 1);
+
+  // Higher-priority bucket (running) stays running while still flagging isSnoozeExpired
+  const runningExpiredRes = buildCockpitTriage({
+    agents: [makeAgent({ id: "a-run-exp", hostId: "host-a", workspaceId: "ws-bug", status: "running", lastActivityAt: "2027-01-20T11:59:00.000Z" })],
+    workspaces,
+    projects,
+    ledgers: { "a-run-exp": expiredSnoozeLedger },
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: true,
+    },
+  });
+  const runExpNode = runningExpiredRes.allNodesById.get("a-run-exp") as unknown as Record<string, unknown>;
+  assert.equal(runExpNode?.bucket, "running");
+  assert.equal(runExpNode?.isSnoozeExpired, true);
+  assert.equal(runExpNode?.isUnread, true);
+
+  // Bug #5: agent.status === "error" with lastError === null -> hasActiveError === true & alert;
+  // after dismissal at >= max(latestTurnEndedAt, lastActivityAt) + read -> hasActiveError === false & idle!
+  const errAgent = makeAgent({
+    id: "a-err",
+    hostId: "host-a",
+    workspaceId: "ws-bug",
+    status: "error",
+    lastActivityAt: "2027-01-20T11:50:00.000Z",
+    requiresAttention: true,
+    attentionReason: "error",
+  });
+  const activeErrRes = buildCockpitTriage({
+    agents: [errAgent],
+    workspaces,
+    projects,
+    ledgers: {
+      "a-err": {
+        receipt: { ...DEFAULT_RECEIPT },
+        pendingPermissions: [],
+        activeTurn: null,
+        latestTurnId: "t-fail-1",
+        latestTurnEndedAt: "2027-01-20T11:50:00.000Z",
+        lastError: null,
+        deterministicSummary: null,
+        aiSummary: null,
+      },
+    },
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: { query: "", projectKey: "all", workspaceId: "all", provider: "all", bucket: "all", showBackground: false, showSnoozed: true },
+  });
+  const activeErrNode = activeErrRes.allNodesById.get("a-err") as unknown as Record<string, unknown>;
+  assert.equal(activeErrNode?.bucket, "alert");
+  assert.equal(activeErrNode?.hasActiveError, true);
+
+  const dismissedErrRes = buildCockpitTriage({
+    agents: [errAgent],
+    workspaces,
+    projects,
+    ledgers: {
+      "a-err": {
+        receipt: {
+          ...DEFAULT_RECEIPT,
+          readAt: "2027-01-20T11:51:00.000Z",
+          readTurnId: "t-fail-1",
+          errorDismissedAt: "2027-01-20T11:51:00.000Z",
+          errorDismissedTurnId: "t-fail-1",
+        } as unknown as CockpitAgentLedger["receipt"],
+        pendingPermissions: [],
+        activeTurn: null,
+        latestTurnId: "t-fail-1",
+        latestTurnEndedAt: "2027-01-20T11:50:00.000Z",
+        lastError: null,
+        deterministicSummary: null,
+        aiSummary: null,
+      },
+    },
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: { query: "", projectKey: "all", workspaceId: "all", provider: "all", bucket: "all", showBackground: false, showSnoozed: true },
+  });
+  const dismissedNode = dismissedErrRes.allNodesById.get("a-err") as unknown as Record<string, unknown>;
+  assert.equal(dismissedNode?.hasActiveError, false, "dismissed error MUST NOT stay hasActiveError");
+  assert.equal(dismissedNode?.bucket, "idle", "dismissed & read error MUST settle into idle");
+  assert.notEqual(dismissedNode?.headline, "本轮执行出错");
+
+  // Newer error timestamp (> errorDismissedAt) MUST re-enter alert!
+  const newerErrRes = buildCockpitTriage({
+    agents: [{ ...errAgent, lastActivityAt: "2027-01-20T11:55:00.000Z" }],
+    workspaces,
+    projects,
+    ledgers: {
+      "a-err": {
+        receipt: {
+          ...DEFAULT_RECEIPT,
+          readAt: "2027-01-20T11:51:00.000Z",
+          readTurnId: "t-fail-1",
+          errorDismissedAt: "2027-01-20T11:51:00.000Z",
+          errorDismissedTurnId: "t-fail-1",
+        } as unknown as CockpitAgentLedger["receipt"],
+        pendingPermissions: [],
+        activeTurn: null,
+        latestTurnId: "t-fail-1",
+        latestTurnEndedAt: "2027-01-20T11:50:00.000Z",
+        lastError: null,
+        deterministicSummary: null,
+        aiSummary: null,
+      },
+    },
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: { query: "", projectKey: "all", workspaceId: "all", provider: "all", bucket: "all", showBackground: false, showSnoozed: true },
+  });
+  const newerErrNode = newerErrRes.allNodesById.get("a-err") as unknown as Record<string, unknown>;
+  assert.equal(newerErrNode?.hasActiveError, true);
+  assert.equal(newerErrNode?.bucket, "alert");
 });

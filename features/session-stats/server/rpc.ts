@@ -94,7 +94,7 @@ export default function contributeRpc(server: PluginServerContext) {
       activeSubscriptions.add(closeSub);
       context.signal.addEventListener("abort", onAbort, { once: true });
       try {
-        unsubscribe = service.subscribeAgent(input.agentId, enqueue, context?.paseo);
+        unsubscribe = service.subscribeAgent(input.agentId, enqueue, context?.paseo, context.signal);
       } catch (error) {
         finish(error);
       }
