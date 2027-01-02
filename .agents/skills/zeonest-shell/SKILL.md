@@ -28,6 +28,10 @@ description: 维护 Zeonest 的最小 Paseo 容器外壳、原生功能管理页
 9. **接缝 TDD、全量校验与提交前独立子 Agent 审查**：在根 `tests/` 公开接缝上按垂直切片执行 Red → Green 测试保护，同步更新 `docs/architecture.md` 与相关 `docs/adr/`，执行 `npm run check`（含 `docs:check`）、`npm pack --dry-run --ignore-scripts`（有 LSP 工具时一并检查，否则以 `npm run typecheck` 为准并说明）；确定性校验全绿后、`git commit` 与 `npm run preview` 抢锁前，L2 变更必须加载并遵循 [独立子 Agent 审查技能](../zeonest-review/SKILL.md) 调用 `/skill:paseo-advisor` 从「仓库规范与坏味道基线」与「ADR / 架构契约一致性」双轴完成独立审查、有据裁量、修复复测与 `archive_agent` 清场，并输出 `Review` 裁决账本（L0 微改免审并标 `skipped (L0)`）。
 10. 升级 SDK 时同步 manifest 最低版本并核对 daemon 与客户端，不凭在线文档假定未发布 API 已可用；同时借 `npm run docs:check` 审视 `features/*/docs/spec.md` 中基于旧版 `sdkBaseline` 记录的历史宿主妥协是否需要跟进更新。
 
-## 预览宿主与 UI 视觉验收
+## UI 设计、动效、压测与预览验收
 
-端到端与浏览器视觉验收统一加载并遵循 [独立预览宿主验收技能](../zeonest-preview/SKILL.md)（通过 `npm run preview` 互斥队列轮转，严禁触碰日常宿主 `~/.paseo`；涉及界面改动先结合 `design-taste-frontend`）。壳管理页额外重点核查搜索/标签筛选、开关待生效/撤销/自重载、子配置页切换与侧边栏折叠卷轴区行为（详见 [开发与验证：真实 Paseo 验收](../../../docs/development.md#真实-paseo-验收)）。
+涉及可见界面、布局、样式或交互改动时按阶段引用技能（详见 [开发与验证：UI 与浏览器验收规范](../../../docs/development.md#ui-与浏览器验收规范)；冷备技能缺失且本机可用时先运行 `skill-link --sync`）：
+
+- **实现前与实现中**：加载 `interface-design` 指导层级、密度、间距与状态一致性；仅当涉及动效/转场/手势过渡时按需加载 `animate-expo` 遵循其动效门控与原则（严格在 Paseo 宿主 React Native 能力内实现，严禁引入原生 Expo/Reanimated 依赖）。
+- **测试与预览前**：结合 `break-ui` 对功能集卡片、搜索/标签筛选、侧边栏折叠卷轴区与配置切换做真实极端数据压测（长名称/描述、空态/单条/多条、窄屏溢出；严禁将开发期切换控件打入正式产物）。
+- **端到端与浏览器视觉验收**：统一加载并遵循 [独立预览宿主验收技能](../zeonest-preview/SKILL.md)（通过 `npm run preview` 互斥队列轮转，严禁触碰日常宿主 `~/.paseo`）。壳管理页额外重点核查搜索/标签筛选、开关待生效/撤销/自重载、子配置页切换与侧边栏折叠卷轴区行为（详见 [开发与验证：真实 Paseo 验收](../../../docs/development.md#真实-paseo-验收)）。

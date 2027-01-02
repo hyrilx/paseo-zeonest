@@ -10,6 +10,7 @@
 4. **上游契约与疑难排障门禁**：所有子功能均须维护 `features/<id>/docs/spec.md`（编码前先读、契约变更先更，由 `npm run docs:check` 强制校验）。新增/重构子功能、变更配置/状态/RPC 契约（L1）或修改壳/工具链/升级 SDK（L2）时，编码前必须加载 `.agents/skills/zeonest-spec/SKILL.md` 完成设计树拷问并落盘/更新 `features/<id>/docs/spec.md` 或 `docs/adr/`（其中 L2 与高复杂度 L1 在大规模写码前须按 `.agents/skills/zeonest-review/SKILL.md` 跑 1 轮方案前审）；L0 微改免拷问但须先核对既有不变量。排查棘手 Bug、竞态、性能退化或做存量模块深化体检时加载 `.agents/skills/zeonest-diagnose/SKILL.md`。
 5. Paseo API 以本仓库锁定的 `@getpaseo/plugin@0.22.1` 类型和对应宿主版本为准。在线文档可能比已发布 SDK 更新；使用新 API 必须同步更新依赖、manifest 最低版本和验证记录。
 6. **代码探索与依赖分析**：从阅读文档转入探索源码、定位符号/调用链、排查引用或评估改动影响面之前，若当前上下文提供 CodeGraph 相关技能或工具，**应先使用它们而不是直接大范围 `grep` 或逐文件通读**；若当前工作目录尚无本地索引（如非 Paseo 创建的 worktree 或初始化未完成），应主动自行初始化（保持受版本控制的 `.codegraph/.gitignore` 不变，不提交本地索引数据）。仅在当前上下文无相关设施、工具不可用，或已定位到待编辑文件需要核对完整实现时，再直接读取源码文件。
+7. **UX/UI 技能分阶段选用**：涉及可见界面、布局、样式或交互改动时，按阶段加载对应冷备技能（若当前 worktree 未链接且本机可用，按 `.agents/skills/zeonest-git/SKILL.md` 运行 `skill-link --sync`；无冷备技能的环境选用上下文同类技能或执行同等标准，并在交付说明如实记录）：设计与编码前加载 `interface-design` 收口视觉层级、密度、比例与多态；仅当涉及动效、转场或手势过渡时按需补充 `animate-expo`（仅借用其动效门控与原则，严禁引入未由宿主提供的原生 Expo/Reanimated 依赖）；编写 UI 接缝测试与预览验收阶段结合 `break-ui` 做真实极端数据压测（开发期切换控件严禁打入正式产物），真机像素验收统一按 `.agents/skills/zeonest-preview/SKILL.md` 执行。所有实现严格遵守 React Native、Paseo 原生组件、主题 token、compact 与锁定 SDK `0.22.1` 边界。
 
 ## 边界
 

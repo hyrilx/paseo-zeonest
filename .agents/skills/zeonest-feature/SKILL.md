@@ -32,9 +32,14 @@ description: 在 Zeonest 仓库新增、修改或移除静态集成的 Paseo 子
    - **L0 微改**免拉起审查子 Agent，主 Agent 自检上述两轴并在账本标注 `Review: skipped (L0)`。
 10. 修改现有功能时保持不相关功能与壳不变；删除功能只需移除 `features/<id>/` 并运行 `npm run docs:features` 与 `npm run check`。
 
-## 预览宿主与 UI 视觉验收
+## UI 设计、动效、压测与预览验收
 
-端到端与浏览器视觉验收统一加载并遵循 [独立预览宿主验收技能](../zeonest-preview/SKILL.md)（通过 `npm run preview` 互斥队列轮转，严禁触碰日常宿主 `~/.paseo`；涉及界面改动先结合 `design-taste-frontend`，完整验收清单见 [开发与验证：真实 Paseo 验收](../../../docs/development.md#真实-paseo-验收)）。
+涉及可见界面、布局、样式或交互改动时按阶段引用技能（详见 [开发与验证：UI 与浏览器验收规范](../../../docs/development.md#ui-与浏览器验收规范)；冷备技能缺失且本机可用时先运行 `skill-link --sync`）：
+
+- **实现前（设计与布局）**：加载 `interface-design` 指导视觉层级、信息密度、间距与状态一致性；严格遵守 React Native、Paseo 原生组件、主题 token、compact 与锁定 SDK `0.22.1` 边界，不引入新依赖。
+- **实现中（仅涉及动效/过渡时按需）**：加载 `animate-expo` 应用动效频率/目的门控与 `transform`/`opacity`、reduced-motion 原则；**严禁安装 `react-native-reanimated`、`expo-router`、`expo-haptics` 等宿主外原生包**。
+- **测试与预览前（极端数据压测）**：结合 `break-ui` 针对长名称/路径、单字符名、缺失可选字段、`0`/`1`/超大计数与窄屏溢出构造极端数据（压测 fixtures 仅置 `tests/` 或临时预览，**严禁将开发期切换控件打入正式插件产物**）。
+- **端到端与浏览器视觉验收**：统一加载并遵循 [独立预览宿主验收技能](../zeonest-preview/SKILL.md)（通过 `npm run preview` 互斥队列轮转，严禁触碰日常宿主 `~/.paseo`，完整验收清单见 [开发与验证：真实 Paseo 验收](../../../docs/development.md#真实-paseo-验收)）。
 
 ## 禁止扩大设计
 
