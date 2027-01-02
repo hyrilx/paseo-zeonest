@@ -28,6 +28,10 @@ export interface CockpitClientState {
   readonly watchReconnectSeq: number;
   readonly preferences: CockpitPreferences;
   readonly lastActiveAgentId: string | null;
+  readonly activeWorkspaceKnown: boolean;
+  readonly lastActiveWorkspaceId: string | null;
+  readonly lastConfirmedWorkspaceId: string | null;
+  readonly lastKnownCrossHost: boolean;
   readonly pendingNextUrgentSeq: number;
   readonly filter: CockpitFilterState;
   readonly multiSelectMode: boolean;
@@ -50,6 +54,8 @@ export interface CockpitClientStore {
   setInstallationHostId(hostId: string | null): void;
   setPreferences(prefs: CockpitPreferences): void;
   setLastActiveAgentId(agentId: string | null): void;
+  setActiveWorkspaceState(known: boolean, workspaceId: string | null, crossHost?: boolean): void;
+  setLastActiveWorkspaceId(workspaceId: string | null): void;
   requestNextUrgent(): void;
   consumeNextUrgent(seq: number): boolean;
   applyWatchEvent(event: CockpitWatchEvent): void;
@@ -90,6 +96,10 @@ function createInitialState(): CockpitClientState {
     watchReconnectSeq: 0,
     preferences: defaultCockpitPreferences,
     lastActiveAgentId: null,
+    activeWorkspaceKnown: false,
+    lastActiveWorkspaceId: null,
+    lastConfirmedWorkspaceId: null,
+    lastKnownCrossHost: false,
     pendingNextUrgentSeq: 0,
     filter: DEFAULT_COCKPIT_FILTER,
     multiSelectMode: false,
@@ -148,6 +158,57 @@ export function createCockpitClientStore(): CockpitClientStore {
     setLastActiveAgentId(lastActiveAgentId) {
       if (state.lastActiveAgentId === lastActiveAgentId) return;
       update({ ...state, lastActiveAgentId });
+    },
+    setActiveWorkspaceState(activeWorkspaceKnown, lastActiveWorkspaceId, crossHost) {
+      // Preserve negative cross-host & last confirmed same-host workspace evidence across Sidebar unmount!
+      const lastKnownCrossHost =
+        lastActiveWorkspaceId !== null
+          ? false
+          : crossHost !== undefined
+            ? crossHost
+            : state.lastKnownCrossHost;
+      const lastConfirmedWorkspaceId =
+        lastActiveWorkspaceId !== null
+          ? lastActiveWorkspaceId
+          : lastKnownCrossHost
+            ? null
+            : state.lastConfirmedWorkspaceId;
+      if (
+        state.activeWorkspaceKnown === activeWorkspaceKnown &&
+        state.lastActiveWorkspaceId === lastActiveWorkspaceId &&
+        state.lastConfirmedWorkspaceId === lastConfirmedWorkspaceId &&
+        state.lastKnownCrossHost === lastKnownCrossHost
+      ) {
+        return;
+      }
+      update({
+        ...state,
+        activeWorkspaceKnown,
+        lastActiveWorkspaceId,
+        lastConfirmedWorkspaceId,
+        lastKnownCrossHost,
+      });
+    },
+    setLastActiveWorkspaceId(lastActiveWorkspaceId) {
+      const activeWorkspaceKnown = lastActiveWorkspaceId !== null;
+      const lastKnownCrossHost = lastActiveWorkspaceId !== null ? false : state.lastKnownCrossHost;
+      const lastConfirmedWorkspaceId =
+        lastActiveWorkspaceId !== null ? lastActiveWorkspaceId : state.lastConfirmedWorkspaceId;
+      if (
+        state.activeWorkspaceKnown === activeWorkspaceKnown &&
+        state.lastActiveWorkspaceId === lastActiveWorkspaceId &&
+        state.lastConfirmedWorkspaceId === lastConfirmedWorkspaceId &&
+        state.lastKnownCrossHost === lastKnownCrossHost
+      ) {
+        return;
+      }
+      update({
+        ...state,
+        activeWorkspaceKnown,
+        lastActiveWorkspaceId,
+        lastConfirmedWorkspaceId,
+        lastKnownCrossHost,
+      });
     },
     requestNextUrgent() {
       update({ ...state, pendingNextUrgentSeq: state.pendingNextUrgentSeq + 1 });

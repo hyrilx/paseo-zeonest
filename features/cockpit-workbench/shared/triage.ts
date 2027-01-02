@@ -122,6 +122,8 @@ export interface TriagedAgentNode {
   readonly silentMinutes: number;
   readonly isUnread: boolean;
   readonly isSnoozed: boolean;
+  readonly isSnoozeExpired: boolean;
+  readonly hasActiveError: boolean;
   readonly waitingOnChildren: boolean;
   readonly isOrphanPromoted: boolean;
   readonly pendingPermissions: readonly PendingPermissionItem[];
@@ -180,6 +182,7 @@ export interface TriagedWorkspaceGroup {
   readonly reviewCount: number;
   readonly runningCount: number;
   readonly snoozedCount: number;
+  readonly snoozeExpiredCount: number;
   readonly runningSubtaskCount: number;
   readonly totalSubagentCount: number;
   readonly hasPendingDecision: boolean;
@@ -255,6 +258,8 @@ function computeOwnClassification(
   silentMinutes: number;
   isUnread: boolean;
   isSnoozed: boolean;
+  isSnoozeExpired: boolean;
+  hasActiveError: boolean;
 } {
   const receipt = ledger.receipt;
   const hasPermission =
@@ -262,6 +267,7 @@ function computeOwnClassification(
 
   const snoozedUntilMs = parseTimestamp(receipt.snoozedUntil);
   const isSnoozed = snoozedUntilMs > now;
+  const isSnoozeExpired = snoozedUntilMs > 0 && snoozedUntilMs <= now;
 
   // Stuck detection (paused strictly while waiting for human permission or running child/provider subagents!)
   let stuckReason: StuckReason = null;
@@ -297,6 +303,7 @@ function computeOwnClassification(
   //   async subagent follow-up replies & null-turnId providers), OR a distinct turnId at >= readAt (same-ms turns).
   // - Host attention fallback: only when server has not recorded a turn end yet (prevents post-read metadata
   //   renames such as tab-auto-naming from resurrecting an already-read turn!).
+  // - Expired snooze (isSnoozeExpired): always wakes into unread review until user explicitly clears it!
   const readAtMs = parseTimestamp(receipt.readAt);
   const latestEndedMs = parseTimestamp(ledger.latestTurnEndedAt);
   const activityMs = parseTimestamp(agent.lastActivityAt);
@@ -311,30 +318,90 @@ function computeOwnClassification(
     agent.attentionReason === "finished" &&
     ledger.latestTurnEndedAt === null &&
     activityMs > readAtMs;
-  const isUnread = receipt.keepUnread || hasUnseenServerTurn || hasUnseenAttention;
+  const isUnread = receipt.keepUnread || isSnoozeExpired || hasUnseenServerTurn || hasUnseenAttention;
 
-  const hasError =
-    agent.status === "error" ||
-    (agent.requiresAttention && agent.attentionReason === "error" && activityMs > readAtMs);
+  const rawHasError =
+    ledger.activeTurn === null &&
+    (agent.status === "error" ||
+      ledger.lastError !== null ||
+      (agent.requiresAttention && agent.attentionReason === "error" && activityMs > readAtMs));
+  const errorDismissedMs = parseTimestamp(receipt.errorDismissedAt);
+  const hasNewerErrorEvidence =
+    Math.max(latestEndedMs, activityMs) > errorDismissedMs ||
+    (ledger.latestTurnId !== null &&
+      receipt.errorDismissedTurnId !== null &&
+      ledger.latestTurnId !== receipt.errorDismissedTurnId &&
+      latestEndedMs >= errorDismissedMs) ||
+    ledger.lastError !== null;
+  const isErrorDismissed = errorDismissedMs > 0 && !hasNewerErrorEvidence;
+  const hasActiveError = rawHasError && !isErrorDismissed;
 
   // Strict 7-bucket precedence: decision ALWAYS penetrates snooze!
   if (hasPermission) {
-    return { ownBucket: "decision", stuckReason: null, silentMinutes, isUnread: true, isSnoozed: false };
+    return {
+      ownBucket: "decision",
+      stuckReason: null,
+      silentMinutes,
+      isUnread: true,
+      isSnoozed: false,
+      isSnoozeExpired,
+      hasActiveError,
+    };
   }
-  if (hasError || stuckReason !== null) {
+  if (hasActiveError || stuckReason !== null) {
     if (isSnoozed && !hasPermission) {
-      return { ownBucket: "snoozed", stuckReason, silentMinutes, isUnread, isSnoozed: true };
+      return {
+        ownBucket: "snoozed",
+        stuckReason,
+        silentMinutes,
+        isUnread,
+        isSnoozed: true,
+        isSnoozeExpired: false,
+        hasActiveError,
+      };
     }
-    return { ownBucket: "alert", stuckReason, silentMinutes, isUnread: true, isSnoozed: false };
+    return {
+      ownBucket: "alert",
+      stuckReason,
+      silentMinutes,
+      isUnread: true,
+      isSnoozed: false,
+      isSnoozeExpired,
+      hasActiveError,
+    };
   }
   if (isSnoozed) {
-    return { ownBucket: "snoozed", stuckReason: null, silentMinutes, isUnread, isSnoozed: true };
+    return {
+      ownBucket: "snoozed",
+      stuckReason: null,
+      silentMinutes,
+      isUnread,
+      isSnoozed: true,
+      isSnoozeExpired: false,
+      hasActiveError: false,
+    };
   }
   if (isRunningTurn || waitingOnCount > 0 || runningProviderSubagentCount > 0) {
-    return { ownBucket: "running", stuckReason: null, silentMinutes, isUnread, isSnoozed: false };
+    return {
+      ownBucket: "running",
+      stuckReason: null,
+      silentMinutes,
+      isUnread,
+      isSnoozed: false,
+      isSnoozeExpired,
+      hasActiveError: false,
+    };
   }
   if (isUnread) {
-    return { ownBucket: "review", stuckReason: null, silentMinutes, isUnread: true, isSnoozed: false };
+    return {
+      ownBucket: "review",
+      stuckReason: null,
+      silentMinutes,
+      isUnread: true,
+      isSnoozed: false,
+      isSnoozeExpired,
+      hasActiveError: false,
+    };
   }
   if (
     !receipt.pinned &&
@@ -342,9 +409,25 @@ function computeOwnClassification(
     activityMs > 0 &&
     now - activityMs >= preferences.staleInactiveDays * MS_PER_DAY
   ) {
-    return { ownBucket: "dormant", stuckReason: null, silentMinutes, isUnread: false, isSnoozed: false };
+    return {
+      ownBucket: "dormant",
+      stuckReason: null,
+      silentMinutes,
+      isUnread: false,
+      isSnoozed: false,
+      isSnoozeExpired: false,
+      hasActiveError: false,
+    };
   }
-  return { ownBucket: "idle", stuckReason: null, silentMinutes, isUnread: false, isSnoozed: false };
+  return {
+    ownBucket: "idle",
+    stuckReason: null,
+    silentMinutes,
+    isUnread: false,
+    isSnoozed: false,
+    isSnoozeExpired: false,
+    hasActiveError: false,
+  };
 }
 
 function buildHeadline(input: {
@@ -353,6 +436,8 @@ function buildHeadline(input: {
   bucket: CockpitBucket;
   stuckReason: StuckReason;
   silentMinutes: number;
+  hasActiveError: boolean;
+  isSnoozeExpired: boolean;
   waitingOnChildren: boolean;
   runningSubtaskCount: number;
   runningSubagentTitle: string | null;
@@ -366,6 +451,8 @@ function buildHeadline(input: {
     bucket,
     stuckReason,
     silentMinutes,
+    hasActiveError,
+    isSnoozeExpired,
     waitingOnChildren,
     runningSubtaskCount,
     runningSubagentTitle,
@@ -402,7 +489,7 @@ function buildHeadline(input: {
   if (stuckReason === "child_alert" && childAlertCount > 0) {
     return `${childAlertCount} 个子任务异常或卡滞`;
   }
-  if (agent.status === "error" || ledger.lastError) {
+  if (hasActiveError) {
     return ledger.lastError || ledger.deterministicSummary?.errorExcerpt || "本轮执行出错";
   }
   if (waitingOnChildren) {
@@ -433,6 +520,7 @@ function buildHeadline(input: {
   }
   if (agent.status === "running") return "正在执行中…";
   if (waitingOnCount > 0) return `后台运行 ${waitingOnCount} 项任务`;
+  if (isSnoozeExpired) return "稍后提醒已到期，待处理";
   return "等待新指令";
 }
 
@@ -637,6 +725,8 @@ export function buildCockpitTriage(input: {
         silentMinutes: 0,
         isUnread: false,
         isSnoozed: false,
+        isSnoozeExpired: false,
+        hasActiveError: false,
         waitingOnChildren: false,
         isOrphanPromoted,
         pendingPermissions: ledger.pendingPermissions,
@@ -745,6 +835,8 @@ export function buildCockpitTriage(input: {
       bucket,
       stuckReason,
       silentMinutes: own.silentMinutes,
+      hasActiveError: own.hasActiveError,
+      isSnoozeExpired: own.isSnoozeExpired,
       waitingOnChildren,
       runningSubtaskCount,
       runningSubagentTitle: firstRunningChildTitle,
@@ -766,6 +858,8 @@ export function buildCockpitTriage(input: {
       silentMinutes: own.silentMinutes,
       isUnread: own.isUnread,
       isSnoozed: own.isSnoozed && bucket === "snoozed",
+      isSnoozeExpired: own.isSnoozeExpired,
+      hasActiveError: own.hasActiveError,
       waitingOnChildren,
       isOrphanPromoted,
       pendingPermissions: ledger.pendingPermissions,
@@ -830,6 +924,7 @@ export function buildCockpitTriage(input: {
     let reviewCount = 0;
     let runningCount = 0;
     let snoozedCount = 0;
+    let snoozeExpiredCount = 0;
     let runningSubtaskCount = 0;
     let totalSubagentCount = 0;
     let latestMs = 0;
@@ -859,6 +954,7 @@ export function buildCockpitTriage(input: {
       else if (m.bucket === "review") reviewCount += 1;
       else if (m.bucket === "running") runningCount += 1;
       else if (m.bucket === "snoozed") snoozedCount += 1;
+      if (m.isSnoozeExpired) snoozeExpiredCount += 1;
       runningSubtaskCount += m.runningSubtaskCount;
       totalSubagentCount += m.totalSubagentCount;
       const ms = parseTimestamp(m.agent.lastActivityAt);
@@ -891,6 +987,7 @@ export function buildCockpitTriage(input: {
       reviewCount,
       runningCount,
       snoozedCount,
+      snoozeExpiredCount,
       runningSubtaskCount,
       totalSubagentCount,
       hasPendingDecision: decisionCount > 0,

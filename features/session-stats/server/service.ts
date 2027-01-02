@@ -201,6 +201,8 @@ interface AgentWatcher {
   warning: string;
   /** Stream/transport failure (blocks broken stream until reconnect). */
   streamError: boolean;
+  /** The PaseoApi instance that created the current `subscription` (used to migrate on failover). */
+  boundPaseo: PaseoApi | null;
   /** Storage persistence error (surfaces warning/error without dropping healthy live stream). */
   storageError: string;
   loading: boolean;
@@ -303,6 +305,14 @@ function computeEnrichmentFingerprint(result: LocalEnrichmentResult | null): str
 export class SessionStatsService {
   readonly store: StatsStore;
   private paseo: PaseoApi | null;
+  private readonly constructorPaseo: PaseoApi | null;
+  private persistentPaseo: PaseoApi | null = null;
+  private paseoIsEphemeral = false;
+  private readonly persistentPaseoEntries: Array<{
+    paseo: PaseoApi;
+    signal?: AbortSignal;
+    cleanup: () => void;
+  }> = [];
   private readonly rawNow: () => number;
   private lastMonotonicNow = 0;
   private readonly retryMs: number;
@@ -341,6 +351,7 @@ export class SessionStatsService {
 
   constructor(options: SessionStatsServiceOptions = {}) {
     this.store = new StatsStore(options.dbPath);
+    this.constructorPaseo = options.paseo ?? null;
     this.paseo = options.paseo ?? null;
     this.rawNow = options.now ?? (() => Date.now());
     this.retryMs = options.retryMs ?? DEFAULT_RETRY_MS;
@@ -445,14 +456,103 @@ export class SessionStatsService {
     return this.disposed;
   }
 
-  attachPaseo(paseo: PaseoApi): void {
+  private detachWatchersBoundTo(closedPaseo: PaseoApi, replacement: PaseoApi | null): void {
+    for (const watcher of this.watchers.values()) {
+      const boundToClosed = watcher.boundPaseo === closedPaseo;
+      const activeDemand = watcher.subscribers.size > 0 || watcher.liveTracker.isActive();
+      if (boundToClosed) {
+        watcher.observationGen += 1;
+        this.supersedeBackfill(watcher);
+        this.trackRelease(watcher.subscription);
+        watcher.subscription = undefined;
+        watcher.boundPaseo = null;
+        watcher.readyPromise = undefined;
+        watcher.ready = false;
+      }
+      if (
+        replacement &&
+        activeDemand &&
+        (!watcher.subscription || watcher.streamError || watcher.boundPaseo !== replacement)
+      ) {
+        void this.attachWatcher(watcher);
+      }
+    }
+  }
+
+  private registerPersistentPaseo(paseo: PaseoApi, signal?: AbortSignal): () => void {
+    if (this.disposed || signal?.aborted) return () => {};
+    let released = false;
+    const entry = {
+      paseo,
+      signal,
+      cleanup: () => {
+        if (released) return;
+        released = true;
+        if (signal) signal.removeEventListener("abort", entry.cleanup);
+        const idx = this.persistentPaseoEntries.indexOf(entry);
+        if (idx >= 0) this.persistentPaseoEntries.splice(idx, 1);
+        if (!this.disposed && this.persistentPaseo === paseo) {
+          const next =
+            this.persistentPaseoEntries.find((item) => !item.signal?.aborted)?.paseo ?? null;
+          this.persistentPaseo = next;
+          this.paseo = next ?? this.constructorPaseo ?? null;
+          this.paseoIsEphemeral = false;
+          this.detachWatchersBoundTo(paseo, this.paseo);
+        }
+      },
+    };
+    this.persistentPaseoEntries.push(entry);
+    if (signal) signal.addEventListener("abort", entry.cleanup, { once: true });
+
+    const shouldPromote = !this.persistentPaseo || this.paseoIsEphemeral;
+    if (shouldPromote) {
+      const prevPaseo = this.paseo;
+      this.persistentPaseo = paseo;
+      this.paseo = paseo;
+      this.paseoIsEphemeral = false;
+      for (const watcher of this.watchers.values()) {
+        const activeDemand = watcher.subscribers.size > 0 || watcher.liveTracker.isActive();
+        if (
+          activeDemand &&
+          (!watcher.subscription ||
+            watcher.streamError ||
+            watcher.boundPaseo !== paseo ||
+            (prevPaseo && watcher.boundPaseo === prevPaseo))
+        ) {
+          void this.attachWatcher(watcher);
+        }
+      }
+    }
+    return entry.cleanup;
+  }
+
+  attachPaseo(paseo: PaseoApi, options?: { ephemeral?: boolean }): void {
     if (this.disposed) return;
+    if (options?.ephemeral) {
+      // Never let short-lived hook/RPC scopes clobber an active long-lived watch subscription connection!
+      if (this.persistentPaseo) return;
+      if (this.constructorPaseo && this.paseo === this.constructorPaseo && paseo !== this.constructorPaseo) {
+        return;
+      }
+      const prev = this.paseo;
+      this.paseo = paseo;
+      this.paseoIsEphemeral = true;
+      if (prev !== paseo) {
+        for (const watcher of this.watchers.values()) {
+          if (!watcher.subscription && (watcher.subscribers.size > 0 || watcher.liveTracker.isActive())) {
+            void this.attachWatcher(watcher);
+          }
+        }
+      }
+      return;
+    }
     const prev = this.paseo;
     this.paseo = paseo;
+    this.paseoIsEphemeral = false;
     if (prev !== paseo) {
       for (const watcher of this.watchers.values()) {
         if (!watcher.subscription && (watcher.subscribers.size > 0 || watcher.liveTracker.isActive())) {
-          this.attachWatcher(watcher);
+          void this.attachWatcher(watcher);
         }
       }
     }
@@ -546,6 +646,7 @@ export class SessionStatsService {
       partial: loaded?.record.partial ?? false,
       warning: "",
       streamError: false,
+      boundPaseo: null,
       storageError: "",
       loading: !loaded,
       pendingBackfillResolvers: [],
@@ -1252,6 +1353,7 @@ export class SessionStatsService {
     watcher.backfillBuffers.clear();
     this.trackRelease(watcher.subscription);
     watcher.subscription = undefined;
+    watcher.boundPaseo = null;
     watcher.readyPromise = undefined;
     this.resolveBackfillWaiters(watcher);
   }
@@ -1405,6 +1507,7 @@ export class SessionStatsService {
     watcher.liveTracker.markObservationGap();
     this.trackRelease(watcher.subscription);
     watcher.subscription = undefined;
+    watcher.boundPaseo = null;
     watcher.readyPromise = undefined;
     this.pushNow(watcher, true);
     clearTimeout(watcher.retryTimer);
@@ -2090,8 +2193,12 @@ export class SessionStatsService {
 
     clearTimeout(watcher.retryTimer);
     watcher.retryTimer = undefined;
+    if (watcher.boundPaseo && watcher.boundPaseo !== this.paseo) {
+      this.supersedeBackfill(watcher);
+    }
     this.trackRelease(watcher.subscription);
     watcher.subscription = undefined;
+    watcher.boundPaseo = null;
     watcher.readyPromise = undefined;
     watcher.ready = false;
     watcher.streamError = false;
@@ -2101,8 +2208,9 @@ export class SessionStatsService {
     watcher.preBackfillBuffer = { signals: [], overflow: false };
 
     const observationGen = ++watcher.observationGen;
+    const activePaseo = this.paseo;
     try {
-      const handle = this.paseo.agents.ref(watcher.agentId);
+      const handle = activePaseo.agents.ref(watcher.agentId);
       const sub = handle.timeline.subscribe((message) => {
         this.receiveTimelineMessage(watcher, observationGen, message);
       });
@@ -2111,6 +2219,7 @@ export class SessionStatsService {
         return Promise.resolve(false);
       }
       watcher.subscription = sub;
+      watcher.boundPaseo = activePaseo;
       // Unified readyPromise guarantees failWatcher() runs BEFORE awaiting RPC callers inspect status!
       const readyPromise = sub.ready
         .then(() => {
@@ -2135,9 +2244,14 @@ export class SessionStatsService {
     }
   }
 
-  subscribeAgent(agentId: string, listener: SnapshotListener, paseo?: PaseoApi): () => void {
+  subscribeAgent(
+    agentId: string,
+    listener: SnapshotListener,
+    paseo?: PaseoApi,
+    signal?: AbortSignal,
+  ): () => void {
     if (this.disposed) throw new Error("会话洞察 未启用或已停止。");
-    if (paseo) this.attachPaseo(paseo);
+    const releasePaseo = paseo ? this.registerPersistentPaseo(paseo, signal) : null;
     const watcher = this.ensureWatcher(agentId);
     this.cancelIdleRelease(watcher);
     watcher.subscribers.add(listener);
@@ -2148,7 +2262,11 @@ export class SessionStatsService {
       // Isolate listener errors
     }
 
-    if (!watcher.subscription && watcher.retryTimer === undefined && this.paseo) {
+    if (
+      (!watcher.subscription || (this.paseo && watcher.boundPaseo !== this.paseo)) &&
+      watcher.retryTimer === undefined &&
+      this.paseo
+    ) {
       void this.attachWatcher(watcher);
     }
 
@@ -2157,13 +2275,14 @@ export class SessionStatsService {
       if (unsubscribed) return;
       unsubscribed = true;
       watcher.subscribers.delete(listener);
+      releasePaseo?.();
       this.maybeScheduleIdleRelease(watcher);
     };
   }
 
   async refreshAgent(agentId: string, paseo?: PaseoApi): Promise<AgentStatsSnapshot> {
     if (this.disposed) throw new Error("会话洞察 未启用或已停止。");
-    if (paseo) this.attachPaseo(paseo);
+    if (paseo) this.attachPaseo(paseo, { ephemeral: true });
     const watcher = this.ensureWatcher(agentId);
     this.cancelIdleRelease(watcher);
     const capturedResetGen = watcher.resetGeneration;
@@ -2244,7 +2363,7 @@ export class SessionStatsService {
 
   async resetAgent(agentId: string, paseo?: PaseoApi): Promise<AgentStatsSnapshot> {
     if (this.disposed) throw new Error("会话洞察 未启用或已停止。");
-    if (paseo) this.attachPaseo(paseo);
+    if (paseo) this.attachPaseo(paseo, { ephemeral: true });
     const watcher = this.ensureWatcher(agentId);
     this.cancelIdleRelease(watcher);
     const capturedArchiveGen = this.archiveGenByAgent.get(agentId) ?? 0;
@@ -2360,7 +2479,7 @@ export class SessionStatsService {
 
   onHookAgentCreated(agent: { id: string; provider: string }, paseo: PaseoApi): void {
     if (this.disposed) return;
-    this.attachPaseo(paseo);
+    this.attachPaseo(paseo, { ephemeral: true });
     const watcher = this.ensureWatcher(agent.id);
     watcher.agentMeta = { ...watcher.agentMeta, provider: agent.provider };
     this.commitBackground(watcher, () => {
@@ -2370,7 +2489,7 @@ export class SessionStatsService {
 
   onHookTurnBefore(agent: { id: string; provider: string }, turnId: string | null, paseo: PaseoApi): void {
     if (this.disposed) return;
-    this.attachPaseo(paseo);
+    this.attachPaseo(paseo, { ephemeral: true });
     const watcher = this.ensureWatcher(agent.id);
     this.cancelIdleRelease(watcher);
     watcher.turnEventVersion += 1;
@@ -2406,7 +2525,7 @@ export class SessionStatsService {
     paseo: PaseoApi,
   ): void {
     if (this.disposed) return;
-    this.attachPaseo(paseo);
+    this.attachPaseo(paseo, { ephemeral: true });
     const watcher = this.ensureWatcher(agent.id);
     const resetGen = watcher.resetGeneration;
     watcher.turnEventVersion += 1;
@@ -2461,7 +2580,7 @@ export class SessionStatsService {
 
   onHookPermissionBefore(agent: { id: string; provider: string }, requestId: string, paseo: PaseoApi): void {
     if (this.disposed) return;
-    this.attachPaseo(paseo);
+    this.attachPaseo(paseo, { ephemeral: true });
     const watcher = this.ensureWatcher(agent.id);
     watcher.permissionEventVersion += 1;
     watcher.liveTracker.observeEvent(
@@ -2477,7 +2596,7 @@ export class SessionStatsService {
 
   onHookPermissionAfter(agent: { id: string; provider: string }, requestId: string, paseo: PaseoApi): void {
     if (this.disposed) return;
-    this.attachPaseo(paseo);
+    this.attachPaseo(paseo, { ephemeral: true });
     const watcher = this.ensureWatcher(agent.id);
     watcher.permissionEventVersion += 1;
     watcher.liveTracker.observeEvent(
@@ -2494,7 +2613,7 @@ export class SessionStatsService {
 
   onHookAgentClosed(agent: { id: string; provider?: string }, paseo: PaseoApi): void {
     if (this.disposed) return;
-    this.attachPaseo(paseo);
+    this.attachPaseo(paseo, { ephemeral: true });
     const watcher = this.watchers.get(agent.id);
     if (!watcher) return;
     const resetGen = watcher.resetGeneration;
@@ -2524,7 +2643,7 @@ export class SessionStatsService {
    */
   onHookAgentArchived(agent: { id: string; provider?: string }, paseo: PaseoApi): void {
     if (this.disposed) return;
-    this.attachPaseo(paseo);
+    this.attachPaseo(paseo, { ephemeral: true });
     const nextArchiveGen = (this.archiveGenByAgent.get(agent.id) ?? 0) + 1;
     this.archiveGenByAgent.set(agent.id, nextArchiveGen);
     this.invalidateInspectionCache(agent.id);
@@ -2893,7 +3012,7 @@ export class SessionStatsService {
 
   async inspectSession(agentId: string, revision?: string, paseo?: PaseoApi): Promise<SessionInspectionResponse> {
     if (this.disposed) throw new Error("会话洞察 未启用或已停止。");
-    if (paseo) this.attachPaseo(paseo);
+    if (paseo) this.attachPaseo(paseo, { ephemeral: true });
     const watcher = this.ensureWatcher(agentId);
     this.cancelIdleRelease(watcher);
     const capturedResetGen = watcher.resetGeneration;
@@ -2942,7 +3061,7 @@ export class SessionStatsService {
     paseo?: PaseoApi,
   ): Promise<ActionDetailPayload> {
     if (this.disposed) throw new Error("会话洞察 未启用或已停止。");
-    if (paseo) this.attachPaseo(paseo);
+    if (paseo) this.attachPaseo(paseo, { ephemeral: true });
     const watcher = this.ensureWatcher(input.agentId);
     this.cancelIdleRelease(watcher);
     const capturedResetGen = watcher.resetGeneration;
@@ -3043,6 +3162,11 @@ export class SessionStatsService {
     this.disposed = true;
     clearInterval(this.liveTickTimer);
     this.inspectionCache.clear();
+    for (const entry of [...this.persistentPaseoEntries]) {
+      entry.cleanup();
+    }
+    this.persistentPaseoEntries.length = 0;
+    this.persistentPaseo = null;
     for (const watcher of [...this.watchers.values()]) {
       this.releaseWatcher(watcher);
     }

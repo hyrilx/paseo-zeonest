@@ -216,6 +216,8 @@ export interface RowActionHandlers {
   onQuickSnooze: (node: TriagedAgentNode) => void;
   onClearSnooze: (id: string) => void;
   onStop: (id: string) => void;
+  onDismissError: (node: TriagedAgentNode) => void;
+  onDismissStuck: (node: TriagedAgentNode) => void;
 }
 
 export function QuietMetaLine({
@@ -555,12 +557,21 @@ function buildRowMenuEntries(
   node: TriagedAgentNode,
   handlers: Pick<
     RowActionHandlers,
-    "onStop" | "onToggleRead" | "onTogglePin" | "onQuickSnooze" | "onClearSnooze" | "onOpenBrief"
+    | "onStop"
+    | "onToggleRead"
+    | "onTogglePin"
+    | "onQuickSnooze"
+    | "onClearSnooze"
+    | "onOpenBrief"
+    | "onDismissError"
+    | "onDismissStuck"
   >,
   onDone: () => void,
 ): QuietMenuEntry[] {
   const isRunning = node.agent.status === "running" || node.agent.status === "initializing";
   const snoozeBlocked = node.bucket === "decision";
+  const hasDismissibleError = node.hasActiveError || Boolean(node.ledger.lastError);
+  const hasDismissibleStuck = Boolean(node.stuckReason && node.ledger.activeTurn?.turnId);
   const entries: QuietMenuEntry[] = [];
 
   if (isRunning) {
@@ -572,6 +583,32 @@ function buildRowMenuEntries(
       onPress: () => {
         onDone();
         handlers.onStop(node.agent.id);
+      },
+    });
+  }
+
+  if (hasDismissibleError) {
+    entries.push({
+      key: "dismiss-error",
+      label: "解除出错",
+      icon: "CheckCircle2",
+      tone: "danger",
+      onPress: () => {
+        onDone();
+        handlers.onDismissError(node);
+      },
+    });
+  }
+
+  if (hasDismissibleStuck) {
+    entries.push({
+      key: "dismiss-stuck",
+      label: "忽略本轮卡滞",
+      icon: "AlertTriangle",
+      tone: "warning",
+      onPress: () => {
+        onDone();
+        handlers.onDismissStuck(node);
       },
     });
   }
@@ -608,6 +645,26 @@ function buildRowMenuEntries(
       disabled: true,
       onPress: () => {
         handlers.onQuickSnooze(node);
+      },
+    });
+  } else if (node.isSnoozeExpired) {
+    entries.push({
+      key: "resnooze",
+      label: "再稍后处理",
+      icon: "Clock",
+      tone: "snooze",
+      onPress: () => {
+        onDone();
+        handlers.onQuickSnooze(node);
+      },
+    });
+    entries.push({
+      key: "clear-snooze",
+      label: "取消稍后",
+      icon: "X",
+      onPress: () => {
+        onDone();
+        handlers.onClearSnooze(node.agent.id);
       },
     });
   } else if (node.isSnoozed) {
@@ -659,11 +716,20 @@ function HoverActionRail({
   p: CockpitPalette;
   handlers: Pick<
     RowActionHandlers,
-    "onStop" | "onToggleRead" | "onTogglePin" | "onQuickSnooze" | "onClearSnooze" | "onOpenBrief"
+    | "onStop"
+    | "onToggleRead"
+    | "onTogglePin"
+    | "onQuickSnooze"
+    | "onClearSnooze"
+    | "onOpenBrief"
+    | "onDismissError"
+    | "onDismissStuck"
   >;
 }) {
   const isRunning = node.agent.status === "running" || node.agent.status === "initializing";
   const snoozeBlocked = node.bucket === "decision";
+  const hasDismissibleError = node.hasActiveError || Boolean(node.ledger.lastError);
+  const hasDismissibleStuck = Boolean(node.stuckReason && node.ledger.activeTurn?.turnId);
 
   return (
     <View style={styles.hoverRail}>
@@ -675,6 +741,26 @@ function HoverActionRail({
           accessibilityLabel="中断运行"
           palette={p}
           onPress={() => handlers.onStop(node.agent.id)}
+        />
+      ) : null}
+      {hasDismissibleError ? (
+        <CockpitIconButton
+          icon="CheckCircle2"
+          size="xs"
+          tone="danger"
+          accessibilityLabel="解除出错"
+          palette={p}
+          onPress={() => handlers.onDismissError(node)}
+        />
+      ) : null}
+      {hasDismissibleStuck ? (
+        <CockpitIconButton
+          icon="AlertTriangle"
+          size="xs"
+          tone="warning"
+          accessibilityLabel="忽略本轮卡滞"
+          palette={p}
+          onPress={() => handlers.onDismissStuck(node)}
         />
       ) : null}
       <CockpitIconButton
@@ -896,6 +982,7 @@ function MemberSessionRow({
       ) : null}
 
       {snoozeInfo ||
+      node.isSnoozeExpired ||
       flowLabel ||
       hiddenChildFlowTags.length > 0 ||
       node.totalSubagentCount > 0 ||
@@ -914,6 +1001,24 @@ function MemberSessionRow({
                 }}
               >
                 {snoozeInfo.fullLabel}
+              </Text>
+            </View>
+          ) : null}
+          {node.isSnoozeExpired ? (
+            <View
+              testID={`cockpit-snooze-expired-pill-${node.agent.id}`}
+              style={[styles.microPill, { backgroundColor: p.warningTint }]}
+            >
+              <Icon name="Clock" size={10} color={p.warning} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: p.warning,
+                  fontSize: p.fontXs,
+                  fontWeight: "600",
+                }}
+              >
+                稍后已到期
               </Text>
             </View>
           ) : null}
@@ -1150,6 +1255,7 @@ export function WorkspaceRow({
           ) : null}
 
           {snoozeInfo ||
+          primary.isSnoozeExpired ||
           flowLabel ||
           hiddenChildFlowTags.length > 0 ||
           primary.totalSubagentCount > 0 ||
@@ -1168,6 +1274,24 @@ export function WorkspaceRow({
                     }}
                   >
                     稍后 · {snoozeInfo.fullLabel}
+                  </Text>
+                </View>
+              ) : null}
+              {primary.isSnoozeExpired ? (
+                <View
+                  testID={`cockpit-snooze-expired-pill-${primary.agent.id}`}
+                  style={[styles.microPill, { backgroundColor: p.warningTint }]}
+                >
+                  <Icon name="Clock" size={10} color={p.warning} />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: p.warning,
+                      fontSize: p.fontXs,
+                      fontWeight: "600",
+                    }}
+                  >
+                    稍后已到期
                   </Text>
                 </View>
               ) : null}
@@ -1336,11 +1460,31 @@ export function WorkspaceRow({
         />
 
         {!isExpanded &&
-        (group.flowTags.length > 0 || group.runningSubtaskCount > 0 || group.snoozedCount > 0) ? (
+        (group.flowTags.length > 0 ||
+          group.runningSubtaskCount > 0 ||
+          group.snoozedCount > 0 ||
+          group.snoozeExpiredCount > 0) ? (
           <View
             style={[styles.pillRow, styles.indented]}
             testID={`cockpit-ws-collapsed-badges-${group.workspaceId}`}
           >
+            {group.snoozeExpiredCount > 0 ? (
+              <View style={[styles.microPill, { backgroundColor: p.warningTint }]}>
+                <Icon name="Clock" size={10} color={p.warning} />
+                <Text
+                  style={{
+                    color: p.warning,
+                    fontSize: p.fontXs,
+                    fontWeight: "600",
+                    fontVariant: [...TABULAR_NUMS],
+                  }}
+                >
+                  {group.snoozeExpiredCount > 1
+                    ? `稍后到期 · ${group.snoozeExpiredCount}`
+                    : "稍后到期"}
+                </Text>
+              </View>
+            ) : null}
             {group.flowTags.map((tag) => {
               const tagColors = flowTagToneColors(tag, p);
               const count = group.flowTagCounts[tag] ?? 1;

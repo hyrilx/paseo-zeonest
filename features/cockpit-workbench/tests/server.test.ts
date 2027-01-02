@@ -225,6 +225,8 @@ test("CockpitStateStore enforces 0o700 dir, 0o600 atomic writes, O_NOFOLLOW, and
           pinned: i === 1,
           flowTag: "none",
           stuckDismissedTurnId: null,
+          errorDismissedAt: null,
+          errorDismissedTurnId: null,
         },
         latestTurnId: `t-${i}`,
         latestTurnEndedAt: null,
@@ -869,7 +871,7 @@ test("review regressions (server): P0-1 mid-wait helper archive, P0-2 delayed lo
     const seed = createEmptyPersistedState();
     seed.agents["a-race"] = {
       updatedAt: "2027-01-01T00:00:00.000Z",
-      receipt: { readAt: null, readTurnId: null, unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null },
+      receipt: { readAt: null, readTurnId: null, unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null, errorDismissedAt: null, errorDismissedTurnId: null },
       latestTurnId: "t-old",
       latestTurnEndedAt: null,
       lastError: null,
@@ -1134,7 +1136,7 @@ test("review round-2 regressions (server): cold-start turn correction, conflicti
     const seed = createEmptyPersistedState();
     seed.agents["a-cold"] = {
       updatedAt: "2027-01-01T00:00:00.000Z",
-      receipt: { readAt: null, readTurnId: null, unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null },
+      receipt: { readAt: null, readTurnId: null, unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null, errorDismissedAt: null, errorDismissedTurnId: null },
       latestTurnId: "turn-A",
       latestTurnEndedAt: "2027-01-01T00:00:00.000Z",
       lastError: null,
@@ -2184,6 +2186,8 @@ test("cold-start hydration race (P0-2) & out-of-order brief bgList/timeline conc
         pinned: true,
         flowTag: "blocked",
         stuckDismissedTurnId: null,
+        errorDismissedAt: null,
+        errorDismissedTurnId: null,
       },
       latestTurnId: "t-0",
       latestTurnEndedAt: "2027-01-20T09:50:00.000Z",
@@ -2617,6 +2621,8 @@ test("live bug regressions: multi-page 6-subagent pagination, partial tail reten
           pinned: false,
           flowTag: "none",
           stuckDismissedTurnId: null,
+          errorDismissedAt: null,
+          errorDismissedTurnId: null,
         },
         latestTurnId: "t-A",
         latestTurnEndedAt: "2027-01-20T10:00:00.000Z",
@@ -2917,5 +2923,961 @@ test("live bug regressions: multi-page 6-subagent pagination, partial tail reten
     );
 
     await svc.dispose();
+  });
+});
+
+test("Bug #1 (server): persistent watch PaseoApi isolated from ephemeral hook/RPC scopes, HTTP AI summary succeeds with closed hook & trailing turnId:null, and errors surface via aiSummaryError", async () => {
+  await withTempDir(async (dir) => {
+    setCockpitDataDirOverride(dir);
+    try {
+      const hooks = new Map<string, (payload: unknown, ctx: unknown) => Promise<void>>();
+      const rpcs = new Map<string, (input: unknown, ctx: unknown) => unknown>();
+      const serverCtx = {
+        addHook: (name: string, fn: (payload: unknown, ctx: unknown) => Promise<void>) => {
+          hooks.set(name, fn);
+          return () => hooks.delete(name);
+        },
+        handle: (contract: { name: string }, fn: (input: unknown, ctx: unknown) => unknown) => {
+          rpcs.set(contract.name, fn);
+        },
+        notifications: { send: async () => {} },
+        registerSettings: () => ({
+          read: async () => ({ status: "ready", values: defaultCockpitPreferences }),
+          subscribe: () => () => {},
+        }),
+      } as unknown as PluginServerContext;
+
+      const stopRpc = contributeRpc(serverCtx);
+      const stopServer = contributeServer(serverCtx);
+
+      let persistent1ObserveCalls = 0;
+      let persistent2ObserveCalls = 0;
+      let ephemeralObserveCalls = 0;
+      let lastRefetchLimit: number | null = null;
+
+      const makeScopedPaseo = (label: string, onObserve: () => void, opts?: { closed?: () => boolean }) => ({
+        hosts: { list: async () => ({ self: { serverId: `srv_${label}` }, hosts: [] }) },
+        observeEvents: () => {
+          onObserve();
+          return {
+            subscribe: () => {},
+            release: async () => {},
+          };
+        },
+        agents: {
+          list: async () => ({ entries: [] }),
+          ref: (agentId: string) => ({
+            id: agentId,
+            refresh: async () => ({ agent: { id: agentId, title: "Test", provider: "pi", cwd: dir }, project: null }),
+            timeline: {
+              refetch: async (req?: { limit?: number }) => {
+                if (opts?.closed?.()) throw new Error(`scope ${label} already closed`);
+                lastRefetchLimit = req?.limit ?? null;
+                return {
+                  entries: [
+                    { turnId: "t-real", item: { type: "user_message", text: "帮我修 Bug" } },
+                    { turnId: "t-real", item: { type: "assistant_message", text: "已经修复并验证通过。" } },
+                    // Trailing null-turnId entry (observed in real abc5513f!)
+                    { turnId: null, item: { type: "system", text: "metadata" } },
+                  ],
+                  hasOlder: false,
+                };
+              },
+              subscribe: () => {
+                if (opts?.closed?.()) throw new Error(`scope ${label} closed`);
+                return () => {};
+              },
+            },
+            queue: { list: async () => ({ items: [] }) },
+            backgroundWork: { list: async () => [] },
+          }),
+        },
+      });
+
+      const ctrl1 = new AbortController();
+      const ctrl2 = new AbortController();
+      const watchHandler = rpcs.get(watchCockpitSub.name)!;
+      const snapHandler = rpcs.get(snapshotRpc.name)!;
+      const turnBeforeHook = hooks.get("agent.turn.before")!;
+      const turnAfterHook = hooks.get("agent.turn.after")!;
+
+      const p1 = makeScopedPaseo("p1", () => { persistent1ObserveCalls += 1; });
+      const p2 = makeScopedPaseo("p2", () => { persistent2ObserveCalls += 1; });
+
+      // Subscribe watch #1 and #2 -> only watch #1 should mount observeEvents
+      const unsub1 = watchHandler({}, { paseo: p1, signal: ctrl1.signal, push: async () => {} }) as () => void;
+      const unsub2 = watchHandler({}, { paseo: p2, signal: ctrl2.signal, push: async () => {} }) as () => void;
+      assert.equal(persistent1ObserveCalls, 1);
+      assert.equal(persistent2ObserveCalls, 0);
+
+      // Fire multiple one-shot RPCs & hooks with ephemeral scopes that close immediately on return!
+      for (let i = 0; i < 3; i += 1) {
+        let closed = false;
+        const eph = makeScopedPaseo(`eph-${i}`, () => { ephemeralObserveCalls += 1; }, { closed: () => closed });
+        await snapHandler({}, { paseo: eph });
+        closed = true;
+      }
+      {
+        let hookClosed = false;
+        const hookApi = makeScopedPaseo("hook-b", () => { ephemeralObserveCalls += 1; }, { closed: () => hookClosed });
+        await turnBeforeHook(
+          { agent: { id: "a-scope", title: "Scope", provider: "pi", cwd: dir, background: false, parentAgentId: null }, turnId: "t-real" },
+          { paseo: hookApi },
+        );
+        hookClosed = true;
+      }
+      {
+        let hookClosed = false;
+        const hookApi = makeScopedPaseo("hook-a", () => { ephemeralObserveCalls += 1; }, { closed: () => hookClosed });
+        await turnAfterHook(
+          {
+            agent: { id: "a-scope", title: "Scope", provider: "pi", cwd: dir, background: false, parentAgentId: null },
+            turnId: "t-real",
+            outcome: { kind: "completed" },
+          },
+          { paseo: hookApi },
+        );
+        hookClosed = true;
+      }
+
+      assert.equal(ephemeralObserveCalls, 0, "ephemeral hooks/RPCs MUST NEVER mount observeEvents");
+      assert.equal(persistent1ObserveCalls, 1, "ephemeral hooks/RPCs MUST NOT churn persistent observeEvents");
+      assert.equal(lastRefetchLimit, 100, "timeline.refetch MUST request limit 100 to survive trailing turnId:null");
+
+      // Closing watch #1 MUST fail over observeEvents cleanly to live watch #2!
+      ctrl1.abort();
+      unsub1();
+      assert.equal(persistent2ObserveCalls, 1, "closing primary watch MUST fail over persistent paseo to watch #2");
+      ctrl2.abort();
+      unsub2();
+
+      await stopServer();
+      stopRpc();
+    } finally {
+      setCockpitDataDirOverride(null);
+    }
+
+    // Now test HTTP delayed AI summary with closed ephemeral hook + failure surfacing via aiSummaryError
+    let failHttp = false;
+    let httpMaxTokens: number | null = null;
+    const prefs: CockpitPreferences = {
+      ...defaultCockpitPreferences,
+      aiSummaryEnabled: true,
+      aiSummaryEngine: "http",
+      httpProtocol: "openai",
+      httpBaseUrl: "https://example.invalid/v1",
+      httpModel: "gpt-test",
+    };
+    const svc = new CockpitService({
+      dataDir: dir,
+      getPreferences: () => prefs,
+      aiDelayOverrideMs: 25,
+      fetchFn: (async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { max_tokens?: number };
+        httpMaxTokens = body.max_tokens ?? null;
+        if (failHttp) {
+          return new Response("upstream 502", { status: 502 });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    progress: "修复了短命连接覆盖",
+                    nextStep: "继续验收",
+                    suggestedReplies: ["运行单测"],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    await svc.start();
+
+    // No persistent this.paseo bound at all! Only ephemeral hook paseo that closes immediately after handleTurnAfter!
+    let hookClosed = false;
+    const hookPaseo = {
+      agents: {
+        ref: (agentId: string) => ({
+          id: agentId,
+          timeline: {
+            refetch: async () => {
+              if (hookClosed) throw new Error("hook scope closed");
+              return {
+                entries: [
+                  { turnId: "t-http-1", item: { type: "user_message", text: "修 Bug #1" } },
+                  { turnId: "t-http-1", item: { type: "assistant_message", text: "已完成修复。" } },
+                  { turnId: null, item: { type: "system", text: "tail" } },
+                ],
+                hasOlder: false,
+              };
+            },
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+
+    await (svc as unknown as { handleTurnAfter: (p: unknown, api?: unknown) => Promise<void> }).handleTurnAfter(
+      {
+        agent: { id: "a-http", title: "HTTP", provider: "pi", cwd: dir, background: false, parentAgentId: null },
+        turnId: "t-http-1",
+        outcome: { kind: "completed" },
+      },
+      hookPaseo,
+    );
+    hookClosed = true;
+
+    await new Promise((r) => setTimeout(r, 80));
+    const snapOk = svc.getSnapshot().ledgers["a-http"] as unknown as Record<string, unknown>;
+    assert.ok(snapOk?.aiSummary, "HTTP delayed AI summary MUST succeed even when hook scope closed & no persistent paseo exists");
+    assert.ok((httpMaxTokens ?? 0) >= 600, "HTTP summary max_tokens MUST be >= 600");
+    assert.equal(snapOk?.aiSummaryError ?? null, null);
+
+    // Next turn fails HTTP -> aiSummaryError MUST surface instead of being silently swallowed!
+    failHttp = true;
+    hookClosed = false;
+    await (svc as unknown as { handleTurnAfter: (p: unknown, api?: unknown) => Promise<void> }).handleTurnAfter(
+      {
+        agent: { id: "a-http", title: "HTTP", provider: "pi", cwd: dir, background: false, parentAgentId: null },
+        turnId: "t-http-2",
+        outcome: { kind: "completed" },
+      },
+      {
+        agents: {
+          ref: () => ({
+            timeline: {
+              refetch: async () => ({
+                entries: [
+                  { turnId: "t-http-2", item: { type: "assistant_message", text: "第二轮回复" } },
+                ],
+                hasOlder: false,
+              }),
+            },
+          }),
+        },
+      },
+    );
+    await new Promise((r) => setTimeout(r, 80));
+    const snapErr = svc.getSnapshot().ledgers["a-http"] as unknown as { aiSummaryError?: { turnId: string | null; message: string } | null };
+    assert.ok(snapErr?.aiSummaryError?.message.includes("502"), "auto AI summary error MUST surface in aiSummaryError");
+    assert.equal(snapErr?.aiSummaryError?.turnId, "t-http-2");
+
+    // Starting a new turn MUST clear aiSummaryError
+    await svc.handleTurnBefore({
+      agent: { id: "a-http", title: "HTTP", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+      turnId: "t-http-3",
+    });
+    const snapCleared = svc.getSnapshot().ledgers["a-http"] as unknown as { aiSummaryError?: unknown };
+    assert.equal(snapCleared?.aiSummaryError ?? null, null, "new turn MUST clear prior aiSummaryError");
+
+    await svc.dispose();
+  });
+});
+
+test("Bug #4 & Bug #5 (server): snooze expiry wakes with dedup notification & autoRead immunity, and dismissError clears alert without resurrecting on new turn", async () => {
+  await withTempDir(async (dir) => {
+    let now = Date.parse("2027-01-20T12:00:00.000Z");
+    const notifications: Array<{ title: string; body: string; key?: string }> = [];
+    const svc = new CockpitService({
+      dataDir: dir,
+      getPreferences: () => ({ ...defaultCockpitPreferences, soundEnabled: true, notifyOnFinish: false }),
+      notify: async (input) => {
+        notifications.push({ title: input.title, body: input.body, key: input.key });
+        return { delivered: true, id: "n-test" } as unknown as Awaited<ReturnType<NonNullable<ConstructorParameters<typeof CockpitService>[0]["notify"]>>>;
+      },
+      nowFn: () => now,
+      stuckScanIntervalMs: 60_000,
+    });
+    await svc.start();
+
+    const { paseo } = createMockPaseo();
+    svc.bindPaseo(paseo as unknown as Parameters<CockpitService["bindPaseo"]>[0]);
+
+    // Bug #4: set snooze to 12:05, advance clock to 12:06
+    const snoozeTarget = "2027-01-20T12:05:00.000Z";
+    const futureSnooze = "2027-01-20T13:00:00.000Z";
+    await svc.updateReceipt({ agentId: "a-snz", snoozedUntil: snoozeTarget });
+    await svc.updateReceipt({ agentId: "a-snz-future", snoozedUntil: futureSnooze });
+
+    now = Date.parse("2027-01-20T12:06:00.000Z");
+    const verBefore = svc.getSnapshot().ledgers["a-snz"]!.receipt.unreadVersion;
+    (svc as unknown as { scanExpiredSnoozes?: () => void }).scanExpiredSnoozes?.();
+    const afterWake = svc.getSnapshot().ledgers["a-snz"]!;
+    assert.equal(afterWake.receipt.unreadVersion, verBefore + 1, "expired snooze scan MUST bump unreadVersion");
+    assert.equal(notifications.length, 1, "expired snooze MUST emit desktop notification");
+    assert.match(notifications[0]!.title, /稍后提醒到期/);
+
+    // Second scan for same snoozedUntil MUST NOT duplicate notification or unreadVersion!
+    (svc as unknown as { scanExpiredSnoozes?: () => void }).scanExpiredSnoozes?.();
+    assert.equal(notifications.length, 1, "same snoozedUntil MUST be deduplicated");
+    assert.equal(svc.getSnapshot().ledgers["a-snz"]!.receipt.unreadVersion, verBefore + 1);
+
+    // autoReadReceipt MUST refuse while snooze is expired!
+    const autoRes = await svc.autoReadReceipt({
+      agentId: "a-snz",
+      expectedUnreadVersion: afterWake.receipt.unreadVersion,
+      expectedTurnId: null,
+    });
+    assert.equal(autoRes.applied, false, "expired snooze MUST be immune to autoReadReceipt");
+
+    // markAllRead clears expired snooze while PRESERVING future snooze!
+    await svc.markAllRead(["a-snz", "a-snz-future"]);
+    assert.equal(svc.getSnapshot().ledgers["a-snz"]!.receipt.snoozedUntil, null, "markAllRead clears expired snooze");
+    assert.equal(
+      svc.getSnapshot().ledgers["a-snz-future"]!.receipt.snoozedUntil,
+      futureSnooze,
+      "markAllRead MUST preserve unexpired future snooze",
+    );
+
+    // sendMessage clears expired snooze too!
+    await svc.updateReceipt({ agentId: "a-snz", snoozedUntil: "2027-01-20T12:01:00.000Z" });
+    await svc.sendMessage({ agentId: "a-snz", text: "继续处理", activeTurnBehavior: "queue" });
+    assert.equal(svc.getSnapshot().ledgers["a-snz"]!.receipt.snoozedUntil, null, "sendMessage MUST clear expired snooze");
+
+    // Bug #5: failed turn -> dismissError clears lastError, records errorDismissedAt/TurnId, marks read ->
+    // handleTurnBefore resets dismissal WITHOUT resurrecting alert -> new failure re-alerts!
+    await svc.handleTurnBefore({
+      agent: { id: "a-err", title: "Err", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+      turnId: "t-err-1",
+    });
+    now += 10_000;
+    await svc.handleTurnAfter({
+      agent: { id: "a-err", title: "Err", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+      turnId: "t-err-1",
+      outcome: { kind: "failed", error: { message: "boom 1" } },
+    });
+    assert.equal(svc.getSnapshot().ledgers["a-err"]!.lastError, "boom 1");
+
+    now += 5_000;
+    const dismissRes = await (svc as unknown as { updateReceipt: (i: Record<string, unknown>) => Promise<{ applied: boolean; receipt: Record<string, unknown> }> }).updateReceipt({
+      agentId: "a-err",
+      dismissError: true,
+      dismissErrorAt: new Date(now + 1_000).toISOString(),
+    });
+    assert.equal(dismissRes.applied, true);
+    assert.equal(svc.getSnapshot().ledgers["a-err"]!.lastError, null, "dismissError MUST clear lastError");
+    assert.equal(dismissRes.receipt.errorDismissedTurnId, "t-err-1");
+    assert.equal(dismissRes.receipt.errorDismissedAt, new Date(now + 1_000).toISOString());
+    assert.equal(dismissRes.receipt.readTurnId, "t-err-1");
+    assert.equal(dismissRes.receipt.keepUnread, false);
+
+    // Starting new turn resets dismissal record without restoring old error
+    now += 5_000;
+    await svc.handleTurnBefore({
+      agent: { id: "a-err", title: "Err", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+      turnId: "t-err-2",
+    });
+    const duringNewTurn = svc.getSnapshot().ledgers["a-err"]!;
+    assert.equal((duringNewTurn.receipt as unknown as Record<string, unknown>).errorDismissedAt, null);
+    assert.equal((duringNewTurn.receipt as unknown as Record<string, unknown>).errorDismissedTurnId, null);
+    assert.equal(duringNewTurn.lastError, null);
+    assert.ok(duringNewTurn.activeTurn !== null);
+
+    // New turn fails -> re-alerts!
+    now += 5_000;
+    await svc.handleTurnAfter({
+      agent: { id: "a-err", title: "Err", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+      turnId: "t-err-2",
+      outcome: { kind: "failed", error: { message: "boom 2" } },
+    });
+    assert.equal(svc.getSnapshot().ledgers["a-err"]!.lastError, "boom 2");
+
+    await svc.dispose();
+  });
+});
+
+test("Review R1 regressions (server): P0-1 dismiss survives enrich/brief, P0-2 handleTurnAfter await guard, P1-5 stale dismiss guard, P1-6 persisted snooze dedup, P1-8 HTTP manual retry, P1-9 cold-start failover", async () => {
+  await withTempDir(async (dir) => {
+    let now = Date.parse("2027-01-20T12:00:00.000Z");
+    const notifications: Array<{ title: string; key?: string }> = [];
+    let httpSummaryCalls = 0;
+    let failHttpManual = false;
+    const prefs: CockpitPreferences = {
+      ...defaultCockpitPreferences,
+      aiSummaryEnabled: true,
+      aiSummaryEngine: "http",
+      httpProtocol: "openai",
+      httpBaseUrl: "https://example.invalid/v1",
+      httpModel: "gpt-test",
+    };
+
+    const svc = new CockpitService({
+      dataDir: dir,
+      getPreferences: () => prefs,
+      notify: async (input) => {
+        notifications.push({ title: input.title, key: input.key });
+        return { delivered: true, id: "n-r1" } as unknown as Awaited<ReturnType<NonNullable<ConstructorParameters<typeof CockpitService>[0]["notify"]>>>;
+      },
+      nowFn: () => now,
+      aiDelayOverrideMs: 25,
+      stuckScanIntervalMs: 60_000,
+      fetchFn: (async () => {
+        httpSummaryCalls += 1;
+        if (failHttpManual) return new Response("upstream 503", { status: 503 });
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    progress: "手动重试成功",
+                    nextStep: "可提交",
+                    suggestedReplies: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    await svc.start();
+
+    // [P0-1] Dismissed error MUST NOT be written back by enrichAgents or getAgentBrief when daemon still reports snap.lastError!
+    const errSnap = {
+      id: "a-p01",
+      title: "Err",
+      provider: "pi",
+      status: "error",
+      lastError: "old daemon error",
+      lastActivityAt: new Date(now).toISOString(),
+      updatedAt: new Date(now).toISOString(),
+      cwd: dir,
+    };
+    const mockApi = {
+      hosts: { list: async () => ({ self: { serverId: "srv_r1" }, hosts: [] }) },
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: (agentId: string) => ({
+          id: agentId,
+          refresh: async () => ({ agent: errSnap, project: null }),
+          timeline: { refetch: async () => ({ entries: [], hasOlder: false }) },
+          queue: { list: async () => ({ items: [] }) },
+          backgroundWork: { list: async () => [] },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+
+    await svc.handleTurnAfter({
+      agent: { id: "a-p01", title: "Err", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+      turnId: "t-1",
+      outcome: { kind: "failed", error: { message: "old daemon error" } },
+    });
+    const ver1 = svc.getSnapshot().ledgers["a-p01"]!.receipt.unreadVersion;
+    now += 2_000;
+    const d1 = await svc.updateReceipt({
+      agentId: "a-p01",
+      dismissError: true,
+      dismissErrorAt: errSnap.lastActivityAt,
+      expectedUnreadVersion: ver1,
+      expectedTurnId: "t-1",
+    });
+    assert.equal(d1.applied, true);
+    assert.equal(svc.getSnapshot().ledgers["a-p01"]!.lastError, null);
+
+    await svc.enrichAgents(["a-p01"], mockApi);
+    assert.equal(svc.getSnapshot().ledgers["a-p01"]!.lastError, null, "P0-1: enrichAgents MUST NOT resurrect dismissed lastError");
+    const briefAfterDismiss = await svc.getAgentBrief("a-p01", false, mockApi);
+    assert.equal(briefAfterDismiss.ledger.lastError, null, "P0-1: getAgentBrief MUST NOT resurrect dismissed lastError");
+
+    // [P1-5] Stale dismissError with old expectedUnreadVersion/expectedTurnId MUST return applied:false and NOT clear T2 error!
+    now += 5_000;
+    await svc.handleTurnAfter({
+      agent: { id: "a-p01", title: "Err", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+      turnId: "t-2",
+      outcome: { kind: "failed", error: { message: "new T2 failure" } },
+    });
+    const staleDismiss = await svc.updateReceipt({
+      agentId: "a-p01",
+      dismissError: true,
+      expectedUnreadVersion: ver1,
+      expectedTurnId: "t-1",
+    });
+    assert.equal(staleDismiss.applied, false, "P1-5: stale dismissError MUST return applied:false");
+    assert.equal(svc.getSnapshot().ledgers["a-p01"]!.lastError, "new T2 failure", "P1-5: T2 failure MUST remain intact");
+
+    // [P0-2] Slow handleTurnAfter(T1) MUST NOT cancel T2's AI summary or resurrect an archived agent!
+    let resolveT1Refetch!: () => void;
+    const t1SlowApi = {
+      agents: {
+        ref: () => ({
+          timeline: {
+            refetch: () =>
+              new Promise((resolve) => {
+                resolveT1Refetch = () =>
+                  resolve({
+                    entries: [{ turnId: "t1", item: { type: "assistant_message", text: "T1 迟到" } }],
+                    hasOlder: false,
+                  });
+              }),
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+    const t2FastApi = {
+      agents: {
+        ref: () => ({
+          timeline: {
+            refetch: async () => ({
+              entries: [{ turnId: "t2", item: { type: "assistant_message", text: "T2 最新输出" } }],
+              hasOlder: false,
+            }),
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+
+    const t1Promise = svc.handleTurnAfter(
+      {
+        agent: { id: "a-p02", title: "Race", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+        turnId: "t1",
+        outcome: { kind: "completed" },
+      },
+      t1SlowApi,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    await svc.handleTurnBefore({
+      agent: { id: "a-p02", title: "Race", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+      turnId: "t2",
+    });
+    await svc.handleTurnAfter(
+      {
+        agent: { id: "a-p02", title: "Race", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+        turnId: "t2",
+        outcome: { kind: "completed" },
+      },
+      t2FastApi,
+    );
+    resolveT1Refetch();
+    await t1Promise;
+    await new Promise((r) => setTimeout(r, 80));
+    const p02Ledger = svc.getSnapshot().ledgers["a-p02"]!;
+    assert.equal(p02Ledger.latestTurnId, "t2");
+    assert.equal(p02Ledger.aiSummary?.turnId, "t2", "P0-2: late T1 handleTurnAfter MUST NOT cancel T2 delayed AI summary");
+
+    // Archive during slow handleTurnAfter MUST NOT resurrect archived record!
+    let resolveArchRefetch!: () => void;
+    const archSlowApi = {
+      agents: {
+        ref: () => ({
+          timeline: {
+            refetch: () =>
+              new Promise((resolve) => {
+                resolveArchRefetch = () => resolve({ entries: [], hasOlder: false });
+              }),
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+    const archTurnP = svc.handleTurnAfter(
+      {
+        agent: { id: "a-arch-race", title: "Arch", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+        turnId: "t-a1",
+        outcome: { kind: "completed" },
+      },
+      archSlowApi,
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    await svc.handleAgentArchived({
+      agent: { id: "a-arch-race", title: "Arch", provider: "pi", cwd: dir, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+      archivedAt: new Date(now).toISOString(),
+    });
+    resolveArchRefetch();
+    await archTurnP;
+    assert.equal(svc.getSnapshot().ledgers["a-arch-race"], undefined, "P0-2: slow handleTurnAfter MUST NOT resurrect archived agent");
+
+    // [P1-8] HTTP manual retry reuses existing same-turn deterministicSummary without timeline.refetch, and preserves error on failure!
+    let brokenTimelineCalls = 0;
+    const brokenTimelineApi = {
+      agents: {
+        ref: () => ({
+          refresh: async () => null,
+          timeline: {
+            refetch: async () => {
+              brokenTimelineCalls += 1;
+              throw new Error("timeline broken");
+            },
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+    failHttpManual = true;
+    await assert.rejects(() => svc.generateSummaryManual("a-p02", brokenTimelineApi), /503/);
+    assert.equal(brokenTimelineCalls, 0, "P1-8: HTTP manual retry MUST reuse same-turn deterministicSummary without timeline.refetch");
+    assert.match(svc.getSnapshot().ledgers["a-p02"]!.aiSummaryError?.message ?? "", /503/, "P1-8: failed manual retry MUST preserve aiSummaryError");
+    failHttpManual = false;
+    const manualOk = await svc.generateSummaryManual("a-p02", brokenTimelineApi);
+    assert.equal(manualOk.summary.progress, "手动重试成功");
+    assert.equal(svc.getSnapshot().ledgers["a-p02"]!.aiSummaryError, null);
+    assert.ok(httpSummaryCalls >= 2);
+
+    // [P1-6] Persisted notifiedSnoozeUntil prevents duplicate wake across restart while downtime first expiry notifies once!
+    const snoozeAlreadyNotified = new Date(now - 60_000).toISOString();
+    const snoozeDowntimeFuture = new Date(now + 60_000).toISOString();
+    await svc.updateReceipt({ agentId: "a-snz-dedup", snoozedUntil: snoozeAlreadyNotified });
+    await svc.updateReceipt({ agentId: "a-snz-downtime", snoozedUntil: snoozeDowntimeFuture });
+    notifications.length = 0;
+    svc.scanExpiredSnoozes();
+    assert.equal(notifications.filter((n) => n.key?.includes("a-snz-dedup")).length, 1);
+    const verBeforeRestart = svc.getSnapshot().ledgers["a-snz-dedup"]!.receipt.unreadVersion;
+    await svc.dispose();
+
+    // Advance clock past downtime snooze and restart a fresh CockpitService on the same dir!
+    now += 120_000;
+    notifications.length = 0;
+    const svc2 = new CockpitService({
+      dataDir: dir,
+      getPreferences: () => prefs,
+      notify: async (input) => {
+        notifications.push({ title: input.title, key: input.key });
+        return { delivered: true, id: "n-r2" } as unknown as Awaited<ReturnType<NonNullable<ConstructorParameters<typeof CockpitService>[0]["notify"]>>>;
+      },
+      nowFn: () => now,
+      stuckScanIntervalMs: 60_000,
+    });
+    await svc2.start();
+    assert.equal(
+      notifications.filter((n) => n.key?.includes("a-snz-dedup")).length,
+      0,
+      "P1-6: already-notified expired snooze MUST NOT re-notify after plugin restart",
+    );
+    assert.equal(
+      svc2.getSnapshot().ledgers["a-snz-dedup"]!.receipt.unreadVersion,
+      verBeforeRestart,
+      "P1-6: restart MUST NOT double-bump unreadVersion for already-notified snooze",
+    );
+    assert.equal(
+      notifications.filter((n) => n.key?.includes("a-snz-downtime")).length,
+      1,
+      "P1-6: snooze that expired during downtime MUST notify once on start()",
+    );
+
+    // [P1-9] Cold-start compensation MUST retry on failover connection B if connection A closes while agents.list() is pending!
+    let resolveListA!: (val: unknown) => void;
+    let listBCalls = 0;
+    let enrichBCalls = 0;
+    const ctrlA = new AbortController();
+    const ctrlB = new AbortController();
+    const apiA = {
+      hosts: { list: async () => ({ self: { serverId: "srv_a" }, hosts: [] }) },
+      agents: {
+        list: () => new Promise((r) => { resolveListA = r; }),
+        ref: () => ({ refresh: async () => null, timeline: { refetch: async () => ({ entries: [] }) } }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+    const apiB = {
+      hosts: { list: async () => ({ self: { serverId: "srv_b" }, hosts: [] }) },
+      agents: {
+        list: async () => {
+          listBCalls += 1;
+          return {
+            entries: [
+              {
+                agent: {
+                  id: "a-cold-b",
+                  status: "running",
+                  background: false,
+                  pendingPermissions: [],
+                },
+              },
+            ],
+          };
+        },
+        ref: (id: string) => ({
+          id,
+          refresh: async () => {
+            enrichBCalls += 1;
+            return { agent: { id, status: "running", title: "Cold B", provider: "pi", cwd: dir, pendingPermissions: [] }, project: null };
+          },
+          timeline: {
+            refetch: async () => ({ entries: [], hasOlder: false }),
+            subscribe: () => () => {},
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+
+    const relA = svc2.bindPersistentPaseo(apiA, ctrlA.signal);
+    const relB = svc2.bindPersistentPaseo(apiB, ctrlB.signal);
+    await new Promise((r) => setTimeout(r, 10));
+    // Close A while A's list() is still pending!
+    ctrlA.abort();
+    relA();
+    await new Promise((r) => setTimeout(r, 30));
+    // Late resolution from A must be ignored; B must have completed cold-start compensation!
+    resolveListA?.({ entries: [] });
+    assert.equal(listBCalls, 1, "P1-9: failover connection B MUST run cold-start compensation when A closed mid-list");
+    assert.equal(enrichBCalls, 1, "P1-9: failover cold-start MUST enrich active running agents");
+    ctrlB.abort();
+    relB();
+    await svc2.dispose();
+
+    // [R2-P1-3, P1-4, P1-5, P1-6, P1-7] Round-2 review regressions
+    await withTempDir(async (dirR2) => {
+      let r2Now = Date.parse("2027-01-21T12:00:00.000Z");
+      let resolveHttpMidDismiss!: (res: Response) => void;
+      const r2Svc = new CockpitService({
+        dataDir: dirR2,
+        getPreferences: () => prefs,
+        nowFn: () => r2Now,
+        stuckScanIntervalMs: 60_000,
+        fetchFn: (async () =>
+          new Promise<Response>((resolve) => {
+            resolveHttpMidDismiss = resolve;
+          })) as typeof fetch,
+      });
+      await r2Svc.start();
+
+      // [R2-P1-3] Metadata-only snap.updatedAt advance MUST NOT resurrect dismissed lastError!
+      await r2Svc.handleTurnAfter({
+        agent: { id: "a-meta", title: "Old", provider: "pi", cwd: dirR2, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+        turnId: "t-m1",
+        outcome: { kind: "failed", error: { message: "err-m1" } },
+      });
+      r2Now += 1_000;
+      await r2Svc.updateReceipt({
+        agentId: "a-meta",
+        dismissError: true,
+        dismissErrorAt: new Date(r2Now).toISOString(),
+      });
+      const renamedSnapApi = {
+        agents: {
+          ref: (id: string) => ({
+            id,
+            refresh: async () => ({
+              agent: {
+                id,
+                title: "Renamed By Auto-Naming",
+                provider: "pi",
+                status: "error",
+                lastError: "err-m1",
+                lastActivityAt: "2027-01-21T12:00:00.000Z", // unchanged!
+                updatedAt: "2027-01-21T12:05:00.000Z", // advanced only by metadata rename!
+                cwd: dirR2,
+              },
+              project: null,
+            }),
+            timeline: { refetch: async () => ({ entries: [], hasOlder: false }) },
+            queue: { list: async () => ({ items: [] }) },
+            backgroundWork: { list: async () => [] },
+          }),
+        },
+      } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+      await r2Svc.enrichAgents(["a-meta"], renamedSnapApi);
+      assert.equal(r2Svc.getSnapshot().ledgers["a-meta"]!.lastError, null, "R2-P1-3: metadata updatedAt alone MUST NOT resurrect dismissed error");
+
+      // [R2-P1-5] Clicking dismissError while same-turn manual HTTP summary is in-flight MUST NOT invalidate the summary!
+      await r2Svc.handleTurnAfter(
+        {
+          agent: { id: "a-ai-dis", title: "AI", provider: "pi", cwd: dirR2, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+          turnId: "t-ai-1",
+          outcome: { kind: "failed", error: { message: "err-ai" } },
+        },
+        {
+          agents: {
+            ref: () => ({
+              timeline: {
+                refetch: async () => ({
+                  entries: [{ turnId: "t-ai-1", item: { type: "assistant_message", text: "失败详情" } }],
+                  hasOlder: false,
+                }),
+              },
+            }),
+          },
+        } as unknown as Parameters<CockpitService["bindPaseo"]>[0],
+      );
+      const manualP = r2Svc.generateSummaryManual("a-ai-dis");
+      await new Promise((r) => setTimeout(r, 10));
+      await r2Svc.updateReceipt({ agentId: "a-ai-dis", dismissError: true });
+      resolveHttpMidDismiss(
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ progress: "已定位原因", nextStep: "修复配置", suggestedReplies: [] }) } }],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+      const manualRes = await manualP;
+      assert.equal(manualRes.summary.progress, "已定位原因", "R2-P1-5: dismissError MUST NOT invalidate in-flight same-turn AI summary");
+
+      // [R2-P1-6 & P1-7] Cold-start: (a) A's list() fails while A stays alive -> B retries cold-start;
+      // (b) A's list() succeeds then A disconnects before refresh() completes -> A's late refresh() MUST NOT write stale permissions!
+      const cA = new AbortController();
+      const cB = new AbortController();
+      let listB2Calls = 0;
+      const failListApi = {
+        hosts: { list: async () => ({ self: { serverId: "srv_r2" }, hosts: [] }) },
+        agents: {
+          list: async () => {
+            throw new Error("transient list failure on A");
+          },
+          ref: () => ({ refresh: async () => null, timeline: { refetch: async () => ({ entries: [] }) } }),
+        },
+      } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+      const okBackupApi = {
+        hosts: { list: async () => ({ self: { serverId: "srv_r2" }, hosts: [] }) },
+        agents: {
+          list: async () => {
+            listB2Calls += 1;
+            return { entries: [] };
+          },
+          ref: () => ({ refresh: async () => null, timeline: { refetch: async () => ({ entries: [] }) } }),
+        },
+      } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+      const relFailA = r2Svc.bindPersistentPaseo(failListApi, cA.signal);
+      const relOkB = r2Svc.bindPersistentPaseo(okBackupApi, cB.signal);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(listB2Calls, 1, "R2-P1-7: when primary A's list() fails without disconnecting, live backup B MUST retry cold-start");
+      cA.abort();
+      relFailA();
+      cB.abort();
+      relOkB();
+
+      // [R2-P1-4] Calling dispose() mid-handleTurnAfter summary wait MUST still flush completed turn state to state.json!
+      const hangingSummaryApi = {
+        agents: {
+          ref: () => ({
+            timeline: {
+              refetch: () => new Promise(() => {}), // hangs past dispose
+            },
+          }),
+        },
+      } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+      const pendingTurnP = r2Svc.handleTurnAfter(
+        {
+          agent: { id: "a-persist-mid", title: "Mid", provider: "pi", cwd: dirR2, workspaceId: "ws-1", background: false, parentAgentId: null, metadata: {} },
+          turnId: "t-mid-1",
+          outcome: { kind: "failed", error: { message: "must-persist" } },
+        },
+        hangingSummaryApi,
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      await r2Svc.dispose();
+      await pendingTurnP.catch(() => {});
+
+      const reloaded = new CockpitStateStore(dirR2);
+      const persisted = await reloaded.loadStrictForTest();
+      assert.equal(persisted.agents["a-persist-mid"]?.latestTurnId, "t-mid-1", "R2-P1-4: dispose during summary wait MUST persist completed turn");
+      assert.equal(persisted.agents["a-persist-mid"]?.lastError, "must-persist");
+    });
+
+    // [R2-P1-6] Separate fresh service: failover between list() and refresh() drops A's late refresh writeback!
+    await withTempDir(async (dirR2b) => {
+      const r2bSvc = new CockpitService({
+        dataDir: dirR2b,
+        getPreferences: () => prefs,
+        stuckScanIntervalMs: 60_000,
+      });
+      await r2bSvc.start();
+      let resolveStaleRefreshA!: (val: unknown) => void;
+      const ctrlA2 = new AbortController();
+      const ctrlB2 = new AbortController();
+      const apiA2 = {
+        hosts: { list: async () => ({ self: { serverId: "srv_r2b" }, hosts: [] }) },
+        agents: {
+          list: async () => ({
+            entries: [{ agent: { id: "a-stale-cs", status: "running", background: false, pendingPermissions: [] } }],
+          }),
+          ref: () => ({
+            refresh: () => new Promise((r) => { resolveStaleRefreshA = r; }),
+            timeline: { refetch: async () => ({ entries: [], hasOlder: false }), subscribe: () => () => {} },
+          }),
+        },
+      } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+      const apiB2 = {
+        hosts: { list: async () => ({ self: { serverId: "srv_r2b" }, hosts: [] }) },
+        agents: {
+          list: async () => ({ entries: [] }),
+          ref: () => ({ refresh: async () => null, timeline: { refetch: async () => ({ entries: [] }) } }),
+        },
+      } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+
+      const rA2 = r2bSvc.bindPersistentPaseo(apiA2, ctrlA2.signal);
+      const rB2 = r2bSvc.bindPersistentPaseo(apiB2, ctrlB2.signal);
+      await new Promise((r) => setTimeout(r, 20));
+      ctrlA2.abort();
+      rA2();
+      await new Promise((r) => setTimeout(r, 20));
+      // Now A's stale refresh resolves with an old pending permission -> MUST be dropped by coldStartGen barrier!
+      resolveStaleRefreshA({
+        agent: {
+          id: "a-stale-cs",
+          status: "running",
+          title: "Stale",
+          provider: "pi",
+          cwd: dirR2b,
+          pendingPermissions: [{ id: "stale-perm", provider: "pi", name: "bash", kind: "tool" }],
+        },
+        project: null,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(
+        r2bSvc.getSnapshot().ledgers["a-stale-cs"]?.pendingPermissions.length ?? 0,
+        0,
+        "R2-P1-6: late refresh from disconnected primary A MUST NOT commit stale permissions after failover",
+      );
+      ctrlB2.abort();
+      rB2();
+      await r2bSvc.dispose();
+    });
+
+    // [R3-P1-3] Primary A's list() fails (stays alive), backup B takes over cold-start then disconnects mid-list ->
+    // coldStartState MUST reset to idle so newly joining connection C succeeds!
+    await withTempDir(async (dirR3) => {
+      const r3Svc = new CockpitService({
+        dataDir: dirR3,
+        getPreferences: () => prefs,
+        stuckScanIntervalMs: 60_000,
+      });
+      await r3Svc.start();
+      const ctrlA3 = new AbortController();
+      const ctrlB3 = new AbortController();
+      const ctrlC3 = new AbortController();
+      let listC3Calls = 0;
+      const apiA3 = {
+        hosts: { list: async () => ({ self: { serverId: "srv_r3" }, hosts: [] }) },
+        agents: {
+          list: async () => { throw new Error("A list failed"); },
+          ref: () => ({ refresh: async () => null, timeline: { refetch: async () => ({ entries: [] }) } }),
+        },
+      } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+      const apiB3 = {
+        hosts: { list: async () => ({ self: { serverId: "srv_r3" }, hosts: [] }) },
+        agents: {
+          list: () => new Promise(() => {}), // hangs until B disconnects
+          ref: () => ({ refresh: async () => null, timeline: { refetch: async () => ({ entries: [] }) } }),
+        },
+      } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+      const apiC3 = {
+        hosts: { list: async () => ({ self: { serverId: "srv_r3" }, hosts: [] }) },
+        agents: {
+          list: async () => {
+            listC3Calls += 1;
+            return { entries: [] };
+          },
+          ref: () => ({ refresh: async () => null, timeline: { refetch: async () => ({ entries: [] }) } }),
+        },
+      } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+
+      const relA3 = r3Svc.bindPersistentPaseo(apiA3, ctrlA3.signal);
+      const relB3 = r3Svc.bindPersistentPaseo(apiB3, ctrlB3.signal);
+      await new Promise((r) => setTimeout(r, 20));
+      // B disconnects while owning the fallback cold-start while primary A remains alive!
+      ctrlB3.abort();
+      relB3();
+      const relC3 = r3Svc.bindPersistentPaseo(apiC3, ctrlC3.signal);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(listC3Calls, 1, "R3-P1-3: disconnecting backup cold-start owner B MUST reset state so C completes cold-start");
+      ctrlA3.abort();
+      relA3();
+      ctrlC3.abort();
+      relC3();
+      await r3Svc.dispose();
+    });
   });
 });

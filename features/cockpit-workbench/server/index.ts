@@ -58,49 +58,47 @@ export default function contribute(server: PluginServerContext) {
 
     cleanups.push(
       server.addHook("agent.create.after", async (payload, context) => {
-        service.bindPaseo(context.paseo);
+        service.discoverHostId(context.paseo);
         await service.handleAgentCreated(payload);
       }),
     );
 
     cleanups.push(
       server.addHook("agent.turn.before", async (payload, context) => {
-        service.bindPaseo(context.paseo);
-        await service.handleTurnBefore(payload);
+        await service.handleTurnBefore(payload, context.paseo);
       }),
     );
 
     cleanups.push(
       server.addHook("agent.turn.after", async (payload, context) => {
-        service.bindPaseo(context.paseo);
-        await service.handleTurnAfter(payload);
+        await service.handleTurnAfter(payload, context.paseo);
       }),
     );
 
     cleanups.push(
       server.addHook("agent.permission.before", async (payload, context) => {
-        service.bindPaseo(context.paseo);
+        service.discoverHostId(context.paseo);
         await service.handlePermissionBefore(payload);
       }),
     );
 
     cleanups.push(
       server.addHook("agent.permission.after", async (payload, context) => {
-        service.bindPaseo(context.paseo);
+        service.discoverHostId(context.paseo);
         await service.handlePermissionAfter(payload);
       }),
     );
 
     cleanups.push(
       server.addHook("agent.close.after", async (payload, context) => {
-        service.bindPaseo(context.paseo);
+        service.discoverHostId(context.paseo);
         await service.handleAgentClosed(payload);
       }),
     );
 
     cleanups.push(
       server.addHook("agent.archive.after", async (payload, context) => {
-        service.bindPaseo(context.paseo);
+        service.discoverHostId(context.paseo);
         await service.handleAgentArchived(payload);
       }),
     );

@@ -275,7 +275,7 @@ async function runHttpSummary(
         signal: timed.signal,
         body: JSON.stringify({
           model,
-          max_tokens: 320,
+          max_tokens: 600,
           temperature: 0.2,
           messages: [{ role: "user", content: prompt }],
         }),
@@ -292,7 +292,7 @@ async function runHttpSummary(
         signal: timed.signal,
         body: JSON.stringify({
           model,
-          max_tokens: 320,
+          max_tokens: 600,
           temperature: 0.2,
           messages: [
             { role: "system", content: "仅输出严格 JSON，不要附加任何解释或工具调用。" },

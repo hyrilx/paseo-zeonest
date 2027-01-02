@@ -300,6 +300,7 @@ export function CompanionInsightsSection({
   fileActivityStatus,
   visibleCompanionStats,
   sessionStatsError,
+  isInitializing = false,
   onOpenSessionStats,
   onOpenFileActivity,
   onRetrySessionStats,
@@ -309,6 +310,7 @@ export function CompanionInsightsSection({
   fileActivityStatus: CompanionProbeStatus;
   visibleCompanionStats: CompanionSessionStatsSummary | null;
   sessionStatsError: string | null;
+  isInitializing?: boolean;
   onOpenSessionStats: () => void;
   onOpenFileActivity: () => void;
   onRetrySessionStats: () => void;
@@ -371,7 +373,14 @@ export function CompanionInsightsSection({
             }
           />
 
-          {sessionStatsError ? (
+          {isInitializing ? (
+            <Text
+              testID="cockpit-companion-session-stats-initializing"
+              style={{ color: p.fgSubtle, fontSize: p.fontSm }}
+            >
+              会话初始化中，首轮开始后自动同步洞察…
+            </Text>
+          ) : sessionStatsError ? (
             <View style={styles.rowBetween}>
               <Text style={{ color: p.danger, fontSize: p.fontSm, flex: 1, minWidth: 0 }}>
                 {sessionStatsError}
@@ -1184,6 +1193,7 @@ export function BackgroundWorkSection({
 export function FlowAndSnoozeSection({
   flowTag,
   snoozedUntil,
+  isSnoozeExpired = false,
   isDecisionBlocked,
   defaultSnoozeMinutes,
   nowMs,
@@ -1191,9 +1201,11 @@ export function FlowAndSnoozeSection({
   onSelectFlowTag,
   onSnoozeMinutes,
   onClearSnooze,
+  onMarkRead,
 }: {
   flowTag: FlowTag;
   snoozedUntil: string | null;
+  isSnoozeExpired?: boolean;
   isDecisionBlocked: boolean;
   defaultSnoozeMinutes: number;
   nowMs: number;
@@ -1201,6 +1213,7 @@ export function FlowAndSnoozeSection({
   onSelectFlowTag: (tag: FlowTag) => void;
   onSnoozeMinutes: (minutes: number) => void;
   onClearSnooze: () => void;
+  onMarkRead?: () => void;
 }) {
   const snoozeInfo = snoozedUntil ? formatSnoozeRemainingZh(snoozedUntil, nowMs) : null;
 
@@ -1268,6 +1281,47 @@ export function FlowAndSnoozeSection({
             palette={p}
             onPress={onClearSnooze}
           />
+        </View>
+      ) : isSnoozeExpired ? (
+        <View
+          style={[styles.banner, { backgroundColor: p.warningTint }]}
+          testID="cockpit-snooze-expired-banner"
+        >
+          <View style={styles.rowLead}>
+            <Icon name="Clock" size={12} color={p.warning} />
+            <Text
+              numberOfLines={1}
+              style={{
+                color: p.warning,
+                fontSize: p.fontXs,
+                fontWeight: "600",
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
+              稍后已到期 · 待处理
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+            {onMarkRead ? (
+              <CockpitChip
+                label="标已读"
+                fgColor={p.accent}
+                bgColor={p.surface0}
+                borderColor={p.accentBorder}
+                palette={p}
+                onPress={onMarkRead}
+              />
+            ) : null}
+            <CockpitChip
+              label="取消稍后"
+              fgColor={p.fgSecondary}
+              bgColor={p.surface0}
+              borderColor={p.borderSoft}
+              palette={p}
+              onPress={onClearSnooze}
+            />
+          </View>
         </View>
       ) : null}
 

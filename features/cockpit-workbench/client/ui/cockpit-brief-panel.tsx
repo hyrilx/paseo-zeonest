@@ -2,6 +2,7 @@ import {
   usePaseo,
   useRpc,
   useSettings,
+  useSubscription,
   useWorkspaceLayout,
   type PluginClientContext,
   type PluginWorkspaceLayoutState,
@@ -14,6 +15,7 @@ import {
   autoReadReceiptRpc,
   companionRuntimeProbeRpc,
   companionSessionStatsRefreshRpc,
+  companionSessionStatsWatchSub,
   generateSummaryRpc,
   getAgentBriefRpc,
   manageQueueRpc,
@@ -41,6 +43,13 @@ import {
 } from "../../shared/triage";
 import type { CockpitClientStore } from "../cockpit-store";
 import { SingleHostRosterCollector, useRosterSnapshot, type RosterBus } from "../roster";
+import {
+  getCockpitDomElementVisibility,
+  isCockpitWindowVisibleAndFocused,
+  subscribeCockpitDomElementVisibility,
+  subscribeCockpitWindowFocus,
+  type CockpitDomVisibility,
+} from "../web";
 import { PermissionDecisionCard } from "./cockpit-brief-decision";
 import {
   BackgroundWorkSection,
@@ -74,6 +83,39 @@ const COMPANION_FILE_ACTIVITY_ID = "file-activity" as const;
 const COMPANION_SESSION_STATS_ID = "session-stats" as const;
 const FILE_ACTIVITY_AGENT_PANEL_ID = "file-activity-agent" as const;
 const SESSION_STATS_PANEL_ID = "session-stats-panel" as const;
+
+/**
+ * Identifies client-local draft/placeholder IDs (e.g. `tab_*`, `draft_msg_*`) that do not yet
+ * exist as daemon agents and therefore MUST NOT trigger `session-stats` queries.
+ */
+export function isDraftOrPlaceholderAgentId(agentId: string): boolean {
+  return /^(?:tab_|draft_msg_|draft_|new_agent_|pending_)/i.test(agentId.trim());
+}
+
+function CompanionSessionStatsSubscriber({
+  agentId,
+  nonce,
+  onSnapshot,
+  onSubError,
+  onSubClosed,
+}: {
+  agentId: string;
+  nonce: number;
+  onSnapshot: (snap: CompanionSessionStatsSummary) => void;
+  onSubError: (err: Error) => void;
+  onSubClosed: () => void;
+}) {
+  const input = useMemo(() => ({ agentId, nonce }), [agentId, nonce]);
+  const sub = useSubscription(companionSessionStatsWatchSub, input, onSnapshot);
+  useEffect(() => {
+    if (sub.status === "error") {
+      onSubError(sub.error);
+    } else if (sub.status === "closed") {
+      onSubClosed();
+    }
+  }, [sub, onSubError, onSubClosed]);
+  return null;
+}
 
 /**
  * Strictly returns the Agent currently focused in the active main tab/pane — NEVER falls back
@@ -287,6 +329,14 @@ export function createCockpitBriefPanel({
     const [fileActivityStatus, setFileActivityStatus] = useState<CompanionProbeStatus>("probing");
     const [companionStats, setCompanionStats] = useState<CompanionSessionStatsSummary | null>(null);
     const [sessionStatsError, setSessionStatsError] = useState<string | null>(null);
+    const [statsSubNonce, setStatsSubNonce] = useState(0);
+    const windowFocused = useSyncExternalStore(
+      subscribeCockpitWindowFocus,
+      isCockpitWindowVisibleAndFocused,
+      () => true,
+    );
+    const rootRef = useRef<unknown>(null);
+    const [domVisibility, setDomVisibility] = useState<CockpitDomVisibility>("unsupported");
 
     const [replyDraftsByAgent, setReplyDraftsByAgent] = useState<
       Record<string, { text: string; behavior: CockpitTurnBehavior }>
@@ -548,10 +598,17 @@ export function createCockpitBriefPanel({
 
     const refreshCompanionSessionStats = useCallback(
       async (agentId: string) => {
-        if (sessionStatsStatus !== "enabled" || activeTargetIdRef.current !== agentId) return;
+        if (
+          sessionStatsStatus !== "enabled" ||
+          activeTargetIdRef.current !== agentId ||
+          isDraftOrPlaceholderAgentId(agentId)
+        ) {
+          return;
+        }
         const reqId = ++statsReqIdRef.current;
         const probeGen = probeReqIdRef.current;
         setSessionStatsError(null);
+        setStatsSubNonce((n) => n + 1);
         try {
           const snap = await fetchCompanionStats({ agentId });
           if (
@@ -590,26 +647,97 @@ export function createCockpitBriefPanel({
       [sessionStatsStatus, fetchCompanionStats],
     );
 
+    const handleCompanionStatsEvent = useCallback((snap: CompanionSessionStatsSummary) => {
+      if (activeTargetIdRef.current !== snap.agentId) return;
+      if (snap.status === "error") {
+        setCompanionStats(null);
+        setSessionStatsError("「会话洞察」返回异常状态，请点击刷新重试。");
+      } else if (snap.status === "ready") {
+        setCompanionStats(snap);
+        setSessionStatsError(null);
+      } else {
+        setSessionStatsError(null);
+      }
+    }, []);
+
+    const handleCompanionStatsSubError = useCallback((err: Error) => {
+      const msg = err.message || String(err);
+      if (/未启用|已停止|not enabled|not found|unknown/i.test(msg)) {
+        setSessionStatsStatus("disabled");
+        setCompanionStats(null);
+        setSessionStatsError(null);
+      } else {
+        setCompanionStats(null);
+        setSessionStatsError(`读取会话洞察失败：${msg}`);
+      }
+    }, []);
+
+    const handleCompanionStatsSubClosed = useCallback(() => {
+      setCompanionStats(null);
+      setSessionStatsError("「会话洞察」实时订阅已断开，请点击刷新重试。");
+    }, []);
+
+    useEffect(() => {
+      const syncDom = () => {
+        setDomVisibility(getCockpitDomElementVisibility(rootRef.current));
+      };
+      syncDom();
+      return subscribeCockpitDomElementVisibility(rootRef.current, syncDom);
+    }, [node !== null]);
+
+    // Strict workspace liveness gate:
+    // - Auto-read ALWAYS requires positive confirmation: either Sidebar confirms this exact workspace
+    //   (`activeWorkspaceKnown && lastActiveWorkspaceId === workspaceId`) OR real Web DOM visibility proves
+    //   this panel is visibly rendered on screen (`domVisibility === "visible"`). Panel count NEVER grants auto-read!
+    // - Companion session-stats subscription likewise blocks known cross-host states even after Sidebar unmounts!
+    const isWorkspaceConfirmedForAutoRead = state.activeWorkspaceKnown
+      ? state.lastActiveWorkspaceId === workspaceId
+      : domVisibility === "visible";
+    const isWorkspaceActiveForBrief = state.activeWorkspaceKnown
+      ? state.lastActiveWorkspaceId === workspaceId
+      : domVisibility === "visible"
+        ? true
+        : domVisibility === "hidden"
+          ? false
+          : !state.lastKnownCrossHost &&
+            (state.lastConfirmedWorkspaceId === null ||
+              state.lastConfirmedWorkspaceId === workspaceId) &&
+            state.briefMountedCount <= 1;
+    const isSessionStatsPendingInit =
+      node !== null &&
+      (isDraftOrPlaceholderAgentId(node.agent.id) || node.agent.status === "initializing");
+    const shouldSubscribeSessionStats =
+      sessionStatsStatus === "enabled" &&
+      isPanelVisible &&
+      isWorkspaceActiveForBrief &&
+      node !== null &&
+      !isSessionStatsPendingInit;
+
     useEffect(() => {
       setBriefRecord((prev) => (prev && prev.data.agentId === resolvedAgentId ? prev : null));
-      setCompanionStats((prev) => (prev && prev.agentId === resolvedAgentId ? prev : null));
-      setSessionStatsError(null);
       setEditingQueue((prev) => (prev && prev.agentId === resolvedAgentId ? prev : null));
       if (!resolvedAgentId) return;
       void fetchBrief(resolvedAgentId, false);
     }, [resolvedAgentId, state.watch.revision, fetchBrief]);
 
+    // Reset companion session-stats state ONLY when target agent changes (NEVER on unrelated watch.revision!)
     useEffect(() => {
-      if (!resolvedAgentId || sessionStatsStatus !== "enabled") {
+      setCompanionStats((prev) => (prev && prev.agentId === resolvedAgentId ? prev : null));
+      setSessionStatsError(null);
+      setStatsSubNonce(0);
+    }, [resolvedAgentId]);
+
+    useEffect(() => {
+      if (!resolvedAgentId || sessionStatsStatus !== "enabled" || isSessionStatsPendingInit) {
         setCompanionStats(null);
         setSessionStatsError(null);
-        return;
       }
-      void refreshCompanionSessionStats(resolvedAgentId);
-    }, [resolvedAgentId, sessionStatsStatus, state.watch.revision, refreshCompanionSessionStats]);
+    }, [resolvedAgentId, sessionStatsStatus, isSessionStatsPendingInit]);
 
     const canAutoRead =
+      windowFocused &&
       isPanelVisible &&
+      isWorkspaceConfirmedForAutoRead &&
       lockedAgentId === null &&
       strictlyFocusedAgentId !== null &&
       node !== null &&
@@ -617,18 +745,26 @@ export function createCockpitBriefPanel({
       node.agent.hostId === host.id &&
       node.ledger.activeTurn === null &&
       !node.waitingOnChildren &&
-      node.runningSubtaskCount === 0;
+      node.runningSubtaskCount === 0 &&
+      !node.isSnoozeExpired;
 
     useEffect(() => {
       if (!preferences.autoMarkReadOnFocus || !canAutoRead || !node) return;
       if (node.bucket !== "review" && !node.isUnread) return;
-      if (node.receipt.keepUnread) return;
+      if (node.receipt.keepUnread || node.isSnoozeExpired) return;
       const targetId = node.agent.id;
       const expectedUnreadVersion = node.receipt.unreadVersion;
       const expectedTurnId = node.ledger.latestTurnId;
 
       const timer = setTimeout(() => {
         if (activeTargetIdRef.current !== targetId) return;
+        if (!isCockpitWindowVisibleAndFocused()) return;
+        const latestState = store.getState();
+        const latestDomVis = getCockpitDomElementVisibility(rootRef.current);
+        const stillConfirmedForAutoRead = latestState.activeWorkspaceKnown
+          ? latestState.lastActiveWorkspaceId === workspaceId
+          : latestDomVis === "visible";
+        if (!stillConfirmedForAutoRead) return;
         void autoReadReceipt({
           agentId: targetId,
           expectedUnreadVersion,
@@ -640,9 +776,11 @@ export function createCockpitBriefPanel({
       preferences.autoMarkReadOnFocus,
       preferences.autoReadDelayMs,
       canAutoRead,
+      workspaceId,
       node?.agent.id,
       node?.bucket,
       node?.isUnread,
+      node?.isSnoozeExpired,
       node?.receipt.keepUnread,
       node?.receipt.unreadVersion,
       node?.ledger.latestTurnId,
@@ -727,7 +865,10 @@ export function createCockpitBriefPanel({
 
     const handlePatchReceipt = async (patch: Parameters<typeof updateReceipt>[0]) => {
       try {
-        await updateReceipt(patch);
+        const res = await updateReceipt(patch);
+        if (patch.dismissError && res && res.applied === false) {
+          toast.show("会话状态已更新，请查看最新报错", { variant: "warning" });
+        }
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
       }
@@ -995,6 +1136,15 @@ export function createCockpitBriefPanel({
       (watchTurnId === null || candidateAi.turnId === watchTurnId)
         ? candidateAi
         : null;
+    const candidateAiError = watchSupersedesBriefLedger
+      ? (watchLedger?.aiSummaryError ?? null)
+      : (watchLedger?.aiSummaryError ?? validBrief?.ledger.aiSummaryError ?? null);
+    const aiSummaryError =
+      candidateAiError &&
+      watchLedger?.activeTurn === null &&
+      (watchTurnId === null || candidateAiError.turnId === watchTurnId)
+        ? candidateAiError
+        : null;
     const activeLedger = watchLedger ?? validBrief?.ledger ?? null;
     const workspace = node?.workspace ?? roster.workspaces.find((w) => w.id === workspaceId) ?? null;
 
@@ -1190,6 +1340,7 @@ export function createCockpitBriefPanel({
 
     return (
       <View
+        ref={rootRef as never}
         style={[styles.root, { backgroundColor: p.surface0 }]}
         testID="cockpit-brief-panel"
         onLayout={(ev) => {
@@ -1197,6 +1348,15 @@ export function createCockpitBriefPanel({
           if (typeof h === "number" && h > 0) setPanelHeight(h);
         }}
       >
+        {shouldSubscribeSessionStats && node ? (
+          <CompanionSessionStatsSubscriber
+            agentId={node.agent.id}
+            nonce={statsSubNonce}
+            onSnapshot={handleCompanionStatsEvent}
+            onSubError={handleCompanionStatsSubError}
+            onSubClosed={handleCompanionStatsSubClosed}
+          />
+        ) : null}
         {/* Clean Focused Header: Agent Switcher + Essential High-Freq Controls + Safe Overflow Menu */}
         <View style={[styles.topBar, { borderBottomColor: p.hairline, backgroundColor: p.surface0 }]}>
           <View style={styles.rowBetween}>
@@ -1472,30 +1632,51 @@ export function createCockpitBriefPanel({
             ) : null}
 
             {/* 2. Stuck / Error Alert */}
-            {node.stuckReason || activeLedger?.lastError ? (
-              <View style={[styles.callout, { backgroundColor: p.dangerTint }]}>
+            {node.stuckReason || node.hasActiveError || activeLedger?.lastError ? (
+              <View style={[styles.callout, { backgroundColor: p.dangerTint }]} testID="cockpit-brief-alert-callout">
                 <View style={[styles.calloutStripe, { backgroundColor: p.danger }]} />
                 <View style={{ paddingLeft: 4, gap: 6 }}>
                   <View style={styles.rowBetween}>
                     <View style={styles.rowLead}>
                       <Icon name="AlertTriangle" size={13} color={p.danger} />
                       <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
-                        {node.stuckReason ? "疑似卡滞告警" : "最近报错"}
+                        {node.stuckReason ? "疑似卡滞告警" : "执行出错"}
                       </Text>
                     </View>
-                    {node.stuckReason && activeLedger?.activeTurn?.turnId ? (
-                      <CockpitChip
-                        label="忽略本轮"
-                        bgColor={p.surface0}
-                        palette={p}
-                        onPress={() =>
-                          void handlePatchReceipt({
-                            agentId: node.agent.id,
-                            dismissStuckTurnId: activeLedger.activeTurn?.turnId ?? null,
-                          })
-                        }
-                      />
-                    ) : null}
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                      {node.stuckReason && activeLedger?.activeTurn?.turnId ? (
+                        <CockpitChip
+                          label="忽略本轮"
+                          bgColor={p.surface0}
+                          palette={p}
+                          onPress={() =>
+                            void handlePatchReceipt({
+                              agentId: node.agent.id,
+                              dismissStuckTurnId: activeLedger.activeTurn?.turnId ?? null,
+                            })
+                          }
+                        />
+                      ) : null}
+                      {node.hasActiveError || activeLedger?.lastError ? (
+                        <CockpitChip
+                          label="解除出错"
+                          fgColor={p.danger}
+                          bgColor={p.surface0}
+                          borderColor={p.dangerBorder}
+                          palette={p}
+                          testID="cockpit-brief-dismiss-error"
+                          onPress={() =>
+                            void handlePatchReceipt({
+                              agentId: node.agent.id,
+                              dismissError: true,
+                              dismissErrorAt: node.agent.lastActivityAt,
+                              expectedUnreadVersion: node.receipt.unreadVersion,
+                              expectedTurnId: node.ledger.latestTurnId,
+                            })
+                          }
+                        />
+                      ) : null}
+                    </View>
                   </View>
                   <Text style={{ color: p.fg, fontSize: p.fontSm, lineHeight: 18 }}>
                     {activeLedger?.lastError || node.headline}
@@ -1547,6 +1728,21 @@ export function createCockpitBriefPanel({
                       ))}
                     </View>
                   ) : null}
+                </View>
+              ) : aiSummaryError ? (
+                <View
+                  style={[styles.rowBetween, { paddingVertical: 2 }]}
+                  testID="cockpit-ai-summary-error"
+                >
+                  <Text style={{ color: p.fgMuted, fontSize: p.fontXs, flex: 1, minWidth: 0, lineHeight: 16 }}>
+                    自动复盘失败：{aiSummaryError.message}
+                  </Text>
+                  <CockpitChip
+                    label="重试"
+                    fgColor={p.accent}
+                    palette={p}
+                    onPress={() => void handleGenerateAi()}
+                  />
                 </View>
               ) : null}
 
@@ -1612,6 +1808,7 @@ export function createCockpitBriefPanel({
               fileActivityStatus={fileActivityStatus}
               visibleCompanionStats={visibleCompanionStats}
               sessionStatsError={sessionStatsError}
+              isInitializing={isSessionStatsPendingInit}
               onOpenSessionStats={handleOpenSessionStats}
               onOpenFileActivity={handleOpenFileActivity}
               onRetrySessionStats={() => void refreshCompanionSessionStats(node.agent.id)}
@@ -1622,6 +1819,7 @@ export function createCockpitBriefPanel({
             <FlowAndSnoozeSection
               flowTag={node.receipt.flowTag}
               snoozedUntil={node.receipt.snoozedUntil}
+              isSnoozeExpired={node.isSnoozeExpired}
               isDecisionBlocked={isDecisionBlocked}
               defaultSnoozeMinutes={preferences.defaultSnoozeMinutes}
               nowMs={nowMs}
@@ -1637,6 +1835,9 @@ export function createCockpitBriefPanel({
               }
               onClearSnooze={() =>
                 void handlePatchReceipt({ agentId: node.agent.id, snoozedUntil: null })
+              }
+              onMarkRead={() =>
+                void handlePatchReceipt({ agentId: node.agent.id, markRead: true })
               }
             />
 
