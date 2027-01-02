@@ -17,7 +17,8 @@ import {
 } from "../../shared/triage";
 import type { CockpitClientStore } from "../cockpit-store";
 import { SingleHostRosterCollector, useRosterSnapshot, type RosterBus } from "../roster";
-import { buildCockpitPalette } from "./cockpit-theme";
+import { StatusSignalDot } from "./cockpit-primitives";
+import { TABULAR_NUMS, buildCockpitPalette } from "./cockpit-theme";
 
 const styles = StyleSheet.create({
   badge: {
@@ -25,14 +26,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 4,
     paddingHorizontal: 6,
-    paddingVertical: 1,
+    paddingVertical: 1.5,
     borderRadius: 999,
-    borderWidth: 1,
-  },
-  dot: {
-    width: 5,
-    height: 5,
-    borderRadius: 3,
   },
   count: {
     fontWeight: "600",
@@ -85,14 +80,14 @@ export function createCockpitSidebarItem({
       [roster, state.watch.ledgers, preferences],
     );
 
-    const badgeTone =
-      counts.decision > 0
-        ? p.warning
-        : counts.alert > 0
-          ? p.danger
-          : counts.review > 0
-            ? p.accent
-            : null;
+    let badgeColors: { fg: string; bg: string } | null = null;
+    if (counts.decision > 0) {
+      badgeColors = { fg: p.warning, bg: p.warningSoft };
+    } else if (counts.alert > 0) {
+      badgeColors = { fg: p.danger, bg: p.dangerSoft };
+    } else if (counts.review > 0) {
+      badgeColors = { fg: p.accent, bg: p.accentSoft };
+    }
     const badgeCount = counts.urgent > 0 ? counts.urgent : counts.review;
 
     return (
@@ -108,15 +103,19 @@ export function createCockpitSidebarItem({
             void client.sidebarView.toggle(COCKPIT_SIDEBAR_VIEW_ID);
           }}
           trailing={
-            badgeTone && badgeCount > 0 ? (
-              <View
-                style={[
-                  styles.badge,
-                  { borderColor: badgeTone, backgroundColor: p.surface1 },
-                ]}
-              >
-                <View style={[styles.dot, { backgroundColor: badgeTone }]} />
-                <Text style={[styles.count, { color: badgeTone, fontSize: p.fontSm }]}>
+            badgeColors && badgeCount > 0 ? (
+              <View style={[styles.badge, { backgroundColor: badgeColors.bg }]}>
+                <StatusSignalDot color={badgeColors.fg} size={5} />
+                <Text
+                  style={[
+                    styles.count,
+                    {
+                      color: badgeColors.fg,
+                      fontSize: p.fontXs,
+                      fontVariant: [...TABULAR_NUMS],
+                    },
+                  ]}
+                >
                   {badgeCount}
                 </Text>
               </View>

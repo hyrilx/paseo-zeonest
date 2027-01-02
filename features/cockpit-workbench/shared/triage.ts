@@ -156,6 +156,15 @@ export interface CockpitBucketGroup {
   readonly items: readonly TriagedAgentNode[];
 }
 
+export type ActiveFlowTag = Exclude<FlowTag, "none">;
+
+export const FLOW_TAG_PRIORITY: readonly ActiveFlowTag[] = [
+  "blocked",
+  "followup",
+  "reviewing",
+  "ready",
+];
+
 export interface TriagedWorkspaceGroup {
   readonly workspaceId: string;
   readonly workspace: RosterWorkspace | null;
@@ -174,6 +183,8 @@ export interface TriagedWorkspaceGroup {
   readonly runningSubtaskCount: number;
   readonly totalSubagentCount: number;
   readonly hasPendingDecision: boolean;
+  readonly flowTags: readonly ActiveFlowTag[];
+  readonly flowTagCounts: Readonly<Partial<Record<ActiveFlowTag, number>>>;
 }
 
 export interface CockpitWorkspaceBucketGroup {
@@ -553,6 +564,15 @@ function countBucketsBy<T extends { readonly bucket: CockpitBucket }>(
   };
 }
 
+export function isCockpitNodeExplicitlyVisible(
+  node: TriagedAgentNode,
+  filter: Pick<CockpitFilterState, "showSnoozed" | "provider">,
+): boolean {
+  if (!filter.showSnoozed && node.bucket === "snoozed") return false;
+  if (filter.provider !== "all" && node.agent.provider !== filter.provider) return false;
+  return true;
+}
+
 export function buildCockpitTriage(input: {
   agents: readonly RosterAgent[];
   workspaces: readonly RosterWorkspace[];
@@ -791,10 +811,14 @@ export function buildCockpitTriage(input: {
     return a.workspaceId.localeCompare(b.workspaceId);
   };
 
+  const isNodeExplicitlyVisible = (node: TriagedAgentNode): boolean =>
+    isCockpitNodeExplicitlyVisible(node, filter);
+
   const buildWorkspaceGroup = (
     wsId: string,
     membersInput: readonly TriagedAgentNode[],
     preserveIdleBucketFromAll?: CockpitBucket,
+    nodePredicate?: (node: TriagedAgentNode) => boolean,
   ): TriagedWorkspaceGroup => {
     const sortedMembers = [...membersInput].sort(compareNodes);
     const primaryNode = sortedMembers[0]!;
@@ -811,6 +835,22 @@ export function buildCockpitTriage(input: {
     let latestMs = 0;
     let latestActivityAt = primaryNode.agent.lastActivityAt;
 
+    const flowTagCounts: Partial<Record<ActiveFlowTag, number>> = {};
+    const seenFlowAgentIds = new Set<string>();
+    const collectFlowTags = (node: TriagedAgentNode) => {
+      if (seenFlowAgentIds.has(node.agent.id)) return;
+      seenFlowAgentIds.add(node.agent.id);
+      if (!nodePredicate || nodePredicate(node)) {
+        const tag = node.receipt.flowTag;
+        if (tag !== "none") {
+          flowTagCounts[tag] = (flowTagCounts[tag] ?? 0) + 1;
+        }
+      }
+      for (const child of node.children) {
+        collectFlowTags(child);
+      }
+    };
+
     for (const m of sortedMembers) {
       const rank = COCKPIT_BUCKET_ORDER.indexOf(m.bucket);
       if (rank >= 0 && rank < bestRank) bestRank = rank;
@@ -826,7 +866,10 @@ export function buildCockpitTriage(input: {
         latestMs = ms;
         latestActivityAt = m.agent.lastActivityAt;
       }
+      collectFlowTags(m);
     }
+
+    const flowTags = FLOW_TAG_PRIORITY.filter((tag) => (flowTagCounts[tag] ?? 0) > 0);
 
     let wsBucket: CockpitBucket = COCKPIT_BUCKET_ORDER[bestRank] ?? "idle";
     if (wsBucket === "dormant" && (hasPinned || preserveIdleBucketFromAll === "idle")) {
@@ -851,6 +894,8 @@ export function buildCockpitTriage(input: {
       runningSubtaskCount,
       totalSubagentCount,
       hasPendingDecision: decisionCount > 0,
+      flowTags,
+      flowTagCounts,
     };
   };
 
@@ -877,17 +922,21 @@ export function buildCockpitTriage(input: {
     if (filter.projectKey !== "all" && group.projectGroupKey !== filter.projectKey) continue;
     if (filter.workspaceId !== "all" && group.workspaceId !== filter.workspaceId) continue;
 
-    const explicitlyVisibleMembers = group.members.filter((m) => {
-      if (!filter.showSnoozed && m.bucket === "snoozed") return false;
-      if (filter.provider !== "all" && m.agent.provider !== filter.provider) return false;
-      return true;
-    });
+    const hasMemberFilter = !filter.showSnoozed || filter.provider !== "all";
+    const explicitlyVisibleMembers = hasMemberFilter
+      ? group.members.filter(isNodeExplicitlyVisible)
+      : group.members;
     if (explicitlyVisibleMembers.length === 0) continue;
 
     const projected =
-      explicitlyVisibleMembers.length === group.members.length
+      !hasMemberFilter
         ? group
-        : buildWorkspaceGroup(group.workspaceId, explicitlyVisibleMembers, group.bucket);
+        : buildWorkspaceGroup(
+            group.workspaceId,
+            explicitlyVisibleMembers,
+            group.bucket,
+            isNodeExplicitlyVisible,
+          );
     effectiveVisibleBucketByWs.set(group.workspaceId, projected.bucket);
 
     if (filter.bucket !== "all" && projected.bucket !== filter.bucket) continue;

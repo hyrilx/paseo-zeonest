@@ -14,9 +14,11 @@ import {
   companionSessionStatsRefreshRpc,
   getAgentBriefRpc,
   manageQueueRpc,
+  renameAgentRpc,
   respondPermissionRpc,
   secretStatusRpc,
   sendMessageRpc,
+  updateReceiptRpc,
 } from "../shared/contracts";
 import {
   COCKPIT_BRIEF_PANEL_ID,
@@ -75,6 +77,8 @@ async function buildUiHarness(t: { after(fn: () => Promise<void>): void }) {
 export { default as contributeClient } from "./features/cockpit-workbench/client/index.ts";
 export { default as settingsScreen } from "./features/cockpit-workbench/client/settings.tsx";
 export { CockpitSettings } from "./features/cockpit-workbench/client/ui/cockpit-settings.tsx";
+export { buildCockpitPalette, withAlpha } from "./features/cockpit-workbench/client/ui/cockpit-theme.ts";
+export { computeDockLayoutBudgets, countVisualLines, estimateMultilineInputHeight } from "./features/cockpit-workbench/client/ui/cockpit-brief-sections.tsx";
 export { shouldIgnoreCockpitShortcut, subscribeCockpitWebShortcuts } from "./features/cockpit-workbench/client/web.ts";
 export {
   resetMockHost,
@@ -1704,7 +1708,7 @@ test("UX refinement (client): inline ask_question submission, decision-blocked s
   const textDisabled = collectText(renderer!);
   assert.match(textDisabled, /请选择执行策略？/, "structured question MUST render inline");
   assert.match(textDisabled, /待决策请求不可稍后处理/, "decision-blocked snooze notice MUST be explicit");
-  assert.match(textDisabled, /父子 Agent 链路/, "subagent hierarchy section MUST always be visible");
+  assert.doesNotMatch(textDisabled, /当前会话暂无关联/, "contextual brief MUST omit empty subagent boilerplate");
   assert.match(textDisabled, /「文件活动」「会话洞察」当前未启用/, "disabled companion placeholder MUST appear at bottom");
 
   // Click "前往功能集开启" -> opens zeonest-features
@@ -1790,9 +1794,9 @@ test("UX refinement (client): inline ask_question submission, decision-blocked s
 
   const textEnabled = collectText(renderer!);
   assert.match(textEnabled, /已稍后 · 剩 \d+m（至 /, "active snooze countdown banner MUST be clearly displayed");
-  assert.match(textEnabled, /会话洞察（联动）/, "enabled session-stats card MUST render");
+  assert.ok(renderer!.root.findByProps({ testID: "cockpit-companion-session-stats" }), "enabled session-stats section MUST render");
   assert.match(textEnabled, /42%/, "session-stats context percent MUST come from companion RPC");
-  assert.match(textEnabled, /文件活动（联动）/, "enabled file-activity card MUST render");
+  assert.ok(renderer!.root.findByProps({ testID: "cockpit-companion-file-activity" }), "enabled file-activity row MUST render");
   assert.doesNotMatch(textEnabled, /当前未启用/, "unavailable placeholder MUST hide when both companions are enabled");
 });
 
@@ -2076,14 +2080,18 @@ test("Astra R1 regressions (client): optional skip preserves answers, cross-agen
   assert.ok(retryProbeBtn);
   await act(async () => { retryProbeBtn.props.onPress(); });
   assert.match(collectText(briefRenderer!), /「会话洞察」返回异常状态/);
-  assert.match(collectText(briefRenderer!), /文件活动（联动）/);
+  assert.ok(briefRenderer!.root.findByProps({ testID: "cockpit-companion-file-activity" }));
 
   statsMode = "probe_fail";
   const topRefreshBtn = briefRenderer!.root.findAll((n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "刷新简报")[0];
   assert.ok(topRefreshBtn);
   await act(async () => { topRefreshBtn.props.onPress(); });
   const textAfterRefreshFail = collectText(briefRenderer!);
-  assert.doesNotMatch(textAfterRefreshFail, /文件活动（联动）/, "refresh probe failure MUST hide stale enabled companion card");
+  assert.equal(
+    briefRenderer!.root.findAll((n) => n.props?.testID === "cockpit-companion-file-activity").length,
+    0,
+    "refresh probe failure MUST hide stale enabled companion row",
+  );
   assert.match(textAfterRefreshFail, /重新探测/, "refresh probe failure MUST enter visible degraded state");
 
   statsMode = "ok";
@@ -2593,4 +2601,1197 @@ test("restored sidebarView after reload syncs sidebarViewActive and auto-reads u
     await new Promise((r) => setTimeout(r, 90));
   });
   assert.equal(autoReadCalls.length, 2, "P1-6: recovering from watch error MUST retry failed auto-read on focused unread agent");
+});
+
+test("v0.2 UI overhaul (client): dynamic non-zero pulse chips, hover/overflow actions, direct multi-session open, brief overflow menu, docked composer & break-ui worst-case stress", async (t) => {
+  const mod = await buildUiHarness(t);
+  mod.resetMockHost();
+
+  let SidebarView: React.ComponentType<Record<string, unknown>> | null = null;
+  let BriefPanel: React.ComponentType<Record<string, unknown>> | null = null;
+  let watchCb: ((ev: unknown) => void) | null = null;
+
+  const mockClient = {
+    subscribe: (_c: unknown, _i: unknown, onEvent: (ev: unknown) => void) => {
+      watchCb = onEvent;
+      return () => {};
+    },
+    rpc: async () => ({ instanceId: "srv-v2", hostId: "host-local", revision: 1, ledgers: {}, soundCue: null }),
+    sidebarView: { isActive: () => true, select: async () => {}, selectDefault: async () => {}, toggle: async () => {}, subscribe: () => () => {} },
+    addSidebarView: (c: { Component: React.ComponentType<Record<string, unknown>> }) => { SidebarView = c.Component; return () => {}; },
+    addWorkspacePanel: (c: { Component: React.ComponentType<Record<string, unknown>> }) => { BriefPanel = c.Component; return () => {}; },
+    addSidebarHeaderItem: () => () => {},
+    addAction: () => () => {},
+    addKeybinding: () => () => {},
+    addCommandCenterItem: () => () => {},
+    onNotificationOpen: () => () => {},
+    openSettings: () => {},
+    workspaceLayout: () => ({
+      get: () => ({ explorer: { visible: true }, tabs: [], panes: [], focusedTabId: null, focusedPaneId: null }),
+      open: () => ({ tabId: "t", paneId: "explorer" }),
+    }),
+  };
+
+  const rpcCalls: Array<{ name: string; input: Record<string, unknown> }> = [];
+  mod.setRpcResponder(async (name: string, input: Record<string, unknown>) => {
+    rpcCalls.push({ name, input });
+    if (name === companionRuntimeProbeRpc.name) return { enabledIds: ["file-activity", "session-stats"] };
+    if (name === companionSessionStatsRefreshRpc.name) {
+      return {
+        agentId: String(input.agentId),
+        status: "ready",
+        counts: { tools: 1284, toolsFailed: 12 },
+        context: { percent: 99, tone: "danger" },
+        cache: { hitPercent: 100, tone: "ok" },
+        usage: { inputTokens: 1_850_000, outputTokens: 245_000, totalCostUsd: 12.345 },
+        execution: { filesTouched: 47 },
+      };
+    }
+    if (name === getAgentBriefRpc.name) {
+      return {
+        agentId: String(input.agentId),
+        ledger: {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 0, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-v2",
+          latestTurnEndedAt: null,
+          lastError: null,
+          deterministicSummary: {
+            turnId: "t-v2",
+            latestReplyExcerpt: "已完成极端长文本、无项目工作区与大额 diffStat 渲染压测。",
+            latestUserPromptExcerpt: "",
+            touchedFiles: [],
+            toolStats: { total: 12, failed: 0, consecutiveErrorTool: null, consecutiveErrorCount: 0 },
+            lastToolSummary: null,
+            outcome: "completed",
+            errorExcerpt: null,
+            extractedAt: "2027-01-02T10:00:00.000Z",
+          },
+          aiSummary: null,
+        },
+        queueItems: [],
+        queueRecoveryItems: [],
+        backgroundWorkItems: [],
+        lastUsage: null,
+        aiSummaryInFlight: false,
+      };
+    }
+    if (name === updateReceiptRpc.name || name === renameAgentRpc.name) {
+      return { ok: true };
+    }
+    return {};
+  });
+
+  mod.setSettingsState({
+    status: "ready",
+    revision: "r-v2",
+    values: { ...defaultCockpitPreferences, autoMarkReadOnFocus: false, staleInactiveDays: 0 },
+    saving: false,
+    saveError: null,
+    save: async () => true,
+    reset: async () => true,
+    reload: async () => {},
+  });
+
+  // Worst-case break-ui dataset: 100-char workspace/branch names, 1-char name "Jo",
+  // huge diffStat (+128400 -93210), deletion-only diff (+0 -12), missing project/branch/title, multi-session workspace!
+  const LONG_WS_TITLE = "Aleksandra-Wiśniewska-Kowalczyk-超长工作区名称测试-unbreakable-identifier-2027";
+  const LONG_BRANCH = "feature/refactor-multi-agent-cockpit-split-rail-navigation-and-zero-overflow-v2";
+  mod.setRosterData({
+    projects: [
+      { id: "p-long", hostId: "host-local", displayName: "northwind-industries-holdings-monorepo", rootPath: "/repo/long" },
+    ],
+    workspaces: [
+      {
+        id: "ws-worst",
+        hostId: "host-local",
+        name: "worst",
+        title: LONG_WS_TITLE,
+        projectId: "p-long",
+        projectDisplayName: "northwind-industries-holdings-monorepo",
+        branch: LONG_BRANCH,
+        directory: "/repo/long",
+        kind: "worktree",
+        background: false,
+        indicator: "done",
+        diffStat: { additions: 128400, deletions: 93210 },
+        pinnedAt: null,
+        labels: [],
+      },
+      {
+        id: "ws-jo",
+        hostId: "host-local",
+        name: "Jo",
+        title: "Jo",
+        projectId: null,
+        projectDisplayName: null,
+        branch: null,
+        directory: "/tmp/jo",
+        kind: "directory",
+        background: false,
+        indicator: "done",
+        diffStat: { additions: 0, deletions: 12 },
+        pinnedAt: null,
+        labels: [],
+      },
+      {
+        id: "ws-multi",
+        hostId: "host-local",
+        name: "multi",
+        title: "多会话直达测试",
+        projectId: null,
+        projectDisplayName: null,
+        branch: "main",
+        directory: "/tmp/multi",
+        kind: "worktree",
+        background: false,
+        indicator: "done",
+        diffStat: null,
+        pinnedAt: null,
+        labels: [],
+      },
+    ],
+    agents: [
+      { id: "a-worst", hostId: "host-local", workspaceId: "ws-worst", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "长标题会话", cwd: "/repo/long", createdAt: "2027-01-02T09:00:00.000Z", updatedAt: "2027-01-02T10:00:00.000Z", lastActivityAt: "2027-01-02T10:00:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "a-jo", hostId: "host-local", workspaceId: "ws-jo", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: null, cwd: "/tmp/jo", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T09:00:00.000Z", lastActivityAt: "2027-01-02T09:00:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "a-m1", hostId: "host-local", workspaceId: "ws-multi", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "主优先会话", cwd: "/tmp/multi", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T09:30:00.000Z", lastActivityAt: "2027-01-02T09:30:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "a-m2", hostId: "host-local", workspaceId: "ws-multi", parentAgentId: null, provider: "claude", model: "c", status: "idle", background: false, backgroundWork: { count: 0 }, title: "次级会话", cwd: "/tmp/multi", createdAt: "2027-01-02T07:00:00.000Z", updatedAt: "2027-01-02T08:30:00.000Z", lastActivityAt: "2027-01-02T08:30:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+    ],
+  });
+
+  mod.setWorkspaceLayoutState("ws-worst", {
+    panes: [{ id: "main-1", kind: "main", tabIds: ["tab-w"], activeTabId: "tab-w" }],
+    tabs: [{ id: "tab-w", paneId: "main-1", panelId: "paseo/agent", params: { agentId: "a-worst" }, locations: ["workspace"], title: "长标题会话", modified: false }],
+    focusedPaneId: "main-1",
+    focusedTabId: "tab-w",
+    explorer: { visible: true },
+  });
+
+  const stop = mod.contributeClient(mockClient);
+  const openedAgents: Array<{ id: string }> = [];
+  let sidebarRenderer: ReactTestRenderer | null = null;
+  let briefRenderer: ReactTestRenderer | null = null;
+
+  t.after(async () => {
+    await act(async () => {
+      sidebarRenderer?.unmount();
+      briefRenderer?.unmount();
+    });
+    await stop();
+  });
+
+  await act(async () => {
+    sidebarRenderer = create(
+      React.createElement(SidebarView!, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: { workspace: null, agent: { kind: "agent", key: "host-local:a-worst", hostId: "host-local", id: "a-worst" } },
+        navigation: {
+          openAgent: (ref: { id: string }) => openedAgents.push(ref),
+          openWorkspace: () => {},
+          openTerminal: () => {},
+          openProject: () => {},
+        },
+        dismiss: () => {},
+      }),
+    );
+    briefRenderer = create(
+      React.createElement(BriefPanel!, {
+        theme: THEME,
+        host: { id: "host-local", label: "Local" },
+        layout: { compact: false, platform: "web" },
+        workspaceId: "ws-worst",
+        params: {},
+        revision: 1,
+        tab: { id: "tab-b", setTitle: () => {}, setModified: () => {}, state: {}, setState: () => {} },
+        navigation: { openAgent: () => {}, openWorkspace: () => {} },
+      }),
+    );
+  });
+
+  await act(async () => {
+    watchCb?.({ instanceId: "srv-v2", hostId: "host-local", revision: 2, ledgers: {}, soundCue: null });
+  });
+
+  // 1. Dynamic non-zero status chips: when ALL 4 active buckets are 0, pulse bar MUST NOT mount!
+  assert.equal(
+    sidebarRenderer!.root.findAll((n) => n.props?.testID === "cockpit-pulse-chips").length,
+    0,
+    "all-zero pulse chips MUST hide to reclaim vertical sidebar space",
+  );
+
+  // 2. Worst-case diff formatting: +128k / -93.2k, and deletion-only Jo omits +0!
+  const sidebarText = collectText(sidebarRenderer!);
+  assert.match(sidebarText, /\+\s*128k/);
+  assert.match(sidebarText, /-\s*93\.2k/);
+  assert.match(sidebarText, /-\s*12/);
+  assert.doesNotMatch(sidebarText, /\+\s*0\b/, "zero additions MUST NOT render +0");
+  assert.match(sidebarText, /Jo/);
+
+  // 3. Multi-session workspace main click opens primaryNode directly (a-m1) without needing to expand first!
+  const multiLeadBtn = sidebarRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n).includes("多会话直达测试") && !instanceText(n).includes("2 会话"),
+  )[0];
+  assert.ok(multiLeadBtn);
+  await act(async () => { multiLeadBtn.props.onPress(); });
+  assert.equal(openedAgents.at(-1)?.id, "a-m1", "clicking multi-session workspace lead MUST directly open primaryNode");
+
+  // 4. Both selected AND unselected idle workspaces expose accessible `···` overflow menu;
+  //    hover on outer row mounts inline action rail WITHOUT unmounting when interacting with rail buttons!
+  const unselectedOverflowBtn = sidebarRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && String(n.props.accessibilityLabel ?? "").startsWith("更多工作区操作：Jo"),
+  )[0];
+  assert.ok(unselectedOverflowBtn, "unselected idle workspace MUST still expose accessible overflow menu");
+
+  const wsWorstRow = sidebarRenderer!.root.findByProps({ testID: "cockpit-ws-row-ws-worst" });
+  const navBeforeHoverPin = openedAgents.length;
+  await act(async () => { wsWorstRow.props.onPointerEnter(); });
+  // Hover rail AND anchored `···` overflow button MUST coexist during hover (no target swap on pointer enter!)
+  const hoverPinBtn = wsWorstRow.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "置顶",
+  )[0];
+  const overflowDuringHover = wsWorstRow.findAll(
+    (n) => String(n.type) === "Pressable" && String(n.props.accessibilityLabel ?? "").startsWith("更多工作区操作：Aleksandra"),
+  )[0];
+  assert.ok(hoverPinBtn, "pointerEnter on outer workspace row MUST reveal inline hover action rail");
+  assert.ok(overflowDuringHover, "anchored `···` overflow button MUST stay mounted alongside hover rail");
+  await act(async () => { hoverPinBtn.props.onPress(); });
+  assert.equal(openedAgents.length, navBeforeHoverPin, "clicking hover rail button MUST NOT trigger row navigation");
+  assert.ok(
+    rpcCalls.some((c) => c.name === updateReceiptRpc.name && c.input.agentId === "a-worst" && c.input.pinned === true),
+    "hover rail pin action MUST call updateReceiptRpc",
+  );
+  // Clicking anchored `···` WHILE still hovered MUST open menu without navigating away!
+  await act(async () => { overflowDuringHover.props.onPress(); });
+  assert.equal(openedAgents.length, navBeforeHoverPin, "clicking `···` while hovered MUST NOT trigger row navigation");
+  const pinMenuItem = wsWorstRow.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityRole === "menuitem" && instanceText(n).includes("置顶会话"),
+  )[0];
+  assert.ok(pinMenuItem, "overflow menu MUST open directly from anchored `···` during hover");
+  await act(async () => { pinMenuItem.props.onPress(); });
+  await act(async () => { wsWorstRow.props.onPointerLeave(); });
+
+  // 5. Right Brief: docked quick reply bar, compact single-strip stats keeping BOTH cost AND tokens ($12.35 + 1.9M / 245.0k),
+  //    and safe topbar `···` overflow menu guarding Rename / Archive!
+  assert.ok(briefRenderer!.root.findByProps({ testID: "cockpit-docked-reply" }), "docked quick reply bar MUST mount");
+  const briefText = collectText(briefRenderer!);
+  assert.match(briefText, /99%/);
+  assert.match(briefText, /100%/);
+  assert.match(briefText, /\$12\.35/);
+  assert.match(briefText, /1\.9M \/ 245\.0k/, "session-stats usage cell MUST keep token summary alongside cost");
+  assert.match(briefText, /涉及 47 个文件/);
+  // Dangerous archive buttons MUST NOT sit exposed on the top toolbar before opening `···`!
+  assert.equal(
+    briefRenderer!.root.findAll((n) => n.props?.testID === "cockpit-brief-more-menu").length,
+    0,
+  );
+  const moreBtn = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "更多操作",
+  )[0];
+  assert.ok(moreBtn);
+  await act(async () => { moreBtn.props.onPress(); });
+  assert.ok(briefRenderer!.root.findByProps({ testID: "cockpit-brief-more-menu" }));
+  const renameMenuItem = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityRole === "menuitem" && instanceText(n).includes("重命名会话"),
+  )[0];
+  assert.ok(renameMenuItem);
+  await act(async () => { renameMenuItem.props.onPress(); });
+  assert.match(collectText(briefRenderer!), /确认重命名/, "clicking Rename in overflow menu MUST open Rename modal");
+});
+
+test("review regressions (client v0.2): multiline AI replies, non-clipped permission actions, scrollable 25-agent picker, focused idle collapse, disabled decision snooze & compact header", async (t) => {
+  const mod = await buildUiHarness(t);
+  mod.resetMockHost();
+
+  let SidebarView: React.ComponentType<Record<string, unknown>> | null = null;
+  let BriefPanel: React.ComponentType<Record<string, unknown>> | null = null;
+  let watchCb: ((ev: unknown) => void) | null = null;
+
+  const mockClient = {
+    subscribe: (_c: unknown, _i: unknown, onEvent: (ev: unknown) => void) => {
+      watchCb = onEvent;
+      return () => {};
+    },
+    rpc: async () => ({ instanceId: "srv-r-v2", hostId: "host-local", revision: 1, ledgers: {}, soundCue: null }),
+    sidebarView: { isActive: () => true, select: async () => {}, selectDefault: async () => {}, toggle: async () => {}, subscribe: () => () => {} },
+    addSidebarView: (c: { Component: React.ComponentType<Record<string, unknown>> }) => { SidebarView = c.Component; return () => {}; },
+    addWorkspacePanel: (c: { Component: React.ComponentType<Record<string, unknown>> }) => { BriefPanel = c.Component; return () => {}; },
+    addSidebarHeaderItem: () => () => {},
+    addAction: () => () => {},
+    addKeybinding: () => () => {},
+    addCommandCenterItem: () => () => {},
+    onNotificationOpen: () => () => {},
+    openSettings: () => {},
+    workspaceLayout: () => ({
+      get: () => ({ explorer: { visible: true }, tabs: [], panes: [], focusedTabId: null, focusedPaneId: null }),
+      open: () => ({ tabId: "t", paneId: "explorer" }),
+    }),
+  };
+
+  const longSuggestion = "请继续运行完整集成测试套件并检查所有边界场景与错误恢复路径，确认无任何回归后再提交本轮修改";
+  const actionAllowOnce = "允许执行此危险数据库迁移命令（仅本次会话单次生效，不写入白名单）";
+  const actionAllowAlways = "允许执行此危险数据库迁移命令（永久加入当前项目自动放行白名单）";
+
+  mod.setRpcResponder(async (name: string, input: Record<string, unknown>) => {
+    if (name === companionRuntimeProbeRpc.name) return { enabledIds: [] };
+    if (name === getAgentBriefRpc.name) {
+      return {
+        agentId: String(input.agentId),
+        ledger: {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null },
+          pendingPermissions: [
+            {
+              id: "perm-long-actions",
+              provider: "pi",
+              name: "bash",
+              kind: "tool",
+              title: "确认数据库迁移授权范围",
+              actions: [
+                { id: "allow-once", label: actionAllowOnce, behavior: "allow", variant: "secondary" },
+                { id: "allow-always", label: actionAllowAlways, behavior: "allow", variant: "primary" },
+              ],
+              submittedAt: null,
+            },
+          ],
+          activeTurn: null,
+          latestTurnId: "t-r2",
+          latestTurnEndedAt: "2027-01-02T10:00:00.000Z",
+          lastError: null,
+          deterministicSummary: {
+            turnId: "t-r2",
+            latestReplyExcerpt: "等待审批",
+            latestUserPromptExcerpt: "",
+            touchedFiles: [],
+            toolStats: { total: 1, failed: 0, consecutiveErrorTool: null, consecutiveErrorCount: 0 },
+            lastToolSummary: null,
+            outcome: "completed",
+            errorExcerpt: null,
+            extractedAt: "2027-01-02T10:00:00.000Z",
+          },
+          aiSummary: {
+            turnId: "t-r2",
+            progress: "等待迁移审批",
+            nextStep: "确认授权范围",
+            suggestedReplies: [longSuggestion],
+            engine: "paseo",
+            model: "pi/m",
+            generatedAt: "2027-01-02T10:00:02.000Z",
+          },
+        },
+        queueItems: [],
+        queueRecoveryItems: [],
+        backgroundWorkItems: [],
+        lastUsage: null,
+        aiSummaryInFlight: false,
+      };
+    }
+    return {};
+  });
+
+  mod.setSettingsState({
+    status: "ready",
+    revision: "r-v2-rev",
+    values: { ...defaultCockpitPreferences, autoMarkReadOnFocus: false, staleInactiveDays: 0 },
+    saving: false,
+    saveError: null,
+    save: async () => true,
+    reset: async () => true,
+    reload: async () => {},
+  });
+
+  // 25 agents in one workspace: #25 is newest (first in picker) and #1 is oldest + running (LAST in picker!)
+  const manyAgents = Array.from({ length: 25 }, (_, i) => ({
+    id: `a-${i + 1}`,
+    hostId: "host-local",
+    workspaceId: "ws-many",
+    parentAgentId: null,
+    provider: "pi",
+    model: "m",
+    status: i === 0 || i === 1 ? ("running" as const) : ("idle" as const),
+    background: false,
+    backgroundWork: { count: 0 },
+    title: `工作会话 #${i + 1}`,
+    cwd: "/repo/many",
+    createdAt: "2027-01-02T08:00:00.000Z",
+    updatedAt: `2027-01-02T09:${String(i).padStart(2, "0")}:00.000Z`,
+    lastActivityAt: `2027-01-02T09:${String(i).padStart(2, "0")}:00.000Z`,
+    requiresAttention: false,
+    attentionReason: null,
+    currentModeId: null,
+    thinkingOptionId: null,
+  }));
+
+  mod.setRosterData({
+    projects: [{ id: "p-1", hostId: "host-local", displayName: "Repo", rootPath: "/repo" }],
+    workspaces: [
+      { id: "ws-many", hostId: "host-local", name: "many", title: "大并发工作区", projectId: "p-1", projectDisplayName: "Repo", branch: "main", directory: "/repo/many", kind: "worktree", background: false, indicator: "running", diffStat: null, pinnedAt: null, labels: [] },
+      { id: "ws-idle-multi", hostId: "host-local", name: "idle-m", title: "聚焦空闲多会话", projectId: "p-1", projectDisplayName: "Repo", branch: "idle", directory: "/repo/idle", kind: "worktree", background: false, indicator: "done", diffStat: null, pinnedAt: null, labels: [] },
+      { id: "ws-dec", hostId: "host-local", name: "dec", title: "待决策工作区", projectId: "p-1", projectDisplayName: "Repo", branch: "dec", directory: "/repo/dec", kind: "worktree", background: false, indicator: "needs_input", diffStat: null, pinnedAt: null, labels: [] },
+    ],
+    agents: [
+      ...manyAgents,
+      { id: "a-idle-1", hostId: "host-local", workspaceId: "ws-idle-multi", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "空闲成员甲", cwd: "/repo/idle", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T08:20:00.000Z", lastActivityAt: "2027-01-02T08:20:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "a-idle-2", hostId: "host-local", workspaceId: "ws-idle-multi", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "空闲成员乙", cwd: "/repo/idle", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T08:10:00.000Z", lastActivityAt: "2027-01-02T08:10:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "a-dec", hostId: "host-local", workspaceId: "ws-dec", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "待审批会话", cwd: "/repo/dec", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T09:50:00.000Z", lastActivityAt: "2027-01-02T09:50:00.000Z", requiresAttention: true, attentionReason: "permission", currentModeId: null, thinkingOptionId: null },
+    ],
+  });
+
+  mod.setWorkspaceLayoutState("ws-many", {
+    panes: [{ id: "main-1", kind: "main", tabIds: ["tab-25"], activeTabId: "tab-25" }],
+    tabs: [{ id: "tab-25", paneId: "main-1", panelId: "paseo/agent", params: { agentId: "a-25" }, locations: ["workspace"], title: "工作会话 #25", modified: false }],
+    focusedPaneId: "main-1",
+    focusedTabId: "tab-25",
+    explorer: { visible: true },
+  });
+
+  const stop = mod.contributeClient(mockClient);
+  let sidebarRenderer: ReactTestRenderer | null = null;
+  let briefRenderer: ReactTestRenderer | null = null;
+  t.after(async () => {
+    await act(async () => {
+      sidebarRenderer?.unmount();
+      briefRenderer?.unmount();
+    });
+    await stop();
+  });
+
+  await act(async () => {
+    sidebarRenderer = create(
+      React.createElement(SidebarView!, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: { workspace: null, agent: { kind: "agent", key: "host-local:a-idle-1", hostId: "host-local", id: "a-idle-1" } },
+        navigation: { openAgent: () => {}, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
+        dismiss: () => {},
+      }),
+    );
+    briefRenderer = create(
+      React.createElement(BriefPanel!, {
+        theme: THEME,
+        host: { id: "host-local", label: "Local" },
+        layout: { compact: true, platform: "web" },
+        workspaceId: "ws-many",
+        params: {},
+        revision: 1,
+        tab: { id: "tab-b", setTitle: () => {}, setModified: () => {}, state: {}, setState: () => {} },
+        navigation: { openAgent: () => {}, openWorkspace: () => {} },
+      }),
+    );
+  });
+
+  await act(async () => {
+    watchCb?.({ instanceId: "srv-r-v2", hostId: "host-local", revision: 2, ledgers: {}, soundCue: null });
+  });
+
+  // [P1-2] AI suggested reply chip MUST NOT truncate text with numberOfLines=1 before sending!
+  const suggestionTextNode = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Text" && instanceText(n).includes(longSuggestion),
+  )[0];
+  assert.ok(suggestionTextNode, "full AI suggested reply text MUST be rendered");
+  assert.equal(suggestionTextNode.props.numberOfLines, undefined, "AI suggested reply MUST wrap fully instead of truncating at 1 line");
+
+  // [P1-3] Both long permission action buttons MUST allow shrinking & full text wrapping (maxWidth: 100%, flexShrink: 1)
+  const allowOnceBtn = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n).includes(actionAllowOnce),
+  )[0];
+  const allowAlwaysBtn = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n).includes(actionAllowAlways),
+  )[0];
+  assert.ok(allowOnceBtn && allowAlwaysBtn, "both long-prefix permission action buttons MUST render completely");
+  const allowOnceStyle = typeof allowOnceBtn.props.style === "function"
+    ? allowOnceBtn.props.style({ pressed: false, hovered: false })
+    : allowOnceBtn.props.style;
+  const flatBtnStyle = Object.assign({}, ...(Array.isArray(allowOnceStyle) ? allowOnceStyle : [allowOnceStyle]));
+  assert.equal(flatBtnStyle.flexShrink, 1, "permission action button MUST shrink to stay inside panel width");
+  assert.equal(flatBtnStyle.maxWidth, "100%", "permission action button MUST constrain maxWidth to 100%");
+  const allowOnceText = allowOnceBtn.findAll((n) => String(n.type) === "Text")[0];
+  assert.equal(allowOnceText?.props.numberOfLines, undefined, "permission action labels MUST never truncate");
+
+  // [P1-4] 25-agent picker MUST render inside bounded ScrollView (maxHeight <= 240) and allow selecting LAST item (#1, running)!
+  const pickerToggle = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n).includes("工作会话 #25"),
+  )[0];
+  assert.ok(pickerToggle);
+  await act(async () => { pickerToggle.props.onPress(); });
+  const pickerWrap = briefRenderer!.root.findByProps({ testID: "cockpit-brief-agent-picker" });
+  const pickerScroller = pickerWrap.findAll((n) => String(n.type) === "ScrollView")[0];
+  assert.ok(pickerScroller, "multi-agent picker MUST wrap rows in a bounded ScrollView");
+  assert.ok(
+    typeof pickerScroller.props.style?.maxHeight === "number" && pickerScroller.props.style.maxHeight <= 240,
+    "picker ScrollView MUST enforce bounded maxHeight",
+  );
+  const pickerRows = pickerWrap.findAll((n) => String(n.type) === "Pressable");
+  assert.equal(pickerRows.length, 25);
+  const lastRow = pickerRows[pickerRows.length - 1]!;
+  assert.match(instanceText(lastRow), /工作会话 #1/, "oldest agent #1 MUST be the LAST item in picker");
+  await act(async () => { lastRow.props.onPress(); });
+  assert.match(collectText(briefRenderer!), /工作会话 #1/);
+  // [P2-2] In compact mode with locked + RUNNING agent (#1), BOTH follow and stop controls MUST be icon-only!
+  const compactFollowBtn = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "跟随当前会话",
+  )[0];
+  const compactStopBtn = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "中断",
+  )[0];
+  assert.ok(compactFollowBtn, "compact mode locked agent MUST render icon-only follow button");
+  assert.ok(compactStopBtn, "compact mode running agent MUST render icon-only stop button");
+  assert.equal(instanceText(compactStopBtn), "", "compact mode stop button MUST omit text label to protect title width");
+
+  // [P2-1] Focused idle multi-agent workspace starts auto-expanded, and clicking `2 会话` MUST collapse & re-expand cleanly!
+  assert.match(collectText(sidebarRenderer!), /空闲成员甲/, "focused idle multi-agent workspace starts expanded");
+  const idleCollapseBtn = sidebarRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "聚焦空闲多会话 2 会话",
+  )[0];
+  assert.ok(idleCollapseBtn);
+  await act(async () => { idleCollapseBtn.props.onPress(); });
+  assert.doesNotMatch(collectText(sidebarRenderer!), /空闲成员甲/, "user manual collapse MUST override focused auto-expand");
+  await act(async () => { idleCollapseBtn.props.onPress(); });
+  assert.match(collectText(sidebarRenderer!), /空闲成员甲/, "clicking toggle again MUST re-expand");
+
+  // [P2-3] Decision row snooze control MUST be genuinely disabled in BOTH hover rail and overflow menu!
+  const decRow = sidebarRenderer!.root.findByProps({ testID: "cockpit-ws-row-ws-dec" });
+  await act(async () => { decRow.props.onPointerEnter(); });
+  const decHoverSnooze = decRow.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "待决策不可稍后处理",
+  )[0];
+  assert.equal(decHoverSnooze?.props.disabled, true, "decision hover snooze MUST set disabled=true");
+  await act(async () => { decRow.props.onPointerLeave(); });
+  const decOverflowBtn = decRow.findAll(
+    (n) => String(n.type) === "Pressable" && String(n.props.accessibilityLabel ?? "").startsWith("更多工作区操作：待决策工作区"),
+  )[0];
+  assert.ok(decOverflowBtn);
+  await act(async () => { decOverflowBtn.props.onPress(); });
+  const decMenuSnooze = decRow.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityRole === "menuitem" && instanceText(n).includes("待决策禁稍后"),
+  )[0];
+  assert.equal(decMenuSnooze?.props.disabled, true, "decision menu snooze MUST set disabled=true");
+
+  // Translucent Paseo theme border rgba MUST multiply existing alpha rather than replacing it!
+  assert.equal(mod.withAlpha("rgba(26, 26, 30, 0.12)", 0.5, "#000"), "rgba(26, 26, 30, 0.06)");
+  const translucentPalette = mod.buildCockpitPalette({
+    colors: { ...THEME.colors, surface0: "#ffffff", border: "rgba(26, 26, 30, 0.12)" },
+  });
+  assert.equal(translucentPalette.borderSoft, "rgba(26, 26, 30, 0.12)");
+  assert.equal(translucentPalette.hairline, "rgba(26, 26, 30, 0.1056)");
+});
+
+test("v0.2 iteration-2 UX (client): collapsed multi-agent flow tags, docked queue directly above auto-growing & expandable multiline composer", async (t) => {
+  const mod = await buildUiHarness(t);
+  mod.resetMockHost();
+
+  // Pure multiline sizing invariants
+  const singleH = mod.estimateMultilineInputHeight({
+    text: "",
+    measuredHeight: 0,
+    expanded: false,
+    compact: false,
+    panelHeight: 760,
+  });
+  const sixLineText = "第一行说明\n第二行详细需求\n第三行边界条件\n第四行验收标准\n第五行回滚方案\n第六行补充说明";
+  const multiH = mod.estimateMultilineInputHeight({
+    text: sixLineText,
+    measuredHeight: 0,
+    expanded: false,
+    compact: false,
+    panelHeight: 760,
+  });
+  const expandedH = mod.estimateMultilineInputHeight({
+    text: sixLineText,
+    measuredHeight: 0,
+    expanded: true,
+    compact: false,
+    panelHeight: 760,
+  });
+  const shortViewportH = mod.estimateMultilineInputHeight({
+    text: sixLineText + "\n".repeat(12),
+    measuredHeight: 0,
+    expanded: true,
+    compact: false,
+    panelHeight: 460,
+  });
+  assert.equal(singleH, 36);
+  assert.ok(multiH >= 120 && multiH <= 206, `multiline auto-grow should reach >=120px, got ${multiH}`);
+  assert.ok(expandedH >= 240 && expandedH <= 320, `expanded composer should reach >=240px, got ${expandedH}`);
+  assert.ok(shortViewportH <= 230, `short panelHeight must cap expanded composer safely, got ${shortViewportH}`);
+
+  // [P1-1] Combined compact 460px viewport with recovery + queue + expanded 12-line composer MUST share one dock cap
+  const combinedBudget = mod.computeDockLayoutBudgets({
+    text: sixLineText + "\n" + sixLineText,
+    measuredHeight: 0,
+    expanded: true,
+    compact: true,
+    panelHeight: 460,
+    hasRecovery: true,
+    hasQueueTray: true,
+    queueExpanded: true,
+    isEditingAny: false,
+    hasVanishedDraft: false,
+  });
+  assert.ok(
+    typeof combinedBudget.totalDockMaxHeight === "number" && combinedBudget.totalDockMaxHeight <= 264,
+    `combined dock maxHeight must leave >= 196px for topBar & body on 460px viewport, got ${combinedBudget.totalDockMaxHeight}`,
+  );
+  assert.ok(
+    combinedBudget.composerHeight >= 36 &&
+      combinedBudget.queueMaxHeight >= 72 &&
+      combinedBudget.recoveryMaxHeight >= 72,
+    "460px compact viewport MUST keep every inner tray usable instead of collapsing to 0px",
+  );
+  // 360px ultra-short compact viewport with recovery + queue editing + expanded composer MUST degrade to outer ScrollView!
+  const ultraShortBudget = mod.computeDockLayoutBudgets({
+    text: sixLineText + "\n" + sixLineText,
+    measuredHeight: 0,
+    expanded: true,
+    compact: true,
+    panelHeight: 360,
+    hasRecovery: true,
+    hasQueueTray: true,
+    queueExpanded: true,
+    isEditingAny: true,
+    hasVanishedDraft: false,
+  });
+  assert.equal(ultraShortBudget.useOuterScroll, true, "360px tight viewport MUST enable outer dock ScrollView");
+  assert.ok(ultraShortBudget.recoveryMaxHeight >= 72, "recovery list MUST NOT collapse to 0px at 360px");
+  assert.ok(ultraShortBudget.queueMaxHeight >= 104, "editing queue list MUST keep >= 104px at 360px");
+  assert.ok(ultraShortBudget.composerHeight >= 36);
+  // 360px compact with multiline vanished-draft banner ONLY + multiline composer MUST also enable outer ScrollView!
+  const shortDraftBannerBudget = mod.computeDockLayoutBudgets({
+    text: sixLineText,
+    measuredHeight: 0,
+    expanded: false,
+    compact: true,
+    panelHeight: 360,
+    hasRecovery: false,
+    hasQueueTray: false,
+    queueExpanded: false,
+    isEditingAny: false,
+    hasVanishedDraft: true,
+  });
+  assert.equal(
+    shortDraftBannerBudget.useOuterScroll,
+    true,
+    "360px compact dock with multiline vanished-draft notice MUST enable outer ScrollView so Send button is never clipped",
+  );
+  assert.ok(shortDraftBannerBudget.composerHeight >= 36);
+
+  // [P1-2] Web RNW scrollHeight feedback MUST NOT lock composer height when shrinking back to 1 line!
+  const webShrunkH = mod.estimateMultilineInputHeight({
+    text: "只剩一行",
+    measuredHeight: 206,
+    expanded: false,
+    compact: false,
+    panelHeight: 760,
+  });
+  assert.equal(webShrunkH, 36, "Web composer must shrink back to single-line height despite stale 206px measuredHeight");
+
+  let SidebarView: React.ComponentType<Record<string, unknown>> | null = null;
+  let BriefPanel: React.ComponentType<Record<string, unknown>> | null = null;
+  let watchCb: ((ev: unknown) => void) | null = null;
+
+  const mockClient = {
+    subscribe: (_c: unknown, _i: unknown, onEvent: (ev: unknown) => void) => {
+      watchCb = onEvent;
+      return () => {};
+    },
+    rpc: async () => ({ instanceId: "srv-it2", hostId: "host-local", revision: 1, ledgers: {}, soundCue: null }),
+    sidebarView: { isActive: () => true, select: async () => {}, selectDefault: async () => {}, toggle: async () => {}, subscribe: () => () => {} },
+    addSidebarView: (c: { Component: React.ComponentType<Record<string, unknown>> }) => { SidebarView = c.Component; return () => {}; },
+    addWorkspacePanel: (c: { Component: React.ComponentType<Record<string, unknown>> }) => { BriefPanel = c.Component; return () => {}; },
+    addSidebarHeaderItem: () => () => {},
+    addAction: () => () => {},
+    addKeybinding: () => () => {},
+    addCommandCenterItem: () => () => {},
+    onNotificationOpen: () => () => {},
+    openSettings: () => {},
+    workspaceLayout: () => ({
+      get: () => ({ explorer: { visible: true }, tabs: [], panes: [], focusedTabId: null, focusedPaneId: null }),
+      open: () => ({ tabId: "t", paneId: "explorer" }),
+    }),
+  };
+
+  let liveQueueItems = [
+    { messageId: "q-dock-1", text: "第一条待发排队指令", rawText: "第一条待发排队指令", editable: true, editBlockedReason: null },
+    { messageId: "q-dock-2", text: "第二条待发排队指令", rawText: "第二条待发排队指令", editable: true, editBlockedReason: null },
+  ];
+  mod.setRpcResponder(async (name: string, input: Record<string, unknown>) => {
+    if (name === companionRuntimeProbeRpc.name) return { enabledIds: [] };
+    if (name === getAgentBriefRpc.name) {
+      return {
+        agentId: String(input.agentId),
+        ledger: {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 0, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "followup", stuckDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-it2",
+          latestTurnEndedAt: null,
+          lastError: null,
+          deterministicSummary: {
+            turnId: "t-it2",
+            latestReplyExcerpt: "已完成初步排查",
+            latestUserPromptExcerpt: "",
+            touchedFiles: [],
+            toolStats: { total: 2, failed: 0, consecutiveErrorTool: null, consecutiveErrorCount: 0 },
+            lastToolSummary: null,
+            outcome: "completed",
+            errorExcerpt: null,
+            extractedAt: "2027-01-02T10:00:00.000Z",
+          },
+          aiSummary: null,
+        },
+        queueItems: liveQueueItems,
+        queueRecoveryItems: [],
+        backgroundWorkItems: [
+          { id: "bg-1", kind: "shell", label: "dev-server", status: "running", raw: {} },
+        ],
+        lastUsage: null,
+        aiSummaryInFlight: false,
+      };
+    }
+    return {};
+  });
+
+  mod.setSettingsState({
+    status: "ready",
+    revision: "r-it2",
+    values: { ...defaultCockpitPreferences, autoMarkReadOnFocus: false, staleInactiveDays: 0 },
+    saving: false,
+    saveError: null,
+    save: async () => true,
+    reset: async () => true,
+    reload: async () => {},
+  });
+
+  mod.setRosterData({
+    projects: [{ id: "p-1", hostId: "host-local", displayName: "Repo", rootPath: "/repo" }],
+    workspaces: [
+      { id: "ws-collapsed-flow", hostId: "host-local", name: "flow-ws", title: "折叠流程工作区", projectId: "p-1", projectDisplayName: "Repo", branch: "feat/flow", directory: "/repo/flow", kind: "worktree", background: false, indicator: "done", diffStat: null, pinnedAt: null, labels: [] },
+    ],
+    agents: [
+      { id: "a-f1", hostId: "host-local", workspaceId: "ws-collapsed-flow", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "成员一", cwd: "/repo/flow", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T09:50:00.000Z", lastActivityAt: "2027-01-02T09:50:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "a-f2", hostId: "host-local", workspaceId: "ws-collapsed-flow", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "成员二", cwd: "/repo/flow", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T09:40:00.000Z", lastActivityAt: "2027-01-02T09:40:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "a-f3", hostId: "host-local", workspaceId: "ws-collapsed-flow", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "成员三", cwd: "/repo/flow", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T09:30:00.000Z", lastActivityAt: "2027-01-02T09:30:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "a-f3-child", hostId: "host-local", workspaceId: "ws-collapsed-flow", parentAgentId: "a-f3", provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "阻塞子会话", cwd: "/repo/flow", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T09:29:00.000Z", lastActivityAt: "2027-01-02T09:29:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+    ],
+  });
+
+  mod.setWorkspaceLayoutState("ws-collapsed-flow", {
+    panes: [{ id: "main-1", kind: "main", tabIds: ["tab-f1"], activeTabId: "tab-f1" }],
+    tabs: [{ id: "tab-f1", paneId: "main-1", panelId: "paseo/agent", params: { agentId: "a-f1" }, locations: ["workspace"], title: "成员一", modified: false }],
+    focusedPaneId: "main-1",
+    focusedTabId: "tab-f1",
+    explorer: { visible: true },
+  });
+
+  const stop = mod.contributeClient(mockClient);
+  let sidebarRenderer: ReactTestRenderer | null = null;
+  let briefRenderer: ReactTestRenderer | null = null;
+  t.after(async () => {
+    await act(async () => {
+      sidebarRenderer?.unmount();
+      briefRenderer?.unmount();
+    });
+    await stop();
+  });
+
+  await act(async () => {
+    sidebarRenderer = create(
+      React.createElement(SidebarView!, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: { workspace: null, agent: null },
+        navigation: { openAgent: () => {}, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
+        dismiss: () => {},
+      }),
+    );
+    briefRenderer = create(
+      React.createElement(BriefPanel!, {
+        theme: THEME,
+        host: { id: "host-local", label: "Local" },
+        layout: { compact: false, platform: "web" },
+        workspaceId: "ws-collapsed-flow",
+        params: {},
+        revision: 1,
+        tab: { id: "tab-b", setTitle: () => {}, setModified: () => {}, state: {}, setState: () => {} },
+        navigation: { openAgent: () => {}, openWorkspace: () => {} },
+      }),
+    );
+  });
+
+  await act(async () => {
+    watchCb?.({
+      instanceId: "srv-it2",
+      hostId: "host-local",
+      revision: 2,
+      ledgers: {
+        "a-f1": { receipt: { readAt: null, readTurnId: null, unreadVersion: 0, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "followup", stuckDismissedTurnId: null }, pendingPermissions: [], activeTurn: null, latestTurnId: null, latestTurnEndedAt: null, lastError: null, deterministicSummary: null, aiSummary: null },
+        "a-f2": { receipt: { readAt: null, readTurnId: null, unreadVersion: 0, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "followup", stuckDismissedTurnId: null }, pendingPermissions: [], activeTurn: null, latestTurnId: null, latestTurnEndedAt: null, lastError: null, deterministicSummary: null, aiSummary: null },
+        "a-f3": { receipt: { readAt: null, readTurnId: null, unreadVersion: 0, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null }, pendingPermissions: [], activeTurn: null, latestTurnId: null, latestTurnEndedAt: null, lastError: null, deterministicSummary: null, aiSummary: null },
+        "a-f3-child": { receipt: { readAt: null, readTurnId: null, unreadVersion: 0, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "blocked", stuckDismissedTurnId: null }, pendingPermissions: [], activeTurn: null, latestTurnId: null, latestTurnEndedAt: null, lastError: null, deterministicSummary: null, aiSummary: null },
+      },
+      soundCue: null,
+    });
+  });
+
+  // 1. Collapsed multi-agent workspace MUST surface aggregated member flow tags (`已阻塞`, `待跟进 · 2`)!
+  const collapsedBadges = sidebarRenderer!.root.findByProps({ testID: "cockpit-ws-collapsed-badges-ws-collapsed-flow" });
+  const collapsedText = instanceText(collapsedBadges);
+  assert.match(collapsedText, /已阻塞/, "collapsed workspace MUST reveal blocked member flow tag");
+  assert.match(collapsedText, /待跟进 · 2/, "collapsed workspace MUST surface count for duplicate member flow tags");
+
+  // Expanding workspace hides aggregated header badge row so member rows do not duplicate it!
+  const expandBtn = sidebarRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "折叠流程工作区 3 会话",
+  )[0];
+  assert.ok(expandBtn);
+  await act(async () => { expandBtn.props.onPress(); });
+  assert.equal(
+    sidebarRenderer!.root.findAll((n) => n.props?.testID === "cockpit-ws-collapsed-badges-ws-collapsed-flow").length,
+    0,
+    "expanded workspace MUST omit header aggregated flow badges to avoid duplicating member rows",
+  );
+  // [P2-1] After expanding workspace, member row with blocked child MUST still surface `子任务 · 已阻塞`
+  // and expanding subtask tree MUST show `已阻塞` directly on the child row!
+  assert.match(collectText(sidebarRenderer!), /子任务 · 已阻塞/, "parent member row MUST surface folded child flow tag");
+  const subToggleBtn = sidebarRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n).includes("1 子任务"),
+  )[0];
+  assert.ok(subToggleBtn);
+  await act(async () => { subToggleBtn.props.onPress(); });
+  assert.match(collectText(sidebarRenderer!), /阻塞子会话.*已阻塞|已阻塞.*阻塞子会话/, "expanded child row MUST display its own flow tag");
+
+  // 2. Right Brief: queue sits inside docked bottom tray directly adjacent to composer (NOT inside ScrollView),
+  //    while background work stays cleanly in body!
+  const dockedQueue = briefRenderer!.root.findByProps({ testID: "cockpit-docked-queue" });
+  assert.match(instanceText(dockedQueue), /第一条待发排队指令/);
+  assert.match(instanceText(dockedQueue), /第二条待发排队指令/);
+  const bgSection = briefRenderer!.root.findByProps({ testID: "cockpit-background-work-section" });
+  assert.match(instanceText(bgSection), /dev-server/);
+
+  // Collapsing & re-expanding docked queue tray works cleanly!
+  const queueToggleBtn = dockedQueue.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "排队消息 2 条",
+  )[0];
+  assert.ok(queueToggleBtn);
+  await act(async () => { queueToggleBtn.props.onPress(); });
+  assert.doesNotMatch(instanceText(briefRenderer!.root.findByProps({ testID: "cockpit-docked-queue" })), /第一条待发排队指令/);
+  await act(async () => { queueToggleBtn.props.onPress(); });
+  assert.match(instanceText(briefRenderer!.root.findByProps({ testID: "cockpit-docked-queue" })), /第一条待发排队指令/);
+
+  // 3. Docked composer auto-grows on multiline text AND supports expand/collapse button!
+  const replyCard = briefRenderer!.root.findByProps({ testID: "cockpit-docked-reply" });
+  const getInputHeight = () => {
+    const inp = briefRenderer!.root.findByProps({ testID: "cockpit-docked-reply" }).findAll((n) => String(n.type) === "TextInput")[0];
+    const stylesList = Array.isArray(inp?.props.style) ? inp.props.style : [inp?.props.style];
+    return Object.assign({}, ...stylesList).height as number;
+  };
+  assert.equal(getInputHeight(), 36);
+  const replyInput = replyCard.findAll((n) => String(n.type) === "TextInput")[0];
+  assert.ok(replyInput);
+  await act(async () => { replyInput.props.onChangeText(sixLineText); });
+  assert.ok(getInputHeight() >= 120, "multiline reply input MUST auto-grow above 120px");
+  assert.match(instanceText(briefRenderer!.root.findByProps({ testID: "cockpit-docked-reply" })), /6 行/);
+
+  const expandComposerBtn = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "放大回复框",
+  )[0];
+  assert.ok(expandComposerBtn);
+  await act(async () => { expandComposerBtn.props.onPress(); });
+  assert.ok(getInputHeight() >= 240, "clicking expand button MUST expand reply composer to generous height");
+  const collapseComposerBtn = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "收起回复框",
+  )[0];
+  assert.ok(collapseComposerBtn);
+  await act(async () => { collapseComposerBtn.props.onPress(); });
+  assert.ok(getInputHeight() < 240 && getInputHeight() >= 120);
+
+  // [P1-2] Simulate RNW onContentSizeChange reporting 206px then deleting back to 1 line -> MUST shrink cleanly!
+  const activeReplyInput = briefRenderer!.root.findByProps({ testID: "cockpit-docked-reply" }).findAll((n) => String(n.type) === "TextInput")[0];
+  await act(async () => {
+    activeReplyInput?.props.onContentSizeChange?.({ nativeEvent: { contentSize: { width: 260, height: 206 } } });
+    activeReplyInput?.props.onChangeText("仅剩一行");
+  });
+  assert.equal(getInputHeight(), 36, "deleting multiline text back to 1 line on Web MUST shrink cleanly back to 36px");
+
+  // [P1-4] Start editing q-dock-1 (unsaved), then authoritative refresh removes q-dock-1 leaving q-dock-2
+  // -> vanished draft banner MUST appear AND queue collapse button MUST NOT stay permanently locked!
+  const editQ1Btn = briefRenderer!.root.findByProps({ testID: "cockpit-docked-queue" }).findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n) === "编辑",
+  )[0];
+  assert.ok(editQ1Btn);
+  await act(async () => { editQ1Btn.props.onPress(); });
+  const q1Editor = briefRenderer!.root.findByProps({ testID: "cockpit-docked-queue" }).findAll((n) => String(n.type) === "TextInput")[0];
+  await act(async () => { q1Editor?.props.onChangeText("未保存的编辑草稿内容"); });
+
+  // Simulate q-dock-1 dispatched/removed externally and brief refreshed!
+  liveQueueItems = [
+    { messageId: "q-dock-2", text: "第二条待发排队指令", rawText: "第二条待发排队指令", editable: true, editBlockedReason: null },
+  ];
+  const refreshBriefBtn = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "刷新简报",
+  )[0];
+  assert.ok(refreshBriefBtn);
+  await act(async () => { refreshBriefBtn.props.onPress(); });
+  assert.ok(
+    briefRenderer!.root.findByProps({ testID: "cockpit-vanished-queue-draft" }),
+    "vanished unsaved queue edit MUST preserve draft in recovery banner",
+  );
+  // Queue collapse MUST now work cleanly again on remaining q-dock-2!
+  const queueToggleAfterVanish = briefRenderer!.root.findByProps({ testID: "cockpit-docked-queue" }).findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "排队消息 1 条",
+  )[0];
+  assert.ok(queueToggleAfterVanish);
+  await act(async () => { queueToggleAfterVanish.props.onPress(); });
+  assert.doesNotMatch(
+    instanceText(briefRenderer!.root.findByProps({ testID: "cockpit-docked-queue" })),
+    /第二条待发排队指令/,
+    "collapsing queue MUST work cleanly once vanished editing item is cleared",
+  );
+});
+
+test("iter-2 review regressions (client): showSnoozed:false hides child flow tags in rows/subtasks, transient empty queue neutral warning & recovery, failed save not_found draft preservation, and in-flight send draft protection", async (t) => {
+  const mod = await buildUiHarness(t);
+  mod.resetMockHost();
+
+  let SidebarView: React.ComponentType<Record<string, unknown>> | null = null;
+  let BriefPanel: React.ComponentType<Record<string, unknown>> | null = null;
+  let watchCb: ((ev: unknown) => void) | null = null;
+
+  const mockClient = {
+    subscribe: (_c: unknown, _i: unknown, onEvent: (ev: unknown) => void) => {
+      watchCb = onEvent;
+      return () => {};
+    },
+    rpc: async () => ({ instanceId: "srv-it2-r2", hostId: "host-local", revision: 1, ledgers: {}, soundCue: null }),
+    sidebarView: { isActive: () => true, select: async () => {}, selectDefault: async () => {}, toggle: async () => {}, subscribe: () => () => {} },
+    addSidebarView: (c: { Component: React.ComponentType<Record<string, unknown>> }) => { SidebarView = c.Component; return () => {}; },
+    addWorkspacePanel: (c: { Component: React.ComponentType<Record<string, unknown>> }) => { BriefPanel = c.Component; return () => {}; },
+    addSidebarHeaderItem: () => () => {},
+    addAction: () => () => {},
+    addKeybinding: () => () => {},
+    addCommandCenterItem: () => () => {},
+    onNotificationOpen: () => () => {},
+    openSettings: () => {},
+    workspaceLayout: () => ({
+      get: () => ({ explorer: { visible: true }, tabs: [], panes: [], focusedTabId: null, focusedPaneId: null }),
+      open: () => ({ tabId: "t", paneId: "explorer" }),
+    }),
+  };
+
+  let liveQueue = [
+    { messageId: "q-1", text: "第一条", rawText: "第一条", editable: true, editBlockedReason: null },
+    { messageId: "q-2", text: "第二条", rawText: "第二条", editable: true, editBlockedReason: null },
+  ];
+  let resolveEditSave: ((v: unknown) => void) | null = null;
+  let resolveSendMsg: ((v: unknown) => void) | null = null;
+
+  mod.setRpcResponder(async (name: string, input: Record<string, unknown>) => {
+    if (name === companionRuntimeProbeRpc.name) return { enabledIds: [] };
+    if (name === getAgentBriefRpc.name) {
+      return {
+        agentId: String(input.agentId),
+        ledger: {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 0, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-r2",
+          latestTurnEndedAt: null,
+          lastError: null,
+          deterministicSummary: null,
+          aiSummary: null,
+        },
+        queueItems: liveQueue,
+        queueRecoveryItems: [],
+        backgroundWorkItems: [],
+        lastUsage: null,
+        aiSummaryInFlight: false,
+      };
+    }
+    if (name === manageQueueRpc.name && input.action === "edit") {
+      return new Promise((r) => { resolveEditSave = r; });
+    }
+    if (name === sendMessageRpc.name) {
+      return new Promise((r) => { resolveSendMsg = r; });
+    }
+    return {};
+  });
+
+  mod.setSettingsState({
+    status: "ready",
+    revision: "r-it2-r2",
+    values: { ...defaultCockpitPreferences, autoMarkReadOnFocus: false, staleInactiveDays: 0 },
+    saving: false,
+    saveError: null,
+    save: async () => true,
+    reset: async () => true,
+    reload: async () => {},
+  });
+
+  const futureSnooze = new Date(Date.now() + 3_600_000).toISOString();
+  mod.setRosterData({
+    projects: [{ id: "p-1", hostId: "host-local", displayName: "Repo", rootPath: "/repo" }],
+    workspaces: [
+      { id: "ws-child-filter", hostId: "host-local", name: "cf", title: "子会话筛选空间", projectId: "p-1", projectDisplayName: "Repo", branch: "main", directory: "/repo", kind: "worktree", background: false, indicator: "needs_input", diffStat: null, pinnedAt: null, labels: [] },
+    ],
+    agents: [
+      { id: "r-1", hostId: "host-local", workspaceId: "ws-child-filter", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "父会话一", cwd: "/repo", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T09:50:00.000Z", lastActivityAt: "2027-01-02T09:50:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "r-2", hostId: "host-local", workspaceId: "ws-child-filter", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "父会话二", cwd: "/repo", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T09:49:00.000Z", lastActivityAt: "2027-01-02T09:49:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "c-snz", hostId: "host-local", workspaceId: "ws-child-filter", parentAgentId: "r-1", provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "稍后阻塞子", cwd: "/repo", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T09:45:00.000Z", lastActivityAt: "2027-01-02T09:45:00.000Z", requiresAttention: false, attentionReason: null, currentModeId: null, thinkingOptionId: null },
+      { id: "c-dec", hostId: "host-local", workspaceId: "ws-child-filter", parentAgentId: "r-2", provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "决策审阅子", cwd: "/repo", createdAt: "2027-01-02T08:00:00.000Z", updatedAt: "2027-01-02T09:46:00.000Z", lastActivityAt: "2027-01-02T09:46:00.000Z", requiresAttention: true, attentionReason: "permission", currentModeId: null, thinkingOptionId: null },
+    ],
+  });
+  mod.setWorkspaceLayoutState("ws-child-filter", {
+    panes: [{ id: "main-1", kind: "main", tabIds: ["tab-r1"], activeTabId: "tab-r1" }],
+    tabs: [{ id: "tab-r1", paneId: "main-1", panelId: "paseo/agent", params: { agentId: "r-1" }, locations: ["workspace"], title: "父会话一", modified: false }],
+    focusedPaneId: "main-1",
+    focusedTabId: "tab-r1",
+    explorer: { visible: true },
+  });
+
+  const stop = mod.contributeClient(mockClient);
+  let sidebarRenderer: ReactTestRenderer | null = null;
+  let briefRenderer: ReactTestRenderer | null = null;
+  t.after(async () => {
+    await act(async () => {
+      sidebarRenderer?.unmount();
+      briefRenderer?.unmount();
+    });
+    await stop();
+  });
+
+  await act(async () => {
+    sidebarRenderer = create(
+      React.createElement(SidebarView!, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: { workspace: null, agent: null },
+        navigation: { openAgent: () => {}, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
+        dismiss: () => {},
+      }),
+    );
+    briefRenderer = create(
+      React.createElement(BriefPanel!, {
+        theme: THEME,
+        host: { id: "host-local", label: "Local" },
+        layout: { compact: false, platform: "web" },
+        workspaceId: "ws-child-filter",
+        params: {},
+        revision: 1,
+        tab: { id: "tab-b", setTitle: () => {}, setModified: () => {}, state: {}, setState: () => {} },
+        navigation: { openAgent: () => {}, openWorkspace: () => {} },
+      }),
+    );
+  });
+
+  await act(async () => {
+    watchCb?.({
+      instanceId: "srv-it2-r2",
+      hostId: "host-local",
+      revision: 2,
+      ledgers: {
+        "c-snz": { receipt: { readAt: null, readTurnId: null, unreadVersion: 0, keepUnread: false, snoozedUntil: futureSnooze, pinned: false, flowTag: "blocked", stuckDismissedTurnId: null }, pendingPermissions: [], activeTurn: null, latestTurnId: null, latestTurnEndedAt: null, lastError: null, deterministicSummary: null, aiSummary: null },
+        "c-dec": { receipt: { readAt: null, readTurnId: null, unreadVersion: 0, keepUnread: false, snoozedUntil: futureSnooze, pinned: false, flowTag: "reviewing", stuckDismissedTurnId: null }, pendingPermissions: [], activeTurn: null, latestTurnId: null, latestTurnEndedAt: null, lastError: null, deterministicSummary: null, aiSummary: null },
+      },
+      soundCue: null,
+    });
+  });
+
+  // [P1-2] Toggle "含稍后" -> "隐藏稍后" in sidebar filter drawer: snoozed child's `已阻塞` MUST vanish from BOTH parent row AND subtask tree,
+  //        while decision-penetrating child `审阅中` MUST remain visible!
+  assert.match(collectText(sidebarRenderer!), /子任务 · 已阻塞/);
+  const filterBtn = sidebarRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "筛选条件",
+  )[0];
+  assert.ok(filterBtn);
+  await act(async () => { filterBtn.props.onPress(); });
+  const hideSnoozedChip = sidebarRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n).includes("含稍后"),
+  )[0];
+  assert.ok(hideSnoozedChip);
+  await act(async () => { hideSnoozedChip.props.onPress(); });
+  const filteredSidebarText = collectText(sidebarRenderer!);
+  assert.doesNotMatch(filteredSidebarText, /已阻塞/, "showSnoozed:false MUST hide snoozed child flow tag on member row");
+  assert.match(filteredSidebarText, /决策审阅子.*审阅中|审阅中.*决策审阅子/, "decision-penetrating child flow tag MUST stay visible");
+
+  // [P1-3] Transient empty queue read during unsaved edit -> neutral uncertain notice, then reappearance clears notice!
+  const editQ1 = briefRenderer!.root.findByProps({ testID: "cockpit-docked-queue" }).findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n) === "编辑",
+  )[0];
+  assert.ok(editQ1);
+  await act(async () => { editQ1.props.onPress(); });
+  const q1Editor = briefRenderer!.root.findByProps({ testID: "cockpit-docked-queue" }).findAll((n) => String(n.type) === "TextInput")[0];
+  await act(async () => { q1Editor?.props.onChangeText("短暂读取失败时的草稿"); });
+
+  liveQueue = [];
+  const refreshBtn = briefRenderer!.root.findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "刷新简报",
+  )[0];
+  assert.ok(refreshBtn);
+  await act(async () => { refreshBtn.props.onPress(); });
+  const uncertainBanner = briefRenderer!.root.findByProps({ testID: "cockpit-vanished-queue-draft" });
+  assert.match(instanceText(uncertainBanner), /暂未出现在最新列表中/, "empty queue read MUST show neutral uncertain notice");
+
+  // Queue list recovers with q-1 still present -> MUST clear uncertain notice AND restore exact unsaved draft right back into q-1's editor!
+  liveQueue = [
+    { messageId: "q-1", text: "第一条", rawText: "第一条", editable: true, editBlockedReason: null },
+    { messageId: "q-2", text: "第二条", rawText: "第二条", editable: true, editBlockedReason: null },
+  ];
+  await act(async () => { refreshBtn.props.onPress(); });
+  assert.equal(
+    briefRenderer!.root.findAll((n) => n.props?.testID === "cockpit-vanished-queue-draft").length,
+    0,
+    "reappearing queue item MUST clear transient vanished-draft banner",
+  );
+  const restoredQ1Editor = briefRenderer!.root.findByProps({ testID: "cockpit-docked-queue" }).findAll((n) => String(n.type) === "TextInput")[0];
+  assert.equal(
+    restoredQ1Editor?.props.value,
+    "短暂读取失败时的草稿",
+    "reappearing editable queue item MUST restore the user's exact unsaved draft back into its editor",
+  );
+
+  // [P1-4] Now save that restored draft and simulate delayed save failing with not_found after q-1 vanished leaving q-2 -> MUST preserve draft AND clear editing state!
+  await act(async () => { restoredQ1Editor?.props.onChangeText("保存失败但必须保留的草稿"); });
+  const saveQ1Btn = briefRenderer!.root.findByProps({ testID: "cockpit-docked-queue" }).findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n).includes("保存修改"),
+  )[0];
+  assert.ok(saveQ1Btn);
+  let savePromise!: Promise<void>;
+  await act(async () => { savePromise = Promise.resolve(saveQ1Btn.props.onPress()); });
+  liveQueue = [
+    { messageId: "q-2", text: "第二条", rawText: "第二条", editable: true, editBlockedReason: null },
+  ];
+  await act(async () => {
+    resolveEditSave?.({ ok: false, reason: "not_found" });
+    await savePromise;
+  });
+  const preservedBanner = briefRenderer!.root.findByProps({ testID: "cockpit-vanished-queue-draft" });
+  assert.ok(preservedBanner, "failed save on vanished item MUST surface draft preservation banner");
+
+  // [P1-5] While another quick reply send is in-flight, refill button MUST be disabled AND completing send MUST NOT wipe modified draft;
+  //        once send finishes, clicking "填回回复框" populates exact preserved text!
+  const replyInput = briefRenderer!.root.findByProps({ testID: "cockpit-docked-reply" }).findAll((n) => String(n.type) === "TextInput")[0];
+  await act(async () => { replyInput?.props.onChangeText("另一条快捷回复"); });
+  const sendBtn = briefRenderer!.root.findByProps({ testID: "cockpit-docked-reply" }).findAll(
+    (n) => String(n.type) === "Pressable" && n.props.accessibilityLabel === "发送回复",
+  )[0];
+  assert.ok(sendBtn);
+  let sendPromise!: Promise<void>;
+  await act(async () => { sendPromise = Promise.resolve(sendBtn.props.onPress()); });
+
+  const refillBtnWhileSending = briefRenderer!.root.findByProps({ testID: "cockpit-vanished-queue-draft" }).findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n) === "填回回复框",
+  )[0];
+  assert.equal(refillBtnWhileSending?.props.disabled, true, "refill button MUST be disabled while reply send is in-flight");
+  await act(async () => {
+    resolveSendMsg?.({ status: "submitted" });
+    await sendPromise;
+  });
+
+  const refillBtnAfterSend = briefRenderer!.root.findByProps({ testID: "cockpit-vanished-queue-draft" }).findAll(
+    (n) => String(n.type) === "Pressable" && instanceText(n) === "填回回复框",
+  )[0];
+  assert.ok(refillBtnAfterSend && !refillBtnAfterSend.props.disabled);
+  await act(async () => { refillBtnAfterSend.props.onPress(); });
+  const replyInputAfterRefill = briefRenderer!.root.findByProps({ testID: "cockpit-docked-reply" }).findAll((n) => String(n.type) === "TextInput")[0];
+  assert.equal(replyInputAfterRefill?.props.value, "保存失败但必须保留的草稿", "refill MUST populate exact preserved draft text");
 });

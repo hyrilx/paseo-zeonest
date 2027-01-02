@@ -13,7 +13,8 @@ import {
 } from "../../shared/contracts";
 import type { TriagedAgentNode } from "../../shared/triage";
 import type { CockpitModalRequest } from "../cockpit-store";
-import type { CockpitPalette } from "./cockpit-theme";
+import { CockpitChip, type PressState } from "./cockpit-primitives";
+import { TABULAR_NUMS, type CockpitPalette } from "./cockpit-theme";
 
 const BROADCAST_MODES: ReadonlyArray<{ value: BroadcastMode; label: string; hint: string }> = [
   { value: "queue", label: "排队 (推荐)", hint: "对所有目标显式传 queue，运行中不打断" },
@@ -37,12 +38,6 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     gap: 6,
   },
-  chip: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 6,
-    borderWidth: 1,
-  },
   input: {
     borderWidth: 1,
     borderRadius: 8,
@@ -63,19 +58,34 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 8,
     paddingVertical: 6,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     borderRadius: 6,
-    borderWidth: 1,
   },
   targetTitle: {
     flex: 1,
     minWidth: 0,
   },
+  resultCard: {
+    paddingVertical: 6,
+    paddingHorizontal: 9,
+    borderRadius: 6,
+    gap: 3,
+  },
+  resultHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    minWidth: 0,
+  },
+  resultReason: {
+    lineHeight: 16,
+  },
   warningCard: {
-    borderWidth: 1,
-    borderRadius: 8,
+    borderLeftWidth: 2.5,
+    borderRadius: 6,
     padding: 10,
-    gap: 6,
+    gap: 5,
   },
   footerRow: {
     flexDirection: "row",
@@ -186,6 +196,7 @@ function BroadcastModal({
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const selectedModeMeta = BROADCAST_MODES.find((m) => m.value === mode) ?? BROADCAST_MODES[0]!;
+  const submitDisabled = !prompt.trim() || agentIds.length === 0 || Boolean(runningId);
 
   const handleSubmit = async () => {
     const trimmed = prompt.trim();
@@ -225,89 +236,79 @@ function BroadcastModal({
   };
 
   return (
-    <Modal title={`批量广播指令（${agentIds.length} 个目标）`} open onOpenChange={(open) => { if (!open && !runningId) onClose(); }}>
+    <Modal
+      title={`批量广播指令（${agentIds.length} 个目标）`}
+      open
+      onOpenChange={(open) => {
+        if (!open && !runningId) onClose();
+      }}
+    >
       <Modal.Content>
         <View style={styles.section}>
-          <Text style={[styles.label, { color: p.fg, fontSize: p.fontBase }]}>目标会话预览</Text>
+          <Text style={[styles.label, { color: p.fgMuted, fontSize: p.fontSm }]}>目标会话预览</Text>
           <ScrollView style={{ maxHeight: 140 }}>
             <View style={{ gap: 4 }}>
               {agentIds.map((id) => {
                 const node = nodesById.get(id);
                 const title = node?.agent.title?.trim() || id;
-                const statusLabel = node
-                  ? node.bucket === "decision"
-                    ? "待决策"
-                    : node.agent.status === "running"
-                      ? "运行中"
-                      : "空闲"
-                  : "未知";
+                let statusLabel = "未知";
+                if (node) {
+                  if (node.bucket === "decision") statusLabel = "待决策";
+                  else if (node.agent.status === "running") statusLabel = "运行中";
+                  else statusLabel = "空闲";
+                }
                 return (
-                  <View
-                    key={id}
-                    style={[
-                      styles.targetRow,
-                      { borderColor: p.border, backgroundColor: p.surface1 },
-                    ]}
-                  >
+                  <View key={id} style={[styles.targetRow, { backgroundColor: p.surface1 }]}>
                     <Text
                       numberOfLines={1}
                       style={[styles.targetTitle, { color: p.fg, fontSize: p.fontSm }]}
                     >
                       {title}
                     </Text>
-                    <Text style={{ color: p.fgMuted, fontSize: p.fontSm }}>{statusLabel}</Text>
+                    <Text style={{ color: p.fgSubtle, fontSize: p.fontXs, flexShrink: 0 }}>
+                      {statusLabel}
+                    </Text>
                   </View>
                 );
               })}
             </View>
           </ScrollView>
 
-          <Text style={[styles.label, { color: p.fg, fontSize: p.fontBase }]}>发送策略</Text>
+          <Text style={[styles.label, { color: p.fgMuted, fontSize: p.fontSm }]}>发送策略</Text>
           <View style={styles.chipWrap}>
             {BROADCAST_MODES.map((opt) => {
               const active = opt.value === mode;
               return (
-                <Pressable
+                <CockpitChip
                   key={opt.value}
+                  label={opt.label}
+                  active={active}
                   disabled={Boolean(runningId)}
+                  fgColor={active ? p.accentFg : p.fgSecondary}
+                  bgColor={active ? p.accent : p.surface1}
+                  borderColor={active ? p.accent : p.hairline}
+                  palette={p}
                   onPress={() => setMode(opt.value)}
-                  style={[
-                    styles.chip,
-                    {
-                      borderColor: active ? p.accent : p.border,
-                      backgroundColor: active ? p.accent : p.surface1,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={{
-                      color: active ? p.accentFg : p.fg,
-                      fontSize: p.fontSm,
-                      fontWeight: active ? "600" : "400",
-                    }}
-                  >
-                    {opt.label}
-                  </Text>
-                </Pressable>
+                />
               );
             })}
           </View>
-          <Text style={[styles.muted, { color: p.fgMuted, fontSize: p.fontSm }]}>
+          <Text style={[styles.muted, { color: p.fgSubtle, fontSize: p.fontXs }]}>
             {selectedModeMeta.hint}
           </Text>
 
-          <Text style={[styles.label, { color: p.fg, fontSize: p.fontBase }]}>广播内容</Text>
+          <Text style={[styles.label, { color: p.fgMuted, fontSize: p.fontSm }]}>广播内容</Text>
           <TextInput
             value={prompt}
             onChangeText={setPrompt}
             multiline
             editable={!runningId}
             placeholder="输入要同时发给已选 Agent 的指令…"
-            placeholderTextColor={p.fgMuted}
+            placeholderTextColor={p.fgSubtle}
             style={[
               styles.input,
               {
-                borderColor: p.border,
+                borderColor: p.hairline,
                 backgroundColor: p.surface1,
                 color: p.fg,
                 fontSize: p.fontBase,
@@ -321,41 +322,53 @@ function BroadcastModal({
 
           {results ? (
             <View style={{ gap: 4 }}>
-              <Text style={[styles.label, { color: p.fg, fontSize: p.fontSm }]}>逐条送达结果</Text>
+              <Text style={[styles.label, { color: p.fgMuted, fontSize: p.fontSm }]}>
+                逐条送达结果
+              </Text>
               {results.map((r) => {
                 const title = nodesById.get(r.agentId)?.agent.title?.trim() || r.agentId;
-                const statusColor =
-                  r.status === "submitted"
-                    ? p.success
-                    : r.status === "error"
-                      ? p.danger
-                      : p.warning;
-                const statusText =
-                  r.status === "submitted"
-                    ? "已提交"
-                    : r.status === "skipped"
-                      ? "已跳过"
-                      : r.status === "canceled"
-                        ? "已取消"
-                        : "失败";
+                let statusColor = p.warning;
+                let statusText = "已跳过";
+                if (r.status === "submitted") {
+                  statusColor = p.success;
+                  statusText = "已提交";
+                } else if (r.status === "error") {
+                  statusColor = p.danger;
+                  statusText = "失败";
+                } else if (r.status === "canceled") {
+                  statusText = "已取消";
+                }
                 return (
-                  <View
-                    key={r.agentId}
-                    style={[
-                      styles.targetRow,
-                      { borderColor: p.border, backgroundColor: p.surface1 },
-                    ]}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.targetTitle, { color: p.fg, fontSize: p.fontSm }]}
-                    >
-                      {title}
-                    </Text>
-                    <Text style={{ color: statusColor, fontSize: p.fontSm, fontWeight: "600" }}>
-                      {statusText}
-                      {r.reason ? ` · ${r.reason}` : ""}
-                    </Text>
+                  <View key={r.agentId} style={[styles.resultCard, { backgroundColor: p.surface1 }]}>
+                    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.targetTitle, { color: p.fg, fontSize: p.fontSm }]}
+                      >
+                        {title}
+                      </Text>
+                      <Text
+                        style={{
+                          color: statusColor,
+                          fontSize: p.fontXs,
+                          fontWeight: "600",
+                          flexShrink: 0,
+                          fontVariant: [...TABULAR_NUMS],
+                        }}
+                      >
+                        {statusText}
+                      </Text>
+                    </View>
+                    {r.reason ? (
+                      <Text
+                        style={[
+                          styles.resultReason,
+                          { color: p.fgMuted, fontSize: p.fontXs },
+                        ]}
+                      >
+                        {r.reason}
+                      </Text>
+                    ) : null}
                   </View>
                 );
               })}
@@ -366,9 +379,16 @@ function BroadcastModal({
             {runningId ? (
               <Pressable
                 onPress={handleCancel}
-                style={[styles.btn, { borderColor: p.danger, backgroundColor: p.surface1 }]}
+                style={({ pressed }: PressState) => [
+                  styles.btn,
+                  {
+                    borderColor: p.dangerBorder,
+                    backgroundColor: p.dangerSoft,
+                    opacity: pressed ? 0.8 : 1,
+                  },
+                ]}
               >
-                <Icon name="Square" size={13} color={p.danger} />
+                <Icon name="Square" size={12} color={p.danger} />
                 <Text style={[styles.btnText, { color: p.danger, fontSize: p.fontSm }]}>
                   取消剩余
                 </Text>
@@ -376,24 +396,34 @@ function BroadcastModal({
             ) : (
               <Pressable
                 onPress={onClose}
-                style={[styles.btn, { borderColor: p.border, backgroundColor: p.surface1 }]}
+                style={({ pressed }: PressState) => [
+                  styles.btn,
+                  {
+                    borderColor: p.hairline,
+                    backgroundColor: p.surface1,
+                    opacity: pressed ? 0.8 : 1,
+                  },
+                ]}
               >
-                <Text style={[styles.btnText, { color: p.fg, fontSize: p.fontSm }]}>关闭</Text>
+                <Text style={[styles.btnText, { color: p.fgSecondary, fontSize: p.fontSm }]}>
+                  关闭
+                </Text>
               </Pressable>
             )}
             <Pressable
-              disabled={!prompt.trim() || agentIds.length === 0 || Boolean(runningId)}
+              disabled={submitDisabled}
               onPress={handleSubmit}
-              style={[
+              style={({ pressed }: PressState) => [
                 styles.btn,
                 {
                   borderColor: p.accent,
                   backgroundColor: p.accent,
-                  opacity: !prompt.trim() || agentIds.length === 0 || Boolean(runningId) ? 0.5 : 1,
+                  opacity: submitDisabled ? 0.45 : pressed ? 0.82 : 1,
+                  transform: pressed && !submitDisabled ? [{ scale: 0.97 }] : undefined,
                 },
               ]}
             >
-              <Icon name="Send" size={13} color={p.accentFg} />
+              <Icon name="Send" size={12} color={p.accentFg} />
               <Text style={[styles.btnText, { color: p.accentFg, fontSize: p.fontSm }]}>
                 {runningId ? "正在广播…" : "立即广播"}
               </Text>
@@ -421,6 +451,7 @@ function RenameAgentModal({
   const [title, setTitle] = useState(initialTitle);
   const [saving, setSaving] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const saveDisabled = !title.trim() || saving;
 
   useEffect(() => {
     setTitle(initialTitle);
@@ -443,7 +474,13 @@ function RenameAgentModal({
   };
 
   return (
-    <Modal title="重命名会话" open onOpenChange={(open) => { if (!open && !saving) onClose(); }}>
+    <Modal
+      title="重命名会话"
+      open
+      onOpenChange={(open) => {
+        if (!open && !saving) onClose();
+      }}
+    >
       <Modal.Content>
         <View style={styles.section}>
           <TextInput
@@ -451,12 +488,12 @@ function RenameAgentModal({
             onChangeText={setTitle}
             editable={!saving}
             placeholder="输入新的会话标题（1~200 字）"
-            placeholderTextColor={p.fgMuted}
+            placeholderTextColor={p.fgSubtle}
             onSubmitEditing={handleSave}
             style={[
               styles.singleInput,
               {
-                borderColor: p.border,
+                borderColor: p.hairline,
                 backgroundColor: p.surface1,
                 color: p.fg,
                 fontSize: p.fontBase,
@@ -470,19 +507,29 @@ function RenameAgentModal({
             <Pressable
               disabled={saving}
               onPress={onClose}
-              style={[styles.btn, { borderColor: p.border, backgroundColor: p.surface1 }]}
+              style={({ pressed }: PressState) => [
+                styles.btn,
+                {
+                  borderColor: p.hairline,
+                  backgroundColor: p.surface1,
+                  opacity: saving ? 0.45 : pressed ? 0.8 : 1,
+                },
+              ]}
             >
-              <Text style={[styles.btnText, { color: p.fg, fontSize: p.fontSm }]}>取消</Text>
+              <Text style={[styles.btnText, { color: p.fgSecondary, fontSize: p.fontSm }]}>
+                取消
+              </Text>
             </Pressable>
             <Pressable
-              disabled={!title.trim() || saving}
+              disabled={saveDisabled}
               onPress={handleSave}
-              style={[
+              style={({ pressed }: PressState) => [
                 styles.btn,
                 {
                   borderColor: p.accent,
                   backgroundColor: p.accent,
-                  opacity: !title.trim() || saving ? 0.5 : 1,
+                  opacity: saveDisabled ? 0.45 : pressed ? 0.82 : 1,
+                  transform: pressed && !saveDisabled ? [{ scale: 0.97 }] : undefined,
                 },
               ]}
             >
@@ -532,10 +579,16 @@ function ArchiveAgentModal({
   };
 
   return (
-    <Modal title="确认归档会话" open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
+    <Modal
+      title="确认归档会话"
+      open
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
+    >
       <Modal.Content>
         <View style={styles.section}>
-          <Text style={[styles.muted, { color: p.fg, fontSize: p.fontBase }]}>
+          <Text style={[styles.muted, { color: p.fgSecondary, fontSize: p.fontBase }]}>
             确定归档会话「{agentTitle}」吗？若该会话仍在运行，将会被中断并移出活跃列表。
           </Text>
           {errorText ? (
@@ -545,16 +598,30 @@ function ArchiveAgentModal({
             <Pressable
               disabled={busy}
               onPress={onClose}
-              style={[styles.btn, { borderColor: p.border, backgroundColor: p.surface1 }]}
+              style={({ pressed }: PressState) => [
+                styles.btn,
+                {
+                  borderColor: p.hairline,
+                  backgroundColor: p.surface1,
+                  opacity: busy ? 0.45 : pressed ? 0.8 : 1,
+                },
+              ]}
             >
-              <Text style={[styles.btnText, { color: p.fg, fontSize: p.fontSm }]}>取消</Text>
+              <Text style={[styles.btnText, { color: p.fgSecondary, fontSize: p.fontSm }]}>
+                取消
+              </Text>
             </Pressable>
             <Pressable
               disabled={busy}
               onPress={handleConfirm}
-              style={[
+              style={({ pressed }: PressState) => [
                 styles.btn,
-                { borderColor: p.danger, backgroundColor: p.danger, opacity: busy ? 0.5 : 1 },
+                {
+                  borderColor: p.danger,
+                  backgroundColor: p.danger,
+                  opacity: busy ? 0.45 : pressed ? 0.82 : 1,
+                  transform: pressed && !busy ? [{ scale: 0.97 }] : undefined,
+                },
               ]}
             >
               <Text style={[styles.btnText, { color: p.accentFg, fontSize: p.fontSm }]}>
@@ -610,10 +677,16 @@ function ArchiveWorkspaceModal({
   };
 
   return (
-    <Modal title="确认归档工作区" open onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
+    <Modal
+      title="确认归档工作区"
+      open
+      onOpenChange={(open) => {
+        if (!open && !busy) onClose();
+      }}
+    >
       <Modal.Content>
         <View style={styles.section}>
-          <Text style={[styles.muted, { color: p.fg, fontSize: p.fontBase }]}>
+          <Text style={[styles.muted, { color: p.fgSecondary, fontSize: p.fontBase }]}>
             确定归档工作区「{workspaceTitle}」及其下全部活跃会话与终端吗？
           </Text>
 
@@ -621,14 +694,14 @@ function ArchiveWorkspaceModal({
             <View
               style={[
                 styles.warningCard,
-                { borderColor: p.warning, backgroundColor: p.surface1 },
+                { borderLeftColor: p.warning, backgroundColor: p.warningTint },
               ]}
             >
               <Text style={{ color: p.warning, fontWeight: "600", fontSize: p.fontSm }}>
                 归档前安全检查发现以下风险（尚未执行任何更改）：
               </Text>
               {warnings.map((w, idx) => (
-                <Text key={idx} style={{ color: p.fg, fontSize: p.fontSm }}>
+                <Text key={idx} style={{ color: p.fg, fontSize: p.fontSm, lineHeight: 17 }}>
                   • {w.plugin ? `[${w.plugin}] ` : ""}
                   {w.message}
                 </Text>
@@ -644,17 +717,30 @@ function ArchiveWorkspaceModal({
             <Pressable
               disabled={busy}
               onPress={onClose}
-              style={[styles.btn, { borderColor: p.border, backgroundColor: p.surface1 }]}
+              style={({ pressed }: PressState) => [
+                styles.btn,
+                {
+                  borderColor: p.hairline,
+                  backgroundColor: p.surface1,
+                  opacity: busy ? 0.45 : pressed ? 0.8 : 1,
+                },
+              ]}
             >
-              <Text style={[styles.btnText, { color: p.fg, fontSize: p.fontSm }]}>取消</Text>
+              <Text style={[styles.btnText, { color: p.fgSecondary, fontSize: p.fontSm }]}>
+                取消
+              </Text>
             </Pressable>
             {warnings.length > 0 ? (
               <Pressable
                 disabled={busy}
                 onPress={() => void runArchive(true)}
-                style={[
+                style={({ pressed }: PressState) => [
                   styles.btn,
-                  { borderColor: p.danger, backgroundColor: p.danger, opacity: busy ? 0.5 : 1 },
+                  {
+                    borderColor: p.danger,
+                    backgroundColor: p.danger,
+                    opacity: busy ? 0.45 : pressed ? 0.82 : 1,
+                  },
                 ]}
               >
                 <Text style={[styles.btnText, { color: p.accentFg, fontSize: p.fontSm }]}>
@@ -665,9 +751,13 @@ function ArchiveWorkspaceModal({
               <Pressable
                 disabled={busy}
                 onPress={() => void runArchive(false)}
-                style={[
+                style={({ pressed }: PressState) => [
                   styles.btn,
-                  { borderColor: p.danger, backgroundColor: p.danger, opacity: busy ? 0.5 : 1 },
+                  {
+                    borderColor: p.danger,
+                    backgroundColor: p.danger,
+                    opacity: busy ? 0.45 : pressed ? 0.82 : 1,
+                  },
                 ]}
               >
                 <Text style={[styles.btnText, { color: p.accentFg, fontSize: p.fontSm }]}>
