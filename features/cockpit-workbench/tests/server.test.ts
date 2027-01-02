@@ -2465,3 +2465,457 @@ test("R2 P1-2/3/5 regressions: close invalidates in-flight refresh, cold-start/f
     await svc.dispose();
   });
 });
+
+test("live bug regressions: multi-page 6-subagent pagination, partial tail retention, async subagent completion -> review & autoRead subtask guard", async () => {
+  await withTempDir(async (dir) => {
+    let clock = Date.parse("2027-01-20T12:00:00.000Z");
+    const daemonBox: { fn: ((msg: unknown) => void) | null } = { fn: null };
+    const svc = new CockpitService({
+      dataDir: dir,
+      getPreferences: () => defaultCockpitPreferences,
+      nowFn: () => clock,
+    });
+    await svc.start();
+
+    const makeSubEntry = (idx: number, turnId: string) => ({
+      turnId,
+      timestamp: new Date(clock - (10 - idx) * 60_000).toISOString(),
+      item: {
+        type: "tool_call",
+        callId: `call_sub_${idx}`,
+        name: "invoke_subagent",
+        status: "completed",
+        detail: {
+          type: "sub_agent",
+          subAgentType: `Subagent ${idx}`,
+          childSessionId: `child_${idx}`,
+          description: `Task ${idx}`,
+        },
+      },
+    });
+
+    const olderPage = [makeSubEntry(1, "t-1"), makeSubEntry(2, "t-2"), makeSubEntry(3, "t-3")];
+    const newerPage = [
+      makeSubEntry(4, "t-4"),
+      makeSubEntry(5, "t-5"),
+      makeSubEntry(6, "t-6"),
+      { turnId: "t-6", timestamp: new Date(clock).toISOString(), item: { type: "assistant_message", text: "全部 6 个子任务完成" } },
+    ];
+
+    const mockApi = {
+      hosts: { list: async () => ({ self: { serverId: "host-bug" } }) },
+      observeEvents: () => ({
+        ready: Promise.resolve({ subscriptionId: "sub-bug" }),
+        subscribe: (h: { update?: (m: unknown) => void }) => { daemonBox.fn = h.update ?? null; },
+        release: async () => {},
+      }),
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, status: "idle", title: "测试提问", provider: "antigravity", cwd: "/tmp", pendingPermissions: [] } }),
+          queue: { list: async () => ({ items: [] }) },
+          backgroundWork: { list: async () => [] },
+          timeline: {
+            subscribe: () => () => {},
+            refetch: async (opts?: { direction?: string; cursor?: { epoch: string; seq: number } }) => {
+              if (opts?.direction === "before" && opts.cursor?.seq === 40) {
+                return { epoch: "ep-1", hasOlder: false, startCursor: { epoch: "ep-1", seq: 1 }, entries: olderPage };
+              }
+              return { epoch: "ep-1", hasOlder: true, startCursor: { epoch: "ep-1", seq: 40 }, entries: newerPage };
+            },
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+
+    svc.bindPaseo(mockApi);
+
+    // 1. [Bug #1] Multi-page backward pagination discovers ALL 6 subagents (not just 3 from tail)!
+    const brief = await svc.getAgentBrief("a-six", true);
+    assert.equal(brief.ledger.providerSubagents?.length, 6, "multi-page timeline probe MUST discover all 6 subagents");
+
+    // 2. Subsequent single-page partial tail refresh (turn.after with hasOlder: true) MUST retain earlier subagents!
+    await svc.handleTurnAfter({
+      agent: { id: "a-six", workspaceId: "ws-1", parentAgentId: null, provider: "antigravity", cwd: "/tmp", title: "测试提问", background: false, metadata: {} },
+      turnId: "t-6",
+      outcome: { kind: "completed" },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      svc.getSnapshot().ledgers["a-six"]?.providerSubagents?.length,
+      6,
+      "partial tail refetch MUST NOT drop earlier historical subagents outside the tail window",
+    );
+
+    // 3. [Bug #2B] Running async provider subagent blocks premature autoReadReceipt, and completing while parent idle advances latestTurnEndedAt > readAt!
+    await svc.handleTurnAfter({
+      agent: { id: "a-async", workspaceId: "ws-1", parentAgentId: null, provider: "antigravity", cwd: "/tmp", title: "等待子任务", background: false, metadata: {} },
+      turnId: "acp:msg_async_1",
+      outcome: { kind: "completed" },
+    });
+    await svc.updateReceipt({ agentId: "a-async", markRead: true });
+    const readAtBeforeSub = svc.getSnapshot().ledgers["a-async"]!.receipt.readAt!;
+    daemonBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: {
+        kind: "upsert",
+        subagent: {
+          id: "ps-async-1",
+          parentAgentId: "a-async",
+          provider: "antigravity",
+          title: "Ecosystem Analyst",
+          status: "running",
+          createdAt: new Date(clock).toISOString(),
+          updatedAt: new Date(clock).toISOString(),
+          toolCallId: "call_async_1",
+        },
+      },
+    });
+    const blockedAutoRead = await svc.autoReadReceipt({
+      agentId: "a-async",
+      expectedUnreadVersion: svc.getSnapshot().ledgers["a-async"]!.receipt.unreadVersion,
+      expectedTurnId: "acp:msg_async_1",
+    });
+    assert.equal(blockedAutoRead.applied, false, "autoReadReceipt MUST refuse while running subagents are active");
+
+    clock += 10_000;
+    daemonBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: {
+        kind: "upsert",
+        subagent: {
+          id: "ps-async-1",
+          parentAgentId: "a-async",
+          provider: "antigravity",
+          title: "Ecosystem Analyst",
+          status: "completed",
+          createdAt: new Date(clock - 10_000).toISOString(),
+          updatedAt: new Date(clock).toISOString(),
+          toolCallId: "call_async_1",
+        },
+      },
+    });
+    const afterAsyncDone = svc.getSnapshot().ledgers["a-async"]!;
+    assert.ok(
+      Date.parse(afterAsyncDone.latestTurnEndedAt!) > Date.parse(readAtBeforeSub),
+      "async subagent completion while parent idle MUST advance latestTurnEndedAt > prior readAt so triage enters review",
+    );
+
+    // 4. [Review P1-1] Cold-start new turn B completed while disabled advances latestTurnEndedAt > readAt!
+    const coldDir = await mkdtemp(path.join(os.tmpdir(), "zeonest-cockpit-cold-unread-"));
+    try {
+      const seedStore = new CockpitStateStore(coldDir);
+      const seedState = createEmptyPersistedState();
+      seedState.agents["a-cold-new"] = {
+        updatedAt: "2027-01-20T10:01:00.000Z",
+        receipt: {
+          readAt: "2027-01-20T10:01:00.000Z",
+          readTurnId: "t-A",
+          unreadVersion: 1,
+          keepUnread: false,
+          snoozedUntil: null,
+          pinned: false,
+          flowTag: "none",
+          stuckDismissedTurnId: null,
+        },
+        latestTurnId: "t-A",
+        latestTurnEndedAt: "2027-01-20T10:00:00.000Z",
+        lastError: null,
+        deterministicSummary: null,
+        aiSummary: null,
+      };
+      await seedStore.save(seedState);
+      const coldSvc = new CockpitService({
+        dataDir: coldDir,
+        getPreferences: () => defaultCockpitPreferences,
+        nowFn: () => clock,
+      });
+      await coldSvc.start();
+      const coldApi = {
+        hosts: { list: async () => ({ self: { serverId: "host-cold" } }) },
+        agents: {
+          list: async () => ({ entries: [] }),
+          ref: (id: string) => ({
+            refresh: async () => ({ agent: { id, status: "idle", title: id, provider: "pi", cwd: "/tmp", pendingPermissions: [] } }),
+            queue: { list: async () => ({ items: [] }) },
+            backgroundWork: { list: async () => [] },
+            timeline: {
+              subscribe: () => () => {},
+              refetch: async () => ({
+                epoch: "ep-c",
+                hasOlder: false,
+                entries: [
+                  { turnId: "t-B", timestamp: "2027-01-20T10:05:00.000Z", item: { type: "assistant_message", text: "停用期间完成的新轮次 B" } },
+                ],
+              }),
+            },
+          }),
+        },
+      } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+      coldSvc.bindPaseo(coldApi);
+      await coldSvc.enrichAgents(["a-cold-new", "a-fresh-dormant"]);
+      const coldNew = coldSvc.getSnapshot().ledgers["a-cold-new"]!;
+      assert.equal(coldNew.latestTurnId, "t-B");
+      assert.equal(coldNew.latestTurnEndedAt, "2027-01-20T10:05:00.000Z", "P1-1: cold-start new turn B MUST advance latestTurnEndedAt > readAt");
+      assert.equal(coldNew.receipt.unreadVersion, 2);
+      // Brand-new never-tracked historical agent MUST NOT get fabricated unread latestTurnEndedAt
+      assert.equal(coldSvc.getSnapshot().ledgers["a-fresh-dormant"]?.latestTurnEndedAt, null);
+      await coldSvc.dispose();
+    } finally {
+      await rm(coldDir, { recursive: true, force: true });
+    }
+
+    // 5. [Review P1-2 & P1-3 & P1-4] Timeline-recovered running -> first live completed advances unread;
+    // single-page partial tail does NOT suppress subsequent 8-page brief probe;
+    // and >40 completed subagents resolve stale running X BEFORE capping to 40!
+    await svc.handleTurnAfter({
+      agent: { id: "a-six-fresh", workspaceId: "ws-1", parentAgentId: null, provider: "antigravity", cwd: "/tmp", title: "深翻页", background: false, metadata: {} },
+      turnId: "t-6",
+      outcome: { kind: "completed" },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    // Single-page partial tail only saw 3 newest subagents; normal getAgentBrief(false) MUST still paginate and find all 6!
+    assert.equal(svc.getSnapshot().ledgers["a-six-fresh"]?.providerSubagents?.length, 3);
+    const briefAfterPartial = await svc.getAgentBrief("a-six-fresh", false);
+    assert.equal(briefAfterPartial.ledger.providerSubagents?.length, 6, "P1-3: normal brief after partial tail refresh MUST still run multi-page probe");
+
+    // P1-2: timeline-recovered running subagent receiving its first live completed advances unread!
+    const tlRunEntries = [
+      {
+        turnId: "t-tlr",
+        timestamp: new Date(clock).toISOString(),
+        item: {
+          type: "tool_call",
+          callId: "call_tlr_1",
+          name: "invoke_subagent",
+          status: "running",
+          detail: { type: "sub_agent", subAgentType: "TL Sub", childSessionId: "sub_tlr_1" },
+        },
+      },
+    ];
+    // P1-4: 45 newer completed subagents + completed X resolves stale running X before 40-item cap!
+    const manyEntries = [
+      {
+        turnId: "t-many",
+        timestamp: new Date(clock - 100_000).toISOString(),
+        item: {
+          type: "tool_call",
+          callId: "call_stale_x",
+          name: "invoke_subagent",
+          status: "completed",
+          detail: { type: "sub_agent", subAgentType: "Stale X", childSessionId: "sub_x" },
+        },
+      },
+      ...Array.from({ length: 45 }, (_, idx) => ({
+        turnId: "t-many",
+        timestamp: new Date(clock - (45 - idx) * 1000).toISOString(),
+        item: {
+          type: "tool_call",
+          callId: `call_many_${idx}`,
+          name: "invoke_subagent",
+          status: "completed",
+          detail: { type: "sub_agent", subAgentType: `Many ${idx}`, childSessionId: `sub_many_${idx}` },
+        },
+      })),
+    ];
+    let manyPhase = 0;
+    const p14Api = {
+      hosts: { list: async () => ({ self: { serverId: "host-p14" } }) },
+      observeEvents: () => ({
+        ready: Promise.resolve({ subscriptionId: "sub-p14" }),
+        subscribe: (h: { update?: (m: unknown) => void }) => { daemonBox.fn = h.update ?? null; },
+        release: async () => {},
+      }),
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, status: "idle", title: id, provider: "antigravity", cwd: "/tmp", pendingPermissions: [] } }),
+          queue: { list: async () => ({ items: [] }) },
+          backgroundWork: { list: async () => [] },
+          timeline: {
+            subscribe: () => () => {},
+            refetch: async () => {
+              if (id === "a-tl-to-live") {
+                return { epoch: "ep-1", hasOlder: false, entries: tlRunEntries };
+              }
+              manyPhase += 1;
+              if (manyPhase === 1) {
+                return {
+                  epoch: "ep-1",
+                  hasOlder: true,
+                  entries: [
+                    {
+                      turnId: "t-many",
+                      timestamp: new Date(clock - 100_000).toISOString(),
+                      item: {
+                        type: "tool_call",
+                        callId: "call_stale_x",
+                        name: "invoke_subagent",
+                        status: "running",
+                        detail: { type: "sub_agent", subAgentType: "Stale X", childSessionId: "sub_x" },
+                      },
+                    },
+                  ],
+                };
+              }
+              return { epoch: "ep-1", hasOlder: true, entries: manyEntries };
+            },
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+    svc.bindPaseo(p14Api);
+
+    await svc.updateReceipt({ agentId: "a-tl-to-live", markRead: true });
+    const tlrReadAt = svc.getSnapshot().ledgers["a-tl-to-live"]!.receipt.readAt!;
+    await svc.getAgentBrief("a-tl-to-live", true);
+    clock += 5_000;
+    daemonBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: {
+        kind: "upsert",
+        subagent: {
+          id: "sub_tlr_1",
+          parentAgentId: "a-tl-to-live",
+          provider: "antigravity",
+          title: "TL Sub",
+          status: "completed",
+          createdAt: new Date(clock - 5_000).toISOString(),
+          updatedAt: new Date(clock).toISOString(),
+          toolCallId: "call_tlr_1",
+        },
+      },
+    });
+    assert.ok(
+      Date.parse(svc.getSnapshot().ledgers["a-tl-to-live"]!.latestTurnEndedAt!) > Date.parse(tlrReadAt),
+      "P1-2: timeline-recovered running subagent completing via first live event MUST advance unread",
+    );
+    // [R2-P1-1] Duplicate live completed & subsequent timeline refresh returning completed MUST be idempotent (no unreadVersion bump)!
+    const verAfterFirstDone = svc.getSnapshot().ledgers["a-tl-to-live"]!.receipt.unreadVersion;
+    await svc.updateReceipt({ agentId: "a-tl-to-live", markRead: true });
+    daemonBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: {
+        kind: "upsert",
+        subagent: {
+          id: "sub_tlr_1",
+          parentAgentId: "a-tl-to-live",
+          provider: "antigravity",
+          title: "TL Sub",
+          status: "completed",
+          createdAt: new Date(clock - 5_000).toISOString(),
+          updatedAt: new Date(clock).toISOString(),
+          toolCallId: "call_tlr_1",
+        },
+      },
+    });
+    assert.equal(
+      svc.getSnapshot().ledgers["a-tl-to-live"]!.receipt.unreadVersion,
+      verAfterFirstDone,
+      "R2-P1-1: duplicate live completed MUST NOT bump unreadVersion again",
+    );
+
+    await svc.getAgentBrief("a-many", true);
+    assert.equal(svc.getSnapshot().ledgers["a-many"]?.providerSubagents?.[0]?.status, "running");
+    await svc.getAgentBrief("a-many", true);
+    const hasStaleRunningX = (svc.getSnapshot().ledgers["a-many"]?.providerSubagents ?? []).some(
+      (s) => s.id === "sub_x" && s.status === "running",
+    );
+    assert.equal(hasStaleRunningX, false, "P1-4: completed X beyond top-40 MUST resolve stale running X before bounding");
+
+    // 6. [R2-P1-2 & R2-P1-3] Page-2 transient failure MUST NOT consume 8-page probe eligibility OR wipe uncovered reconnect pending IDs!
+    let page2FailOnce = true;
+    const reconnectSnapBox: { snapshot: (() => void) | null; fn: ((m: unknown) => void) | null } = {
+      snapshot: null,
+      fn: null,
+    };
+    const deepApi = {
+      hosts: { list: async () => ({ self: { serverId: "host-deep" } }) },
+      observeEvents: () => ({
+        ready: Promise.resolve({ subscriptionId: "sub-deep" }),
+        subscribe: (h: { snapshot?: () => void; update?: (m: unknown) => void }) => {
+          reconnectSnapBox.snapshot = h.snapshot ?? null;
+          reconnectSnapBox.fn = h.update ?? null;
+        },
+        release: async () => {},
+      }),
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: (id: string) => ({
+          refresh: async () => ({ agent: { id, status: "idle", title: id, provider: "antigravity", cwd: "/tmp", pendingPermissions: [] } }),
+          queue: { list: async () => ({ items: [] }) },
+          backgroundWork: { list: async () => [] },
+          timeline: {
+            subscribe: () => () => {},
+            refetch: async (opts?: { direction?: string; cursor?: { epoch: string; seq: number } }) => {
+              if (opts?.direction === "before" && opts.cursor?.seq === 50) {
+                if (page2FailOnce) {
+                  page2FailOnce = false;
+                  throw new Error("transient page-2 network drop");
+                }
+                return {
+                  epoch: "ep-d",
+                  hasOlder: false,
+                  startCursor: { epoch: "ep-d", seq: 1 },
+                  entries: [
+                    {
+                      turnId: "t-deep-1",
+                      timestamp: new Date(clock + 60_000).toISOString(),
+                      item: {
+                        type: "tool_call",
+                        callId: "call_deep_reconcile",
+                        name: "invoke_subagent",
+                        status: "completed",
+                        detail: { type: "sub_agent", subAgentType: "Deep Reconcile", childSessionId: "sub_deep_1" },
+                      },
+                    },
+                  ],
+                };
+              }
+              return {
+                epoch: "ep-d",
+                hasOlder: true,
+                startCursor: { epoch: "ep-d", seq: 50 },
+                entries: [
+                  { turnId: "t-deep-2", timestamp: new Date(clock + 10_000).toISOString(), item: { type: "assistant_message", text: "最新回复" } },
+                ],
+              };
+            },
+          },
+        }),
+      },
+    } as unknown as Parameters<CockpitService["bindPaseo"]>[0];
+    svc.bindPaseo(deepApi);
+    reconnectSnapBox.snapshot?.();
+    await svc.updateReceipt({ agentId: "a-deep", markRead: true });
+    reconnectSnapBox.fn?.({
+      type: "agent.provider_subagents.update",
+      payload: {
+        kind: "upsert",
+        subagent: {
+          id: "sub_deep_1",
+          parentAgentId: "a-deep",
+          provider: "antigravity",
+          title: "Deep Reconcile",
+          status: "running",
+          createdAt: new Date(clock).toISOString(),
+          updatedAt: new Date(clock).toISOString(),
+          toolCallId: "call_deep_reconcile",
+        },
+      },
+    });
+    // Trigger reconnect -> enrichAgents runs -> page 2 fails transiently!
+    // Pending reconcile mark MUST survive AND normal getAgentBrief(false) MUST retry page 2 and reconcile to completed!
+    reconnectSnapBox.snapshot?.();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(svc.getSnapshot().ledgers["a-deep"]?.providerSubagents?.[0]?.status, "running");
+    const briefRecovered = await svc.getAgentBrief("a-deep", false);
+    assert.equal(
+      briefRecovered.ledger.providerSubagents?.find((s) => s.id === "sub_deep_1")?.status,
+      "completed",
+      "R2-P1-2 & R2-P1-3: normal brief after transient page-2 failure MUST retry pagination and preserve pending reconcile mark",
+    );
+
+    await svc.dispose();
+  });
+});

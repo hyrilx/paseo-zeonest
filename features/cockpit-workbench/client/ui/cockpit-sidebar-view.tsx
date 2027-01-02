@@ -19,6 +19,7 @@ import {
 import {
   COCKPIT_BRIEF_PANEL_ID,
   COCKPIT_SETTINGS_ID,
+  COCKPIT_SIDEBAR_VIEW_ID,
   cockpitPreferences,
   defaultCockpitPreferences,
 } from "../../shared/settings";
@@ -375,7 +376,15 @@ export function createCockpitSidebarView({
     useEffect(() => {
       const unmountView = store.mountSidebarView();
       const unclaimCollector = store.registerRosterCollectorCandidate(collectorId);
+      const syncActive = () => {
+        if (client.sidebarView && typeof client.sidebarView.isActive === "function") {
+          store.setSidebarViewActive(client.sidebarView.isActive(COCKPIT_SIDEBAR_VIEW_ID));
+        }
+      };
+      syncActive();
+      const postMountTimer = setTimeout(syncActive, 50);
       return () => {
+        clearTimeout(postMountTimer);
         unclaimCollector();
         unmountView();
       };
@@ -445,6 +454,8 @@ export function createCockpitSidebarView({
     useEffect(() => {
       if (!state.sidebarViewActive || !preferences.autoMarkReadOnFocus || !activeNode) return;
       if (activeNode.ledger.activeTurn !== null) return;
+      // Never auto-read while still waiting on running subagents/subtasks!
+      if (activeNode.waitingOnChildren || activeNode.runningSubtaskCount > 0) return;
       if (activeNode.bucket !== "review" && !activeNode.isUnread) return;
       if (activeNode.receipt.keepUnread) return;
       const expectedUnreadVersion = activeNode.receipt.unreadVersion;
@@ -467,10 +478,13 @@ export function createCockpitSidebarView({
       activeNode?.agent.id,
       activeNode?.bucket,
       activeNode?.isUnread,
+      activeNode?.waitingOnChildren,
+      activeNode?.runningSubtaskCount,
       activeNode?.receipt.keepUnread,
       activeNode?.receipt.unreadVersion,
       activeNode?.ledger.latestTurnId,
       activeNode?.ledger.activeTurn,
+      state.watchReconnectSeq,
       autoReadReceipt,
     ]);
 

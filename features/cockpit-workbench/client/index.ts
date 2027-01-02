@@ -40,42 +40,119 @@ export default function contribute(client: PluginClientContext) {
   };
 
   try {
-    // 1. Subscribe once at installation level for live cockpit ledgers & sound cues
-    if (typeof client.subscribe === "function") {
-      store.setWatchStatus("connecting");
-      const subHandle = client.subscribe(watchCockpitSub, {}, handleWatchEvent, {
-        onClosed(info) {
-          if (!stopped && info.error) {
-            store.setWatchStatus("error", info.error.message);
-          }
-        },
-      });
-      cleanups.push(() => subHandle());
-    }
+    // 1. Subscribe once at installation level for live cockpit ledgers & sound cues,
+    // with unified generation-guarded exponential-backoff reconnect covering sync throw, ready rejection & onClosed (P1-5)!
+    let watchSubStop: (() => void) | null = null;
+    let watchSubGen = 0;
+    let watchReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let watchReconnectAttempt = 0;
 
-    // Best-effort initial snapshot fetch to anchor hostId immediately
-    if (typeof client.rpc === "function") {
+    const clearWatchReconnect = () => {
+      if (watchReconnectTimer) {
+        clearTimeout(watchReconnectTimer);
+        watchReconnectTimer = null;
+      }
+    };
+
+    const fetchInitialSnapshot = () => {
+      if (stopped || typeof client.rpc !== "function") return;
       void client
         .rpc(snapshotRpc, {})
         .then((snap) => {
           if (!stopped) store.applyWatchEvent(snap);
         })
         .catch(() => {});
-    }
+    };
 
-    // 2. Sync active sidebarView state
-    if (client.sidebarView && typeof client.sidebarView.subscribe === "function") {
-      store.setSidebarViewActive(client.sidebarView.isActive(COCKPIT_SIDEBAR_VIEW_ID));
-      cleanups.push(
-        client.sidebarView.subscribe(() => {
-          if (!stopped) {
-            store.setSidebarViewActive(client.sidebarView.isActive(COCKPIT_SIDEBAR_VIEW_ID));
-          }
-        }),
-      );
-    }
+    const scheduleWatchReconnect = (gen: number, errorMessage?: string) => {
+      if (stopped || gen !== watchSubGen) return;
+      if (watchSubStop) {
+        const stop = watchSubStop;
+        watchSubStop = null;
+        try {
+          stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (errorMessage) {
+        store.setWatchStatus("error", errorMessage);
+      } else if (store.getState().watchStatus !== "error") {
+        store.setWatchStatus("error", "实时订阅已断开，正在重连…");
+      }
+      if (watchReconnectTimer !== null) return;
+      const delayMs = Math.min(15_000, 1_000 * 2 ** Math.min(watchReconnectAttempt, 4));
+      watchReconnectAttempt += 1;
+      watchReconnectTimer = setTimeout(() => {
+        watchReconnectTimer = null;
+        if (stopped || gen !== watchSubGen) return;
+        connectWatch();
+        fetchInitialSnapshot();
+      }, delayMs);
+    };
 
-    // 3. Register Left Native SidebarView ("cockpit-triage")
+    const connectWatch = () => {
+      if (stopped || typeof client.subscribe !== "function") return;
+      clearWatchReconnect();
+      const gen = ++watchSubGen;
+      if (watchSubStop) {
+        try {
+          watchSubStop();
+        } catch {
+          // ignore
+        }
+        watchSubStop = null;
+      }
+      // Keep `watchStatus === "error"` while reconnecting after failure so recovery bumps `watchReconnectSeq` (P1-6)!
+      if (store.getState().watchStatus !== "error") {
+        store.setWatchStatus("connecting");
+      }
+      try {
+        const subHandle = client.subscribe(
+          watchCockpitSub,
+          {},
+          (event) => {
+            if (stopped || gen !== watchSubGen) return;
+            watchReconnectAttempt = 0;
+            handleWatchEvent(event);
+          },
+          {
+            onClosed(info) {
+              scheduleWatchReconnect(gen, info.error?.message);
+            },
+          },
+        );
+        watchSubStop = () => subHandle();
+        const maybeReady =
+          typeof subHandle === "function" && "ready" in subHandle
+            ? (subHandle as { ready?: Promise<unknown> }).ready
+            : undefined;
+        if (maybeReady && typeof maybeReady.catch === "function") {
+          void maybeReady.catch((err: unknown) => {
+            scheduleWatchReconnect(gen, err instanceof Error ? err.message : String(err));
+          });
+        }
+      } catch (err) {
+        scheduleWatchReconnect(gen, err instanceof Error ? err.message : String(err));
+      }
+    };
+
+    connectWatch();
+    cleanups.push(() => {
+      watchSubGen += 1;
+      clearWatchReconnect();
+      if (watchSubStop) {
+        const stop = watchSubStop;
+        watchSubStop = null;
+        stop();
+      }
+    });
+
+    // Best-effort initial snapshot fetch to anchor hostId immediately
+    fetchInitialSnapshot();
+
+    // 2. Register Left Native SidebarView ("cockpit-triage") BEFORE reading sidebarView.isActive()
+    // so restored active sidebar view after page/plugin reload reads `true` immediately!
     const SidebarView = createCockpitSidebarView({ client, store, rosterBus });
     if (typeof client.addSidebarView === "function") {
       cleanups.push(
@@ -86,6 +163,19 @@ export default function contribute(client: PluginClientContext) {
           Component: SidebarView,
         }),
       );
+    }
+
+    // 3. Sync active sidebarView state AFTER registration (with post-commit micro-resync for restored views)
+    if (client.sidebarView && typeof client.sidebarView.subscribe === "function") {
+      const syncSidebarActive = () => {
+        if (!stopped) {
+          store.setSidebarViewActive(client.sidebarView.isActive(COCKPIT_SIDEBAR_VIEW_ID));
+        }
+      };
+      syncSidebarActive();
+      const postCommitSync = setTimeout(syncSidebarActive, 0);
+      cleanups.push(() => clearTimeout(postCommitSync));
+      cleanups.push(client.sidebarView.subscribe(syncSidebarActive));
     }
 
     // 4. Register Right Collapsible Explorer Decision Brief Panel ("cockpit-brief")

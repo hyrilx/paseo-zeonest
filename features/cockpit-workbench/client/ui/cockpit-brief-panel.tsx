@@ -608,7 +608,7 @@ export function createCockpitBriefPanel({
       void refreshCompanionSessionStats(resolvedAgentId);
     }, [resolvedAgentId, sessionStatsStatus, state.watch.revision, refreshCompanionSessionStats]);
 
-    // Conditional auto-read ONLY when panel is visible, unlocked, target equals STRICTLY focused main pane, and idle
+    // Conditional auto-read ONLY when panel is visible, unlocked, target equals STRICTLY focused main pane, idle & NOT waiting on subtasks
     const canAutoRead =
       isPanelVisible &&
       lockedAgentId === null &&
@@ -616,7 +616,9 @@ export function createCockpitBriefPanel({
       node !== null &&
       node.agent.id === strictlyFocusedAgentId &&
       node.agent.hostId === host.id &&
-      node.ledger.activeTurn === null;
+      node.ledger.activeTurn === null &&
+      !node.waitingOnChildren &&
+      node.runningSubtaskCount === 0;
 
     useEffect(() => {
       if (!preferences.autoMarkReadOnFocus || !canAutoRead || !node) return;
@@ -645,6 +647,7 @@ export function createCockpitBriefPanel({
       node?.receipt.keepUnread,
       node?.receipt.unreadVersion,
       node?.ledger.latestTurnId,
+      state.watchReconnectSeq,
       autoReadReceipt,
     ]);
 

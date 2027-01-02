@@ -1247,4 +1247,82 @@ test("dual-layer subagent perception & unified workspace-first 7-bucket model (z
   assert.equal(topNode?.runningSubtaskCount, 1, "direct child running count MUST NOT double-count grandchildren");
   assert.equal(topNode?.totalSubagentCount, 1);
   assert.equal(topNode?.bucket, "running", "running Paseo child branch MUST pause parent silent_timeout stuck");
+
+  // [Bug #2A & #2B] Same-turnId async subagent reply (latestTurnEndedAt > readAt) MUST become review,
+  // while post-read metadata rename (tab-auto-naming bumping lastActivityAt) MUST NOT resurrect review!
+  const unreadEdge = buildCockpitTriage({
+    agents: [
+      makeAgent({
+        id: "a-same-turn-async",
+        hostId: "host-a",
+        workspaceId: "ws-multi",
+        status: "idle",
+        lastActivityAt: "2027-01-20T11:59:00.000Z",
+        requiresAttention: false,
+        attentionReason: null,
+      }),
+      makeAgent({
+        id: "a-renamed-after-read",
+        hostId: "host-a",
+        workspaceId: "ws-idle-wait",
+        status: "idle",
+        lastActivityAt: "2027-01-20T11:59:05.000Z", // bumped by tab-auto-naming AFTER readAt!
+        requiresAttention: true,
+        attentionReason: "finished",
+      }),
+    ],
+    workspaces,
+    projects,
+    ledgers: {
+      "a-same-turn-async": {
+        receipt: {
+          ...DEFAULT_RECEIPT,
+          readAt: "2027-01-20T11:57:00.000Z",
+          readTurnId: "acp:msg_same",
+        },
+        pendingPermissions: [],
+        activeTurn: null,
+        latestTurnId: "acp:msg_same", // SAME turnId, newer async subagent completion!
+        latestTurnEndedAt: "2027-01-20T11:59:00.000Z",
+        lastError: null,
+        deterministicSummary: null,
+        aiSummary: null,
+      },
+      "a-renamed-after-read": {
+        receipt: {
+          ...DEFAULT_RECEIPT,
+          readAt: "2027-01-20T11:59:00.000Z",
+          readTurnId: "turn-done",
+        },
+        pendingPermissions: [],
+        activeTurn: null,
+        latestTurnId: "turn-done",
+        latestTurnEndedAt: "2027-01-20T11:58:55.000Z",
+        lastError: null,
+        deterministicSummary: null,
+        aiSummary: null,
+      },
+    },
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: true,
+    },
+  });
+  assert.equal(
+    unreadEdge.allNodesById.get("a-same-turn-async")?.bucket,
+    "review",
+    "same-turnId newer latestTurnEndedAt (async subagent reply) MUST enter review",
+  );
+  assert.equal(
+    unreadEdge.allNodesById.get("a-renamed-after-read")?.bucket,
+    "idle",
+    "post-read metadata rename MUST NOT flip an already-read turn back to review",
+  );
 });

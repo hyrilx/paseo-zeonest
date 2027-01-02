@@ -78,7 +78,7 @@ interface RuntimeAgentRecord {
   lastBgEventGlobalSeq: number;
   subagentLiveSeq: number;
   runtimeTurnConfirmed: boolean;
-  timelineSubagentsProbed: boolean;
+  timelineProbedPages: number;
   timelineDegradedTurnId: string | null;
   submittedPermissionSignatures: Map<string, string>;
   rawPermissionInputs: Map<string, Record<string, unknown>>;
@@ -366,7 +366,7 @@ export class CockpitService {
         lastBgEventGlobalSeq: 0,
         subagentLiveSeq: 0,
         runtimeTurnConfirmed: false,
-        timelineSubagentsProbed: false,
+        timelineProbedPages: 0,
         timelineDegradedTurnId: null,
         submittedPermissionSignatures: new Map(),
         rawPermissionInputs: new Map(),
@@ -545,13 +545,167 @@ export class CockpitService {
     this.resetAncestorsAfterTransition(prevAncestors);
   }
 
+  private markAsyncSubagentCompletionUnread(rec: RuntimeAgentRecord): boolean {
+    if (rec.activeTurn !== null) return false;
+    const prevReadMs = Date.parse(rec.receipt.readAt ?? "") || 0;
+    const endedMs = Math.max(this.nowFn(), prevReadMs + 1);
+    rec.latestTurnEndedAt = new Date(endedMs).toISOString();
+    rec.receipt.unreadVersion += 1;
+    rec.timelineProbedPages = 0;
+    this.schedulePersist();
+    return true;
+  }
+
+  private async fetchBoundedTimeline(
+    handle: ReturnType<PaseoApi["agents"]["ref"]>,
+    options: { maxPages: number; pageLimit: number },
+  ): Promise<{
+    entries: TimelineEntryLike[];
+    isComplete: boolean;
+    pagesFetched: number;
+    protocolIncomplete: boolean;
+  } | null> {
+    const first = await handle.timeline
+      .refetch({ direction: "tail", limit: options.pageLimit, wholeTurns: true })
+      .catch(() => null);
+    if (!first || this.disposed) return null;
+
+    type TimelinePage = {
+      entries?: TimelineEntryLike[];
+      hasOlder?: boolean;
+      epoch?: string;
+      staleCursor?: boolean;
+      startCursor?: { epoch: string; seq: number } | null;
+    };
+    const firstPage = first as TimelinePage;
+    const tailEntries = Array.isArray(firstPage.entries) ? firstPage.entries : [];
+    const maxEntries = options.maxPages * options.pageLimit;
+    let hasOlder = Boolean(firstPage.hasOlder);
+    let cursor = firstPage.startCursor ?? null;
+    const initialEpoch = typeof firstPage.epoch === "string" ? firstPage.epoch : null;
+    let protocolIncomplete = false;
+
+    if (!hasOlder || options.maxPages <= 1) {
+      const trimmed = tailEntries.length > maxEntries;
+      return {
+        entries: trimmed ? tailEntries.slice(-maxEntries) : tailEntries,
+        isComplete: !hasOlder && !trimmed,
+        pagesFetched: 1,
+        protocolIncomplete: false,
+      };
+    }
+
+    if (!cursor) {
+      // hasOlder is true but no startCursor supplied: treat as incomplete history (P2-2)
+      return {
+        entries: tailEntries.length > maxEntries ? tailEntries.slice(-maxEntries) : tailEntries,
+        isComplete: false,
+        pagesFetched: 1,
+        protocolIncomplete: true,
+      };
+    }
+
+    const olderChunks: TimelineEntryLike[][] = [];
+    let pagesFetched = 1;
+    let collectedCount = tailEntries.length;
+    let prevSeq = cursor.seq;
+
+    while (
+      hasOlder &&
+      cursor &&
+      pagesFetched < options.maxPages &&
+      collectedCount < maxEntries &&
+      !this.disposed
+    ) {
+      const next = await handle.timeline
+        .refetch({ direction: "before", cursor, limit: options.pageLimit })
+        .catch(() => null);
+      if (!next || this.disposed) {
+        protocolIncomplete = true;
+        break;
+      }
+      const page = next as TimelinePage;
+      if (page.staleCursor) {
+        protocolIncomplete = true;
+        break;
+      }
+      if (initialEpoch && typeof page.epoch === "string" && page.epoch !== initialEpoch) {
+        protocolIncomplete = true;
+        break;
+      }
+      const chunk = Array.isArray(page.entries) ? page.entries : [];
+      if (chunk.length === 0) {
+        // Empty chunk while hasOlder was true is anomalous — do NOT falsely mark complete (P2-2)!
+        protocolIncomplete = true;
+        break;
+      }
+      const nextHasOlder = Boolean(page.hasOlder);
+      const nextCursor = page.startCursor ?? null;
+      // Validate strictly decreasing cursor on ALL pages, including final page when startCursor is present (R2-P2)!
+      if ((nextHasOlder && !nextCursor) || (nextCursor && nextCursor.seq >= prevSeq)) {
+        protocolIncomplete = true;
+        break;
+      }
+      olderChunks.push(chunk);
+      collectedCount += chunk.length;
+      pagesFetched += 1;
+      hasOlder = nextHasOlder;
+      if (nextCursor) {
+        prevSeq = nextCursor.seq;
+      }
+      cursor = nextCursor;
+    }
+
+    const combined: TimelineEntryLike[] = [];
+    for (let i = olderChunks.length - 1; i >= 0; i -= 1) {
+      const chunk = olderChunks[i];
+      if (chunk) combined.push(...chunk);
+    }
+    combined.push(...tailEntries);
+
+    const trimmed = combined.length > maxEntries;
+    const boundedEntries = trimmed ? combined.slice(-maxEntries) : combined;
+    return {
+      entries: boundedEntries,
+      isComplete: !hasOlder && !protocolIncomplete && !trimmed,
+      pagesFetched,
+      protocolIncomplete,
+    };
+  }
+
+  private hasEffectiveRunningToTerminalTransition(
+    prevMerged: readonly ProviderSubagentItem[],
+    nextMerged: readonly ProviderSubagentItem[],
+  ): boolean {
+    const prevRunningIds = new Set<string>();
+    const prevRunningCallIds = new Set<string>();
+    for (const s of prevMerged) {
+      if (!s.archived && s.status === "running") {
+        prevRunningIds.add(s.id);
+        if (s.toolCallId) prevRunningCallIds.add(s.toolCallId);
+      }
+    }
+    if (prevRunningIds.size === 0 && prevRunningCallIds.size === 0) return false;
+    return nextMerged.some(
+      (s) =>
+        !s.archived &&
+        (s.status === "completed" || s.status === "failed") &&
+        (prevRunningIds.has(s.id) || (s.toolCallId !== null && prevRunningCallIds.has(s.toolCallId))),
+    );
+  }
+
   private mergeTimelineSubagentsIntoRecord(
     agentId: string,
     rec: RuntimeAgentRecord,
     entries: readonly TimelineEntryLike[],
     mode: "incremental" | "authoritative",
+    isCompleteHistory = true,
   ): boolean {
-    const rawExtracted = extractTimelineProviderSubagents(entries, this.nowIso());
+    // Extract ALL scanned subagents WITHOUT pre-truncation so terminal states ALWAYS resolve
+    // stale running records before the 40-item display cap is applied (P1-4)!
+    const rawExtracted = extractTimelineProviderSubagents(entries, this.nowIso(), {
+      maxItems: Number.POSITIVE_INFINITY,
+    });
     const extracted = rawExtracted.filter(
       (sub) =>
         !rec.removedSubagentIds.has(sub.id) &&
@@ -569,25 +723,45 @@ export class CockpitService {
       .join("|");
 
     if (mode === "authoritative") {
-      rec.timelineProviderSubagents = extracted;
+      if (isCompleteHistory) {
+        rec.timelineProviderSubagents = mergeProviderSubagents(extracted, []);
+      } else {
+        // Partial tail fetch (hasOlder === true): resolve ALL scanned statuses against retained prev
+        // BEFORE bounding to 40 items (P1-4)!
+        const retainedPrev = rec.timelineProviderSubagents.filter(
+          (sub) =>
+            !rec.removedSubagentIds.has(sub.id) &&
+            (!sub.toolCallId || !rec.removedSubagentToolCallIds.has(sub.toolCallId)),
+        );
+        rec.timelineProviderSubagents = mergeProviderSubagents(extracted, retainedPrev);
+      }
       // After a daemon event reconnect, reconcile ONLY if the parent toolCall actually transitioned
-      // running -> terminal OR has a terminal timestamp strictly newer than the live update (R2-P1-1)!
-      // This preserves async background subagents whose parent tool_call already completed earlier.
+      // running -> terminal OR has a terminal timestamp strictly newer than the live update (R2/R3-P1-1)!
+      // Under partial history (!isCompleteHistory), retain uncovered pending IDs for subsequent deeper probes (R2-P1-3)!
       if (rec.liveSubagentsReconcilePending.size > 0) {
         const tlByToolCallId = new Map<string, ProviderSubagentItem>();
         for (const item of extracted) {
           if (item.toolCallId) tlByToolCallId.set(item.toolCallId, item);
         }
-        for (const subId of rec.liveSubagentsReconcilePending) {
+        for (const subId of Array.from(rec.liveSubagentsReconcilePending)) {
           const liveItem = rec.liveProviderSubagents.get(subId);
-          if (!liveItem || liveItem.status !== "running" || !liveItem.toolCallId) continue;
+          if (!liveItem || liveItem.status !== "running" || !liveItem.toolCallId) {
+            rec.liveSubagentsReconcilePending.delete(subId);
+            continue;
+          }
           const tlItem = tlByToolCallId.get(liveItem.toolCallId);
-          if (!tlItem || tlItem.status === "running") continue;
+          if (!tlItem) {
+            if (isCompleteHistory) {
+              rec.liveSubagentsReconcilePending.delete(subId);
+            }
+            continue;
+          }
+          rec.liveSubagentsReconcilePending.delete(subId);
+          if (tlItem.status === "running") continue;
           const prevTlStatus = prevTlStatusByCallId.get(liveItem.toolCallId);
           const tlMs = Date.parse(tlItem.updatedAt) || 0;
           const liveMs = Date.parse(liveItem.updatedAt) || 0;
           const bothTimed = tlMs > 0 && liveMs > 0;
-          // Never let an older parent tool_call completed timestamp override a newer async live running subagent (R3-P1-1)!
           const timelineOlderOrEqual = bothTimed && tlMs <= liveMs;
           const transitionedDuringDisconnect = prevTlStatus === "running" && !timelineOlderOrEqual;
           const newerTerminalEvidence = bothTimed && tlMs > liveMs;
@@ -599,7 +773,6 @@ export class CockpitService {
             });
           }
         }
-        rec.liveSubagentsReconcilePending.clear();
       }
     } else if (extracted.length > 0) {
       rec.timelineProviderSubagents = mergeProviderSubagents(
@@ -610,14 +783,23 @@ export class CockpitService {
       return false;
     }
 
+    const nextMerged = this.getMergedProviderSubagents(rec);
+    // Idempotent unread advancement based strictly on effective merged state transition (R2-P1-1)!
+    let unreadMarked = false;
+    if (
+      rec.activeTurn === null &&
+      this.hasEffectiveRunningToTerminalTransition(prevMerged, nextMerged)
+    ) {
+      unreadMarked = this.markAsyncSubagentCompletionUnread(rec);
+    }
+
     this.resetSilenceIfSubtasksCleared(agentId, rec, hadRunning);
     this.resetAncestorsAfterTransition(prevAncestors);
 
-    const nextMerged = this.getMergedProviderSubagents(rec);
     const nextSig = nextMerged
       .map((s) => `${s.id}:${s.status}:${s.lastAction ?? ""}:${s.archived ? "1" : "0"}`)
       .join("|");
-    return nextSig !== prevSig;
+    return nextSig !== prevSig || unreadMarked;
   }
 
   private extractWaitingOnFromAgentSnap(snap: unknown): number | null {
@@ -912,7 +1094,7 @@ export class CockpitService {
         this.hasRunningSubtasks(id, rec) ||
         (rec.authoritativeWaitingOn ?? 0) > 0
       ) {
-        rec.timelineSubagentsProbed = false;
+        rec.timelineProbedPages = 0;
         for (const [subId, sub] of rec.liveProviderSubagents.entries()) {
           if (sub.status === "running") rec.liveSubagentsReconcilePending.add(subId);
         }
@@ -983,16 +1165,37 @@ export class CockpitService {
           lastAction: prev?.lastAction ?? null,
           archived: typeof sub.archivedAt === "string" && sub.archivedAt.trim().length > 0,
         };
+        // Compute effective merged state BEFORE and AFTER upsert so duplicate live completed events
+        // or stale timeline running records NEVER double-advance unreadVersion (R2-P1-1)!
+        const prevMerged = this.getMergedProviderSubagents(rec);
         rec.liveProviderSubagents.set(subId, item);
         rec.liveSubagentsReconcilePending.delete(subId);
         rec.subagentLiveSeq += 1;
+        const nextMerged = this.getMergedProviderSubagents(rec);
+        const nowIso = this.nowIso();
         if (status === "running" && !item.archived && rec.activeTurn) {
-          rec.activeTurn.lastProgressAt = this.nowIso();
+          rec.activeTurn.lastProgressAt = nowIso;
+        }
+        // When an async running provider subagent finishes while parent turn is already idle,
+        // mark a new unseen completion so the conversation enters `review` (待审阅) instead of dropping straight to `idle`!
+        let asyncSubagentFinishedUnread = false;
+        if (
+          rec.activeTurn === null &&
+          this.hasEffectiveRunningToTerminalTransition(prevMerged, nextMerged)
+        ) {
+          asyncSubagentFinishedUnread = this.markAsyncSubagentCompletionUnread(rec);
         }
         // Reset silence baseline when the LAST running subagent finishes/cancels/archives (P1-5)!
         this.resetSilenceIfSubtasksCleared(parentAgentId, rec, hadRunning);
         this.resetAncestorsAfterTransition(prevAncestors);
-        rec.updatedAt = this.nowIso();
+        rec.updatedAt = nowIso;
+        if (asyncSubagentFinishedUnread && this.paseo && rec.latestTurnId) {
+          void this.extractAndStoreDeterministicSummary(
+            parentAgentId,
+            rec.latestTurnId,
+            status === "failed" ? "failed" : "completed",
+          );
+        }
         this.emitWatch();
       } else if (kind === "timeline") {
         const parentAgentId =
@@ -1246,7 +1449,7 @@ export class CockpitService {
             const hadRunning = this.hasRunningSubtasks(agentId, rec);
             const prevAncestors = this.collectAncestorRunningSnapshot(rec.lastMetaParentAgentId);
             rec.timelineProviderSubagents = [];
-            rec.timelineSubagentsProbed = false;
+            rec.timelineProbedPages = 0;
             rec.subagentLiveSeq += 1;
             this.resetSilenceIfSubtasksCleared(agentId, rec, hadRunning);
             this.resetAncestorsAfterTransition(prevAncestors);
@@ -1385,7 +1588,7 @@ export class CockpitService {
     try {
       const tl = await this.paseo.agents
         .ref(agentId)
-        .timeline.refetch({ direction: "tail", limit: 40, wholeTurns: true });
+        .timeline.refetch({ direction: "tail", limit: 100, wholeTurns: true });
       if (this.disposed) return;
       const current = this.agents.get(agentId);
       // Do NOT overwrite newer live timeline events that arrived while recovery refetch was in flight (R2-P1-6 & P1-2)!
@@ -1399,7 +1602,8 @@ export class CockpitService {
       ) {
         return;
       }
-      const entries = ((tl as { entries?: TimelineEntryLike[] })?.entries ?? []);
+      const tlPage = tl as { entries?: TimelineEntryLike[]; hasOlder?: boolean };
+      const entries = tlPage?.entries ?? [];
       const filteredEntries =
         turnId !== null ? entries.filter((e) => e.turnId === turnId) : entries;
       // Rebuild seenToolTerminal dedup set from recovered entries so replayed events don't double-count (P1-6)
@@ -1414,11 +1618,20 @@ export class CockpitService {
         }
       }
       const extracted = extractDeterministicTurnSummary(entries, turnId, { outcome: "running" });
-      current.timelineSubagentsProbed = true;
-      const subChanged =
-        current.subagentLiveSeq === subagentSeqBefore
-          ? this.mergeTimelineSubagentsIntoRecord(agentId, current, entries, "authoritative")
-          : false;
+      let subChanged = false;
+      if (current.subagentLiveSeq === subagentSeqBefore) {
+        const isComplete = !tlPage?.hasOlder;
+        current.timelineProbedPages = isComplete
+          ? Number.POSITIVE_INFINITY
+          : Math.max(current.timelineProbedPages, 1);
+        subChanged = this.mergeTimelineSubagentsIntoRecord(
+          agentId,
+          current,
+          entries,
+          "authoritative",
+          isComplete,
+        );
+      }
       const summaryChanged =
         extracted !== null && !isDeterministicSummaryContentEqual(current.deterministicSummary, extracted);
       if (summaryChanged || subChanged) {
@@ -1617,7 +1830,7 @@ export class CockpitService {
     rec.snapshotVersion += 1;
     rec.liveProgressSeq += 1;
     rec.runtimeTurnConfirmed = true;
-    rec.timelineSubagentsProbed = false;
+    rec.timelineProbedPages = Math.min(rec.timelineProbedPages, 1);
     rec.timelineDegradedTurnId = null;
     rec.activeTurn = null;
     rec.seenToolTerminal.clear();
@@ -1626,7 +1839,13 @@ export class CockpitService {
     this.resetAncestorsAfterTransition(nextAncestors);
     // Clear activeTurn BEFORE stopping timeline watch so backfillActiveTimelineWatch() never re-subscribes this finished turn!
     this.stopActiveTimelineWatch(agentId);
-    rec.latestTurnEndedAt = now;
+    // Guarantee latestTurnEndedAt > prior readAt on non-canceled turn ends (handles same-turnId async subagent follow-ups & same-ms clocks)!
+    const prevReadMs = Date.parse(rec.receipt.readAt ?? "") || 0;
+    const endedIso =
+      payload.outcome.kind !== "canceled" && prevReadMs > 0
+        ? new Date(Math.max(this.nowFn(), prevReadMs + 1)).toISOString()
+        : now;
+    rec.latestTurnEndedAt = endedIso;
     rec.updatedAt = now;
     if (payload.turnId) {
       rec.latestTurnId = payload.turnId;
@@ -1710,7 +1929,7 @@ export class CockpitService {
     try {
       const tl = await this.paseo.agents
         .ref(agentId)
-        .timeline.refetch({ direction: "tail", limit: 40, wholeTurns: true });
+        .timeline.refetch({ direction: "tail", limit: 100, wholeTurns: true });
       if (this.disposed) return null;
       const rec = this.agents.get(agentId);
       // Guard against close/archive/newer turn while turn-after refetch was in flight (R2-P1-2)!
@@ -1722,12 +1941,23 @@ export class CockpitService {
       ) {
         return null;
       }
-      const entries = ((tl as { entries?: TimelineEntryLike[] })?.entries ?? []);
-      rec.timelineSubagentsProbed = true;
-      const subChanged =
-        rec.subagentLiveSeq === subagentSeqBefore
-          ? this.mergeTimelineSubagentsIntoRecord(agentId, rec, entries, "authoritative")
-          : false;
+      const tlPage = tl as { entries?: TimelineEntryLike[]; hasOlder?: boolean };
+      const entries = tlPage?.entries ?? [];
+      let subChanged = false;
+      if (rec.subagentLiveSeq === subagentSeqBefore) {
+        const isComplete = !tlPage?.hasOlder;
+        // Single-page tail refresh only marks complete when !hasOlder; partial tail preserves deep probe eligibility (P1-3)!
+        rec.timelineProbedPages = isComplete
+          ? Number.POSITIVE_INFINITY
+          : Math.max(rec.timelineProbedPages, 1);
+        subChanged = this.mergeTimelineSubagentsIntoRecord(
+          agentId,
+          rec,
+          entries,
+          "authoritative",
+          isComplete,
+        );
+      }
       const extracted = extractDeterministicTurnSummary(entries, turnId, { outcome });
       if (!extracted) {
         if (subChanged) {
@@ -2002,7 +2232,10 @@ export class CockpitService {
     entries: readonly TimelineEntryLike[],
   ): boolean {
     // On cold-loaded records (!runtimeTurnConfirmed), allow authoritative tail timeline to
-    // correct a stale persisted latestTurnId from turns completed while disabled (R2-P0)!
+    // correct a stale persisted latestTurnId from turns completed while disabled (R2-P0 & P1-1)!
+    const prevTurnId = rec.latestTurnId;
+    const hadPriorState =
+      prevTurnId !== null || rec.latestTurnEndedAt !== null || rec.receipt.readAt !== null;
     const strictTarget =
       rec.runtimeTurnConfirmed && rec.activeTurn !== null
         ? rec.activeTurn.turnId
@@ -2027,6 +2260,30 @@ export class CockpitService {
       rec.latestTurnId = extracted.turnId;
       if (rec.aiSummary && rec.aiSummary.turnId !== extracted.turnId) {
         rec.aiSummary = null;
+      }
+      // If a brand-new turn completed while the plugin was disabled/stopped on a previously tracked agent,
+      // advance latestTurnEndedAt & unreadVersion so real unread turns are NEVER swallowed (P1-1)!
+      if (hadPriorState && rec.activeTurn === null && extracted.outcome !== "running") {
+        let latestEntryMs = 0;
+        for (const entry of entries) {
+          if (entry.turnId !== extracted.turnId) continue;
+          const tsMs = entry.timestamp ? Date.parse(entry.timestamp) : 0;
+          if (Number.isFinite(tsMs) && tsMs > latestEntryMs) {
+            latestEntryMs = tsMs;
+          }
+        }
+        const prevReadMs = Date.parse(rec.receipt.readAt ?? "") || 0;
+        const prevEndMs = Date.parse(rec.latestTurnEndedAt ?? "") || 0;
+        const nextEndMs =
+          latestEntryMs > 0
+            ? Math.max(latestEntryMs, prevEndMs)
+            : Math.max(this.nowFn(), prevReadMs + 1);
+        if (nextEndMs > prevEndMs) {
+          rec.latestTurnEndedAt = new Date(nextEndMs).toISOString();
+        }
+        if (rec.receipt.readTurnId !== extracted.turnId) {
+          rec.receipt.unreadVersion += 1;
+        }
       }
     } else if (!rec.latestTurnId && extracted.turnId) {
       rec.latestTurnId = extracted.turnId;
@@ -2105,27 +2362,37 @@ export class CockpitService {
           const shouldFetchTimeline =
             !rec.deterministicSummary ||
             !rec.runtimeTurnConfirmed ||
-            !rec.timelineSubagentsProbed ||
+            rec.timelineProbedPages < 4 ||
             snap.status === "running" ||
             (rec.authoritativeWaitingOn ?? 0) > 0;
           if (shouldFetchTimeline && snap.status !== "initializing") {
-            const tl = await api.agents
-              .ref(agentId)
-              .timeline.refetch({ direction: "tail", limit: 40, wholeTurns: true })
-              .catch(() => null);
+            const tlResult = await this.fetchBoundedTimeline(api.agents.ref(agentId), {
+              maxPages: 4,
+              pageLimit: 100,
+            });
             if (
               !this.disposed &&
-              tl &&
+              tlResult &&
               this.agents.get(agentId) === rec &&
               rec.snapshotVersion === token.hookVersion &&
               rec.liveProgressSeq === token.liveProgressSeq &&
               token.readSeq >= rec.lastCommittedAuthoritySeq
             ) {
-              const entries = ((tl as { entries?: TimelineEntryLike[] })?.entries ?? []);
-              rec.timelineSubagentsProbed = true;
-              this.applyTailTimelineSummary(rec, entries);
+              this.applyTailTimelineSummary(rec, tlResult.entries);
               if (rec.subagentLiveSeq === token.subagentLiveSeq) {
-                this.mergeTimelineSubagentsIntoRecord(agentId, rec, entries, "authoritative");
+                // Only advance probed page coverage when pagination did not abort on network/protocol error (R2-P1-2)!
+                if (!tlResult.protocolIncomplete) {
+                  rec.timelineProbedPages = tlResult.isComplete
+                    ? Number.POSITIVE_INFINITY
+                    : Math.max(rec.timelineProbedPages, tlResult.pagesFetched);
+                }
+                this.mergeTimelineSubagentsIntoRecord(
+                  agentId,
+                  rec,
+                  tlResult.entries,
+                  "authoritative",
+                  tlResult.isComplete,
+                );
               }
             }
           }
@@ -2173,7 +2440,8 @@ export class CockpitService {
     }
     if (input.markRead === true) {
       rec.receipt.keepUnread = false;
-      rec.receipt.readAt = now;
+      const latestEndedMs = Date.parse(rec.latestTurnEndedAt ?? "") || 0;
+      rec.receipt.readAt = new Date(Math.max(this.nowFn(), latestEndedMs)).toISOString();
       rec.receipt.readTurnId = rec.latestTurnId;
       rec.receipt.snoozedUntil = null;
     }
@@ -2193,8 +2461,13 @@ export class CockpitService {
     if (this.disposed) throw new Error("工作台：驾驶舱 已停止。");
     const rec = this.ensureRecord(input.agentId);
 
-    // Conditional update: refuse if manual keepUnread, turn running, unreadVersion moved, or turnId changed (incl. null -> turnId!) (P1-3)
-    if (rec.receipt.keepUnread || rec.activeTurn !== null) {
+    // Conditional update: refuse if manual keepUnread, turn running, waiting on running subtasks,
+    // unreadVersion moved, or turnId changed (incl. null -> turnId!) (P1-3)
+    if (
+      rec.receipt.keepUnread ||
+      rec.activeTurn !== null ||
+      this.hasRunningSubtasks(input.agentId, rec)
+    ) {
       return { applied: false, receipt: { ...rec.receipt } };
     }
     if (rec.receipt.unreadVersion !== input.expectedUnreadVersion) {
@@ -2205,7 +2478,8 @@ export class CockpitService {
     }
 
     const now = this.nowIso();
-    rec.receipt.readAt = now;
+    const latestEndedMs = Date.parse(rec.latestTurnEndedAt ?? "") || 0;
+    rec.receipt.readAt = new Date(Math.max(this.nowFn(), latestEndedMs)).toISOString();
     rec.receipt.readTurnId = rec.latestTurnId;
     rec.updatedAt = now;
     this.schedulePersist();
@@ -2221,7 +2495,8 @@ export class CockpitService {
     for (const agentId of new Set(agentIds)) {
       const rec = this.ensureRecord(agentId);
       rec.receipt.keepUnread = false;
-      rec.receipt.readAt = now;
+      const latestEndedMs = Date.parse(rec.latestTurnEndedAt ?? "") || 0;
+      rec.receipt.readAt = new Date(Math.max(this.nowFn(), latestEndedMs)).toISOString();
       rec.receipt.readTurnId = rec.latestTurnId;
       rec.updatedAt = now;
       updated += 1;
@@ -2253,13 +2528,13 @@ export class CockpitService {
         forceRefresh ||
         !rec.deterministicSummary ||
         !rec.runtimeTurnConfirmed ||
-        !rec.timelineSubagentsProbed;
-      const [refreshed, qList, bgList, tl] = await Promise.all([
+        rec.timelineProbedPages < 8;
+      const [refreshed, qList, bgList, tlResult] = await Promise.all([
         handle.refresh().catch(() => null),
         handle.queue.list().catch(() => null),
         handle.backgroundWork.list().catch(() => null),
         shouldFetchTimeline
-          ? handle.timeline.refetch({ direction: "tail", limit: 40, wholeTurns: true }).catch(() => null)
+          ? this.fetchBoundedTimeline(handle, { maxPages: 8, pageLimit: 100 })
           : Promise.resolve(null),
       ]);
 
@@ -2309,28 +2584,39 @@ export class CockpitService {
       // Guard timeline writeback with record identity, snapshotVersion, liveProgressSeq & authority generation (P0-1 & P1-2)!
       if (
         !this.disposed &&
-        tl &&
+        tlResult &&
         this.agents.get(agentId) === rec &&
         rec.snapshotVersion === token.hookVersion &&
         rec.liveProgressSeq === token.liveProgressSeq &&
         token.readSeq >= rec.lastCommittedAuthoritySeq
       ) {
-        const entries = ((tl as { entries?: TimelineEntryLike[] })?.entries ?? []);
-        rec.timelineSubagentsProbed = true;
         // On explicit forceRefresh when idle, allow discovering a newer completed turn as well
         if (forceRefresh && rec.activeTurn === null) {
           rec.runtimeTurnConfirmed = false;
         }
-        if (this.applyTailTimelineSummary(rec, entries)) {
+        if (this.applyTailTimelineSummary(rec, tlResult.entries)) {
           this.commitAuthorityRead(rec, token);
           this.schedulePersist();
           authorityChanged = true;
         }
-        if (
-          rec.subagentLiveSeq === token.subagentLiveSeq &&
-          this.mergeTimelineSubagentsIntoRecord(agentId, rec, entries, "authoritative")
-        ) {
-          authorityChanged = true;
+        if (rec.subagentLiveSeq === token.subagentLiveSeq) {
+          // Only advance probed page coverage when pagination did not abort on network/protocol error (R2-P1-2)!
+          if (!tlResult.protocolIncomplete) {
+            rec.timelineProbedPages = tlResult.isComplete
+              ? Number.POSITIVE_INFINITY
+              : Math.max(rec.timelineProbedPages, tlResult.pagesFetched);
+          }
+          if (
+            this.mergeTimelineSubagentsIntoRecord(
+              agentId,
+              rec,
+              tlResult.entries,
+              "authoritative",
+              tlResult.isComplete,
+            )
+          ) {
+            authorityChanged = true;
+          }
         }
       }
 

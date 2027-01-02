@@ -281,18 +281,24 @@ function computeOwnClassification(
     }
   }
 
-  // Unread computation
+  // Unread computation:
+  // - Authoritative server turn end: either a strictly newer latestTurnEndedAt (> readAt, covering same-turnId
+  //   async subagent follow-up replies & null-turnId providers), OR a distinct turnId at >= readAt (same-ms turns).
+  // - Host attention fallback: only when server has not recorded a turn end yet (prevents post-read metadata
+  //   renames such as tab-auto-naming from resurrecting an already-read turn!).
   const readAtMs = parseTimestamp(receipt.readAt);
   const latestEndedMs = parseTimestamp(ledger.latestTurnEndedAt);
   const activityMs = parseTimestamp(agent.lastActivityAt);
   const hasUnseenServerTurn =
-    ledger.latestTurnId !== null &&
     ledger.latestTurnEndedAt !== null &&
-    receipt.readTurnId !== ledger.latestTurnId &&
-    latestEndedMs > readAtMs;
+    (latestEndedMs > readAtMs ||
+      (ledger.latestTurnId !== null &&
+        receipt.readTurnId !== ledger.latestTurnId &&
+        latestEndedMs >= readAtMs));
   const hasUnseenAttention =
     agent.requiresAttention &&
     agent.attentionReason === "finished" &&
+    ledger.latestTurnEndedAt === null &&
     activityMs > readAtMs;
   const isUnread = receipt.keepUnread || hasUnseenServerTurn || hasUnseenAttention;
 

@@ -14,8 +14,8 @@ export const MAX_PERSISTED_AGENTS = 300;
 const MAX_REPLY_EXCERPT_CHARS = 280;
 const MAX_PROMPT_EXCERPT_CHARS = 160;
 const MAX_ERROR_EXCERPT_CHARS = 220;
-const MAX_TOUCHED_FILES = 20;
-export const MAX_PROVIDER_SUBAGENTS_PER_AGENT = 24;
+export const MAX_TOUCHED_FILES = 20;
+export const MAX_PROVIDER_SUBAGENTS_PER_AGENT = 40;
 
 export interface TimelineEntryLike {
   turnId?: string | null;
@@ -504,6 +504,7 @@ function formatSubagentLastAction(
 export function extractTimelineProviderSubagents(
   entries: readonly TimelineEntryLike[],
   fallbackTimestamp = "1970-01-01T00:00:00.000Z",
+  options?: { maxItems?: number },
 ): ProviderSubagentItem[] {
   const byKey = new Map<string, ProviderSubagentItem>();
   let anonIdx = 0;
@@ -554,23 +555,23 @@ export function extractTimelineProviderSubagents(
     });
   }
 
-  return sortAndBoundProviderSubagents(Array.from(byKey.values()));
+  return sortAndBoundProviderSubagents(Array.from(byKey.values()), options?.maxItems);
 }
 
 function sortAndBoundProviderSubagents(
   items: readonly ProviderSubagentItem[],
+  maxItems = MAX_PROVIDER_SUBAGENTS_PER_AGENT,
 ): ProviderSubagentItem[] {
-  return [...items]
-    .sort((a, b) => {
-      const aRun = !a.archived && a.status === "running" ? 0 : 1;
-      const bRun = !b.archived && b.status === "running" ? 0 : 1;
-      if (aRun !== bRun) return aRun - bRun;
-      const aMs = Date.parse(a.updatedAt) || 0;
-      const bMs = Date.parse(b.updatedAt) || 0;
-      if (bMs !== aMs) return bMs - aMs;
-      return a.id.localeCompare(b.id);
-    })
-    .slice(0, MAX_PROVIDER_SUBAGENTS_PER_AGENT);
+  const sorted = [...items].sort((a, b) => {
+    const aRun = !a.archived && a.status === "running" ? 0 : 1;
+    const bRun = !b.archived && b.status === "running" ? 0 : 1;
+    if (aRun !== bRun) return aRun - bRun;
+    const aMs = Date.parse(a.updatedAt) || 0;
+    const bMs = Date.parse(b.updatedAt) || 0;
+    if (bMs !== aMs) return bMs - aMs;
+    return a.id.localeCompare(b.id);
+  });
+  return Number.isFinite(maxItems) ? sorted.slice(0, maxItems) : sorted;
 }
 
 /**

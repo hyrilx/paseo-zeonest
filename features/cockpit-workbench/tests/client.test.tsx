@@ -764,7 +764,7 @@ test("client entry registers native sidebarView, explorer brief panel, sidebar h
     },
   };
   assert.throws(() => mod.contributeClient(failingClient), /panel boom/);
-  assert.deepEqual(rolledBack, ["sidebarView", "sidebarView.subscribe", "subscribe"]);
+  assert.deepEqual(rolledBack, ["sidebarView.subscribe", "sidebarView", "subscribe"]);
 });
 
 test("CockpitSettings uses kit/client draft conflict protection and renders 4-mode brief linkage + originMismatch warning", async (t) => {
@@ -2391,4 +2391,206 @@ test("unified workspace-first card (no split on running), project dedup & dual-l
   assert.ok(wsCollapseBtn);
   await act(async () => { wsCollapseBtn.props.onPress(); });
   assert.match(collectText(sidebarRenderer!), /已选 1/, "collapsed multi-agent workspace MUST display hidden selected count");
+});
+
+test("restored sidebarView after reload syncs sidebarViewActive and auto-reads unread focused agent (Bug #2A)", async (t) => {
+  const mod = await buildUiHarness(t);
+  mod.resetMockHost();
+
+  let SidebarView: React.ComponentType<Record<string, unknown>> | null = null;
+  let registered = false;
+  let watchCb: ((ev: unknown) => void) | null = null;
+  let watchSubscribeCalls = 0;
+  let failAutoReadOnce = true;
+  let failNextWatchReady = false;
+  const watchClosedBox: { fn: ((info: { error?: Error }) => void) | null } = { fn: null };
+  const autoReadCalls: Array<Record<string, unknown>> = [];
+
+  const mockClient = {
+    subscribe: (
+      _c: unknown,
+      _i: unknown,
+      onEvent: (ev: unknown) => void,
+      opts?: { onClosed?: (info: { error?: Error }) => void },
+    ) => {
+      watchSubscribeCalls += 1;
+      watchCb = onEvent;
+      watchClosedBox.fn = opts?.onClosed ?? null;
+      const stopFn = Object.assign(() => {}, {
+        ready: failNextWatchReady
+          ? Promise.reject(new Error("ready handshake failed"))
+          : Promise.resolve(),
+      });
+      failNextWatchReady = false;
+      return stopFn;
+    },
+    rpc: async () => ({
+      instanceId: "srv-reload",
+      hostId: "host-local",
+      revision: 1,
+      ledgers: {},
+      soundCue: null,
+    }),
+    sidebarView: {
+      // Simulate real Paseo reload: returns false BEFORE addSidebarView registers the ID,
+      // then returns true AFTER registration WITHOUT firing subscribe()!
+      isActive: () => registered,
+      select: async () => {},
+      selectDefault: async () => {},
+      toggle: async () => {},
+      subscribe: () => () => {},
+    },
+    addSidebarView: (c: { Component: React.ComponentType<Record<string, unknown>> }) => {
+      registered = true;
+      SidebarView = c.Component;
+      return () => { registered = false; };
+    },
+    addWorkspacePanel: () => () => {},
+    addSidebarHeaderItem: () => () => {},
+    addAction: () => () => {},
+    addKeybinding: () => () => {},
+    addCommandCenterItem: () => () => {},
+    onNotificationOpen: () => () => {},
+    openSettings: () => {},
+    workspaceLayout: () => ({
+      get: () => ({ explorer: { visible: false }, tabs: [], panes: [], focusedTabId: null, focusedPaneId: null }),
+      open: () => {},
+      subscribe: () => () => {},
+    }),
+  };
+
+  mod.setSettingsState({
+    status: "ready",
+    revision: "rev-reload",
+    values: {
+      autoMarkReadOnFocus: true,
+      autoReadDelayMs: 30,
+      defaultSnoozeMinutes: 60,
+      staleInactiveDays: 7,
+      stuckMinutes: 5,
+      toolErrorLoopThreshold: 3,
+      autoOpenBriefMode: "urgent_only",
+      notifyOnPermission: true,
+      notifyOnErrorOrStuck: true,
+      notifyOnFinish: false,
+      soundEnabled: false,
+      aiSummaryEnabled: false,
+      aiSummaryEngine: "paseo",
+      aiDelaySeconds: 6,
+      paseoModelMode: "follow_agent",
+      paseoFixedModel: "",
+      httpProtocol: "openai",
+      httpBaseUrl: "https://api.openai.com/v1",
+      httpModel: "",
+      httpTimeoutMs: 20_000,
+    },
+  });
+
+  mod.setRpcResponder(async (name: string, input: Record<string, unknown>) => {
+    if (name === autoReadReceiptRpc.name) {
+      autoReadCalls.push(input);
+      if (failAutoReadOnce) {
+        failAutoReadOnce = false;
+        throw new Error("offline during auto-read");
+      }
+      return { applied: true, receipt: { readAt: new Date().toISOString(), readTurnId: "t-1", unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null } };
+    }
+    return {};
+  });
+
+  mod.setRosterData({
+    projects: [{ id: "p-1", hostId: "host-local", displayName: "Zeonest", rootPath: "/repo" }],
+    workspaces: [
+      { id: "ws-1", hostId: "host-local", name: "w1", title: "你好问候", projectId: "p-1", projectDisplayName: "Zeonest", branch: "main", directory: "/repo", kind: "worktree", background: false, indicator: "attention", diffStat: null, pinnedAt: null, labels: [] },
+    ],
+    agents: [
+      { id: "a-unread", hostId: "host-local", workspaceId: "ws-1", parentAgentId: null, provider: "pi", model: "m", status: "idle", background: false, backgroundWork: { count: 0 }, title: "你好问候", cwd: "/repo", createdAt: "2027-01-20T10:00:00.000Z", updatedAt: "2027-01-20T12:00:00.000Z", lastActivityAt: "2027-01-20T12:00:00.000Z", requiresAttention: true, attentionReason: "finished", currentModeId: null, thinkingOptionId: null },
+    ],
+  });
+
+  const stop = mod.contributeClient(mockClient);
+  assert.ok(SidebarView);
+
+  let renderer: ReactTestRenderer | null = null;
+  t.after(async () => {
+    if (renderer) await act(async () => { renderer?.unmount(); });
+    await stop();
+  });
+
+  await act(async () => {
+    renderer = create(
+      React.createElement(SidebarView!, {
+        theme: THEME,
+        layout: { compact: false, platform: "web" },
+        active: {
+          workspace: { kind: "workspace", key: "k-w", hostId: "host-local", id: "ws-1" },
+          agent: { kind: "agent", key: "k-a", hostId: "host-local", id: "a-unread" },
+        },
+        navigation: { openAgent: () => {}, openWorkspace: () => {}, openTerminal: () => {}, openProject: () => {} },
+        dismiss: () => {},
+      }),
+    );
+  });
+
+  await act(async () => {
+    watchCb?.({
+      instanceId: "srv-reload",
+      hostId: "host-local",
+      revision: 2,
+      ledgers: {
+        "a-unread": {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-1",
+          latestTurnEndedAt: "2027-01-20T12:00:00.000Z",
+          lastError: null,
+          deterministicSummary: null,
+          aiSummary: null,
+        },
+      },
+      soundCue: null,
+    });
+  });
+
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 90));
+  });
+  assert.equal(autoReadCalls.length, 1, "restored sidebarView MUST sync sidebarViewActive=true and attempt auto-read");
+  assert.equal(autoReadCalls[0]?.agentId, "a-unread");
+
+  // [P1-5 & P1-6] Unexpected watch close -> retry fails via `ready` rejection -> retries again -> recovers to live
+  // -> auto-read MUST re-evaluate and retry cleanly on the same still-focused unread agent!
+  assert.equal(watchSubscribeCalls, 1);
+  failNextWatchReady = true;
+  watchClosedBox.fn?.({ error: new Error("transient ws close") });
+  await new Promise((r) => setTimeout(r, 1150));
+  assert.equal(watchSubscribeCalls, 2, "watchCockpitSub MUST auto-reconnect after unexpected onClosed");
+  await new Promise((r) => setTimeout(r, 2200));
+  assert.equal(watchSubscribeCalls, 3, "P1-5: watchCockpitSub MUST keep reconnecting after ready rejection");
+
+  await act(async () => {
+    watchCb?.({
+      instanceId: "srv-reload",
+      hostId: "host-local",
+      revision: 2,
+      ledgers: {
+        "a-unread": {
+          receipt: { readAt: null, readTurnId: null, unreadVersion: 1, keepUnread: false, snoozedUntil: null, pinned: false, flowTag: "none", stuckDismissedTurnId: null },
+          pendingPermissions: [],
+          activeTurn: null,
+          latestTurnId: "t-1",
+          latestTurnEndedAt: "2027-01-20T12:00:00.000Z",
+          lastError: null,
+          deterministicSummary: null,
+          aiSummary: null,
+        },
+      },
+      soundCue: null,
+    });
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 90));
+  });
+  assert.equal(autoReadCalls.length, 2, "P1-6: recovering from watch error MUST retry failed auto-read on focused unread agent");
 });

@@ -25,6 +25,7 @@ export interface CockpitClientState {
   readonly watch: CockpitWatchEvent;
   readonly watchStatus: "idle" | "connecting" | "live" | "error";
   readonly watchError: string | null;
+  readonly watchReconnectSeq: number;
   readonly preferences: CockpitPreferences;
   readonly lastActiveAgentId: string | null;
   readonly pendingNextUrgentSeq: number;
@@ -86,6 +87,7 @@ function createInitialState(): CockpitClientState {
     watch: EMPTY_WATCH,
     watchStatus: "idle",
     watchError: null,
+    watchReconnectSeq: 0,
     preferences: defaultCockpitPreferences,
     lastActiveAgentId: null,
     pendingNextUrgentSeq: 0,
@@ -168,12 +170,18 @@ export function createCockpitClientStore(): CockpitClientStore {
         return;
       }
       const nextSoundSeq = sameInstance ? state.lastPlayedSoundSeq : 0;
+      // Bump watchReconnectSeq ONLY when recovering from an error/disconnected state (P1-6),
+      // so normal watch updates never reset auto-read dwell timers while failed auto-reads retry cleanly!
+      const recoveredFromError = state.watchStatus === "error";
       update({
         ...state,
         installationHostId: nextHostId,
         watch: event,
         watchStatus: "live",
         watchError: null,
+        watchReconnectSeq: recoveredFromError
+          ? state.watchReconnectSeq + 1
+          : state.watchReconnectSeq,
         lastPlayedSoundSeq: nextSoundSeq,
       });
     },
