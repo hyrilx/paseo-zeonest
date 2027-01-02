@@ -919,6 +919,7 @@ export function createCockpitSidebarView({
                           <WorkspaceRow
                             key={`${bucket}:${wsGroup.workspaceId}`}
                             group={wsGroup}
+                            visibilityFilter={state.filter}
                             p={p}
                             compact={layout.compact}
                             nowMs={nowMs}

@@ -1,6 +1,6 @@
 import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import {
   FLOW_TAG_LABELS,
   type BackgroundWorkBrief,
@@ -212,38 +212,76 @@ const styles = StyleSheet.create({
     paddingBottom: 9,
     gap: 6,
   },
-  dockModeRow: {
+  dockQueueBox: {
+    borderWidth: 1,
+    borderRadius: 8,
+    overflow: "hidden",
+  },
+  dockQueueHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    minWidth: 0,
+  },
+  dockQueueBody: {
+    borderTopWidth: HAIRLINE,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    gap: 6,
+  },
+  dockQueueItem: {
+    gap: 5,
+    paddingTop: 6,
+    borderTopWidth: HAIRLINE,
+  },
+  dockQueueItemTop: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 6,
+    minWidth: 0,
+  },
+  dockQueueActionsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    flexWrap: "wrap",
+    gap: 4,
+  },
+  dockComposerCard: {
+    borderWidth: 1,
+    borderRadius: 9,
+    paddingHorizontal: 10,
+    paddingTop: 7,
+    paddingBottom: 6,
+    gap: 6,
+  },
+  dockComposerInput: {
+    width: "100%",
+    minWidth: 0,
+    lineHeight: 19,
+    paddingVertical: 2,
+    textAlignVertical: "top",
+  },
+  dockComposerFooter: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
     gap: 6,
+    minWidth: 0,
   },
   dockModeGroup: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 3,
+    gap: 2,
+    flexShrink: 1,
   },
   dockModeBtn: {
     paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 5,
-  },
-  dockComposerBox: {
-    flexDirection: "row",
-    alignItems: "flex-end",
-    gap: 6,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingLeft: 9,
-    paddingRight: 5,
-    paddingVertical: 4,
-  },
-  dockInput: {
-    flex: 1,
-    minWidth: 0,
-    minHeight: 26,
-    maxHeight: 96,
     paddingVertical: 3,
+    borderRadius: 5,
   },
   dockSendBtn: {
     flexDirection: "row",
@@ -767,9 +805,214 @@ export function SubagentHierarchySection({
   );
 }
 
+const REPLY_LINE_HEIGHT = 19;
+const REPLY_VERTICAL_PADDING = 10;
+
+export function countVisualLines(text: string, unitsPerLine: number): number {
+  if (!text) return 1;
+  const paragraphs = text.split("\n");
+  let lines = 0;
+  const safeUnits = Math.max(12, unitsPerLine);
+  for (const para of paragraphs) {
+    if (para.length === 0) {
+      lines += 1;
+      continue;
+    }
+    let widthUnits = 0;
+    for (let i = 0; i < para.length; i += 1) {
+      widthUnits += para.charCodeAt(i) > 0x2e80 ? 2 : 1;
+    }
+    lines += Math.max(1, Math.ceil(widthUnits / safeUnits));
+  }
+  return Math.max(1, lines);
+}
+
+export function estimateMultilineInputHeight(input: {
+  text: string;
+  measuredHeight: number;
+  expanded: boolean;
+  compact: boolean;
+  panelHeight: number;
+  unitsPerLine?: number;
+  minHeight?: number;
+  maxHeightCap?: number;
+}): number {
+  const minHeight = input.minHeight ?? 36;
+  const baseAutoCap = input.compact ? 160 : 206;
+  const baseExpandedCap = input.compact ? 236 : 320;
+  let maxAuto =
+    input.panelHeight > 0
+      ? Math.min(baseAutoCap, Math.max(88, Math.floor(input.panelHeight * 0.32)))
+      : baseAutoCap;
+  let maxExpanded =
+    input.panelHeight > 0
+      ? Math.min(baseExpandedCap, Math.max(120, Math.floor(input.panelHeight * 0.5)))
+      : baseExpandedCap;
+
+  if (typeof input.maxHeightCap === "number" && Number.isFinite(input.maxHeightCap)) {
+    const cap = Math.max(minHeight, Math.floor(input.maxHeightCap));
+    maxAuto = Math.min(maxAuto, cap);
+    maxExpanded = Math.min(maxExpanded, cap);
+  }
+
+  const unitsPerLine = input.unitsPerLine ?? (input.compact ? 30 : 34);
+  const visualLines = countVisualLines(input.text, unitsPerLine);
+  const estimated = visualLines * REPLY_LINE_HEIGHT + REPLY_VERTICAL_PADDING;
+  // On React Native Web, textarea scrollHeight is >= current clientHeight, creating a ratchet
+  // that prevents shrinking when deleting lines; ignore measuredHeight feedback on Web!
+  const allowMeasured = Platform.OS !== "web" && input.text.length > 0 && input.measuredHeight > 0;
+  const measured = allowMeasured ? input.measuredHeight + 4 : 0;
+  const natural = Math.max(minHeight, estimated, measured);
+
+  if (input.expanded) {
+    const expandedFloor = Math.min(input.compact ? 190 : 250, maxExpanded);
+    return Math.min(maxExpanded, Math.max(expandedFloor, natural));
+  }
+  return Math.min(maxAuto, natural);
+}
+
+export interface VanishedQueueEditDraft {
+  readonly messageId: string;
+  readonly text: string;
+  readonly uncertain: boolean;
+}
+
+export interface DockLayoutBudgets {
+  readonly totalDockMaxHeight: number | undefined;
+  readonly useOuterScroll: boolean;
+  readonly composerHeight: number;
+  readonly queueMaxHeight: number;
+  readonly recoveryMaxHeight: number;
+}
+
+/**
+ * Computes a single unified height budget for the entire bottom dock (recovery tray + queue + composer)
+ * so short/compact viewports ALWAYS preserve usable scrolling space for the body & permission cards,
+ * while degrading to an outer bounded ScrollView when height is too tight so NO inner tray ever collapses to 0px!
+ */
+export function computeDockLayoutBudgets(input: {
+  text: string;
+  measuredHeight: number;
+  expanded: boolean;
+  compact: boolean;
+  panelHeight: number;
+  unitsPerLine?: number;
+  hasRecovery: boolean;
+  hasQueueTray: boolean;
+  queueExpanded: boolean;
+  isEditingAny: boolean;
+  hasVanishedDraft: boolean;
+}): DockLayoutBudgets {
+  const defaultRecoveryCap = input.compact ? 136 : 176;
+  const defaultQueueCap = input.isEditingAny
+    ? input.compact
+      ? 180
+      : 230
+    : input.compact
+      ? 132
+      : 176;
+
+  if (input.panelHeight <= 0) {
+    return {
+      totalDockMaxHeight: undefined,
+      useOuterScroll: false,
+      composerHeight: estimateMultilineInputHeight({
+        text: input.text,
+        measuredHeight: input.measuredHeight,
+        expanded: input.expanded,
+        compact: input.compact,
+        panelHeight: 0,
+        unitsPerLine: input.unitsPerLine,
+      }),
+      queueMaxHeight: defaultQueueCap,
+      recoveryMaxHeight: defaultRecoveryCap,
+    };
+  }
+
+  // Reserve guaranteed space for topBar (~72px) + scrollable body / permission cards (>= 120px)
+  const minReservedBodyAndTopBar = input.compact ? 196 : 220;
+  const ratioCap = Math.floor(input.panelHeight * (input.compact ? 0.54 : 0.58));
+  const totalDockCap = Math.max(
+    144,
+    Math.min(ratioCap, Math.max(144, input.panelHeight - minReservedBodyAndTopBar)),
+  );
+
+  // Fixed non-scrolling chrome inside dockWrap (generous allowance for multiline vanished-draft notice)
+  let fixedChrome = 16 + 44; // dockWrap vertical pad + composer box padding & footer toolbar
+  if (input.hasRecovery) fixedChrome += 34;
+  if (input.hasQueueTray) fixedChrome += input.queueExpanded ? 42 : 34;
+  if (input.hasVanishedDraft) fixedChrome += 96;
+
+  const minRecovery = input.hasRecovery ? 72 : 0;
+  const minQueue = input.hasQueueTray && input.queueExpanded ? (input.isEditingAny ? 104 : 72) : 0;
+  const minTraysTotal = minRecovery + minQueue;
+  const minComposer = 36;
+  const contentBudget = totalDockCap - fixedChrome;
+
+  // Tight viewport fallback: enable bounded outer ScrollView when content budget is tight
+  // OR when a multiline vanished-draft banner sits on a short viewport so the Send bar is NEVER clipped!
+  const needsOuterScrollForDraftBanner = input.hasVanishedDraft && input.panelHeight <= 520;
+  if (contentBudget < minComposer + minTraysTotal || needsOuterScrollForDraftBanner) {
+    const composerHeight = estimateMultilineInputHeight({
+      text: input.text,
+      measuredHeight: input.measuredHeight,
+      expanded: input.expanded,
+      compact: input.compact,
+      panelHeight: input.panelHeight,
+      unitsPerLine: input.unitsPerLine,
+      maxHeightCap: input.expanded ? Math.min(180, totalDockCap - 56) : 96,
+    });
+    return {
+      totalDockMaxHeight: totalDockCap,
+      useOuterScroll: true,
+      composerHeight,
+      queueMaxHeight: Math.max(minQueue, Math.min(defaultQueueCap, 128)),
+      recoveryMaxHeight: Math.max(minRecovery, Math.min(defaultRecoveryCap, 112)),
+    };
+  }
+
+  const composerCap = Math.max(minComposer, contentBudget - minTraysTotal);
+  const composerHeight = estimateMultilineInputHeight({
+    text: input.text,
+    measuredHeight: input.measuredHeight,
+    expanded: input.expanded,
+    compact: input.compact,
+    panelHeight: input.panelHeight,
+    unitsPerLine: input.unitsPerLine,
+    maxHeightCap: composerCap,
+  });
+
+  const remainingForTrays = Math.max(minTraysTotal, contentBudget - composerHeight);
+  let recoveryMaxHeight = defaultRecoveryCap;
+  let queueMaxHeight = defaultQueueCap;
+
+  if (input.hasRecovery && input.hasQueueTray && input.queueExpanded) {
+    const extra = Math.max(0, remainingForTrays - minTraysTotal);
+    const extraRecovery = Math.floor(extra * 0.45);
+    const extraQueue = extra - extraRecovery;
+    recoveryMaxHeight = Math.min(defaultRecoveryCap, minRecovery + extraRecovery);
+    queueMaxHeight = Math.min(defaultQueueCap, minQueue + extraQueue);
+  } else if (input.hasRecovery) {
+    recoveryMaxHeight = Math.min(defaultRecoveryCap, Math.max(minRecovery, remainingForTrays));
+  } else if (input.hasQueueTray && input.queueExpanded) {
+    queueMaxHeight = Math.min(defaultQueueCap, Math.max(minQueue, remainingForTrays));
+  }
+
+  return {
+    totalDockMaxHeight: totalDockCap,
+    useOuterScroll: false,
+    composerHeight,
+    queueMaxHeight,
+    recoveryMaxHeight,
+  };
+}
+
 export function QueueRecoveryTray({
   items,
   resendingId,
+  fillDisabled = false,
+  maxHeight,
+  compact = false,
   palette: p,
   onFillToReply,
   onResend,
@@ -777,282 +1020,144 @@ export function QueueRecoveryTray({
 }: {
   items: readonly QueueRecoveryItem[];
   resendingId: string | null;
+  fillDisabled?: boolean;
+  maxHeight?: number;
+  compact?: boolean;
   palette: CockpitPalette;
   onFillToReply: (text: string) => void;
   onResend: (item: QueueRecoveryItem) => void;
   onDismiss: (id: string) => void;
 }) {
   if (items.length === 0) return null;
+  const resolvedMaxHeight = maxHeight ?? (compact ? 136 : 176);
 
   return (
     <View
-      style={[styles.callout, { backgroundColor: p.dangerTint }]}
+      style={[styles.callout, { backgroundColor: p.dangerTint, marginVertical: 0 }]}
       testID="cockpit-queue-recovery-tray"
     >
       <View style={[styles.calloutStripe, { backgroundColor: p.danger }]} />
-      <View style={{ paddingLeft: 4, gap: 7 }}>
+      <View style={{ paddingLeft: 4, gap: 6 }}>
         <View style={styles.rowLead}>
           <Icon name="AlertTriangle" size={13} color={p.danger} />
-          <Text style={{ color: p.danger, fontSize: p.fontSm, fontWeight: "600" }}>
+          <Text
+            style={{
+              color: p.danger,
+              fontSize: p.fontSm,
+              fontWeight: "600",
+              fontVariant: [...TABULAR_NUMS],
+            }}
+          >
             待恢复排队消息（{items.length}）
           </Text>
         </View>
 
-        {items.map((item) => {
-          const isUncertain = item.status === "uncertain";
-          const resending = resendingId === item.id;
-          return (
-            <View
-              key={item.id}
-              style={[
-                styles.recoveryCard,
-                {
-                  borderColor: isUncertain ? p.warningBorder : p.dangerBorder,
-                  backgroundColor: p.surface0,
-                },
-              ]}
-            >
-              <Text
-                style={{
-                  color: isUncertain ? p.warning : p.danger,
-                  fontSize: p.fontXs,
-                  fontWeight: "600",
-                }}
+        <ScrollView
+          style={{ maxHeight: resolvedMaxHeight }}
+          contentContainerStyle={{ gap: 6 }}
+        >
+          {items.map((item) => {
+            const isUncertain = item.status === "uncertain";
+            const resending = resendingId === item.id;
+            return (
+              <View
+                key={item.id}
+                style={[
+                  styles.recoveryCard,
+                  {
+                    borderColor: isUncertain ? p.warningBorder : p.dangerBorder,
+                    backgroundColor: p.surface0,
+                  },
+                ]}
               >
-                {isUncertain
-                  ? "发送状态未知（请先核对队列/对话）"
-                  : "未重新发送（可安全重发）"}
-              </Text>
-              {item.reason ? (
-                <Text style={{ color: p.fgMuted, fontSize: p.fontXs }}>{item.reason}</Text>
-              ) : null}
-              <ScrollView style={{ maxHeight: 110 }}>
                 <Text
-                  selectable
                   style={{
-                    color: p.fgSecondary,
-                    fontSize: p.fontCode,
-                    fontFamily: p.monoFont,
+                    color: isUncertain ? p.warning : p.danger,
+                    fontSize: p.fontXs,
+                    fontWeight: "600",
                   }}
                 >
-                  {item.text}
+                  {isUncertain
+                    ? "发送状态未知（请先核对队列/对话）"
+                    : "未重新发送（可安全重发）"}
                 </Text>
-              </ScrollView>
-              <View style={styles.wrapRow}>
-                <CockpitChip
-                  label="填回回复框"
-                  disabled={resending}
-                  palette={p}
-                  onPress={() => onFillToReply(item.text)}
-                />
-                <CockpitChip
-                  label={resending ? "发送中…" : isUncertain ? "核对后仍重新入队" : "重新入队"}
-                  disabled={resending}
-                  fgColor={isUncertain ? p.warning : p.accentFg}
-                  bgColor={isUncertain ? p.warningSoft : p.accent}
-                  borderColor={isUncertain ? p.warningBorder : p.accent}
-                  palette={p}
-                  onPress={() => onResend(item)}
-                />
-                <CockpitChip
-                  label="已知晓移除"
-                  disabled={resending}
-                  fgColor={p.fgMuted}
-                  palette={p}
-                  onPress={() => onDismiss(item.id)}
-                />
+                {item.reason ? (
+                  <Text style={{ color: p.fgMuted, fontSize: p.fontXs }}>{item.reason}</Text>
+                ) : null}
+                <ScrollView style={{ maxHeight: 90 }}>
+                  <Text
+                    selectable
+                    style={{
+                      color: p.fgSecondary,
+                      fontSize: p.fontCode,
+                      fontFamily: p.monoFont,
+                    }}
+                  >
+                    {item.text}
+                  </Text>
+                </ScrollView>
+                <View style={styles.wrapRow}>
+                  <CockpitChip
+                    label="填回回复框"
+                    disabled={resending || fillDisabled}
+                    palette={p}
+                    onPress={() => onFillToReply(item.text)}
+                  />
+                  <CockpitChip
+                    label={resending ? "发送中…" : isUncertain ? "核对后仍重新入队" : "重新入队"}
+                    disabled={resending}
+                    fgColor={isUncertain ? p.warning : p.accentFg}
+                    bgColor={isUncertain ? p.warningSoft : p.accent}
+                    borderColor={isUncertain ? p.warningBorder : p.accent}
+                    palette={p}
+                    onPress={() => onResend(item)}
+                  />
+                  <CockpitChip
+                    label="已知晓移除"
+                    disabled={resending}
+                    fgColor={p.fgMuted}
+                    palette={p}
+                    onPress={() => onDismiss(item.id)}
+                  />
+                </View>
               </View>
-            </View>
-          );
-        })}
+            );
+          })}
+        </ScrollView>
       </View>
     </View>
   );
 }
 
-export function QueueAndBackgroundSection({
-  agentId,
-  queueItems,
+export function BackgroundWorkSection({
   backgroundWorkItems,
-  needsRefresh,
-  editingQueue,
   palette: p,
-  onRefresh,
-  onStartEdit,
-  onChangeEditText,
-  onCancelEdit,
-  onSaveEdit,
-  onBlockedEditTip,
-  onPromote,
-  onWithdraw,
   onStopBg,
 }: {
-  agentId: string;
-  queueItems: readonly QueueItemBrief[];
   backgroundWorkItems: readonly BackgroundWorkBrief[];
-  needsRefresh: boolean;
-  editingQueue: {
-    agentId: string;
-    messageId: string;
-    text: string;
-    saving: boolean;
-    gen: number;
-  } | null;
   palette: CockpitPalette;
-  onRefresh: () => void;
-  onStartEdit: (item: QueueItemBrief) => void;
-  onChangeEditText: (text: string) => void;
-  onCancelEdit: () => void;
-  onSaveEdit: () => void;
-  onBlockedEditTip: (reason: string) => void;
-  onPromote: (messageId: string) => void;
-  onWithdraw: (messageId: string) => void;
   onStopBg: (itemId: string) => void;
 }) {
-  if (queueItems.length === 0 && backgroundWorkItems.length === 0) return null;
-
-  const isAgentQueueSaving =
-    (editingQueue?.agentId === agentId && editingQueue.saving) || needsRefresh;
+  if (backgroundWorkItems.length === 0) return null;
 
   return (
-    <View style={[styles.section, { borderBottomColor: p.hairline }]}>
+    <View
+      style={[styles.section, { borderBottomColor: p.hairline }]}
+      testID="cockpit-background-work-section"
+    >
       <SectionHeader
-        title="排队消息与后台任务"
-        badge={String(queueItems.length + backgroundWorkItems.length)}
+        title="后台任务"
+        badge={String(backgroundWorkItems.length)}
         palette={p}
-        trailing={
-          needsRefresh ? (
-            <CockpitChip
-              label="队列待刷新"
-              fgColor={p.warning}
-              bgColor={p.warningSoft}
-              borderColor={p.warningBorder}
-              palette={p}
-              onPress={onRefresh}
-            />
-          ) : undefined
-        }
       />
-
-      {needsRefresh ? (
-        <Text style={{ color: p.warning, fontSize: p.fontXs, lineHeight: 16 }}>
-          队列更新后未能拉取最新列表，已暂时锁定旧条目操作；请点击「队列待刷新」获取最新队列。
-        </Text>
-      ) : null}
-
-      {queueItems.map((q, idx) => {
-        const isEditingThis =
-          editingQueue?.agentId === agentId && editingQueue?.messageId === q.messageId;
-        return (
-          <View
-            key={q.messageId}
-            style={{
-              borderTopWidth: idx === 0 ? 0 : HAIRLINE,
-              borderTopColor: p.hairline,
-              paddingTop: idx === 0 ? 0 : 7,
-              gap: 6,
-            }}
-          >
-            {isEditingThis ? (
-              <>
-                <TextInput
-                  value={editingQueue.text}
-                  onChangeText={onChangeEditText}
-                  multiline
-                  editable={!editingQueue.saving}
-                  style={[
-                    styles.queueInput,
-                    {
-                      borderColor: p.accentBorder,
-                      backgroundColor: p.surface1,
-                      color: p.fg,
-                      fontSize: p.fontSm,
-                    },
-                  ]}
-                />
-                <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 6 }}>
-                  <CockpitChip
-                    label="取消"
-                    disabled={editingQueue.saving}
-                    palette={p}
-                    onPress={onCancelEdit}
-                  />
-                  <CockpitChip
-                    label={editingQueue.saving ? "保存中…" : "保存修改"}
-                    disabled={editingQueue.saving || !editingQueue.text.trim()}
-                    fgColor={p.accentFg}
-                    bgColor={p.accent}
-                    borderColor={p.accent}
-                    palette={p}
-                    onPress={onSaveEdit}
-                  />
-                </View>
-              </>
-            ) : (
-              <View style={styles.rowBetween}>
-                <Text
-                  numberOfLines={2}
-                  style={{
-                    color: p.fgSecondary,
-                    fontSize: p.fontSm,
-                    lineHeight: 17,
-                    flex: 1,
-                    minWidth: 0,
-                  }}
-                >
-                  {q.text}
-                </Text>
-                <View style={styles.rowTrail}>
-                  {q.editable && q.rawText !== null ? (
-                    <CockpitChip
-                      label="编辑"
-                      disabled={isAgentQueueSaving}
-                      fgColor={p.fgSecondary}
-                      palette={p}
-                      onPress={() => onStartEdit(q)}
-                    />
-                  ) : (
-                    <CockpitChip
-                      label="不可编辑"
-                      accessibilityLabel={q.editBlockedReason || "当前排队项不可就地编辑"}
-                      fgColor={p.fgSubtle}
-                      palette={p}
-                      onPress={() =>
-                        onBlockedEditTip(
-                          q.editBlockedReason || "当前排队项或后续队列项不支持无损编辑",
-                        )
-                      }
-                    />
-                  )}
-                  <CockpitChip
-                    label="插队"
-                    disabled={isAgentQueueSaving}
-                    fgColor={p.accent}
-                    palette={p}
-                    onPress={() => onPromote(q.messageId)}
-                  />
-                  <CockpitChip
-                    label="撤回"
-                    disabled={isAgentQueueSaving}
-                    fgColor={p.danger}
-                    palette={p}
-                    onPress={() => onWithdraw(q.messageId)}
-                  />
-                </View>
-              </View>
-            )}
-          </View>
-        );
-      })}
-
       {backgroundWorkItems.map((bg, idx) => (
         <View
           key={bg.id}
           style={[
             styles.listItem,
             {
-              borderTopColor: idx === 0 && queueItems.length === 0 ? "transparent" : p.hairline,
-              borderTopWidth: idx === 0 && queueItems.length === 0 ? 0 : HAIRLINE,
+              borderTopColor: idx === 0 ? "transparent" : p.hairline,
+              borderTopWidth: idx === 0 ? 0 : HAIRLINE,
             },
           ]}
         >
@@ -1272,78 +1377,404 @@ export function CompanionUnavailableNotice({
   );
 }
 
-export function DockedQuickReplyBar({
+export function DockedComposerTray({
+  agentId,
   text,
   behavior,
   sending,
+  compact,
+  panelHeight,
+  queueItems,
+  recoveryItems,
+  resendingRecoveryId,
+  needsRefresh,
+  editingQueue,
+  vanishedEditDraft,
   palette: p,
   onChangeText,
   onChangeBehavior,
   onSend,
+  onRefreshQueue,
+  onStartEditQueue,
+  onChangeEditQueueText,
+  onCancelEditQueue,
+  onSaveEditQueue,
+  onBlockedEditTip,
+  onPromoteQueue,
+  onWithdrawQueue,
+  onFillRecoveryToReply,
+  onResendRecovery,
+  onDismissRecovery,
+  onFillVanishedDraftToReply,
+  onDismissVanishedDraft,
 }: {
+  agentId: string;
   text: string;
   behavior: CockpitTurnBehavior;
   sending: boolean;
+  compact: boolean;
+  panelHeight: number;
+  queueItems: readonly QueueItemBrief[];
+  recoveryItems: readonly QueueRecoveryItem[];
+  resendingRecoveryId: string | null;
+  needsRefresh: boolean;
+  editingQueue: {
+    agentId: string;
+    messageId: string;
+    text: string;
+    saving: boolean;
+    gen: number;
+  } | null;
+  vanishedEditDraft: VanishedQueueEditDraft | null;
   palette: CockpitPalette;
   onChangeText: (text: string) => void;
   onChangeBehavior: (behavior: CockpitTurnBehavior) => void;
   onSend: () => void;
+  onRefreshQueue: () => void;
+  onStartEditQueue: (item: QueueItemBrief) => void;
+  onChangeEditQueueText: (text: string) => void;
+  onCancelEditQueue: () => void;
+  onSaveEditQueue: () => void;
+  onBlockedEditTip: (reason: string) => void;
+  onPromoteQueue: (messageId: string) => void;
+  onWithdrawQueue: (messageId: string) => void;
+  onFillRecoveryToReply: (text: string) => void;
+  onResendRecovery: (item: QueueRecoveryItem) => void;
+  onDismissRecovery: (id: string) => void;
+  onFillVanishedDraftToReply: (text: string) => void;
+  onDismissVanishedDraft: () => void;
 }) {
   const [focused, setFocused] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [measuredHeight, setMeasuredHeight] = useState(0);
+  const [inputWidth, setInputWidth] = useState(0);
+  const [queueCollapsed, setQueueCollapsed] = useState(false);
+  const [lastAgentId, setLastAgentId] = useState(agentId);
+
+  if (lastAgentId !== agentId) {
+    setLastAgentId(agentId);
+    setExpanded(false);
+    setMeasuredHeight(0);
+    setQueueCollapsed(false);
+  }
+
+  // Separate in-flight save lock from visible editing row presence so vanished unsaved items NEVER lock collapse!
+  const isInFlightQueueSave = Boolean(
+    editingQueue && editingQueue.agentId === agentId && editingQueue.saving,
+  );
+  const hasActiveEditingRow = Boolean(
+    editingQueue &&
+      editingQueue.agentId === agentId &&
+      queueItems.some((q) => q.messageId === editingQueue.messageId),
+  );
+  const isAgentQueueSaving = isInFlightQueueSave || needsRefresh;
+  const hasQueueTray = queueItems.length > 0 || needsRefresh;
+  const queueExpanded = !queueCollapsed || hasActiveEditingRow || needsRefresh;
+
   const canSend = text.trim().length > 0 && !sending;
+  const unitsPerLine =
+    inputWidth > 60
+      ? Math.max(16, Math.floor((inputWidth - 8) / Math.max(6, p.fontSm * 0.56)))
+      : compact
+        ? 30
+        : 34;
+  const visualLines = countVisualLines(text, unitsPerLine);
+  const budgets = computeDockLayoutBudgets({
+    text,
+    measuredHeight: text.length > 0 ? measuredHeight : 0,
+    expanded,
+    compact,
+    panelHeight,
+    unitsPerLine,
+    hasRecovery: recoveryItems.length > 0,
+    hasQueueTray,
+    queueExpanded,
+    isEditingAny: hasActiveEditingRow,
+    hasVanishedDraft: Boolean(vanishedEditDraft),
+  });
 
-  return (
-    <View
-      testID="cockpit-docked-reply"
-      style={[
-        styles.dockWrap,
-        {
-          borderTopColor: p.hairline,
-          backgroundColor: p.surface0,
-        },
-      ]}
-    >
-      <View style={styles.dockModeRow}>
-        <Text style={{ color: p.fgSubtle, fontSize: p.fontXs }}>快捷回复</Text>
-        <View style={styles.dockModeGroup}>
-          {REPLY_BEHAVIORS.map((b) => {
-            const active = behavior === b.value;
-            return (
-              <Pressable
-                key={b.value}
-                accessibilityRole="button"
-                accessibilityState={{ selected: active }}
-                onPress={() => onChangeBehavior(b.value)}
-                style={({ pressed, hovered }: PressState) => [
-                  styles.dockModeBtn,
-                  {
-                    backgroundColor: active
-                      ? p.surfaceSelected
-                      : hovered
-                        ? p.surfaceHover
-                        : "transparent",
-                    opacity: pressed ? 0.78 : 1,
-                  },
-                ]}
-              >
-                <Text
-                  style={{
-                    color: active ? p.fg : p.fgSubtle,
-                    fontSize: p.fontXs,
-                    fontWeight: active ? "600" : "400",
-                  }}
-                >
-                  {b.label}
-                </Text>
-              </Pressable>
-            );
-          })}
+  const dockInner = (
+    <>
+      {/* 1. Recovery tray anchored directly above queue & composer */}
+      <QueueRecoveryTray
+        items={recoveryItems}
+        resendingId={resendingRecoveryId}
+        fillDisabled={sending}
+        maxHeight={budgets.recoveryMaxHeight}
+        compact={compact}
+        palette={p}
+        onFillToReply={(recoveredText) => {
+          onFillRecoveryToReply(recoveredText);
+          setExpanded(true);
+        }}
+        onResend={onResendRecovery}
+        onDismiss={onDismissRecovery}
+      />
+
+      {/* 1b. Preserved draft banner when an unsaved queue item is missing from refreshed queue */}
+      {vanishedEditDraft ? (
+        <View
+          testID="cockpit-vanished-queue-draft"
+          style={[styles.banner, { backgroundColor: p.warningTint }]}
+        >
+          <View style={styles.rowLead}>
+            <Icon name="Info" size={12} color={p.warning} />
+            <Text style={{ color: p.warning, fontSize: p.fontXs, flex: 1, minWidth: 0, lineHeight: 16 }}>
+              {vanishedEditDraft.uncertain
+                ? "原排队项暂未出现在最新列表中（可能已发送或读取异常），草稿已保留，请先核对再操作"
+                : "该排队项已不在最新队列中，未保存草稿已保留"}
+            </Text>
+          </View>
+          <View style={styles.rowTrail}>
+            <CockpitChip
+              label="填回回复框"
+              disabled={sending}
+              fgColor={p.accent}
+              bgColor={p.surface0}
+              palette={p}
+              onPress={() => onFillVanishedDraftToReply(vanishedEditDraft.text)}
+            />
+            <CockpitChip
+              label="丢弃"
+              fgColor={p.fgMuted}
+              bgColor={p.surface0}
+              palette={p}
+              onPress={onDismissVanishedDraft}
+            />
+          </View>
         </View>
-      </View>
+      ) : null}
 
+      {/* 2. Queued messages docked directly above the quick-reply composer */}
+      {hasQueueTray ? (
+        <View
+          testID="cockpit-docked-queue"
+          style={[
+            styles.dockQueueBox,
+            {
+              borderColor: needsRefresh ? p.warningBorder : p.hairline,
+              backgroundColor: p.surface1,
+            },
+          ]}
+        >
+          <View style={styles.dockQueueHeader}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: queueExpanded }}
+              accessibilityLabel={`排队消息 ${queueItems.length} 条`}
+              onPress={() => {
+                if (hasActiveEditingRow || needsRefresh) return;
+                setQueueCollapsed((v) => !v);
+              }}
+              style={({ pressed }: PressState) => [
+                styles.rowLead,
+                { opacity: pressed ? 0.78 : 1 },
+              ]}
+            >
+              <Icon
+                name={queueExpanded ? "ChevronDown" : "ChevronRight"}
+                size={12}
+                color={p.fgSubtle}
+              />
+              <Icon name="ListOrdered" size={12} color={p.fgMuted} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: p.fgSecondary,
+                  fontSize: p.fontXs,
+                  fontWeight: "600",
+                }}
+              >
+                排队消息
+              </Text>
+              <Text
+                style={{
+                  color: p.fgSubtle,
+                  fontSize: p.fontXs,
+                  fontWeight: "600",
+                  fontVariant: [...TABULAR_NUMS],
+                }}
+              >
+                · {queueItems.length}
+              </Text>
+            </Pressable>
+
+            {needsRefresh ? (
+              <CockpitChip
+                label="队列待刷新"
+                fgColor={p.warning}
+                bgColor={p.warningSoft}
+                borderColor={p.warningBorder}
+                palette={p}
+                onPress={onRefreshQueue}
+              />
+            ) : null}
+          </View>
+
+          {queueExpanded ? (
+            <View style={[styles.dockQueueBody, { borderTopColor: p.hairline }]}>
+              <ScrollView
+                style={{ maxHeight: budgets.queueMaxHeight }}
+                contentContainerStyle={{ gap: 6 }}
+              >
+                {needsRefresh ? (
+                  <Text style={{ color: p.warning, fontSize: p.fontXs, lineHeight: 16 }}>
+                    队列更新后未能拉取最新列表，已暂时锁定旧条目操作；请点击「队列待刷新」获取最新队列。
+                  </Text>
+                ) : null}
+                {queueItems.map((q, idx) => {
+                  const isEditingThis =
+                    editingQueue?.agentId === agentId && editingQueue?.messageId === q.messageId;
+                  const editHeight = isEditingThis
+                    ? estimateMultilineInputHeight({
+                        text: editingQueue.text,
+                        measuredHeight: 0,
+                        expanded: false,
+                        compact,
+                        panelHeight,
+                        minHeight: 54,
+                      })
+                    : 54;
+
+                  return (
+                    <View
+                      key={q.messageId}
+                      style={[
+                        styles.dockQueueItem,
+                        {
+                          borderTopWidth: idx === 0 ? 0 : HAIRLINE,
+                          borderTopColor: p.hairline,
+                          paddingTop: idx === 0 ? 0 : 6,
+                        },
+                      ]}
+                    >
+                      {isEditingThis ? (
+                        <>
+                          <TextInput
+                            value={editingQueue.text}
+                            onChangeText={onChangeEditQueueText}
+                            multiline
+                            scrollEnabled
+                            editable={!editingQueue.saving}
+                            style={[
+                              styles.queueInput,
+                              {
+                                height: Math.min(168, editHeight),
+                                borderColor: p.accentBorder,
+                                backgroundColor: p.surface0,
+                                color: p.fg,
+                                fontSize: p.fontSm,
+                                lineHeight: REPLY_LINE_HEIGHT,
+                              },
+                            ]}
+                          />
+                          <View style={styles.dockQueueActionsRow}>
+                            <CockpitChip
+                              label="取消"
+                              disabled={editingQueue.saving}
+                              palette={p}
+                              onPress={onCancelEditQueue}
+                            />
+                            <CockpitChip
+                              label={editingQueue.saving ? "保存中…" : "保存修改"}
+                              disabled={editingQueue.saving || !editingQueue.text.trim()}
+                              fgColor={p.accentFg}
+                              bgColor={p.accent}
+                              borderColor={p.accent}
+                              palette={p}
+                              onPress={onSaveEditQueue}
+                            />
+                          </View>
+                        </>
+                      ) : (
+                        <>
+                          <View style={styles.dockQueueItemTop}>
+                            <Text
+                              style={{
+                                color: p.fgSubtle,
+                                fontSize: p.fontXs,
+                                fontWeight: "600",
+                                fontVariant: [...TABULAR_NUMS],
+                                paddingTop: 1,
+                                flexShrink: 0,
+                              }}
+                            >
+                              {idx + 1}.
+                            </Text>
+                            <Text
+                              numberOfLines={3}
+                              style={{
+                                color: p.fgSecondary,
+                                fontSize: p.fontSm,
+                                lineHeight: 17,
+                                flex: 1,
+                                minWidth: 0,
+                              }}
+                            >
+                              {q.text}
+                            </Text>
+                          </View>
+                          <View style={styles.dockQueueActionsRow}>
+                            {q.editable && q.rawText !== null ? (
+                              <CockpitChip
+                                label="编辑"
+                                disabled={isAgentQueueSaving}
+                                fgColor={p.fgSecondary}
+                                bgColor={p.surface0}
+                                palette={p}
+                                onPress={() => onStartEditQueue(q)}
+                              />
+                            ) : (
+                              <CockpitChip
+                                label="不可编辑"
+                                accessibilityLabel={q.editBlockedReason || "当前排队项不可就地编辑"}
+                                fgColor={p.fgSubtle}
+                                bgColor={p.surface0}
+                                palette={p}
+                                onPress={() =>
+                                  onBlockedEditTip(
+                                    q.editBlockedReason || "当前排队项或后续队列项不支持无损编辑",
+                                  )
+                                }
+                              />
+                            )}
+                            <CockpitChip
+                              label="插队"
+                              disabled={isAgentQueueSaving}
+                              fgColor={p.accent}
+                              bgColor={p.surface0}
+                              palette={p}
+                              onPress={() => onPromoteQueue(q.messageId)}
+                            />
+                            <CockpitChip
+                              label="撤回"
+                              disabled={isAgentQueueSaving}
+                              fgColor={p.danger}
+                              bgColor={p.surface0}
+                              palette={p}
+                              onPress={() => onWithdrawQueue(q.messageId)}
+                            />
+                          </View>
+                        </>
+                      )}
+                    </View>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
+
+      {/* 3. Full-width Auto-Growing & Expandable Quick-Reply Composer (Paseo-native layout) */}
       <View
+        testID="cockpit-docked-reply"
+        onLayout={(ev) => {
+          const w = ev.nativeEvent?.layout?.width;
+          if (typeof w === "number" && w > 0) setInputWidth(w - 20);
+        }}
         style={[
-          styles.dockComposerBox,
+          styles.dockComposerCard,
           {
             borderColor: focused ? p.accentBorder : p.hairline,
             backgroundColor: p.surface1,
@@ -1352,41 +1783,160 @@ export function DockedQuickReplyBar({
       >
         <TextInput
           value={text}
-          onChangeText={onChangeText}
+          onChangeText={(next) => {
+            if (next.length < text.length || next.length === 0) {
+              setMeasuredHeight(0);
+            }
+            onChangeText(next);
+          }}
+          onContentSizeChange={(ev) => {
+            if (Platform.OS === "web") return;
+            const h = ev.nativeEvent?.contentSize?.height;
+            if (typeof h === "number" && Number.isFinite(h)) {
+              setMeasuredHeight(h);
+            }
+          }}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
           multiline
+          scrollEnabled
           editable={!sending}
           placeholder="发送后续指令给当前会话…"
           placeholderTextColor={p.fgSubtle}
-          style={[styles.dockInput, { color: p.fg, fontSize: p.fontSm }]}
-        />
-        <Pressable
-          disabled={!canSend}
-          accessibilityRole="button"
-          accessibilityLabel="发送回复"
-          onPress={onSend}
-          style={({ pressed }: PressState) => [
-            styles.dockSendBtn,
+          style={[
+            styles.dockComposerInput,
             {
-              backgroundColor: canSend ? p.accent : p.surface2,
-              opacity: !canSend ? 0.45 : pressed ? 0.8 : 1,
-              transform: pressed && canSend ? [{ scale: 0.96 }] : undefined,
+              height: budgets.composerHeight,
+              color: p.fg,
+              fontSize: p.fontSm,
             },
           ]}
-        >
-          <Icon name="Send" size={11} color={canSend ? p.accentFg : p.fgSubtle} />
-          <Text
-            style={{
-              color: canSend ? p.accentFg : p.fgSubtle,
-              fontSize: p.fontXs,
-              fontWeight: "600",
-            }}
-          >
-            {sending ? "发送中…" : "发送"}
-          </Text>
-        </Pressable>
+        />
+
+        <View style={styles.dockComposerFooter}>
+          <View style={styles.dockModeGroup}>
+            {REPLY_BEHAVIORS.map((b) => {
+              const active = behavior === b.value;
+              return (
+                <Pressable
+                  key={b.value}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => onChangeBehavior(b.value)}
+                  style={({ pressed, hovered }: PressState) => [
+                    styles.dockModeBtn,
+                    {
+                      backgroundColor: active
+                        ? p.surfaceSelected
+                        : hovered
+                          ? p.surfaceHover
+                          : "transparent",
+                      opacity: pressed ? 0.78 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={{
+                      color: active ? p.fg : p.fgSubtle,
+                      fontSize: p.fontXs,
+                      fontWeight: active ? "600" : "400",
+                    }}
+                  >
+                    {b.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <View style={styles.rowTrail}>
+            {visualLines > 1 && text.length > 0 ? (
+              <Text
+                style={{
+                  color: p.fgSubtle,
+                  fontSize: p.fontXs,
+                  fontVariant: [...TABULAR_NUMS],
+                }}
+              >
+                {visualLines} 行
+              </Text>
+            ) : null}
+
+            <CockpitIconButton
+              icon={expanded ? "Minimize2" : "Maximize2"}
+              size="xs"
+              tone={expanded ? "active" : "ghost"}
+              accessibilityLabel={expanded ? "收起回复框" : "放大回复框"}
+              palette={p}
+              onPress={() => setExpanded((v) => !v)}
+            />
+
+            <Pressable
+              disabled={!canSend}
+              accessibilityRole="button"
+              accessibilityLabel="发送回复"
+              onPress={onSend}
+              style={({ pressed }: PressState) => [
+                styles.dockSendBtn,
+                {
+                  backgroundColor: canSend ? p.accent : p.surface2,
+                  opacity: !canSend ? 0.45 : pressed ? 0.8 : 1,
+                  transform: pressed && canSend ? [{ scale: 0.96 }] : undefined,
+                },
+              ]}
+            >
+              <Icon name="Send" size={11} color={canSend ? p.accentFg : p.fgSubtle} />
+              <Text
+                style={{
+                  color: canSend ? p.accentFg : p.fgSubtle,
+                  fontSize: p.fontXs,
+                  fontWeight: "600",
+                }}
+              >
+                {sending ? "发送中…" : "发送"}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
       </View>
+    </>
+  );
+
+  if (budgets.useOuterScroll) {
+    return (
+      <ScrollView
+        testID="cockpit-docked-tray"
+        style={{
+          borderTopWidth: HAIRLINE,
+          borderTopColor: p.hairline,
+          backgroundColor: p.surface0,
+          maxHeight: budgets.totalDockMaxHeight,
+        }}
+        contentContainerStyle={{
+          paddingHorizontal: 10,
+          paddingTop: 7,
+          paddingBottom: 9,
+          gap: 6,
+        }}
+      >
+        {dockInner}
+      </ScrollView>
+    );
+  }
+
+  return (
+    <View
+      testID="cockpit-docked-tray"
+      style={[
+        styles.dockWrap,
+        {
+          borderTopColor: p.hairline,
+          backgroundColor: p.surface0,
+          maxHeight: budgets.totalDockMaxHeight,
+        },
+      ]}
+    >
+      {dockInner}
     </View>
   );
 }

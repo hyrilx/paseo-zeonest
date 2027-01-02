@@ -43,14 +43,14 @@ import type { CockpitClientStore } from "../cockpit-store";
 import { SingleHostRosterCollector, useRosterSnapshot, type RosterBus } from "../roster";
 import { PermissionDecisionCard } from "./cockpit-brief-decision";
 import {
+  BackgroundWorkSection,
   CompanionInsightsSection,
   CompanionUnavailableNotice,
-  DockedQuickReplyBar,
+  DockedComposerTray,
   FlowAndSnoozeSection,
-  QueueAndBackgroundSection,
-  QueueRecoveryTray,
   SubagentHierarchySection,
   type CompanionProbeStatus,
+  type VanishedQueueEditDraft,
 } from "./cockpit-brief-sections";
 import { CockpitModals } from "./cockpit-modals";
 import {
@@ -296,6 +296,7 @@ export function createCockpitBriefPanel({
     const [showAgentPicker, setShowAgentPicker] = useState(false);
     const [showMoreMenu, setShowMoreMenu] = useState(false);
     const [expandSummaryExcerpt, setExpandSummaryExcerpt] = useState(false);
+    const [panelHeight, setPanelHeight] = useState(0);
     const [editingQueue, setEditingQueue] = useState<{
       agentId: string;
       messageId: string;
@@ -307,6 +308,9 @@ export function createCockpitBriefPanel({
       Record<string, readonly QueueRecoveryItem[]>
     >({});
     const [queueNeedsRefreshByAgent, setQueueNeedsRefreshByAgent] = useState<Record<string, boolean>>({});
+    const [vanishedEditDraftByAgent, setVanishedEditDraftByAgent] = useState<
+      Record<string, VanishedQueueEditDraft>
+    >({});
     const [resendingRecoveryId, setResendingRecoveryId] = useState<string | null>(null);
     const [nowMs, setNowMs] = useState(() => Date.now());
     const collectorId = useId();
@@ -314,6 +318,11 @@ export function createCockpitBriefPanel({
     const statsReqIdRef = useRef(0);
     const probeReqIdRef = useRef(0);
     const queueEditGenRef = useRef(0);
+    const editingQueueRef = useRef(editingQueue);
+    editingQueueRef.current = editingQueue;
+    const latestQueueIdsByAgentRef = useRef<Record<string, ReadonlySet<string>>>({});
+    const vanishedEditDraftByAgentRef = useRef(vanishedEditDraftByAgent);
+    vanishedEditDraftByAgentRef.current = vanishedEditDraftByAgent;
     const activeTargetIdRef = useRef<string | null>(null);
 
     useEffect(() => {
@@ -477,6 +486,56 @@ export function createCockpitBriefPanel({
           setQueueNeedsRefreshByAgent((prev) =>
             prev[agentId] ? { ...prev, [agentId]: false } : prev,
           );
+          // Track latest observed queue IDs and reconcile unsaved inline queue edits without
+          // mistaking a transient empty queue read for confirmed deletion OR losing unsaved drafts!
+          const liveIds = new Set(data.queueItems.map((q) => q.messageId));
+          latestQueueIdsByAgentRef.current[agentId] = liveIds;
+          const currentEdit = editingQueueRef.current;
+          const existingVanished = vanishedEditDraftByAgentRef.current[agentId];
+          if (existingVanished && liveIds.has(existingVanished.messageId)) {
+            const reappeared = data.queueItems.find((q) => q.messageId === existingVanished.messageId);
+            const canRestoreEditor =
+              Boolean(reappeared && reappeared.editable) &&
+              (!currentEdit || currentEdit.agentId !== agentId);
+            if (canRestoreEditor) {
+              // Restore the user's exact unsaved draft right back into the reappeared queue item editor!
+              setEditingQueue({
+                agentId,
+                messageId: existingVanished.messageId,
+                text: existingVanished.text,
+                saving: false,
+                gen: ++queueEditGenRef.current,
+              });
+              setVanishedEditDraftByAgent((prev) => {
+                if (prev[agentId]?.messageId !== existingVanished.messageId) return prev;
+                const copy = { ...prev };
+                delete copy[agentId];
+                return copy;
+              });
+            }
+          }
+          if (currentEdit && currentEdit.agentId === agentId && !currentEdit.saving) {
+            if (!liveIds.has(currentEdit.messageId)) {
+              setEditingQueue((prev) =>
+                prev &&
+                prev.agentId === agentId &&
+                prev.messageId === currentEdit.messageId &&
+                !prev.saving
+                  ? null
+                  : prev,
+              );
+              if (currentEdit.text.trim().length > 0) {
+                setVanishedEditDraftByAgent((drafts) => ({
+                  ...drafts,
+                  [agentId]: {
+                    messageId: currentEdit.messageId,
+                    text: currentEdit.text,
+                    uncertain: liveIds.size === 0,
+                  },
+                }));
+              }
+            }
+          }
           return true;
         } catch {
           return false;
@@ -622,7 +681,8 @@ export function createCockpitBriefPanel({
     const handleSendReply = async (textOverride?: string, behaviorOverride?: CockpitTurnBehavior) => {
       if (!node || sendingReply) return;
       const targetId = node.agent.id;
-      const text = (textOverride ?? replyText).trim();
+      const submittedRawText = textOverride ?? replyText;
+      const text = submittedRawText.trim();
       if (!text) return;
       setSendingReply(true);
       try {
@@ -632,10 +692,15 @@ export function createCockpitBriefPanel({
           activeTurnBehavior: behaviorOverride ?? replyBehavior,
         });
         if (!textOverride) {
-          setReplyDraftsByAgent((prev) => ({
-            ...prev,
-            [targetId]: { text: "", behavior: prev[targetId]?.behavior ?? "queue" },
-          }));
+          setReplyDraftsByAgent((prev) => {
+            // Only clear if the draft was NOT modified or refilled while sendMessage was in flight!
+            const current = prev[targetId];
+            if (!current || current.text !== submittedRawText) return prev;
+            return {
+              ...prev,
+              [targetId]: { text: "", behavior: current.behavior },
+            };
+          });
         }
         toast.show("已发送回复", { variant: "success" });
         void fetchBrief(targetId, false);
@@ -732,13 +797,37 @@ export function createCockpitBriefPanel({
           if (!refreshed && (res.reason === "partial_requeue_failed" || res.reason === "uncertain_state")) {
             setQueueNeedsRefreshByAgent((prev) => ({ ...prev, [targetAgentId]: true }));
           }
-          setEditingQueue((prev) =>
-            isSameEdit(prev)
-              ? res.recoveryItems && res.recoveryItems.length > 0
-                ? null
-                : { ...prev, saving: false }
-              : prev,
-          );
+          const hasRecoveryItems = Boolean(res.recoveryItems && res.recoveryItems.length > 0);
+          const latestIds = latestQueueIdsByAgentRef.current[targetAgentId];
+          const targetGoneAfterFailure =
+            !hasRecoveryItems &&
+            (res.reason === "not_found" ||
+              res.reason === "already_dispatching" ||
+              (refreshed && latestIds !== undefined && !latestIds.has(targetMessageId)));
+          const stillSameEdit = isSameEdit(editingQueueRef.current);
+
+          if (stillSameEdit && targetGoneAfterFailure) {
+            setEditingQueue((prev) => (isSameEdit(prev) ? null : prev));
+            if (submittedText.trim().length > 0) {
+              setVanishedEditDraftByAgent((drafts) => ({
+                ...drafts,
+                [targetAgentId]: {
+                  messageId: targetMessageId,
+                  text: submittedText,
+                  uncertain:
+                    res.reason === "already_dispatching" || (latestIds?.size ?? 0) === 0,
+                },
+              }));
+            }
+          } else {
+            setEditingQueue((prev) =>
+              isSameEdit(prev)
+                ? hasRecoveryItems
+                  ? null
+                  : { ...prev, saving: false }
+                : prev,
+            );
+          }
         } else {
           if (res.orderPreserved === false) {
             toast.show(res.detail || "已更新排队消息，但并发变动导致无法保证严格原序", {
@@ -1100,7 +1189,14 @@ export function createCockpitBriefPanel({
     }
 
     return (
-      <View style={[styles.root, { backgroundColor: p.surface0 }]} testID="cockpit-brief-panel">
+      <View
+        style={[styles.root, { backgroundColor: p.surface0 }]}
+        testID="cockpit-brief-panel"
+        onLayout={(ev) => {
+          const h = ev.nativeEvent?.layout?.height;
+          if (typeof h === "number" && h > 0) setPanelHeight(h);
+        }}
+      >
         {/* Clean Focused Header: Agent Switcher + Essential High-Freq Controls + Safe Overflow Menu */}
         <View style={[styles.topBar, { borderBottomColor: p.hairline, backgroundColor: p.surface0 }]}>
           <View style={styles.rowBetween}>
@@ -1408,23 +1504,7 @@ export function createCockpitBriefPanel({
               </View>
             ) : null}
 
-            {/* 3. Queue Recovery Tray (Always above normal content when non-empty) */}
-            <QueueRecoveryTray
-              items={queueRecoveryByAgent[node.agent.id] ?? []}
-              resendingId={resendingRecoveryId}
-              palette={p}
-              onFillToReply={(text) => {
-                setReplyDraftsByAgent((prev) => ({
-                  ...prev,
-                  [node.agent.id]: { text, behavior: "queue" },
-                }));
-                toast.show("已将原文填入底部快捷回复框", { variant: "info" });
-              }}
-              onResend={(item) => void handleResendRecoveryItem(node.agent.id, item)}
-              onDismiss={(id) => void handleDismissRecoveryItem(node.agent.id, id)}
-            />
-
-            {/* 4. Latest Turn Progress & Optional AI One-Liner */}
+            {/* 3. Latest Turn Progress & Optional AI One-Liner */}
             <View style={[styles.section, { borderBottomColor: p.hairline }]}>
               <SectionHeader
                 title="最新进展"
@@ -1500,71 +1580,10 @@ export function createCockpitBriefPanel({
               )}
             </View>
 
-            {/* 5. Queue Messages & Background Work (Rendered only when non-empty) */}
-            <QueueAndBackgroundSection
-              agentId={node.agent.id}
-              queueItems={validBrief?.queueItems ?? []}
+            {/* 4. Background Work (Rendered only when non-empty; message queue is docked directly above composer) */}
+            <BackgroundWorkSection
               backgroundWorkItems={validBrief?.backgroundWorkItems ?? []}
-              needsRefresh={Boolean(queueNeedsRefreshByAgent[node.agent.id])}
-              editingQueue={editingQueue}
               palette={p}
-              onRefresh={() => void fetchBrief(node.agent.id, true)}
-              onStartEdit={(item) => {
-                setEditingQueue({
-                  agentId: node.agent.id,
-                  messageId: item.messageId,
-                  text: item.rawText ?? "",
-                  saving: false,
-                  gen: ++queueEditGenRef.current,
-                });
-              }}
-              onChangeEditText={(text) =>
-                setEditingQueue((prev) => (prev ? { ...prev, text } : null))
-              }
-              onCancelEdit={() => setEditingQueue(null)}
-              onSaveEdit={() => void handleSaveQueueEdit()}
-              onBlockedEditTip={(reason) => toast.show(reason, { variant: "info" })}
-              onPromote={async (messageId) => {
-                try {
-                  const res = await manageQueue({
-                    action: "promote",
-                    agentId: node.agent.id,
-                    messageId,
-                    behavior: "steer",
-                  });
-                  if (!res.ok) {
-                    toast.show(
-                      res.reason === "already_dispatching"
-                        ? "该消息已开始分发，无法插队"
-                        : "该排队消息已不存在",
-                      { variant: "warning" },
-                    );
-                  }
-                  void fetchBrief(node.agent.id, false);
-                } catch (err) {
-                  toast.error(err instanceof Error ? err.message : String(err));
-                }
-              }}
-              onWithdraw={async (messageId) => {
-                try {
-                  const res = await manageQueue({
-                    action: "withdraw",
-                    agentId: node.agent.id,
-                    messageId,
-                  });
-                  if (!res.ok) {
-                    toast.show(
-                      res.reason === "already_dispatching"
-                        ? "该消息已开始分发，无法撤回"
-                        : "该排队消息已不存在",
-                      { variant: "warning" },
-                    );
-                  }
-                  void fetchBrief(node.agent.id, false);
-                } catch (err) {
-                  toast.error(err instanceof Error ? err.message : String(err));
-                }
-              }}
               onStopBg={async (itemId) => {
                 try {
                   await stopBackgroundWork({ agentId: node.agent.id, itemId });
@@ -1576,7 +1595,7 @@ export function createCockpitBriefPanel({
               }}
             />
 
-            {/* 6. Dual-Layer Subagent & Parent-Child Hierarchy (Hidden when empty!) */}
+            {/* 5. Dual-Layer Subagent & Parent-Child Hierarchy (Hidden when empty!) */}
             <SubagentHierarchySection
               node={node}
               hostId={host.id}
@@ -1633,15 +1652,109 @@ export function createCockpitBriefPanel({
           </View>
         </ScrollView>
 
-        {/* Signature: Docked Quick-Reply Composer Always Reachable Without Scrolling */}
-        <DockedQuickReplyBar
+        {/* Signature: Unified Docked Queue + Auto-Growing Expandable Composer Tray */}
+        <DockedComposerTray
+          agentId={node.agent.id}
           text={replyText}
           behavior={replyBehavior}
           sending={sendingReply}
+          compact={compact}
+          panelHeight={panelHeight}
+          queueItems={validBrief?.queueItems ?? []}
+          recoveryItems={queueRecoveryByAgent[node.agent.id] ?? []}
+          resendingRecoveryId={resendingRecoveryId}
+          needsRefresh={Boolean(queueNeedsRefreshByAgent[node.agent.id])}
+          editingQueue={editingQueue}
+          vanishedEditDraft={vanishedEditDraftByAgent[node.agent.id] ?? null}
           palette={p}
           onChangeText={setReplyTextForCurrent}
           onChangeBehavior={setReplyBehaviorForCurrent}
           onSend={() => void handleSendReply()}
+          onRefreshQueue={() => void fetchBrief(node.agent.id, true)}
+          onStartEditQueue={(item) => {
+            setEditingQueue({
+              agentId: node.agent.id,
+              messageId: item.messageId,
+              text: item.rawText ?? "",
+              saving: false,
+              gen: ++queueEditGenRef.current,
+            });
+          }}
+          onChangeEditQueueText={(text) =>
+            setEditingQueue((prev) => (prev ? { ...prev, text } : null))
+          }
+          onCancelEditQueue={() => setEditingQueue(null)}
+          onSaveEditQueue={() => void handleSaveQueueEdit()}
+          onBlockedEditTip={(reason) => toast.show(reason, { variant: "info" })}
+          onPromoteQueue={async (messageId) => {
+            try {
+              const res = await manageQueue({
+                action: "promote",
+                agentId: node.agent.id,
+                messageId,
+                behavior: "steer",
+              });
+              if (!res.ok) {
+                toast.show(
+                  res.reason === "already_dispatching"
+                    ? "该消息已开始分发，无法插队"
+                    : "该排队消息已不存在",
+                  { variant: "warning" },
+                );
+              }
+              void fetchBrief(node.agent.id, false);
+            } catch (err) {
+              toast.error(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onWithdrawQueue={async (messageId) => {
+            try {
+              const res = await manageQueue({
+                action: "withdraw",
+                agentId: node.agent.id,
+                messageId,
+              });
+              if (!res.ok) {
+                toast.show(
+                  res.reason === "already_dispatching"
+                    ? "该消息已开始分发，无法撤回"
+                    : "该排队消息已不存在",
+                  { variant: "warning" },
+                );
+              }
+              void fetchBrief(node.agent.id, false);
+            } catch (err) {
+              toast.error(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onFillRecoveryToReply={(recoveredText) => {
+            setReplyDraftsByAgent((prev) => ({
+              ...prev,
+              [node.agent.id]: { text: recoveredText, behavior: "queue" },
+            }));
+            toast.show("已将原文填入底部快捷回复框", { variant: "info" });
+          }}
+          onResendRecovery={(item) => void handleResendRecoveryItem(node.agent.id, item)}
+          onDismissRecovery={(id) => void handleDismissRecoveryItem(node.agent.id, id)}
+          onFillVanishedDraftToReply={(draftText) => {
+            setReplyDraftsByAgent((prev) => ({
+              ...prev,
+              [node.agent.id]: { text: draftText, behavior: "queue" },
+            }));
+            setVanishedEditDraftByAgent((prev) => {
+              const copy = { ...prev };
+              delete copy[node.agent.id];
+              return copy;
+            });
+            toast.show("已将草稿填入底部快捷回复框", { variant: "info" });
+          }}
+          onDismissVanishedDraft={() => {
+            setVanishedEditDraftByAgent((prev) => {
+              const copy = { ...prev };
+              delete copy[node.agent.id];
+              return copy;
+            });
+          }}
         />
 
         {collectorElement}

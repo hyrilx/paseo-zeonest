@@ -1326,3 +1326,127 @@ test("dual-layer subagent perception & unified workspace-first 7-bucket model (z
     "post-read metadata rename MUST NOT flip an already-read turn back to review",
   );
 });
+
+test("TriagedWorkspaceGroup aggregates member and child flowTags in priority order with counts", () => {
+  const now = Date.parse("2027-01-20T12:00:00.000Z");
+  const projects: RosterProject[] = [
+    { id: "p1", hostId: "host-a", displayName: "Repo", rootPath: "/repo" },
+  ];
+  const workspaces: RosterWorkspace[] = [
+    makeWorkspace({ id: "ws-flow", hostId: "host-a", projectId: "p1", title: "多会话流程测试" }),
+  ];
+  const agents: RosterAgent[] = [
+    makeAgent({ id: "a-1", hostId: "host-a", workspaceId: "ws-flow", status: "idle", lastActivityAt: "2027-01-20T11:55:00.000Z" }),
+    makeAgent({ id: "a-2", hostId: "host-a", workspaceId: "ws-flow", status: "idle", lastActivityAt: "2027-01-20T11:50:00.000Z" }),
+    makeAgent({ id: "a-3", hostId: "host-a", workspaceId: "ws-flow", status: "idle", lastActivityAt: "2027-01-20T11:45:00.000Z" }),
+    makeAgent({ id: "a-child", hostId: "host-a", workspaceId: "ws-flow", parentAgentId: "a-1", status: "idle", lastActivityAt: "2027-01-20T11:40:00.000Z" }),
+  ];
+  const emptyLedger = (flowTag: CockpitAgentLedger["receipt"]["flowTag"], snoozedUntil: string | null = null): CockpitAgentLedger => ({
+    receipt: { ...DEFAULT_RECEIPT, flowTag, snoozedUntil },
+    pendingPermissions: [],
+    activeTurn: null,
+    latestTurnId: null,
+    latestTurnEndedAt: null,
+    lastError: null,
+    deterministicSummary: null,
+    aiSummary: null,
+  });
+
+  const triage = buildCockpitTriage({
+    agents,
+    workspaces,
+    projects,
+    ledgers: {
+      "a-1": emptyLedger("ready"),
+      "a-2": emptyLedger("followup"),
+      "a-3": emptyLedger("followup", "2027-01-20T14:00:00.000Z"),
+      "a-child": emptyLedger("blocked"),
+    },
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: true,
+    },
+  });
+
+  const wsGroup = triage.workspaceBuckets.find((b) => b.bucket === "snoozed")?.workspaces[0];
+  assert.ok(wsGroup);
+  assert.deepEqual(
+    wsGroup.flowTags,
+    ["blocked", "followup", "ready"],
+    "workspace flowTags MUST follow blocked > followup > reviewing > ready and include child flowTag",
+  );
+  assert.deepEqual(wsGroup.flowTagCounts, { blocked: 1, followup: 2, ready: 1 });
+
+  // When showSnoozed:false hides a-3 (followup), projected workspace counts update accurately!
+  const filtered = buildCockpitTriage({
+    agents,
+    workspaces,
+    projects,
+    ledgers: {
+      "a-1": emptyLedger("ready"),
+      "a-2": emptyLedger("followup"),
+      "a-3": emptyLedger("followup", "2027-01-20T14:00:00.000Z"),
+      "a-child": emptyLedger("blocked"),
+    },
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: {
+      query: "",
+      projectKey: "all",
+      workspaceId: "all",
+      provider: "all",
+      bucket: "all",
+      showBackground: false,
+      showSnoozed: false,
+    },
+  });
+  const idleGroup = filtered.workspaceBuckets.find((b) => b.bucket === "idle")?.workspaces[0];
+  assert.deepEqual(idleGroup?.flowTags, ["blocked", "followup", "ready"]);
+  assert.deepEqual(idleGroup?.flowTagCounts, { blocked: 1, followup: 1, ready: 1 });
+
+  // [P1-3] Snoozed child holding blocked flowTag MUST be excluded when showSnoozed:false
+  // even when root member count stays unchanged!
+  const agentsWithSnoozedChild: RosterAgent[] = [
+    makeAgent({ id: "r-1", hostId: "host-a", workspaceId: "ws-flow", status: "idle", lastActivityAt: "2027-01-20T11:55:00.000Z" }),
+    makeAgent({ id: "r-2", hostId: "host-a", workspaceId: "ws-flow", status: "idle", lastActivityAt: "2027-01-20T11:50:00.000Z" }),
+    makeAgent({ id: "c-snz", hostId: "host-a", workspaceId: "ws-flow", parentAgentId: "r-1", status: "idle", lastActivityAt: "2027-01-20T11:45:00.000Z" }),
+    makeAgent({ id: "c-dec", hostId: "host-a", workspaceId: "ws-flow", parentAgentId: "r-2", status: "idle", requiresAttention: true, attentionReason: "permission", lastActivityAt: "2027-01-20T11:46:00.000Z" }),
+  ];
+  const childSnoozeLedgers: Record<string, CockpitAgentLedger> = {
+    "c-snz": emptyLedger("blocked", "2027-01-20T14:00:00.000Z"),
+    "c-dec": emptyLedger("reviewing", "2027-01-20T14:00:00.000Z"), // decision penetrates snooze -> stays visible!
+  };
+  const showSnoozedTrue = buildCockpitTriage({
+    agents: agentsWithSnoozedChild,
+    workspaces,
+    projects,
+    ledgers: childSnoozeLedgers,
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: { query: "", projectKey: "all", workspaceId: "all", provider: "all", bucket: "all", showBackground: false, showSnoozed: true },
+  });
+  const showSnoozedFalse = buildCockpitTriage({
+    agents: agentsWithSnoozedChild,
+    workspaces,
+    projects,
+    ledgers: childSnoozeLedgers,
+    preferences: defaultCockpitPreferences,
+    now,
+    filter: { query: "", projectKey: "all", workspaceId: "all", provider: "all", bucket: "all", showBackground: false, showSnoozed: false },
+  });
+  const decWsAll = showSnoozedTrue.workspaceBuckets.find((b) => b.bucket === "decision")?.workspaces[0];
+  const decWsFiltered = showSnoozedFalse.workspaceBuckets.find((b) => b.bucket === "decision")?.workspaces[0];
+  assert.deepEqual(decWsAll?.flowTags, ["blocked", "reviewing"]);
+  assert.deepEqual(
+    decWsFiltered?.flowTags,
+    ["reviewing"],
+    "showSnoozed:false MUST exclude snoozed child blocked tag while preserving decision-penetrating child tag",
+  );
+});

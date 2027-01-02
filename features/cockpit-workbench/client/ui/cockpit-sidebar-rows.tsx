@@ -4,12 +4,16 @@ import { Pressable, StyleSheet, Text, View } from "react-native";
 import type { ProviderSubagentItem } from "../../shared/contracts";
 import {
   COCKPIT_BUCKET_LABELS,
+  FLOW_TAG_PRIORITY,
   PROJECTLESS_GROUP_LABEL,
   formatCompactCount,
   formatFlowTagLabel,
   formatRelativeTimeZh,
   formatSnoozeRemainingZh,
+  isCockpitNodeExplicitlyVisible,
+  type ActiveFlowTag,
   type CockpitBucket,
+  type CockpitFilterState,
   type TriagedAgentNode,
   type TriagedWorkspaceGroup,
 } from "../../shared/triage";
@@ -393,25 +397,54 @@ function providerSubagentMeta(
   }
 }
 
+type NodeVisibilityFilter = Pick<CockpitFilterState, "showSnoozed" | "provider">;
+
+function collectDescendantFlowTags(
+  node: TriagedAgentNode,
+  visibilityFilter: NodeVisibilityFilter,
+): ActiveFlowTag[] {
+  const found = new Set<ActiveFlowTag>();
+  const walk = (children: readonly TriagedAgentNode[]) => {
+    for (const child of children) {
+      if (isCockpitNodeExplicitlyVisible(child, visibilityFilter) && child.receipt.flowTag !== "none") {
+        found.add(child.receipt.flowTag);
+      }
+      if (child.children.length > 0) walk(child.children);
+    }
+  };
+  walk(node.children);
+  if (node.receipt.flowTag !== "none") {
+    found.delete(node.receipt.flowTag);
+  }
+  return FLOW_TAG_PRIORITY.filter((tag) => found.has(tag));
+}
+
 function SubtaskTree({
   node,
   activeAgentId,
+  visibilityFilter,
   p,
   onOpenChild,
 }: {
   node: TriagedAgentNode;
   activeAgentId: string | null;
+  visibilityFilter: NodeVisibilityFilter;
   p: CockpitPalette;
   onOpenChild: (child: TriagedAgentNode) => void;
 }) {
-  if (node.children.length === 0 && node.providerSubagents.length === 0) return null;
+  const visibleChildren = node.children.filter((child) =>
+    isCockpitNodeExplicitlyVisible(child, visibilityFilter),
+  );
+  if (visibleChildren.length === 0 && node.providerSubagents.length === 0) return null;
 
   return (
     <View style={[styles.subtaskTree, { borderLeftColor: p.hairline }]}>
-      {node.children.map((child) => {
+      {visibleChildren.map((child) => {
         const cTone = bucketToneColor(child.bucket, p);
         const cSelected = child.agent.id === activeAgentId;
         const cActive = isActiveBucket(child.bucket);
+        const childFlowLabel = formatFlowTagLabel(child.receipt.flowTag);
+        const childFlowColors = flowTagToneColors(child.receipt.flowTag, p);
         return (
           <Pressable
             key={child.agent.id}
@@ -444,15 +477,24 @@ function SubtaskTree({
                   {child.agent.title || child.agent.id.slice(0, 8)}
                 </Text>
               </View>
-              <Text
-                style={{
-                  color: cActive ? cTone : p.fgSubtle,
-                  fontSize: p.fontXs,
-                  flexShrink: 0,
-                }}
-              >
-                {COCKPIT_BUCKET_LABELS[child.bucket]}
-              </Text>
+              <View style={styles.rowTrail}>
+                {childFlowLabel ? (
+                  <View style={[styles.microPill, { backgroundColor: childFlowColors.bg }]}>
+                    <Text style={{ color: childFlowColors.fg, fontSize: p.fontXs, fontWeight: "500" }}>
+                      {childFlowLabel}
+                    </Text>
+                  </View>
+                ) : null}
+                <Text
+                  style={{
+                    color: cActive ? cTone : p.fgSubtle,
+                    fontSize: p.fontXs,
+                    flexShrink: 0,
+                  }}
+                >
+                  {COCKPIT_BUCKET_LABELS[child.bucket]}
+                </Text>
+              </View>
             </View>
             {cActive ? (
               <Text
@@ -687,6 +729,7 @@ function headlineColorFor(bucket: CockpitBucket, p: CockpitPalette): string {
 function MemberSessionRow({
   node,
   workspaceBucket,
+  visibilityFilter,
   p,
   compact,
   nowMs,
@@ -701,6 +744,7 @@ function MemberSessionRow({
 }: {
   node: TriagedAgentNode;
   workspaceBucket: CockpitBucket;
+  visibilityFilter: NodeVisibilityFilter;
   p: CockpitPalette;
   compact: boolean;
   nowMs: number;
@@ -723,6 +767,9 @@ function MemberSessionRow({
   const flowColors = flowTagToneColors(node.receipt.flowTag, p);
   const autoExpandSubtasks =
     subtasksExpanded || node.childDecisionCount > 0 || node.childAlertCount > 0;
+  const hiddenChildFlowTags = autoExpandSubtasks
+    ? []
+    : collectDescendantFlowTags(node, visibilityFilter);
   const showHoverRail = !multiSelectMode && !compact && hovered && !menuOpen;
   const showOverflowTrigger = !multiSelectMode;
 
@@ -848,7 +895,11 @@ function MemberSessionRow({
         </View>
       ) : null}
 
-      {snoozeInfo || flowLabel || node.totalSubagentCount > 0 || node.waitingOnChildren ? (
+      {snoozeInfo ||
+      flowLabel ||
+      hiddenChildFlowTags.length > 0 ||
+      node.totalSubagentCount > 0 ||
+      node.waitingOnChildren ? (
         <View style={[styles.pillRow, styles.indented]}>
           {snoozeInfo ? (
             <View style={[styles.microPill, { backgroundColor: p.snoozeSoft }]}>
@@ -873,6 +924,16 @@ function MemberSessionRow({
               </Text>
             </View>
           ) : null}
+          {hiddenChildFlowTags.map((tag) => {
+            const cColors = flowTagToneColors(tag, p);
+            return (
+              <View key={`sub-flow-${tag}`} style={[styles.microPill, { backgroundColor: cColors.bg }]}>
+                <Text style={{ color: cColors.fg, fontSize: p.fontXs, fontWeight: "500" }}>
+                  子任务 · {formatFlowTagLabel(tag)}
+                </Text>
+              </View>
+            );
+          })}
           <SubtaskTogglePill
             node={node}
             expanded={autoExpandSubtasks}
@@ -886,6 +947,7 @@ function MemberSessionRow({
         <SubtaskTree
           node={node}
           activeAgentId={activeAgentId}
+          visibilityFilter={visibilityFilter}
           p={p}
           onOpenChild={handlers.onOpenChild}
         />
@@ -905,6 +967,7 @@ function MemberSessionRow({
 
 export function WorkspaceRow({
   group,
+  visibilityFilter,
   p,
   compact,
   nowMs,
@@ -919,6 +982,7 @@ export function WorkspaceRow({
   handlers,
 }: {
   group: TriagedWorkspaceGroup;
+  visibilityFilter: NodeVisibilityFilter;
   p: CockpitPalette;
   compact: boolean;
   nowMs: number;
@@ -956,6 +1020,9 @@ export function WorkspaceRow({
       expandedParentIds.includes(primary.agent.id) ||
       primary.childDecisionCount > 0 ||
       primary.childAlertCount > 0;
+    const hiddenChildFlowTags = subtasksExpanded
+      ? []
+      : collectDescendantFlowTags(primary, visibilityFilter);
     const menuKey = `agent:${primary.agent.id}`;
     const menuOpen = openMenuKey === menuKey;
     const showHoverRail = !multiSelectMode && !compact && hovered && !menuOpen;
@@ -1082,7 +1149,11 @@ export function WorkspaceRow({
             </View>
           ) : null}
 
-          {snoozeInfo || flowLabel || primary.totalSubagentCount > 0 || primary.waitingOnChildren ? (
+          {snoozeInfo ||
+          flowLabel ||
+          hiddenChildFlowTags.length > 0 ||
+          primary.totalSubagentCount > 0 ||
+          primary.waitingOnChildren ? (
             <View style={[styles.pillRow, styles.indented]}>
               {snoozeInfo ? (
                 <View style={[styles.microPill, { backgroundColor: p.snoozeSoft }]}>
@@ -1107,6 +1178,16 @@ export function WorkspaceRow({
                   </Text>
                 </View>
               ) : null}
+              {hiddenChildFlowTags.map((tag) => {
+                const cColors = flowTagToneColors(tag, p);
+                return (
+                  <View key={`sub-flow-${tag}`} style={[styles.microPill, { backgroundColor: cColors.bg }]}>
+                    <Text style={{ color: cColors.fg, fontSize: p.fontXs, fontWeight: "500" }}>
+                      子任务 · {formatFlowTagLabel(tag)}
+                    </Text>
+                  </View>
+                );
+              })}
               <SubtaskTogglePill
                 node={primary}
                 expanded={subtasksExpanded}
@@ -1120,6 +1201,7 @@ export function WorkspaceRow({
             <SubtaskTree
               node={primary}
               activeAgentId={activeAgentId}
+              visibilityFilter={visibilityFilter}
               p={p}
               onOpenChild={handlers.onOpenChild}
             />
@@ -1253,21 +1335,63 @@ export function WorkspaceRow({
           p={p}
         />
 
-        {!isExpanded && group.runningSubtaskCount > 0 ? (
-          <View style={[styles.pillRow, styles.indented]}>
-            <View style={[styles.microPill, { backgroundColor: p.accentSoft }]}>
-              <Icon name="GitFork" size={10} color={p.accent} />
-              <Text
-                style={{
-                  color: p.accent,
-                  fontSize: p.fontXs,
-                  fontWeight: "600",
-                  fontVariant: [...TABULAR_NUMS],
-                }}
-              >
-                {group.runningSubtaskCount} 子任务运行中
-              </Text>
-            </View>
+        {!isExpanded &&
+        (group.flowTags.length > 0 || group.runningSubtaskCount > 0 || group.snoozedCount > 0) ? (
+          <View
+            style={[styles.pillRow, styles.indented]}
+            testID={`cockpit-ws-collapsed-badges-${group.workspaceId}`}
+          >
+            {group.flowTags.map((tag) => {
+              const tagColors = flowTagToneColors(tag, p);
+              const count = group.flowTagCounts[tag] ?? 1;
+              return (
+                <View
+                  key={tag}
+                  style={[styles.microPill, { backgroundColor: tagColors.bg }]}
+                >
+                  <Text
+                    style={{
+                      color: tagColors.fg,
+                      fontSize: p.fontXs,
+                      fontWeight: "500",
+                      fontVariant: [...TABULAR_NUMS],
+                    }}
+                  >
+                    {count > 1 ? `${formatFlowTagLabel(tag)} · ${count}` : formatFlowTagLabel(tag)}
+                  </Text>
+                </View>
+              );
+            })}
+            {group.snoozedCount > 0 ? (
+              <View style={[styles.microPill, { backgroundColor: p.snoozeSoft }]}>
+                <Icon name="Clock" size={10} color={p.snooze} />
+                <Text
+                  style={{
+                    color: p.snooze,
+                    fontSize: p.fontXs,
+                    fontWeight: "600",
+                    fontVariant: [...TABULAR_NUMS],
+                  }}
+                >
+                  {group.snoozedCount > 1 ? `稍后 · ${group.snoozedCount}` : "稍后"}
+                </Text>
+              </View>
+            ) : null}
+            {group.runningSubtaskCount > 0 ? (
+              <View style={[styles.microPill, { backgroundColor: p.accentSoft }]}>
+                <Icon name="GitFork" size={10} color={p.accent} />
+                <Text
+                  style={{
+                    color: p.accent,
+                    fontSize: p.fontXs,
+                    fontWeight: "600",
+                    fontVariant: [...TABULAR_NUMS],
+                  }}
+                >
+                  {group.runningSubtaskCount} 子任务运行中
+                </Text>
+              </View>
+            ) : null}
           </View>
         ) : null}
       </View>
@@ -1281,6 +1405,7 @@ export function WorkspaceRow({
                 key={member.agent.id}
                 node={member}
                 workspaceBucket={group.bucket}
+                visibilityFilter={visibilityFilter}
                 p={p}
                 compact={compact}
                 nowMs={nowMs}
