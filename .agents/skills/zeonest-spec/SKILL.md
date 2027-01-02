@@ -41,7 +41,7 @@ description: 在 Zeonest 仓库对齐需求、执行设计树拷问、设计深�
    - **配置与状态归属**：采用原生 `defineSettings` + `kit/client`（`useDraftSettings` / `SettingsActionBar`），还是服务端自有存储？空对象 `{}` 默认值与版本迁移如何处理？
    - **同步 RPC 预注册与生命周期守卫**：是否涉及业务 RPC 或 `defineSubscription`（须置于 `server/rpc.ts` 同步声明并在未启用/失败/cleanup 后拒绝业务 IO）？异步副作用如何做世代校验与幂等清理？
    - **深模块与测试接缝（Seam）**：对外暴露的接口是否足够窄且隐藏内部复杂度？拟在哪个最高公开接缝编写自动化测试（附一句话说明该接缝能捕获什么、不测什么）？
-   - **界面与交互边界**（含 UI 时）：宽屏/compact 响应式策略、Popover 自管内边距与 `<ScrollView>`、加载/空态/冲突/错误反馈。
+   - **界面与交互边界**（含 UI 时）：若涉及新建或重构可见界面、布局与交互，先加载 `interface-design`（未链接且本机可用时先按 [zeonest-git](../zeonest-git/SKILL.md) 执行 `skill-link --sync`）对齐使用意图、视觉层级、信息密度、比例与多态（加载/空态/冲突/错误），并在 React Native、Paseo 原生组件、主题 token、宽屏/compact 响应式策略及 Popover 自管内边距与 `<ScrollView>` 边界内落盘；若规划了动效或过渡，同步用 `animate-expo` 的频率与目的门控确认是否确需动效（高频率 Tab/开关切换不做动画，且不引入宿主外原生包）。
 4. 前沿清空且用户确认达成共识后，方可进入落盘与编码。
 
 ### 3. 契约落盘、方案前审与开发期临时计划
